@@ -4567,41 +4567,86 @@ class TestBulkHelperTrio(unittest.TestCase):
         self.temp_dir = tempfile.mkdtemp()
         self.db_path = os.path.join(self.temp_dir, "metadata.db")
         conn = sqlite3.connect(self.db_path)
-        conn.executescript(
-            """
-            CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, sort TEXT,
-                timestamp TEXT, series_index REAL, path TEXT, has_cover INTEGER DEFAULT 0);
-            CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT);
-            CREATE TABLE books_authors_link (id INTEGER PRIMARY KEY, book INTEGER, author INTEGER);
-            CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT);
-            CREATE TABLE books_tags_link (id INTEGER PRIMARY KEY, book INTEGER, tag INTEGER);
-            CREATE TABLE languages (id INTEGER PRIMARY KEY, lang_code TEXT);
-            CREATE TABLE books_languages_link (id INTEGER PRIMARY KEY, book INTEGER,
-                lang_code INTEGER, item_order INTEGER DEFAULT 0);
-            CREATE TABLE data (id INTEGER PRIMARY KEY, book INTEGER, format TEXT,
-                uncompressed_size INTEGER, name TEXT);
-            CREATE TABLE publishers (id INTEGER PRIMARY KEY, name TEXT, sort TEXT);
-            CREATE TABLE books_publishers_link (id INTEGER PRIMARY KEY, book INTEGER, publisher INTEGER);
-            CREATE TABLE series (id INTEGER PRIMARY KEY, name TEXT, sort TEXT);
-            CREATE TABLE books_series_link (id INTEGER PRIMARY KEY, book INTEGER, series INTEGER);
-            CREATE TABLE ratings (id INTEGER PRIMARY KEY, rating INTEGER);
-            CREATE TABLE books_ratings_link (id INTEGER PRIMARY KEY, book INTEGER, rating INTEGER);
-            CREATE TABLE books_plugin_data (id INTEGER PRIMARY KEY, book INTEGER,
-                name TEXT, val TEXT);
-            INSERT INTO books (id, title, sort, timestamp, path) VALUES
-                (1, 'Old Book', 'Old Book', '2020-01-01T00:00:00+00:00', 'A/Old Book (1)'),
-                (2, 'The Old Book', 'Old Book', '2025-06-01T00:00:00+00:00', 'A/The Old Book (2)'),
-                (3, 'Unrelated', 'Unrelated', '2025-06-01T00:00:00+00:00', 'B/Unrelated (3)');
-            INSERT INTO authors (id, name) VALUES (1, 'Alice');
-            INSERT INTO books_authors_link (book, author) VALUES (1, 1), (2, 1);
-            INSERT INTO tags (id, name) VALUES (1, 'temp-tag');
-            INSERT INTO books_tags_link (book, tag) VALUES (1, 1), (2, 1);
-            INSERT INTO languages (id, lang_code) VALUES (1, 'eng');
-            INSERT INTO books_languages_link (book, lang_code) VALUES (1, 1);
-            INSERT INTO books_plugin_data (book, name, val) VALUES
-                (1, 'reader', '{"position": 0.5}'),
-                (1, 'broken', 'not json');
-            """
+        # The proven hydration schema (mirrors TestIntegrity's fixture so
+        # get_all_books' 6-JOIN works).
+        c = conn
+        c.execute(
+            "CREATE TABLE identifiers (id INTEGER PRIMARY KEY, book INTEGER,"
+            " type TEXT, val TEXT)"
+        )
+        c.execute(
+            "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, sort TEXT,"
+            " author_sort TEXT, timestamp TEXT, pubdate TEXT, last_modified TEXT,"
+            " series_index REAL, path TEXT, has_cover INTEGER)"
+        )
+        c.executemany(
+            "INSERT INTO books (id, title, sort, author_sort, timestamp,"
+            " pubdate, last_modified, series_index, path, has_cover)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (1, "Old Book", "Old Book", "Alice", "2020-01-01T00:00:00+00:00", "2020-01-01", "2020-01-01", 1.0, "A/Old Book (1)", 0),
+                (2, "The Old Book", "Old Book", "Alice", "2025-06-01T00:00:00+00:00", "2025-06-01", "2025-06-01", 2.0, "A/The Old Book (2)", 0),
+                (3, "Unrelated", "Unrelated", "Bob", "2025-06-01T00:00:00+00:00", "2025-06-01", "2025-06-01", 3.0, "B/Unrelated (3)", 0),
+            ],
+        )
+        c.execute("CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT)")
+        c.execute("INSERT INTO authors (id, name) VALUES (1, 'Alice'), (2, 'Bob')")
+        c.execute(
+            "CREATE TABLE books_authors_link (id INTEGER PRIMARY KEY,"
+            " book INTEGER, author INTEGER)"
+        )
+        c.executemany(
+            "INSERT INTO books_authors_link (book, author) VALUES (?, ?)",
+            [(1, 1), (2, 1), (3, 2)],
+        )
+        c.execute("CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT)")
+        c.execute("INSERT INTO tags (id, name) VALUES (1, 'temp-tag')")
+        c.execute(
+            "CREATE TABLE books_tags_link (id INTEGER PRIMARY KEY,"
+            " book INTEGER, tag INTEGER)"
+        )
+        c.executemany(
+            "INSERT INTO books_tags_link (book, tag) VALUES (?, 1)", [(1,), (2,)]
+        )
+        c.execute("CREATE TABLE languages (id INTEGER PRIMARY KEY, lang_code TEXT)")
+        c.execute(
+            "CREATE TABLE books_languages_link (id INTEGER PRIMARY KEY,"
+            " book INTEGER, lang_code INTEGER, item_order INTEGER DEFAULT 0)"
+        )
+        c.execute("INSERT INTO languages (id, lang_code) VALUES (1, 'eng')")
+        c.execute("INSERT INTO books_languages_link (book, lang_code) VALUES (1, 1)")
+        c.execute("CREATE TABLE ratings (id INTEGER PRIMARY KEY, rating INTEGER)")
+        c.execute(
+            "CREATE TABLE books_ratings_link (id INTEGER PRIMARY KEY,"
+            " book INTEGER, rating INTEGER)"
+        )
+        c.execute("CREATE TABLE series (id INTEGER PRIMARY KEY, name TEXT, sort TEXT)")
+        c.execute(
+            "CREATE TABLE books_series_link (id INTEGER PRIMARY KEY,"
+            " book INTEGER, series INTEGER)"
+        )
+        c.execute(
+            "CREATE TABLE publishers (id INTEGER PRIMARY KEY, name TEXT, sort TEXT)"
+        )
+        c.execute(
+            "CREATE TABLE books_publishers_link (id INTEGER PRIMARY KEY,"
+            " book INTEGER, publisher INTEGER)"
+        )
+        c.execute(
+            "CREATE TABLE data (id INTEGER PRIMARY KEY, book INTEGER, format TEXT,"
+            " uncompressed_size INTEGER, name TEXT)"
+        )
+        c.execute(
+            "CREATE TABLE books_plugin_data (id INTEGER PRIMARY KEY, book INTEGER,"
+            " name TEXT, val TEXT)"
+        )
+        c.execute(
+            "INSERT INTO books_plugin_data (book, name, val) VALUES"
+            " (1, 'reader', '{\"position\": 0.5}'),"
+        )
+        c.execute(
+            "INSERT INTO books_plugin_data (book, name, val) VALUES"
+            " (1, 'broken', 'not json')"
         )
         conn.commit()
         conn.close()
