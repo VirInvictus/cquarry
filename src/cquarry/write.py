@@ -910,6 +910,27 @@ class WritableCalibreDB:
             first_author = self._first_author_name(book_id)
             self._relayout_book_path(book_id, new_title, first_author)
 
+    def _recompute_books_author_sort(self, book_id: int) -> None:
+        """Recompute one book's ``books.author_sort`` from its surviving
+        authors' sort keys, link order, the same computation
+        :meth:`set_authors` performs (issue #36.3: this loop was pasted
+        five times -- here, in set_authors, and in rename/remove/link-map
+        paths -- with drift between them)."""
+        sorts = [
+            r["s"] or r["name"]
+            for r in self.conn.execute(
+                "SELECT a.sort AS s, a.name AS name "
+                "FROM books_authors_link bal JOIN authors a "
+                "ON a.id = bal.author WHERE bal.book = ? "
+                "ORDER BY bal.id",
+                (book_id,),
+            )
+        ]
+        self.conn.execute(
+            "UPDATE books SET author_sort = ? WHERE id = ?",
+            (" & ".join(sorts), book_id),
+        )
+
     def _first_author_name(self, book_id: int) -> str:
         """The book's first author (link order) in the DISPLAY form, ''
         when authorless -- the same input ``add_book`` uses for the path
@@ -1601,22 +1622,7 @@ class WritableCalibreDB:
                 )
             for book_id in affected:
                 if kind == "authors":
-                    # Recompute the book's author_sort from the surviving
-                    # authors' sort keys, exactly like set_authors does.
-                    sorts = [
-                        r["s"] or r["name"]
-                        for r in self.conn.execute(
-                            "SELECT a.sort AS s, a.name AS name "
-                            "FROM books_authors_link bal JOIN authors a "
-                            "ON a.id = bal.author WHERE bal.book = ? "
-                            "ORDER BY bal.id",
-                            (book_id,),
-                        )
-                    ]
-                    self.conn.execute(
-                        "UPDATE books SET author_sort = ? WHERE id = ?",
-                        (" & ".join(sorts), book_id),
-                    )
+                    self._recompute_books_author_sort(book_id)
                 self._touch_book(book_id)
             if kind == "authors":
                 for book_id in affected:
@@ -1691,20 +1697,7 @@ class WritableCalibreDB:
             self.conn.execute(f"DELETE FROM {table} WHERE id = ?", (row["id"],))
             for book_id in affected:
                 if kind == "authors":
-                    sorts = [
-                        r["s"] or r["name"]
-                        for r in self.conn.execute(
-                            "SELECT a.sort AS s, a.name AS name "
-                            "FROM books_authors_link bal JOIN authors a "
-                            "ON a.id = bal.author WHERE bal.book = ? "
-                            "ORDER BY bal.id",
-                            (book_id,),
-                        )
-                    ]
-                    self.conn.execute(
-                        "UPDATE books SET author_sort = ? WHERE id = ?",
-                        (" & ".join(sorts), book_id),
-                    )
+                    self._recompute_books_author_sort(book_id)
                 self._touch_book(book_id)
             if kind == "authors":
                 for book_id in affected:
@@ -1783,20 +1776,7 @@ class WritableCalibreDB:
                 # batch exit) but no book is touched or queued.
                 return len(affected)
             for book_id in affected:
-                sorts = [
-                    r["s"] or r["name"]
-                    for r in self.conn.execute(
-                        "SELECT a.sort AS s, a.name AS name "
-                        "FROM books_authors_link bal JOIN authors a "
-                        "ON a.id = bal.author WHERE bal.book = ? "
-                        "ORDER BY bal.id",
-                        (book_id,),
-                    )
-                ]
-                self.conn.execute(
-                    "UPDATE books SET author_sort = ? WHERE id = ?",
-                    (" & ".join(sorts), book_id),
-                )
+                self._recompute_books_author_sort(book_id)
                 self._touch_book(book_id)
         return len(affected)
 
