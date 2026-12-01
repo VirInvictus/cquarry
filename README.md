@@ -111,12 +111,15 @@ cquarry --search 'tags:"~(Fantasy|SciFi)" or authors:"~(Le Carré)"'
 passing it to `db.search()`, and Calibre's own search box parses it the
 same way.)
 
-The `~` regex marker goes inside the quotes (`tags:"~pat"`); the
-op-outside form (`tags:~"pat"`) misparses. Alternations are unanchored
-(`~Thriller` also matches a `Crime Thriller` tag), and regex values compare
-raw: accent-insensitive matching (é matching e) belongs to the default
-contains form and to `=` only, so spell accented names the way the library
-stores them.
+The `~` regex marker rides the location either way: `tags:~pat` and the
+quoted `tags:~"multi word pat"` both parse as regex queries (the quoted
+form split into an implicit AND and matched nothing before v1.29.6; the
+same now holds for `^`, `=.`, `=..`, and the relational prefixes, whose
+operator is kept rather than dropped like upstream's). Alternations are
+unanchored (`~Thriller` also matches a `Crime Thriller` tag), and regex
+values compare raw: accent-insensitive matching (é matching e) belongs to
+the default contains form and to `=` only, so spell accented names the way
+the library stores them.
 
 ## Installation
 

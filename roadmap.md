@@ -1044,6 +1044,41 @@ test verified red against the unfixed tree). Downstream: no API
 changes; callers that caught setter errors inside a batch stop
 committing torn writes through the floor bump.
 
+## The search-fidelity wave (2026-12-01, issues #30, #32, #33)
+
+The first batch of the 13-issue 2026-12-01 audit wave: three
+`search.py` fixes, one patch release. [x] shipped in v1.29.6.
+
+- **Quoted operands attach to operator prefixes (#30).** The quoted
+  word after `~`, `^`, `\`, `=.`, `=..`, or a relational/count prefix
+  now binds to the location token and keeps its operator, so
+  `title:~"foo bar"`, `tags:=."Sci Fi"`, and `pubdate:>"2020-01-01"`
+  parse as single queries instead of an implicit AND against `all:`.
+  Empty stored expressions follow upstream's own shapes: a
+  whitespace-only VL expression matches everything (upstream drops the
+  blank restriction) where cquarry used to raise; an EMPTY VL
+  expression raises as unknown (upstream's falsy probe) and an empty
+  saved search fails the parse like upstream's empty `_parse`.
+  `GroupName:false` subtracts from the candidates (result-neutral,
+  verified against upstream's evaluator). The bare-term numeric sweep
+  compares integer fields exactly too (the same issue-#32 class).
+  Spec 2 now admits the correctness-bound deviation class; 5.10
+  extended, 5.16 annotated, 5.19 added.
+- **Exact integer comparison (#32, spec 5.19).** Int locations compare
+  operand and value as exact Python ints (adjacent SQLite ids above
+  2^53 used to collapse into one match); suffix scaling keeps float
+  semantics with its overflow converted to ParseException, and the
+  unscaled huge operand compares as a defined no-match. Ratings and
+  floats unchanged.
+- **Absolute date overflow raises ParseException (#33).**
+  `pubdate:9999999999` stopped leaking a raw OverflowError past the
+  parser's documented error contract.
+
+Suite 776 -> 806 (30 new tests; the 15 behavioral ones verified red
+against the unfixed tree, the rest pin unchanged behavior). Downstream:
+no API changes; consumer searches that mixed quoted operators get
+first-time-correct results through the floor bump.
+
 ## Logged hardening candidates (unchanged; trigger-gated, not program phases)
 
 - [ ] **Snapshot-retry hardening** (logged 2026-09-18, Calibre 9.15 watch; reference
