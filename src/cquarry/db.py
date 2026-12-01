@@ -74,7 +74,12 @@ def _backup_into(
     for attempt in range(retries):
         deadline = time.monotonic() + leash if leash is not None else None
 
-        def _leash(_status: int, _remaining: int, _total: int, _deadline: float | None = deadline) -> None:
+        def _leash(
+            _status: int,
+            _remaining: int,
+            _total: int,
+            _deadline: float | None = deadline,
+        ) -> None:
             if _deadline is not None and time.monotonic() > _deadline:
                 raise TimeoutError("snapshot backup leash tripped")
 
