@@ -1,3 +1,50 @@
+## v1.29.7 (2026-12-01)
+
+### The commit-integrity wave (issues #24, #28)
+
+The two High transaction bugs from the 2026-12-01 audit wave, shipped
+alone over the batch core in `write.py`.
+
+- **A rejected commit ends the pass like a failed one (#24).** When
+  SQLite rejected the outermost `batch()` commit (a reader holding
+  SHARED blocks the EXCLUSIVE promotion; `busy_timeout=0` surfaces it
+  promptly), the exception skipped both the flush and the
+  rollback/cleanup arm: the pass's SQL stayed pending, add_book's
+  copied files stranded with no catalog row, and a caller that caught
+  the error inside a writer context published the dead pass through
+  the context exit's bare `_commit()` (its book committed with
+  `has_cover=1` while the deferred cover never landed). A commit
+  failure now runs its own arm -- rollback, queue drop, directory
+  compensation, re-raise -- gated on `conn.in_transaction`: a
+  rejection leaves the transaction open and compensates, while an
+  async exception delivered AFTER the commit landed (Ctrl-C at the
+  bytecode boundary following the commit's C call; in_transaction
+  False) propagates untouched, rows and files in agreement and the
+  committed pass's retry tail still queued -- compensating there would
+  have deleted committed books' directories. So an unwound writer
+  leaves neither row nor file for a rejected commit, a caught failure
+  cannot be published later, and a flush failure AFTER a successful
+  commit keeps the committed books (unchanged, the 1.20.1 shape the
+  existing tests pin).
+- **A savepoint rollback discards its setter's queued fs ops (#28).**
+  The 1.29.5 savepoint stack recorded only names: a setter that
+  queued a directory relayout (or cover/original-format closure) and
+  then failed inside a batch left the op queued while its SQL rolled
+  back, and the batch's commit executed the op against the resurrected
+  rows -- `books.path` said one directory, the files moved to a ghost
+  one, formats unreachable. Each savepoint now carries the queue
+  watermark at open; the rollback trims back to it (the rolled-back
+  setter's ops die, earlier clean setters' entries stay), and the
+  outermost exit clears the stack defensively on every path.
+- 806 -> 812 tests (6 new in a two-connection rollback-journal class:
+  the unwound commit failure, the caught-inside-writer one with a
+  deferred cover, the savepoint watermark discard, and the
+  earlier-setter-entries-survive variant -- those four verified red
+  against the unfixed tree -- plus two in_transaction-gate pins from
+  the review pass, a Ctrl-C before the commit compensating and a
+  Ctrl-C after a landed commit keeping the committed books and their
+  retry tail).
+
 ## v1.29.6 (2026-12-01)
 
 ### The search-fidelity wave (issues #30, #32, #33)
