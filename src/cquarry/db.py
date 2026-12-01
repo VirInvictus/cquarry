@@ -2342,7 +2342,7 @@ class CalibreDB:
         the sidecar Calibre attaches as ``notes_db`` (issue #35; Brandon's
         recorded 2026-12-01 reversal of the 2026-09-05 no-data decline --
         the build goes in against synthetic fixtures, live-data risk
-        noted). A missing sidecar, or one without the ``notes_db.notes``
+        noted). A missing sidecar, or one without the ``notes``
         table, caches as absent so every read degrades to empty. Same
         lock-escape as metadata.db: a locked sidecar snapshots through
         the backup API and reads from the copy.
@@ -2386,7 +2386,7 @@ class CalibreDB:
         conn = self._notes_connect()
         if conn is None:
             return []
-        sql = "SELECT item, colname, doc, ctime, mtime FROM notes_db.notes"
+        sql = "SELECT item, colname, doc, ctime, mtime FROM main.notes"
         params: list[Any] = []
         if item is not None:
             sql += " WHERE item = ?"
