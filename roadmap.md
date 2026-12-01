@@ -988,6 +988,33 @@ changes; consumers benefit through the floor bump (issues filed in the
 Phase 3 pass; the #22 per-value map is the one observable return-shape
 change, and it is the fix).
 
+## The write-side surgical wave (2026-11-30, issues #17, #19)
+
+The second batch of the eight-issue 2026-11-30 audit wave: two
+contained write-side fixes in one patch release.
+
+- **Namespaced creator roles (#17).** `_read_trash_opf` read only the
+  bare `role` attribute; real Calibre sidecars carry `opf:role`
+  (ElementTree's Clark key), so every creator defaulted to `aut` and
+  `move_book_from_trash` rebuilt author lists with editors and
+  translators in them. The role resolves both spellings now, the same
+  pair the identifier scheme already resolved.
+- **Exact-spelling-first resolution (#19).** `_resolve_or_create` and
+  `_author_row_for_name` probed NOCASE-only, so on tables holding
+  pre-existing case-variant rows the lower-id variant was picked and
+  the 1.28 re-case UPDATE collided with the exact spelling's own row
+  (IntegrityError on `set_publisher`/`set_series`/`set_authors`). The
+  exact match wins first now, the `add_tag` shape. The author re-case
+  UPDATE also stores the piped create shape again (it wrote the raw
+  comma, breaking the serialization invariant the INSERT path keeps);
+  the 1.28-era test pinning comma storage was reconciled to the
+  contract.
+
+Suite 754 -> 761 (7 new tests, every behavioral one verified red
+against the unfixed tree; the review pass's doubly-fragmented-table
+pin rides the same batch). Downstream: no API changes; consumers get
+the fixes through the floor bump.
+
 ## Logged hardening candidates (unchanged; trigger-gated, not program phases)
 
 - [ ] **Snapshot-retry hardening** (logged 2026-09-18, Calibre 9.15 watch; reference
