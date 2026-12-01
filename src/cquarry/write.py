@@ -1500,7 +1500,9 @@ class WritableCalibreDB:
         "tags": ("tags", "name", "tag"),
     }
 
-    def rename_entity(self, kind: str, old: str, new: str) -> int:
+    def rename_entity(
+        self, kind: str, old: str, new: str, *, restrict_to_book_ids: list[int] | None = None
+    ) -> int:
         """Rename an author, series, publisher, or tag everywhere.
 
         The fix-the-misspelled-name verb (upstream ``rename_items``,
@@ -1531,6 +1533,12 @@ class WritableCalibreDB:
         if not old or not new:
             raise ValueError("Entity names must not be empty")
         affected: list[int] = []
+        if restrict_to_book_ids is not None:
+            # Upstream's VL-scoped rename (issue #35): the row still renames
+            # everywhere, but only the scoped books are touched + queued for
+            # OPF resync / author_sort recomputation / relayout.
+            affected = [b for b in restrict_to_book_ids]
+
         with self.batch():
             if kind == "authors":
                 # Exact spelling wins; the NOCASE fallback (lowest id) only

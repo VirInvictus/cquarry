@@ -7735,3 +7735,47 @@ class TestConversionOptionsPayload(unittest.TestCase):
         wdb = WritableCalibreDB(self.db_path)
         self.assertIsNone(wdb.conversion_options_payload(1, "EVIL"))
         wdb.close()
+
+
+class TestVLScopedRename(unittest.TestCase):
+    """Issue #35: rename_entity(restrict_to_book_ids=...) renames the row
+    everywhere but only touches/queues/relays the scoped books."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.db_path = os.path.join(self.temp_dir, "metadata.db")
+        conn = sqlite3.connect(self.db_path)
+        conn.executescript(
+            """
+            CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, sort TEXT,
+                author_sort TEXT, timestamp TEXT, pubdate TEXT, series_index REAL,
+                has_cover INTEGER DEFAULT 0, last_modified TEXT, path TEXT);
+            CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT UNIQUE, sort TEXT);
+            CREATE TABLE books_authors_link (id INTEGER PRIMARY KEY, book INTEGER, author INTEGER);
+            CREATE TABLE data (id INTEGER PRIMARY KEY, book INTEGER, format TEXT,
+                uncompressed_size INTEGER, name TEXT);
+            CREATE TABLE metadata_dirtied (id INTEGER PRIMARY KEY,
+                book INTEGER NOT NULL, UNIQUE(book));
+            INSERT INTO books (id, title, sort, author_sort, path, last_modified) VALUES
+                (1, 'Scoped', 'Scoped', 'A. Author', 'A. Author/Scoped (1)', '2024-01-01'),
+                (2, 'Unscoped', 'Unscoped', 'A. Author', 'A. Author/Unscoped (2)', '2024-01-01');
+            INSERT INTO authors (id, name, sort) VALUES (1, 'A. Author', 'Author, A.');
+            INSERT INTO books_authors_link (book, author) VALUES (1, 1), (2, 1);
+            """
+        )
+        conn.commit()
+        conn.close()
+
+    def tearDown(self):
+        shutil.rmtree(self.temp_dir)
+
+    def test_row_renames_everywhere_but_only_scoped_book_touched(self):
+        wdb = WritableCalibreDB(self.db_path)
+        wdb.rename_entity("authors", "A. Author", "B. Author", restrict_to_book_ids=[1])
+        row = wdb.conn.execute("SELECT name FROM authors WHERE id = 1").fetchone()
+        self.assertEqual(row[0], "B. Author")  # the row renamed everywhere
+        dirtied = [
+            r[0] for r in wdb.conn.execute("SELECT book FROM metadata_dirtied").fetchall()
+        ]
+        self.assertEqual(dirtied, [1])  # only the scoped book queued
+        wdb.close()
