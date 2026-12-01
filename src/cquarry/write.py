@@ -1501,7 +1501,12 @@ class WritableCalibreDB:
     }
 
     def rename_entity(
-        self, kind: str, old: str, new: str, *, restrict_to_book_ids: list[int] | None = None
+        self,
+        kind: str,
+        old: str,
+        new: str,
+        *,
+        restrict_to_book_ids: list[int] | None = None,
     ) -> int:
         """Rename an author, series, publisher, or tag everywhere.
 
@@ -1533,11 +1538,6 @@ class WritableCalibreDB:
         if not old or not new:
             raise ValueError("Entity names must not be empty")
         affected: list[int] = []
-        if restrict_to_book_ids is not None:
-            # Upstream's VL-scoped rename (issue #35): the row still renames
-            # everywhere, but only the scoped books are touched + queued for
-            # OPF resync / author_sort recomputation / relayout.
-            affected = [b for b in restrict_to_book_ids]
 
         with self.batch():
             if kind == "authors":
@@ -1594,6 +1594,9 @@ class WritableCalibreDB:
                     f"SELECT book FROM books_{table}_link WHERE {fk} = ? ORDER BY book",
                     (row["id"],),
                 )
+                # Upstream's VL-scoped rename (issue #35): the row
+                # renames everywhere; only scoped books are touched/queued.
+                if restrict_to_book_ids is None or r["book"] in restrict_to_book_ids
             ]
             merge = other is not None
             if merge:

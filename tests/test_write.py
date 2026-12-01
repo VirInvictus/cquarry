@@ -7775,7 +7775,8 @@ class TestVLScopedRename(unittest.TestCase):
         row = wdb.conn.execute("SELECT name FROM authors WHERE id = 1").fetchone()
         self.assertEqual(row[0], "B. Author")  # the row renamed everywhere
         dirtied = [
-            r[0] for r in wdb.conn.execute("SELECT book FROM metadata_dirtied").fetchall()
+            r[0]
+            for r in wdb.conn.execute("SELECT book FROM metadata_dirtied").fetchall()
         ]
         self.assertEqual(dirtied, [1])  # only the scoped book queued
         wdb.close()
