@@ -42,7 +42,7 @@ import shutil
 import sqlite3
 import time
 import uuid as _uuid
-from collections.abc import Callable, Generator
+from collections.abc import Generator
 from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Self
 from xml.etree import ElementTree
@@ -492,28 +492,27 @@ class WritableCalibreDB:
         # the outermost exit: an inner failure caught by the caller must
         # still roll the whole pass back, never commit it.
         self._batch_poisoned = False
-        # File removals registered by remove_book(delete_files=...) inside
-        # the current outermost batch, performed only after its COMMIT (a
-        # rollback drops them instead: resurrected rows keep their files).
-        self._pending_removals: list[tuple[int, str, str]] = []
-        # Path re-lays registered by update_title/set_authors inside the
-        # current outermost batch: SQL applies immediately, the filesystem
-        # half (dir rename + format-file renames) runs only after the
-        # COMMIT, so a rollback leaves the old layout for the old rows.
-        self._pending_relayouts: list[
-            tuple[int, str, str, list[tuple[str, str]], str]
-        ] = []
+        # The ONE post-commit filesystem queue (1.29.5, issue #16): every
+        # deferred disk mutation lands here in CAUSAL order -- ("removal",
+        # (book_id, path, mode)) from remove_book, ("relayout", op_tuple)
+        # from update_title/set_authors's path re-lays, ("fs_op", callable)
+        # from set_cover/remove_cover and the original-format/trash verbs.
+        # Flushed in list order after the outermost COMMIT (a rollback
+        # drops everything queued); the old three type-grouped queues
+        # flushed in a fixed removals->relayouts->fs_ops order that broke
+        # causal chains mixing renames with covers/removals.
+        self._pending_post_commit: list[tuple[str, Any]] = []
         # full-text-search.db attach state: None = not tried yet, True =
         # attached as fts_db, False = absent or unusable for this
         # connection. Tried lazily before the first format write (SQLite
         # builds before 3.21.0 forbid ATTACH inside a transaction, so never
         # after _begin()).
         self._fts_state: bool | None = None
-        # File placements/removals deferred by set_cover, remove_cover, and
-        # the original-format verbs: callables appended inside the
-        # transaction, run only after the outermost COMMIT (a rollback drops
-        # them).
-        self._pending_fs_ops: list[Callable[[], None]] = []
+        # Per-setter SAVEPOINT stack while inside a batch() (1.29.5, issue
+        # #18): _begin opens one, _commit releases it, and a caught failure
+        # rolls back to it -- this setter's partial writes vanish while the
+        # pass stays usable.
+        self._savepoint_stack: list[str] = []
 
     # -- lifecycle --
 
@@ -540,8 +539,25 @@ class WritableCalibreDB:
             self.close()
 
     def _begin(self) -> None:
-        """BEGIN IMMEDIATE unless inside a batch() — the batch opened it."""
+        """BEGIN IMMEDIATE unless inside a batch() — the batch opened it.
+
+        Inside a batch() every setter still gets its own SAVEPOINT (issue
+        #18): a failure the caller catches rolls back to the savepoint, so
+        the setter's partial writes never ride the batch's commit, while a
+        clean setter releases it and the pass continues."""
         if self._batch_depth:
+            if not self.conn.in_transaction:
+                # A raw commit mid-pass killed the batch transaction (the
+                # caller's own escape hatch, a documented violation of
+                # "batch() owns the commit"). Reopen, so the savepoint
+                # below cannot auto-commit on release -- releasing the
+                # outermost savepoint of a savepoint-started transaction
+                # commits it -- and the batch exit still rolls the pass
+                # back the way the no-op _commit always let it.
+                self.conn.execute("BEGIN IMMEDIATE")
+            name = f"cq_sp_{len(self._savepoint_stack) + 1}"
+            self.conn.execute(f"SAVEPOINT {name}")
+            self._savepoint_stack.append(name)
             return
         self.conn.execute("BEGIN IMMEDIATE")
 
@@ -582,9 +598,11 @@ class WritableCalibreDB:
                 try:
                     if ok and not self._batch_poisoned:
                         self.conn.commit()
-                        self._flush_pending_removals()
-                        self._flush_pending_relayouts()
-                        self._flush_pending_fs_ops()
+                        # CAUSAL order (issue #16): the queue is one FIFO
+                        # list now, so a cover queued before a rename rides
+                        # that rename's directory move, and a removal queued
+                        # after it trashes the RENAMED directory.
+                        self._flush_pending_post_commit()
                     else:
                         with contextlib.suppress(sqlite3.Error):
                             self.conn.rollback()
@@ -595,13 +613,11 @@ class WritableCalibreDB:
                         # path is a no-op (ignore_errors).
                         for orphan in self._batch_dirs:
                             shutil.rmtree(orphan, ignore_errors=True)
-                        # The rollback resurrected whatever the queued removals
-                        # and re-lays were aimed at: both queues are dropped
-                        # with the transaction, never flushed by a LATER batch
-                        # against rows the rollback brought back.
-                        self._pending_removals.clear()
-                        self._pending_relayouts.clear()
-                        self._pending_fs_ops.clear()
+                        # The rollback resurrected whatever the queued ops
+                        # were aimed at: the queue is dropped with the
+                        # transaction, never flushed by a LATER batch against
+                        # rows the rollback brought back.
+                        self._pending_post_commit.clear()
                 finally:
                     # Reset BEFORE propagating: a flush failure after the
                     # COMMIT must not leave this batch's directories queued
@@ -695,14 +711,32 @@ class WritableCalibreDB:
         return out
 
     def _commit(self) -> None:
-        """Commit unless inside a batch() — the batch owns that commit."""
+        """Commit unless inside a batch() — the batch owns that commit.
+
+        Inside a batch() this releases the setter's savepoint instead
+        (issue #18): the writes stay pending for the batch's one commit,
+        and the savepoint slot is freed."""
         if self._batch_depth:
+            if self._savepoint_stack:
+                name = self._savepoint_stack.pop()
+                self.conn.execute(f"RELEASE SAVEPOINT {name}")
             return
         self.conn.commit()
 
     def _rollback(self) -> None:
-        """Roll back unless inside a batch() — the batch owns that rollback."""
+        """Roll back unless inside a batch() — the batch owns that rollback.
+
+        Inside a batch() this rolls back to and releases the setter's
+        savepoint (issue #18): exactly this call's partial writes are
+        discarded and the batch keeps everything before them. Both the
+        exception-unwind calls and the benign no-op early returns land
+        here; an empty savepoint discards nothing, so the benign path is
+        a harmless release."""
         if self._batch_depth:
+            if self._savepoint_stack:
+                name = self._savepoint_stack.pop()
+                self.conn.execute(f"ROLLBACK TO SAVEPOINT {name}")
+                self.conn.execute(f"RELEASE SAVEPOINT {name}")
             return
         self.conn.rollback()
 
@@ -776,13 +810,13 @@ class WritableCalibreDB:
                 # The queued re-lay is this call's own: apply it now that
                 # the rows are committed (inside a batch the outermost
                 # exit flushes it instead).
-                self._flush_pending_relayouts()
+                self._flush_pending_post_commit()
         except BaseException:
             self._rollback()
             if not self._batch_depth:
                 # A failed commit must not leave its fs op queued for a
                 # LATER batch to flush against resurrected rows.
-                self._pending_relayouts.clear()
+                self._pending_post_commit.clear()
             raise
 
     def _first_author_name(self, book_id: int) -> str:
@@ -1365,13 +1399,13 @@ class WritableCalibreDB:
             self._commit()
             if not self._batch_depth:
                 # Same post-commit flush rule as update_title.
-                self._flush_pending_relayouts()
+                self._flush_pending_post_commit()
             return True
         except BaseException:
             self._rollback()
             if not self._batch_depth:
                 # Same no-leaked-fs-op rule as update_title.
-                self._pending_relayouts.clear()
+                self._pending_post_commit.clear()
             raise
 
     # -- Entity-wide renames and removals (1.19; the approved C.2) --
@@ -1671,8 +1705,9 @@ class WritableCalibreDB:
                 raise ValueError("Authors table predates the sort column")
             if (row["sort"] or "") == sort:
                 # Honest no-op: an equal stored sort must not touch and
-                # queue every book of the author.
-                self._rollback()
+                # queue every book of the author. Nothing was written, so
+                # no transaction helper runs here (an unpaired _rollback
+                # would pop a foreign savepoint once verbs nest).
                 return 0
             self.conn.execute(
                 "UPDATE authors SET sort = ? WHERE id = ?", (sort, row["id"])
@@ -3564,7 +3599,7 @@ class WritableCalibreDB:
                 with contextlib.suppress(OSError):
                     os.unlink(os.path.join(book_dir, "cover.png"))
 
-            self._pending_fs_ops.append(_place)
+            self._pending_post_commit.append(("fs_op", _place))
         return True
 
     def remove_cover(self, book_id: int) -> bool:
@@ -3592,7 +3627,7 @@ class WritableCalibreDB:
                     with contextlib.suppress(OSError):
                         os.unlink(os.path.join(book_dir, name))
 
-            self._pending_fs_ops.append(_remove)
+            self._pending_post_commit.append(("fs_op", _remove))
         return changed
 
     # -- Trash lifecycle (1.20; the approved C.5) --
@@ -3988,7 +4023,7 @@ class WritableCalibreDB:
                 os.makedirs(os.path.dirname(dest), exist_ok=True)
                 _place_bytes(data, dest)
 
-            self._pending_fs_ops.append(_place)
+            self._pending_post_commit.append(("fs_op", _place))
 
             def _clean_entry(trash_dir=trash_dir, consumed=src):
                 # The trashed file was copied, not moved (the placement is
@@ -4001,7 +4036,7 @@ class WritableCalibreDB:
                     if len(os.listdir(trash_dir)) <= 1:
                         shutil.rmtree(trash_dir)
 
-            self._pending_fs_ops.append(_clean_entry)
+            self._pending_post_commit.append(("fs_op", _clean_entry))
         return True
 
     def move_book_from_trash(self, book_id: int) -> None:
@@ -4128,9 +4163,29 @@ class WritableCalibreDB:
                     "UPDATE books SET has_cover = 1 WHERE id = ?", (book_id,)
                 )
             self._touch_book(book_id)
-            book_dir = os.path.join(os.path.dirname(self.db_path), rel_path)
+            # The setters above may have re-laid books.path (a piped or
+            # path-changing creator normalization in set_authors queues a
+            # relayout); the directory must land at the COMMITTED path,
+            # not the pre-setter guess computed from the raw OPF creator
+            # (issue #16, path C).
+            final_rel = (
+                self.conn.execute(
+                    "SELECT path FROM books WHERE id = ?", (book_id,)
+                ).fetchone()["path"]
+                or rel_path
+            )
+            book_dir = os.path.join(os.path.dirname(self.db_path), final_rel)
 
             def _move_back(trash_dir=trash_dir, book_dir=book_dir):
+                # Idempotent on a retried flush like every queued verb: a
+                # source that is already gone means this move ran in the
+                # failed pass, and re-running it here would rmtree the
+                # restored, committed book's directory (a retried flush
+                # reaches this closure from a bare setter's whole-queue
+                # flush too). The stale-orphan sweep below only runs when
+                # there is something real to move.
+                if not os.path.isdir(trash_dir):
+                    return
                 os.makedirs(os.path.dirname(book_dir), exist_ok=True)
                 if os.path.exists(book_dir):
                     # ids are unique in paths, so a live book cannot own
@@ -4139,7 +4194,7 @@ class WritableCalibreDB:
                     shutil.rmtree(book_dir)
                 shutil.move(trash_dir, book_dir)
 
-            self._pending_fs_ops.append(_move_back)
+            self._pending_post_commit.append(("fs_op", _move_back))
 
     # -- Original-format save/restore (1.19; the approved C.8) --
 
@@ -4201,13 +4256,13 @@ class WritableCalibreDB:
                                 os.path.join(book_dir, f"{old_stem}.{nfmt.lower()}")
                             )
 
-                self._pending_fs_ops.append(_sweep_old_stem)
+                self._pending_post_commit.append(("fs_op", _sweep_old_stem))
             dest = os.path.join(book_dir, f"{src['name']}.{nfmt.lower()}")
 
             def _place_copy(dest=dest, data=data):
                 _place_bytes(data, dest)
 
-            self._pending_fs_ops.append(_place_copy)
+            self._pending_post_commit.append(("fs_op", _place_copy))
         return True
 
     def restore_original_format(self, book_id: int, original_fmt: str) -> bool:
@@ -4265,7 +4320,7 @@ class WritableCalibreDB:
                 with contextlib.suppress(OSError):
                     os.unlink(orig_path)
 
-            self._pending_fs_ops.append(_swap)
+            self._pending_post_commit.append(("fs_op", _swap))
             # The ORIGINAL row and its FTS queue entry do not survive a
             # restore (remove_format clears the queue entry).
             self.remove_format(book_id, nfmt)
@@ -4470,8 +4525,8 @@ class WritableCalibreDB:
                     self.conn.execute(
                         "UPDATE books SET has_cover = 1 WHERE id = ?", (book_id,)
                     )
-                # The setters reuse their tested link/sort/prune logic; the
-                # batch makes their per-call transaction control a no-op.
+                # The setters reuse their tested link/sort/prune logic; inside
+                # this batch their per-call control is a savepoint release.
                 if cleaned_authors:
                     self.set_authors(book_id, cleaned_authors)
                 if clean_publisher:
@@ -5371,27 +5426,30 @@ class WritableCalibreDB:
         # Inside a batch that is the outermost exit's flush; a bare setter
         # flushes right after its own commit (a failed commit then leaves
         # rows and files in agreement: both old).
-        self._pending_relayouts.append(op)
+        self._pending_post_commit.append(("relayout", op))
 
-    def _flush_pending_fs_ops(self) -> None:
-        """Run the file placements/removals deferred by set_cover,
-        remove_cover, and the original-format verbs, only after the outermost
-        COMMIT: a rollback that resurrected old rows must not leave new cover
-        or format files on disk, so the queued ops are dropped instead."""
-        for op in self._pending_fs_ops:
-            op()
-        self._pending_fs_ops.clear()
-
-    def _flush_pending_relayouts(self) -> None:
-        """Perform path re-lays deferred by setters inside a batch.
-
-        Called only after the outermost COMMIT, mirroring
-        :meth:`_flush_pending_removals`: a rollback that resurrected the
-        rows must not leave them pointing at renamed directories.
-        """
-        for op in self._pending_relayouts:
-            self._apply_relayout(op)
-        self._pending_relayouts.clear()
+    def _flush_pending_post_commit(self) -> None:
+        """Run the deferred filesystem work in CAUSAL order (issue #16):
+        one FIFO queue holds the removals, path re-lays, and file
+        placements/removals in exactly the order their SQL operations
+        ran, so a cover queued before a rename rides the rename's move
+        and a removal queued after it trashes the renamed directory.
+        Called only after the outermost COMMIT: a rollback that
+        resurrected rows drops the queue instead. An op that raises
+        leaves the queue populated for a retried flush (every verb is
+        idempotent: removals and re-lays skip missing sources, and the
+        trash-restore move skips an already-moved source so a retry can
+        never rmtree the restored book); the clear runs only after the
+        whole pass."""
+        pending = self._pending_post_commit
+        for kind, op in pending:
+            if kind == "removal":
+                self._remove_book_dir(*op)
+            elif kind == "relayout":
+                self._apply_relayout(op)
+            else:  # "fs_op": the deferred closure itself
+                op()
+        pending.clear()
 
     def _apply_relayout(self, op: tuple) -> None:
         """The filesystem half of one re-lay: dir rename, file renames,
@@ -5437,17 +5495,6 @@ class WritableCalibreDB:
                 dest = os.path.join(new_dir, new_stem + "." + fmt.lower())
                 if src != dest and os.path.exists(src):
                     os.replace(src, dest)
-
-    def _flush_pending_removals(self) -> None:
-        """Perform file removals deferred by remove_book inside a batch.
-
-        Called only after the outermost COMMIT: a rollback that resurrected
-        the rows must not leave them fileless, so the removals registered
-        inside the pass are simply dropped on rollback instead.
-        """
-        for book_id, path, mode in self._pending_removals:
-            self._remove_book_dir(book_id, path, mode)
-        self._pending_removals.clear()
 
     def _remove_book_dir(self, book_id: int, book_dir: str, mode: str) -> None:
         if not os.path.isdir(book_dir):
@@ -5581,7 +5628,9 @@ class WritableCalibreDB:
             # this runs now; inside one it defers to the outermost commit.
             if book_dir is not None:
                 if self._batch_depth:
-                    self._pending_removals.append((book_id, book_dir, delete_files))
+                    self._pending_post_commit.append(
+                        ("removal", (book_id, book_dir, delete_files))
+                    )
                 else:
                     self._remove_book_dir(book_id, book_dir, delete_files)
         except BaseException:

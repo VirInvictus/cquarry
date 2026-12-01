@@ -3007,7 +3007,7 @@ class TestPathRelaying(_WriteSideFixture, unittest.TestCase):
                     os.path.exists(self._dir("Zed A. Writer/Old Title (1)"))
                 )
                 self.assertFalse(os.path.exists(self._dir(new_rel)))
-                self.assertEqual(wdb._pending_relayouts, [])
+                self.assertEqual(wdb._pending_post_commit, [])
 
     def test_no_path_row_gets_the_db_only_correction(self):
         # Book 2 has no path and no directory (legacy rows): the setter
@@ -3055,7 +3055,7 @@ class TestPathRelaying(_WriteSideFixture, unittest.TestCase):
         with self.assertRaises(RuntimeError), wdb.batch():
             wdb.remove_book(2, delete_files="trash")
             raise RuntimeError("boom")
-        self.assertEqual(wdb._pending_removals, [])  # dropped with the rollback
+        self.assertEqual(wdb._pending_post_commit, [])  # dropped with the rollback
         wdb.close()
         # A later successful batch must NOT flush the stale removal.
         with self._wdb() as wdb2, wdb2.batch():
@@ -3176,14 +3176,16 @@ class TestBatchFlushFailure(unittest.TestCase):
         self.assertTrue(os.path.isdir(new_dir))
         # The doomed book's removal is still pending (the flush failed
         # before performing any of it), not silently lost.
-        self.assertEqual(len(wdb._pending_removals), 1)
+        self.assertEqual(
+            len([e for e in wdb._pending_post_commit if e[0] == "removal"]), 1
+        )
         # A later FAILED batch must leave the committed book's files alone
         # (and drops the stale queue with its rollback, the 1.18 rule).
         del wdb._remove_book_dir  # reveal the class's real method again
         with self.assertRaises(RuntimeError), wdb.batch():
             raise RuntimeError("boom")
         self.assertTrue(os.path.isdir(new_dir))
-        self.assertEqual(wdb._pending_removals, [])
+        self.assertEqual(wdb._pending_post_commit, [])
         wdb.close()
 
     def test_a_failed_flush_retries_cleanly(self):
@@ -3208,8 +3210,8 @@ class TestBatchFlushFailure(unittest.TestCase):
             wdb.remove_book(2, delete_files="trash")
         self.assertEqual(calls["n"], 2)
         del wdb._remove_book_dir  # reveal the class's real method again
-        wdb._flush_pending_removals()  # the retry: must not raise
-        self.assertEqual(wdb._pending_removals, [])
+        wdb._flush_pending_post_commit()  # the retry: must not raise
+        self.assertEqual(wdb._pending_post_commit, [])
         self.assertFalse(os.path.exists(dir1))
         self.assertFalse(os.path.exists(dir2))
         self.assertEqual(
@@ -4780,6 +4782,82 @@ class TestRestoreFromTrash(unittest.TestCase):
             self._sql("SELECT name FROM authors WHERE id > 1"),
             [("Real Author",)],
         )
+
+    def test_restore_with_piped_creator_lands_at_committed_path(self):
+        # Issue #16, path C: a piped OPF creator makes set_authors'
+        # display normalization re-lay books.path; the restore's
+        # directory move must land at the committed path, not the
+        # pre-setter raw-creator guess.
+        rel, _book_dir = self._seed_book_dir(3)
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.conn.execute(
+                "INSERT INTO books (id, title, series_index, author_sort, path) "
+                "VALUES (3, 'Pipe Test', 1.0, 'Leckie, Ann', ?)",
+                (rel,),
+            )
+            wdb.conn.commit()  # the raw INSERT opened an implicit transaction
+            wdb.set_authors(3, ["Leckie, Ann"])
+            wdb.remove_book(3, delete_files="trash")
+        opf_path = os.path.join(self.temp_dir, ".caltrash", "b", "3", "metadata.opf")
+        with open(opf_path, "w", encoding="utf-8") as f:
+            f.write(
+                "<?xml version='1.0' encoding='utf-8'?>\n"
+                '<package xmlns="http://www.idpf.org/2007/opf"'
+                ' unique-identifier="uuid_id" version="2.0">\n'
+                '  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"'
+                ' xmlns:opf="http://www.idpf.org/2007/opf">\n'
+                "    <dc:title>Pipe Test</dc:title>\n"
+                '    <dc:creator opf:role="aut">Leckie| Ann</dc:creator>\n'
+                '    <dc:identifier opf:scheme="UUID">pipe-test-uuid</dc:identifier>\n'
+                "  </metadata>\n"
+                "</package>"
+            )
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.move_book_from_trash(3)
+        final_path = self._sql("SELECT path FROM books WHERE id = 3")[0][0]
+        # The committed path is the display form (set_authors normalized
+        # the pipe); the directory sits exactly there.
+        self.assertEqual(final_path, "Leckie, Ann/Pipe Test (3)")
+        self.assertTrue(os.path.isdir(os.path.join(self.temp_dir, final_path)))
+        self.assertFalse(
+            os.path.exists(os.path.join(self.temp_dir, "Leckie| Ann", "Pipe Test (3)"))
+        )
+
+    def test_move_back_retry_skips_consumed_source(self):
+        # Issue #16 review: the restore's move re-runs on a retried flush
+        # (a stale queue survives a failed flush by design), and without a
+        # source guard the retry rmtree'd the restored, committed book's
+        # directory -- data loss one flush failure away.
+        rel, book_dir = self._seed_book_dir(3)
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.conn.execute(
+                "INSERT INTO books (id, title, series_index, author_sort, path) "
+                "VALUES (3, 'Retry Test', 1.0, 'Author, Real', ?)",
+                (rel,),
+            )
+            wdb.conn.commit()  # the raw INSERT opened an implicit transaction
+            wdb.set_authors(3, ["Real Author"])
+            wdb.remove_book(3, delete_files="trash")
+        wdb = WritableCalibreDB(self.db_path)
+        with self.assertRaises(OSError), wdb.batch():
+            wdb.move_book_from_trash(3)
+
+            def boom():
+                raise OSError("transient")
+
+            wdb._pending_post_commit.append(("fs_op", boom))
+        # The exit flush ran the restore's move, then the raiser; the
+        # queue kept both entries.
+        trash_dir = os.path.join(self.temp_dir, ".caltrash", "b", "3")
+        self.assertFalse(os.path.isdir(trash_dir))  # moved out
+        self.assertTrue(os.path.isdir(book_dir))  # and landed
+        # The retry re-runs the move against its consumed source: it must
+        # skip, never rmtree the restored directory.
+        with self.assertRaises(OSError):
+            wdb._flush_pending_post_commit()
+        self.assertTrue(os.path.isdir(book_dir))
+        wdb._pending_post_commit.clear()
+        wdb.close()
 
     def test_move_book_inside_failed_batch_rolls_back(self):
         _rel, book_dir = self._seed_book_dir(3)
@@ -6385,3 +6463,314 @@ class TestPipedAuthorRoundTrip(unittest.TestCase):
             # The hydrated rows keep the raw piped storage (compat contract).
             row = next(b for b in db.get_all_books() if b["id"] == bid)
             self.assertEqual(row["authors"], ["Leckie| Ann"])
+
+
+_JPEG_1295 = bytes.fromhex("ffd8ffe000104a46494600010100000100010000ffd9")
+
+_BATCH3_SCHEMA = """
+CREATE TABLE books (
+    id INTEGER PRIMARY KEY, title TEXT, sort TEXT, author_sort TEXT,
+    timestamp TEXT, pubdate TEXT, series_index REAL,
+    has_cover INTEGER DEFAULT 0, uuid TEXT, path TEXT, last_modified TEXT
+);
+CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT UNIQUE, sort TEXT);
+CREATE TABLE books_authors_link (id INTEGER PRIMARY KEY, book INTEGER, author INTEGER);
+CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT UNIQUE);
+CREATE TABLE books_tags_link (id INTEGER PRIMARY KEY, book INTEGER, tag INTEGER);
+CREATE TABLE publishers (id INTEGER PRIMARY KEY, name TEXT UNIQUE, sort TEXT);
+CREATE TABLE books_publishers_link (id INTEGER PRIMARY KEY, book INTEGER, publisher INTEGER);
+CREATE TABLE series (id INTEGER PRIMARY KEY, name TEXT UNIQUE, sort TEXT);
+CREATE TABLE books_series_link (id INTEGER PRIMARY KEY, book INTEGER, series INTEGER);
+CREATE TABLE ratings (id INTEGER PRIMARY KEY, rating INTEGER UNIQUE);
+CREATE TABLE books_ratings_link (id INTEGER PRIMARY KEY, book INTEGER, rating INTEGER);
+CREATE TABLE languages (id INTEGER PRIMARY KEY, lang_code TEXT UNIQUE);
+CREATE TABLE books_languages_link (id INTEGER PRIMARY KEY, book INTEGER, lang_code INTEGER);
+CREATE TABLE custom_columns (
+    id INTEGER PRIMARY KEY, label TEXT UNIQUE, name TEXT, datatype TEXT,
+    editable BOOL DEFAULT 1, display TEXT DEFAULT '{}',
+    is_multiple BOOL DEFAULT 0, normalized BOOL DEFAULT 0
+);
+CREATE TABLE metadata_dirtied (id INTEGER PRIMARY KEY,
+    book INTEGER NOT NULL, UNIQUE(book));
+CREATE TABLE data (id INTEGER PRIMARY KEY, book INTEGER,
+    format TEXT, uncompressed_size INTEGER, name TEXT);
+CREATE TRIGGER books_delete_trg AFTER DELETE ON books
+BEGIN
+    DELETE FROM books_authors_link WHERE book = OLD.id;
+    DELETE FROM books_tags_link WHERE book = OLD.id;
+    DELETE FROM books_publishers_link WHERE book = OLD.id;
+    DELETE FROM books_series_link WHERE book = OLD.id;
+    DELETE FROM books_ratings_link WHERE book = OLD.id;
+    DELETE FROM books_languages_link WHERE book = OLD.id;
+    DELETE FROM data WHERE book = OLD.id;
+END;
+"""
+
+
+class _Batch3Fixture(unittest.TestCase):
+    """Two laid-out books sharing one author row plus an EPUB on book 1:
+    the shapes the FIFO-flush and savepoint tests combine."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.db_path = os.path.join(self.temp_dir, "metadata.db")
+        conn = sqlite3.connect(self.db_path)
+        register_udfs(conn)
+        conn.executescript(_BATCH3_SCHEMA)
+        conn.executemany(
+            "INSERT INTO books (id, title, sort, author_sort, path) VALUES (?,?,?,?,?)",
+            [
+                (1, "Old Title", "Old Title", "alice", "Alice/Old Title (1)"),
+                (2, "Doomed", "Doomed", "alice", "Alice/Doomed (2)"),
+                (3, "Book One", "Book One", "alice", "Alice/Book One (3)"),
+            ],
+        )
+        conn.execute("INSERT INTO authors VALUES (1, 'Alice', 'alice')")
+        conn.executemany(
+            "INSERT INTO books_authors_link (book, author) VALUES (?, 1)",
+            [(1,), (2,), (3,)],
+        )
+        conn.commit()
+        conn.close()
+        for rel in ("Alice/Old Title (1)", "Alice/Doomed (2)", "Alice/Book One (3)"):
+            os.makedirs(os.path.join(self.temp_dir, rel))
+        with open(
+            os.path.join(
+                self.temp_dir, "Alice/Old Title (1)", "Old Title - alice.epub"
+            ),
+            "wb",
+        ) as f:
+            f.write(b"epub bytes")
+        conn = sqlite3.connect(self.db_path)
+        conn.execute(
+            "INSERT INTO data (book, format, uncompressed_size, name) "
+            "VALUES (1, 'EPUB', 10, 'Old Title - alice')"
+        )
+        conn.commit()
+        conn.close()
+
+    def tearDown(self):
+        shutil.rmtree(self.temp_dir)
+
+    def _wdb(self):
+        return WritableCalibreDB(self.db_path)
+
+    def _sql(self, query):
+        conn = sqlite3.connect(self.db_path)
+        try:
+            return [tuple(r) for r in conn.execute(query).fetchall()]
+        finally:
+            conn.close()
+
+
+class TestBatchPostCommitOrder(_Batch3Fixture):
+    """Issue #16: the post-commit filesystem queue flushes in causal
+    (FIFO) order, not type-grouped order. The fixed type order plus
+    eager path capture wrote covers into ghost directories and stranded
+    trashed books on disk."""
+
+    def test_cover_then_rename_lands_cover_in_final_dir(self):
+        with self._wdb() as wdb, wdb.batch():
+            wdb.set_cover(1, _JPEG_1295)
+            wdb.update_title(1, "New Title")
+        old_dir = os.path.join(self.temp_dir, "Alice", "Old Title (1)")
+        new_dir = os.path.join(self.temp_dir, "Alice", "New Title (1)")
+        self.assertFalse(os.path.exists(old_dir))
+        self.assertTrue(os.path.isfile(os.path.join(new_dir, "cover.jpg")))
+
+    def test_reverse_order_rename_then_cover_lands_in_final_dir(self):
+        with self._wdb() as wdb, wdb.batch():
+            wdb.update_title(1, "New Title")
+            wdb.set_cover(1, _JPEG_1295)
+        old_dir = os.path.join(self.temp_dir, "Alice", "Old Title (1)")
+        new_dir = os.path.join(self.temp_dir, "Alice", "New Title (1)")
+        self.assertFalse(os.path.exists(old_dir))
+        self.assertTrue(os.path.isfile(os.path.join(new_dir, "cover.jpg")))
+
+    def test_cover_then_author_recase_relays_transitively(self):
+        # Both books share the author row; renaming book 2's author
+        # re-lays book 1's directory too, and the cover queued earlier
+        # in the same batch must ride that re-lay.
+        with self._wdb() as wdb, wdb.batch():
+            wdb.set_cover(1, _JPEG_1295)
+            wdb.set_authors(2, ["ALICE"])
+        old_dir = os.path.join(self.temp_dir, "Alice", "Old Title (1)")
+        new_dir = os.path.join(self.temp_dir, "ALICE", "Old Title (1)")
+        self.assertFalse(os.path.exists(old_dir))
+        self.assertTrue(os.path.isfile(os.path.join(new_dir, "cover.jpg")))
+
+    def test_rename_then_trash_moves_renamed_dir_to_trash(self):
+        with self._wdb() as wdb, wdb.batch():
+            wdb.update_title(2, "Renamed Doomed")
+            wdb.remove_book(2, delete_files="trash")
+        live = os.path.join(self.temp_dir, "Alice", "Renamed Doomed (2)")
+        trash = os.path.join(self.temp_dir, ".caltrash", "b", "2")
+        self.assertFalse(os.path.exists(live))
+        self.assertTrue(os.path.isdir(trash))
+
+    def test_rename_then_permanent_removes_the_final_dir(self):
+        with self._wdb() as wdb, wdb.batch():
+            wdb.update_title(2, "Renamed Doomed")
+            wdb.remove_book(2, delete_files="permanent")
+        self.assertFalse(
+            os.path.exists(os.path.join(self.temp_dir, "Alice", "Renamed Doomed (2)"))
+        )
+
+    def test_original_format_then_rename_keeps_files_in_final_dir(self):
+        with self._wdb() as wdb:
+            self.assertTrue(wdb.save_original_format(1, "EPUB"))
+            with wdb.batch():
+                wdb.update_title(1, "New Title")
+        new_dir = os.path.join(self.temp_dir, "Alice", "New Title (1)")
+        # The ORIGINAL row shares the live stem, so the relayout's file
+        # renames land both files under the new stem (built from the
+        # author row's display name) in the new dir.
+        self.assertTrue(os.path.isfile(os.path.join(new_dir, "New Title - Alice.epub")))
+        self.assertTrue(
+            os.path.isfile(os.path.join(new_dir, "New Title - Alice.original_epub"))
+        )
+        self.assertEqual(
+            self._sql("SELECT name FROM data WHERE book = 1 ORDER BY format"),
+            [("New Title - Alice",), ("New Title - Alice",)],
+        )
+
+
+class TestBatchSavepointSemantics(_Batch3Fixture):
+    """Issue #18: a setter that fails inside a batch() must not leave its
+    partial SQL writes pending for the batch's commit. Every setter runs
+    in its own SAVEPOINT inside a batch, so a caught failure discards
+    exactly that call's writes and the pass stays usable; no-op early
+    returns release their savepoint without poisoning."""
+
+    def test_caught_setter_failure_commits_no_partial_writes(self):
+        with self._wdb() as wdb, wdb.batch():
+            try:
+                # The duplicate-author ValueError raises after the
+                # first author's INSERT is already on the wire.
+                wdb.set_authors(3, ["Ghost Author", "Ghost Author"])
+            except ValueError:
+                pass
+        self.assertNotIn(("Ghost Author",), self._sql("SELECT name FROM authors"))
+        # The failing call changed nothing else either.
+        self.assertEqual(
+            self._sql("SELECT author_sort FROM books WHERE id = 3"), [("alice",)]
+        )
+        self.assertEqual(
+            self._sql("SELECT author FROM books_authors_link WHERE book = 3"),
+            [(1,)],
+        )
+
+    def test_caught_failure_keeps_rest_of_batch_committed(self):
+        with self._wdb() as wdb, wdb.batch():
+            wdb.add_tag(1, "Keep")
+            try:
+                wdb.set_authors(3, ["Ghost Author", "Ghost Author"])
+            except ValueError:
+                pass
+            wdb.add_tag(1, "After")
+        self.assertEqual(
+            self._sql("SELECT name FROM tags ORDER BY name"),
+            [("After",), ("Keep",)],
+        )
+        self.assertNotIn(("Ghost Author",), self._sql("SELECT name FROM authors"))
+
+    def test_recase_partial_touch_rolls_back(self):
+        # The re-case variant: iteration 1 re-cases the shared row
+        # ALICE-ward before iteration 2's duplicate raises; the caught
+        # failure must leave the stored spelling and the other books'
+        # author_sort untouched.
+        with self._wdb() as wdb, wdb.batch():
+            try:
+                wdb.set_authors(1, ["ALICE", "alice"])
+            except ValueError:
+                pass
+        self.assertEqual(self._sql("SELECT name FROM authors"), [("Alice",)])
+        self.assertEqual(
+            self._sql("SELECT author_sort FROM books WHERE id = 2"), [("alice",)]
+        )
+
+    def test_noop_setter_release_then_write_commits(self):
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("INSERT INTO publishers VALUES (1, 'Same', 'Same')")
+        conn.execute("INSERT INTO books_publishers_link VALUES (1, 1, 1)")
+        conn.commit()
+        conn.close()
+        with self._wdb() as wdb, wdb.batch():
+            # The honest no-op path releases through the failure
+            # helper; the batch must stay clean and usable.
+            self.assertFalse(wdb.set_publisher(1, "Same"))
+            self.assertTrue(wdb.set_publisher(1, "Changed"))
+        self.assertEqual(self._sql("SELECT name FROM publishers"), [("Changed",)])
+        self.assertEqual(
+            self._sql("SELECT book FROM metadata_dirtied ORDER BY book"), [(1,)]
+        )
+
+    def test_rollback_drops_queued_post_commit_ops(self):
+        # A failed batch keeps dropping every queued fs op (the unchanged
+        # contract, now over the single FIFO queue).
+        with self._wdb() as wdb, self.assertRaises(RuntimeError), wdb.batch():
+            wdb.set_cover(1, _JPEG_1295)
+            wdb.update_title(1, "New Title")
+            raise RuntimeError("boom")
+        self.assertFalse(
+            os.path.exists(os.path.join(self.temp_dir, "Alice", "New Title (1)"))
+        )
+        self.assertFalse(
+            os.path.isfile(
+                os.path.join(self.temp_dir, "Alice/Old Title (1)", "cover.jpg")
+            )
+        )
+
+    def test_raw_commit_mid_batch_then_failed_exit_rolls_back_rest(self):
+        # The reopen guard (issue #18 review): a raw conn.commit() inside a
+        # batch kills the batch transaction, and without the reopen the
+        # next savepoint would root its own transaction whose RELEASE
+        # auto-commits it -- post-raw-commit writes would survive a failed
+        # exit with the whole suite green. The guard restores the old
+        # no-op-_commit observable: everything after the raw commit still
+        # rolls back.
+        with self._wdb() as wdb, self.assertRaises(RuntimeError), wdb.batch():
+            wdb.add_tag(1, "Survives")
+            wdb.conn.commit()  # the caller's contract violation
+            wdb.add_tag(1, "Doomed")
+            raise RuntimeError("boom")
+        self.assertEqual(self._sql("SELECT name FROM tags"), [("Survives",)])
+        self.assertEqual(
+            self._sql("SELECT book FROM metadata_dirtied ORDER BY book"), [(1,)]
+        )
+
+    def test_retried_flush_requeues_are_idempotent(self):
+        # The stale-queue retry (issue #16 review): a flush failure after a
+        # successful fs op leaves the queue populated, and a retried flush
+        # re-runs the already-succeeded op. The cover place is harmless on
+        # a re-run (makedirs + write), pinning the retry contract the
+        # unified queue's failure shape keeps.
+        wdb = self._wdb().__enter__()
+        try:
+            with self.assertRaises(OSError), wdb.batch():
+                wdb.set_cover(1, _JPEG_1295)
+                wdb.update_title(1, "New Title")
+
+                def boom():
+                    raise OSError("transient")
+
+                wdb._pending_post_commit.append(("fs_op", boom))
+            # The exit flush ran the cover place and the relayout, then
+            # the raiser; the queue keeps all three entries.
+            self.assertTrue(
+                os.path.isfile(
+                    os.path.join(self.temp_dir, "Alice/New Title (1)", "cover.jpg")
+                )
+            )
+            with self.assertRaises(OSError):
+                wdb._flush_pending_post_commit()
+            # The re-run rewrites the cover in place and re-applies the
+            # (now no-op) relayout; nothing is lost or duplicated.
+            self.assertTrue(
+                os.path.isfile(
+                    os.path.join(self.temp_dir, "Alice/New Title (1)", "cover.jpg")
+                )
+            )
+            wdb._pending_post_commit.clear()
+        finally:
+            wdb.__exit__(None, None, None)
