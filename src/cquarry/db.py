@@ -1033,6 +1033,15 @@ class CalibreDB:
             raise FileNotFoundError(f"Format file missing on disk: {path}")
         return path
 
+    def has_format(self, book_id: int, fmt: str) -> bool:
+        """Whether the book carries one format, case-insensitively
+        (issue #35): a cheap existence answer over :meth:`get_formats`'
+        map without building its per-format dicts. The size-syncing twin
+        is the write module's :meth:`refresh_format_sizes` (this class
+        never writes)."""
+        fmt = (fmt or "").strip().upper()
+        return bool(fmt) and fmt in self.get_formats(book_id)
+
     def get_formats(self, book_id: int) -> dict[str, dict[str, Any]]:
         """Per-format detail for a book: ``{fmt: {path, size_bytes, name}}``.
 

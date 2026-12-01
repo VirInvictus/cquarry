@@ -7637,3 +7637,46 @@ class TestPagesDirtyQueue(unittest.TestCase):
         with self.assertRaises(ValueError):
             wdb.mark_for_pages_recount(1)
         wdb.close()
+
+
+class TestRefreshFormatSizes(unittest.TestCase):
+    """Issue #35: sync data.uncompressed_size against disk."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.db_path = os.path.join(self.temp_dir, "metadata.db")
+        conn = sqlite3.connect(self.db_path)
+        conn.executescript(
+            """
+            CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, sort TEXT,
+                timestamp TEXT, last_modified TEXT, series_index REAL, path TEXT);
+            CREATE TABLE data (id INTEGER PRIMARY KEY, book INTEGER,
+                format TEXT, uncompressed_size INTEGER, name TEXT);
+            CREATE TABLE metadata_dirtied (id INTEGER PRIMARY KEY,
+                book INTEGER NOT NULL, UNIQUE(book));
+            INSERT INTO books (id, title, sort, path) VALUES
+                (1, 'One', 'One', 'A/One (1)');
+            INSERT INTO data (book, format, uncompressed_size, name) VALUES
+                (1, 'EPUB', 4, 'One - A');
+            """
+        )
+        conn.commit()
+        conn.close()
+        book_dir = os.path.join(self.temp_dir, "A", "One (1)")
+        os.makedirs(book_dir)
+        with open(os.path.join(book_dir, "One - A.epub"), "wb") as f:
+            f.write(b"0123456789")  # 10 bytes, row says 4
+
+    def tearDown(self):
+        shutil.rmtree(self.temp_dir)
+
+    def test_syncs_stale_sizes(self):
+        wdb = WritableCalibreDB(self.db_path)
+        self.assertEqual(wdb.refresh_format_sizes(), 1)
+        row = wdb.conn.execute(
+            "SELECT uncompressed_size FROM data WHERE book = 1"
+        ).fetchone()
+        self.assertEqual(row[0], 10)
+        # Idempotent: a second pass changes nothing.
+        self.assertEqual(wdb.refresh_format_sizes(), 0)
+        wdb.close()
