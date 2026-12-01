@@ -1157,6 +1157,24 @@ bump -- a held lock past SNAPSHOT_LEASH now raises instead of serving
 a possibly-torn raw copy (the #25 fix), and annotation consumers get
 real highlight text where they read None.
 
+## The scale wave (2026-12-01, issues #31, #36)
+
+The fifth batch of the 13-issue 2026-12-01 audit wave: the
+performance work, shipped as the minor v1.30.0. [x] shipped.
+
+- **integrity.py O(1) queries; search.py folds once; NO_COLOR;
+  series-gaps bounds; vl_overlap max_arity (#31).** Facet counting,
+  user-category maps, and uuid lookups de-nested (#36's small items).
+  Answers unchanged on healthy libraries (three corrupt-row corners
+  drift saneward, recorded at spec 5.21); the query-count tests keep
+  the N+1 shapes out.
+
+Suite 836 -> 850 (14 new tests; six verified red against the unfixed
+tree). Downstream: pure performance plus one new keyword (vl_overlap
+max_arity); no behavior changes on healthy libraries (spec 5.21
+records the corrupt-row corners, and a duplicate-uuid table can pick
+a different survivor).
+
 ## Logged hardening candidates (unchanged; trigger-gated, not program phases)
 
 - [ ] **Snapshot-retry hardening** (logged 2026-09-18, Calibre 9.15 watch; reference
