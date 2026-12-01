@@ -1,3 +1,46 @@
+## v1.29.5 (2026-11-30)
+
+### The batch-semantics wave (issues #16, #18)
+
+The architectural pair from the 2026-11-30 audit wave, shipped alone.
+
+- **Post-commit filesystem work flushes in causal order (#16).** The
+  three type-grouped queues (`_pending_removals`, `_pending_relayouts`,
+  `_pending_fs_ops`) flushed in a fixed order that broke causal chains:
+  a cover queued before a rename wrote into the old directory and the
+  rename then moved an empty dir over it (has_cover=1 pointing at a
+  coverless book, a ghost directory holding the cover), and a rename
+  followed by `remove_book(delete_files=...)` trashed nothing while the
+  renamed directory stranded on disk as an uncatalogued orphan. One
+  FIFO queue now holds every deferred disk mutation -- removals, path
+  re-lays, and the cover/original-format/trash-restore closures -- in
+  exactly the order their SQL ran; the rollback drop and the bare
+  setter's post-commit flush keep their shapes. `move_book_from_trash`
+  also lands its directory at the COMMITTED `books.path` now: it
+  captured the raw OPF creator's path before `set_authors`'
+  normalization could re-lay it.
+- **Caught setter failures inside batch() commit nothing partial
+  (#18).** A setter that failed mid-execution inside a `batch()` (the
+  duplicate-author ValueError raising after the first author's INSERT)
+  left its partial SQL writes pending, and a caller catching the error
+  got them committed at the batch's clean exit -- orphan entity rows,
+  re-cased names, half-updated `author_sort` values, none queued for
+  OPF resync. Every setter now runs in its own SAVEPOINT inside a
+  batch: a caught failure rolls back to it (exactly that call's writes
+  vanish, the pass stays usable and later writes still commit), a
+  clean setter releases it, and the documented nested-batch poisoning
+  semantics are unchanged. A raw commit mid-pass (the caller's own
+  contract violation) reopens the transaction so a savepoint release
+  cannot auto-commit the pass the way the old no-op `_commit` never
+  did.
+- 761 -> 776 tests (15 new: six FIFO-order combinations, the trash
+  restore's committed-path landing, five savepoint shapes, and the
+  review pass's four -- the reopen guard, the stale-queue retry
+  idempotency, the restore move's consumed-source skip, and the raw
+  commit rollback; the three queue-internals tests migrated to the
+  unified queue, every behavioral test verified red against the
+  unfixed tree).
+
 ## v1.29.4 (2026-11-30)
 
 ### The write-side surgical wave (issues #17, #19)
