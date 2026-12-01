@@ -1175,6 +1175,20 @@ max_arity); no behavior changes on healthy libraries (spec 5.21
 records the corrupt-row corners, and a duplicate-uuid table can pick
 a different survivor).
 
+## The deepening wave (2026-12-01, issues #36 remainder, #35 first tranche)
+
+Batch F (the refactor, minus the file split which is the documented
+follow-up) and Batch G's first tranche. [x] shipped in v1.31.0.
+Decisions recorded by Brandon 2026-12-01: BUILD notes.db read-only
+(reverses 2026-09-05 decline), BUILD the minimal read-only GPM subset
+(§7's blanket decline moves to the scoped commitment -- spec §7
+amended), BUILD the restricted-unpickler decoder, schema_version
+reopened by its own consumer ask, merge_books STAYS gated, BUILD the
+portable annotations_fts reads (the built-in-tokenizer fact removes
+the old blocker). Remaining from #35: add_book defaults, CFI sort +
+Markdown export, language-aware title_sort, is_names columns,
+get_categories parity. Remaining from #36: the file decomposition.
+
 ## Logged hardening candidates (unchanged; trigger-gated, not program phases)
 
 - [ ] **Snapshot-retry hardening** (logged 2026-09-18, Calibre 9.15 watch; reference
@@ -1234,9 +1248,9 @@ the queue. cquarry's half of every item is phased above.
 
 ## Declined (kept per recorded decisions; reversal needs a new recorded decision)
 
-- **Notes system** (`.calnotes/notes.db`): declined 2026-09-05. No real data to verify
-  against; a module that cannot be tested against Brandon's library does not get
-  built.
+- **Notes system** (`.calnotes/notes.db`): declined 2026-09-05; **REVERSED 2026-12-01
+  (Brandon)**: the read-only reader (get_entity_notes) is built against synthetic
+  fixtures -- the write side and notes_fts stay out.
 - **`embed_metadata` into format files**: stdlib-violating (needs per-format metadata
   writers); a frontend concern that shells to `ebook-meta`/`calibredb` where needed
   (O-lane).
@@ -1251,8 +1265,9 @@ the queue. cquarry's half of every item is phased above.
   `metadata_dirtied` already hands the job to Calibre, and the O-lane
   (`run backup-metadata`) covers the headless form.
 - **Composite/GPM template evaluation**: spec §7 permanent non-goal (search, reads,
-  and categories all reference the same boundary); recorded in the parity program as
-  the standing cost of that boundary.
+  and categories all reference the same boundary); **AMENDED 2026-12-01 (Brandon)**:
+  §7 moves to the SCOPED cquarry.template commitment -- the minimal read-only subset
+  ships, everything beyond it stays out.
 - **LibraryCache-style memoization in cquarry**: declined at the Phase 9 design
   (contradicts the documented short-lived single-threaded connection design).
 - **CalibreQuarry `enum_colors` TUI rendering**: declined 2026-09-06 (no pill/badge

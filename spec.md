@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 1.30.0
+**Version:** 1.31.0
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -216,6 +216,6 @@ cquarry is the shared foundation. Changes to its behavior affect all of these:
 
 - Writing to `metadata.db` from the read-only `CalibreDB` class. Ever.
 - Running `calibredb` or shelling out to Calibre.
-- Evaluating GPM templates or Calibre's template language.
+- Evaluating GPM templates or Calibre's template language. **Amended 2026-12-01 (issue #35, Brandon's recorded decision):** the blanket decline moves to a SCOPED commitment -- :mod:`cquarry.template` evaluates the minimal read-only subset ({field}, {field:format}, ifempty/strcat/list_union/switch) and nothing more; Python expressions, prefixed functions, and nested-function forms stay out of scope, and the evaluator never writes.
 - Thread safety. `CalibreDB` is designed for single-threaded, short-lived use. Concurrent access from multiple threads is not supported and not tested.
 - Async I/O. All database access is synchronous `sqlite3`.

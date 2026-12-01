@@ -1,3 +1,65 @@
+## v1.31.0 (2026-12-01)
+
+### The deepening wave (issues #36 remainder, #35 first tranche)
+
+Batch F's refactor (five of six items -- the file decomposition is the
+documented follow-up) and Batch G's first tranche (issue #35; all
+reversal decisions recorded by Brandon 2026-12-01).
+
+**Batch F -- the refactor (#36):**
+- **Every setter rides _write_tx.** The standard setter transaction --
+  _begin, body, _commit, non-batch queue clear on failure, non-batch
+  flush after -- lives in one contextmanager replacing ~30 hand-rolled
+  blocks whose drift was the issue's point. The commit sits INSIDE the
+  try (the savepoint tests caught that an else-branch commit bypassed
+  the failure path).
+- **Shared sentinels, table-existence cache, author_sort helper.**
+  SENTINEL_DATE_PREFIXES dedupes the four sentinel copies;
+  _table_exists caches sqlite_master probes per connection
+  (create_custom_column clears); _recompute_books_author_sort routes
+  three of the five pasted loops (set_authors' two shapes legitimately
+  differ).
+- **get_all_books shallow-copy; unified retrying backup.** The cached
+  list never escapes; _snapshot_copy and backup_to ride one
+  _backup_into core with upstream's transient-IOERR restart.
+
+**Batch G -- issue #35's first tranche:**
+- **schema_version()** (the gated XS item, reopened by its own
+  consumer ask): PRAGMA user_version + application_id.
+- **Pages dirty-queue verbs**: mark_for_pages_recount /
+  pages_needs_scan (upstream mark_for_counts).
+- **has_format (read) + refresh_format_sizes (write)**: the size sync
+  lives on the write module per the read-only constraint.
+- **Portable annotations_fts search** (search_annotations /
+  annotation_search_count on the read side, reindex_annotations on the
+  write side): these tables use SQLite's BUILT-IN unicode61/porter
+  tokenizers, so the custom-tokenizer blocker behind the old
+  deliberate-no-read posture does not apply. Recorded reversal.
+- **Read-only entity notes** (get_entity_notes over the
+  .calnotes/notes.db sidecar, attached directly so tables live in
+  main): the 2026-09-05 no-data decline reversed per decision.
+- **conversion_options_payload** through a restricted pickle.Unpickler
+  whose find_class rejects every global lookup: option frames load,
+  arbitrary globals (os.system et al.) never execute.
+- **__class__-tagged preference revival** (set / datetime.datetime /
+  bytearray) plus metadata_db_prefs_backup.json read (read side) /
+  write (write side), matching upstream from_json/write_serialized.
+- **VL-scoped renames**: rename_entity gains restrict_to_book_ids --
+  the row renames everywhere, only scoped books are touched/queued/
+  relaid.
+- **The housekeeping trio**: tags_older_than,
+  find_identical_books (title-sort comparison with article stripping),
+  get_plugin_data_for_book.
+- **The minimal read-only composite evaluator** (cquarry.template +
+  CalibreDB.composite_value): {field}, {field:format}, ifempty /
+  strcat / list_union / switch, comma-joined multi-valued fields.
+  Spec §7's blanket GPM decline moves to a SCOPED commitment (this
+  grammar and nothing more).
+- 872 -> 880 tests (new suites for every surface; 5 documented
+  follow-up items remain from #35: add_book defaults, CFI sort +
+  Markdown export, language-aware title_sort, is_names columns,
+  get_categories parity -- plus the F6 decomposition).
+
 ## v1.30.0 (2026-12-01)
 
 ### The scale wave (issues #31, #36)
