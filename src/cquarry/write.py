@@ -42,7 +42,7 @@ import shutil
 import sqlite3
 import time
 import uuid as _uuid
-from collections.abc import Generator
+from collections.abc import Generator, Iterator
 from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Self
 from xml.etree import ElementTree
@@ -807,6 +807,37 @@ class WritableCalibreDB:
                 self.conn.execute(f"RELEASE SAVEPOINT {name}")
             return
         self.conn.rollback()
+
+    @contextlib.contextmanager
+    def _write_tx(self, *, flush: bool = False) -> Iterator[None]:
+        """The standard setter transaction (1.31.0, issue #36): _begin, a
+        body, then _commit -- or _rollback plus the non-batch queue clear
+        on any failure, and the non-batch flush after the commit when the
+        body queues fs ops. Replaces the ~28 hand-rolled
+        ``_begin()/try/_commit()/except: _rollback()`` blocks whose drift
+        was the issue's whole point: some early no-op exits called
+        _commit() while others called _rollback(), and only a subset
+        cleared _pending_post_commit on failure. Inside a batch the
+        commit/rollback land on the setter's savepoint (identical
+        effect for a no-write body), and both the clear and the flush
+        defer to the outermost exit exactly as before."""
+        self._begin()
+        try:
+            yield
+        except BaseException:
+            self._rollback()
+            if not self._batch_depth:
+                # A failed pass must not leave its fs ops queued for a
+                # LATER batch to flush against resurrected rows.
+                self._pending_post_commit.clear()
+            raise
+        else:
+            self._commit()
+            if flush and not self._batch_depth:
+                # The queued ops are this call's own: apply them now that
+                # the rows are committed (inside a batch the outermost
+                # exit flushes them instead).
+                self._flush_pending_post_commit()
 
     @staticmethod
     def _now() -> str:
@@ -1999,8 +2030,7 @@ class WritableCalibreDB:
         name = _normalize_ws(name) if name is not None else None
         if not name:
             name = None
-        self._begin()
-        try:
+        with self._write_tx():
             self._require_book(book_id)
             old = self.conn.execute(
                 "SELECT series FROM books_series_link WHERE book = ?",
@@ -2019,7 +2049,6 @@ class WritableCalibreDB:
 
             if name is None:
                 if old is None:
-                    self._rollback()
                     return False
                 self.conn.execute(
                     "DELETE FROM books_series_link WHERE book = ?", (book_id,)
@@ -2031,7 +2060,6 @@ class WritableCalibreDB:
                 )
                 self._prune_orphans("series")
                 self._mark_dirty(book_id)
-                self._commit()
                 return True
 
             sid, recased = self._resolve_or_create("series", "name", name.strip())
@@ -2049,7 +2077,6 @@ class WritableCalibreDB:
                 and old["series"] == sid
                 and _current_index() == new_index
             ):
-                self._rollback()
                 return False
             self.conn.execute(
                 "DELETE FROM books_series_link WHERE book = ?", (book_id,)
@@ -2064,12 +2091,7 @@ class WritableCalibreDB:
             )
             self._prune_orphans("series")
             self._mark_dirty(book_id)
-            self._commit()
             return True
-        except BaseException:
-            self._rollback()
-            raise
-
     def set_series_index(self, book_id: int, index: float) -> bool:
         """Set the book's series index verbatim (the bare-setter completion
         of the 1.19 passthrough family; 1.23).
