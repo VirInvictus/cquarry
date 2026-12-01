@@ -1134,6 +1134,29 @@ the snapshot's own holes). Downstream: no API changes; bindery
 install_format and CQ run_polish stop silently skipping Calibre's
 FTS/pages/OPF follow-up on same-size repairs through the floor bump.
 
+## The read-parity wave (2026-12-01, issues #34, #25)
+
+The fourth batch of the 13-issue 2026-12-01 audit wave: four upstream
+parity bugs and the snapshot-fallback removal. [x] shipped in v1.29.9.
+
+- **Highlights read `highlighted_text` (#34.1); custom highlight
+  styles fold in with their fields and removed tombstones stay out
+  (#34.3); book_storage caps at upstream's key+value code-unit
+  arithmetic (#34.2); the bare-term sweep reaches
+  int/float/rating/bool/datetime custom columns (#34.4, ratings as
+  stars per the new spec 5.20).** All verified against upstream's
+  own source.
+- **The snapshot's raw fallback is gone (#25).** A lock past
+  `SNAPSHOT_LEASH` raises an actionable error instead of serving a
+  raw main-file copy that can read uncommitted rows from a spilled
+  rollback-journal writer; the FTS sidecar rides the same rule.
+
+Suite 822 -> 836 (14 new tests; thirteen verified red against the
+unfixed tree). Downstream: one BEHAVIOR change to flag in the floor
+bump -- a held lock past SNAPSHOT_LEASH now raises instead of serving
+a possibly-torn raw copy (the #25 fix), and annotation consumers get
+real highlight text where they read None.
+
 ## Logged hardening candidates (unchanged; trigger-gated, not program phases)
 
 - [ ] **Snapshot-retry hardening** (logged 2026-09-18, Calibre 9.15 watch; reference
