@@ -3661,15 +3661,20 @@ class TestFtsDirtying(unittest.TestCase):
         )
         fts.close()
 
-    def test_identical_set_format_queues_nothing(self):
+    def test_identical_set_format_still_queues_the_swap(self):
+        # Issue #29: the identical-row (same name, same size) path is the
+        # file-replacement half -- a same-byte-size repair changed the
+        # bytes on disk -- so the FTS extraction queue and the pages
+        # rescan flag land even though the ROW write is skipped and the
+        # return stays False.
         with WritableCalibreDB(self.db_path) as wdb:
             self.assertFalse(wdb.set_format(1, "EPUB", "One - X", 10))
         fts = self._fts()
         self.assertEqual(
-            fts.execute("SELECT COUNT(*) FROM dirtied_formats").fetchone()[0], 0
+            fts.execute("SELECT COUNT(*) FROM dirtied_formats").fetchone()[0], 1
         )
         fts.close()
-        self.assertEqual(self._pages(), 0)
+        self.assertEqual(self._pages(), 1)
 
     def test_failed_batch_rolls_the_sidecar_back(self):
         wdb = WritableCalibreDB(self.db_path)
@@ -7101,3 +7106,470 @@ class TestBatchSavepointSemantics(_Batch3Fixture):
             wdb._pending_post_commit.clear()
         finally:
             wdb.__exit__(None, None, None)
+
+
+class TestRelayoutCollision(unittest.TestCase):
+    """Issue #27: renaming a book must never silently overwrite a distinct
+    file that already occupies the new format stem. The relayout preserves
+    the occupant beside the book under a marked collision name instead;
+    case-only renames (samefile) still rename in place."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.db_path = os.path.join(self.temp_dir, "metadata.db")
+        conn = sqlite3.connect(self.db_path)
+        conn.executescript(
+            """
+            CREATE TABLE books (
+                id INTEGER PRIMARY KEY, title TEXT, sort TEXT, author_sort TEXT,
+                timestamp TEXT, pubdate TEXT, series_index REAL,
+                has_cover INTEGER DEFAULT 0, uuid TEXT, path TEXT,
+                last_modified TEXT
+            );
+            CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT UNIQUE, sort TEXT);
+            CREATE TABLE books_authors_link (id INTEGER PRIMARY KEY, book INTEGER, author INTEGER);
+            CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT UNIQUE);
+            CREATE TABLE books_tags_link (id INTEGER PRIMARY KEY, book INTEGER, tag INTEGER);
+            CREATE TABLE publishers (id INTEGER PRIMARY KEY, name TEXT UNIQUE);
+            CREATE TABLE books_publishers_link (id INTEGER PRIMARY KEY, book INTEGER, publisher INTEGER);
+            CREATE TABLE series (id INTEGER PRIMARY KEY, name TEXT UNIQUE);
+            CREATE TABLE books_series_link (id INTEGER PRIMARY KEY, book INTEGER, series INTEGER);
+            CREATE TABLE ratings (id INTEGER PRIMARY KEY, rating INTEGER UNIQUE);
+            CREATE TABLE books_ratings_link (id INTEGER PRIMARY KEY, book INTEGER, rating INTEGER);
+            CREATE TABLE languages (id INTEGER PRIMARY KEY, lang_code TEXT UNIQUE);
+            CREATE TABLE books_languages_link (id INTEGER PRIMARY KEY, book INTEGER, lang_code INTEGER);
+            CREATE TABLE custom_columns (
+                id INTEGER PRIMARY KEY, label TEXT UNIQUE, name TEXT, datatype TEXT,
+                editable BOOL DEFAULT 1, display TEXT DEFAULT '{}',
+                is_multiple BOOL DEFAULT 0, normalized BOOL DEFAULT 0
+            );
+            CREATE TABLE metadata_dirtied (id INTEGER PRIMARY KEY,
+                book INTEGER NOT NULL, UNIQUE(book));
+            CREATE TABLE data (id INTEGER PRIMARY KEY, book INTEGER,
+                format TEXT, uncompressed_size INTEGER, name TEXT);
+            CREATE TRIGGER books_delete_trg AFTER DELETE ON books
+            BEGIN
+                DELETE FROM books_authors_link WHERE book = OLD.id;
+                DELETE FROM books_tags_link WHERE book = OLD.id;
+                DELETE FROM books_publishers_link WHERE book = OLD.id;
+                DELETE FROM books_series_link WHERE book = OLD.id;
+                DELETE FROM books_ratings_link WHERE book = OLD.id;
+                DELETE FROM books_languages_link WHERE book = OLD.id;
+                DELETE FROM data WHERE book = OLD.id;
+            END;
+            INSERT INTO books (id, title) VALUES (1, 'Doomed'), (2, 'Kept');
+            """
+        )
+        conn.commit()
+        conn.close()
+
+    def tearDown(self):
+        shutil.rmtree(self.temp_dir)
+
+    def _sql(self, query):
+        conn = sqlite3.connect(self.db_path)
+        try:
+            return [tuple(r) for r in conn.execute(query).fetchall()]
+        finally:
+            conn.close()
+
+    def _seed_epub(self, payload):
+        src = os.path.join(self.temp_dir, "seed.epub")
+        with open(src, "wb") as f:
+            f.write(payload)
+        return src
+
+    def _book_dir(self, book_id):
+        (rel,) = self._sql(f"SELECT path FROM books WHERE id = {book_id}")[0]
+        return os.path.join(self.temp_dir, *rel.split("/"))
+
+    def _collide(self, wdb):
+        """One book 'Old Title' by Audit with a real EPUB, plus a distinct
+        file planted at the post-rename stem inside its directory."""
+        official = b"official original bytes"
+        bid = wdb.add_book("Old Title", ["Audit"], formats=[self._seed_epub(official)])
+        book_dir = self._book_dir(bid)
+        planted = os.path.join(book_dir, "New Title - Audit.epub")
+        with open(planted, "wb") as f:
+            f.write(b"distinct occupant payload")
+        return bid, book_dir, official
+
+    def test_rename_preserves_a_distinct_occupant(self):
+        wdb = WritableCalibreDB(self.db_path)
+        bid, book_dir, official = self._collide(wdb)
+        wdb.update_title(bid, "New Title")
+        # The whole directory moved with the rename; the planted occupant
+        # moved with it.
+        new_dir = self._book_dir(bid)
+        catalogued = os.path.join(new_dir, "New Title - Audit.epub")
+        spared = os.path.join(new_dir, "New Title - Audit.collision-1.epub")
+        # The catalogued row points at the new stem, whose file holds the
+        # OFFICIAL bytes ...
+        self.assertEqual(
+            self._sql(
+                f"SELECT b.path, d.name FROM data d JOIN books b ON b.id = d.book "
+                f"WHERE d.book = {bid}"
+            ),
+            [(f"Audit/New Title ({bid})", "New Title - Audit")],
+        )
+        self.assertFalse(
+            os.path.exists(os.path.join(book_dir, "Old Title - Audit.epub"))
+        )
+        with open(catalogued, "rb") as f:
+            self.assertEqual(f.read(), official)
+        # ... and the displaced occupant survives beside it, identified by
+        # the marked collision name.
+        self.assertTrue(os.path.isfile(spared))
+        with open(spared, "rb") as f:
+            self.assertEqual(f.read(), b"distinct occupant payload")
+        wdb.close()
+
+    def test_batched_rename_preserves_too(self):
+        # The rename lands through the deferred flush at the batch commit;
+        # the preserve runs there exactly the same.
+        wdb = WritableCalibreDB(self.db_path)
+        bid, _book_dir, official = self._collide(wdb)
+        with wdb.batch():
+            wdb.update_title(bid, "New Title")
+        new_dir = self._book_dir(bid)
+        spared = os.path.join(new_dir, "New Title - Audit.collision-1.epub")
+        with open(os.path.join(new_dir, "New Title - Audit.epub"), "rb") as f:
+            self.assertEqual(f.read(), official)
+        self.assertTrue(os.path.isfile(spared))
+        wdb.close()
+
+    def test_chained_same_batch_rename_preserves_at_the_final_stem(self):
+        # Two renames in one pass, with the distinct occupant planted at
+        # the FINAL stem: only the last relayout collides, and the
+        # preserve still runs at the flush.
+        wdb = WritableCalibreDB(self.db_path)
+        official = b"official original bytes"
+        bid = wdb.add_book("Old Title", ["Audit"], formats=[self._seed_epub(official)])
+        book_dir = self._book_dir(bid)
+        planted = os.path.join(book_dir, "Second New - Audit.epub")
+        with open(planted, "wb") as f:
+            f.write(b"distinct occupant payload")
+        with wdb.batch():
+            wdb.update_title(bid, "First New")
+            wdb.update_title(bid, "Second New")
+        new_dir = self._book_dir(bid)
+        spared = os.path.join(new_dir, "Second New - Audit.collision-1.epub")
+        self.assertEqual(
+            self._sql(f"SELECT name FROM data WHERE book = {bid}"),
+            [("Second New - Audit",)],
+        )
+        with open(os.path.join(new_dir, "Second New - Audit.epub"), "rb") as f:
+            self.assertEqual(f.read(), official)
+        self.assertTrue(os.path.isfile(spared))
+        with open(spared, "rb") as f:
+            self.assertEqual(f.read(), b"distinct occupant payload")
+        wdb.close()
+
+    def test_case_only_rename_still_renames_in_place(self):
+        wdb = WritableCalibreDB(self.db_path)
+        official = b"official original bytes"
+        bid = wdb.add_book("Old Title", ["Audit"], formats=[self._seed_epub(official)])
+        wdb.update_title(bid, "old title")
+        book_dir = self._book_dir(bid)
+        # No occupant exists at the case-differing stem (case-sensitive
+        # fs): a plain rename, no collision file.
+        with open(os.path.join(book_dir, "old title - Audit.epub"), "rb") as f:
+            self.assertEqual(f.read(), official)
+        self.assertEqual(
+            self._sql(f"SELECT name FROM data WHERE book = {bid}"),
+            [("old title - Audit",)],
+        )
+        self.assertFalse(
+            os.path.exists(os.path.join(book_dir, "old title - Audit.collision-1.epub"))
+        )
+        wdb.close()
+
+
+class TestDuplicateCandidateMap(unittest.TestCase):
+    """Issue #26: the byte-identical duplicate check consults a snapshot
+    map built once per writer (Calibre's real schema has no index on
+    data), maintained incrementally by add_book's own inserts, and
+    rebuilt whenever the drift net (total_changes / PRAGMA data_version)
+    smells an unhooked mutation -- so a B-book import stops paying one
+    full data scan per input while the never-imported-twice invariant
+    stays absolute."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.db_path = os.path.join(self.temp_dir, "metadata.db")
+        conn = sqlite3.connect(self.db_path)
+        conn.executescript(
+            """
+            CREATE TABLE books (
+                id INTEGER PRIMARY KEY, title TEXT, sort TEXT, author_sort TEXT,
+                timestamp TEXT, pubdate TEXT, series_index REAL,
+                has_cover INTEGER DEFAULT 0, uuid TEXT, path TEXT,
+                last_modified TEXT
+            );
+            CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT UNIQUE, sort TEXT);
+            CREATE TABLE books_authors_link (id INTEGER PRIMARY KEY, book INTEGER, author INTEGER);
+            CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT UNIQUE);
+            CREATE TABLE books_tags_link (id INTEGER PRIMARY KEY, book INTEGER, tag INTEGER);
+            CREATE TABLE publishers (id INTEGER PRIMARY KEY, name TEXT UNIQUE);
+            CREATE TABLE books_publishers_link (id INTEGER PRIMARY KEY, book INTEGER, publisher INTEGER);
+            CREATE TABLE series (id INTEGER PRIMARY KEY, name TEXT UNIQUE);
+            CREATE TABLE books_series_link (id INTEGER PRIMARY KEY, book INTEGER, series INTEGER);
+            CREATE TABLE ratings (id INTEGER PRIMARY KEY, rating INTEGER UNIQUE);
+            CREATE TABLE books_ratings_link (id INTEGER PRIMARY KEY, book INTEGER, rating INTEGER);
+            CREATE TABLE languages (id INTEGER PRIMARY KEY, lang_code TEXT UNIQUE);
+            CREATE TABLE books_languages_link (id INTEGER PRIMARY KEY, book INTEGER, lang_code INTEGER);
+            CREATE TABLE custom_columns (
+                id INTEGER PRIMARY KEY, label TEXT UNIQUE, name TEXT, datatype TEXT,
+                editable BOOL DEFAULT 1, display TEXT DEFAULT '{}',
+                is_multiple BOOL DEFAULT 0, normalized BOOL DEFAULT 0
+            );
+            CREATE TABLE metadata_dirtied (id INTEGER PRIMARY KEY,
+                book INTEGER NOT NULL, UNIQUE(book));
+            CREATE TABLE data (id INTEGER PRIMARY KEY, book INTEGER,
+                format TEXT, uncompressed_size INTEGER, name TEXT);
+            CREATE TRIGGER books_delete_trg AFTER DELETE ON books
+            BEGIN
+                DELETE FROM books_authors_link WHERE book = OLD.id;
+                DELETE FROM books_tags_link WHERE book = OLD.id;
+                DELETE FROM books_publishers_link WHERE book = OLD.id;
+                DELETE FROM books_series_link WHERE book = OLD.id;
+                DELETE FROM books_ratings_link WHERE book = OLD.id;
+                DELETE FROM books_languages_link WHERE book = OLD.id;
+                DELETE FROM data WHERE book = OLD.id;
+            END;
+            INSERT INTO books (id, title) VALUES (1, 'Doomed'), (2, 'Kept');
+            """
+        )
+        conn.commit()
+        conn.close()
+
+    def tearDown(self):
+        shutil.rmtree(self.temp_dir)
+
+    def _seed_epub(self, payload):
+        src = os.path.join(self.temp_dir, "seed.epub")
+        with open(src, "wb") as f:
+            f.write(payload)
+        return src
+
+    def test_bulk_adds_build_the_map_once(self):
+        # The scaling fix: N add_book calls in one batch run ONE snapshot
+        # build total, not one data query per input.
+        wdb = WritableCalibreDB(self.db_path)
+        builds = []
+        wdb.conn.set_trace_callback(
+            lambda s: (
+                builds.append(s) if "FROM data WHERE name IS NOT NULL" in s else None
+            )
+        )
+        with wdb.batch():
+            for n in range(4):
+                wdb.add_book(
+                    f"Book {n}", ["Audit"], formats=[self._seed_epub(bytes([n]) * 64)]
+                )
+        wdb.conn.set_trace_callback(None)
+        self.assertEqual(len(builds), 1)
+        wdb.close()
+
+    def test_same_batch_duplicate_refused(self):
+        # The map's incremental append: the second add of the same bytes
+        # in one batch must refuse even though the probe never re-queried.
+        payload = b"same bytes twice"
+        wdb = WritableCalibreDB(self.db_path)
+        with self.assertRaises(ValueError), wdb.batch():
+            wdb.add_book("First", ["Audit"], formats=[self._seed_epub(payload)])
+            wdb.add_book("Second", ["Audit"], formats=[self._seed_epub(payload)])
+        wdb.close()
+
+    def test_drift_rebuild_sees_unhooked_writes(self):
+        # add_format does not maintain the map; the total_changes drift
+        # net must force a rebuild so its row participates in the next
+        # probe. (The drift net is what keeps a missed hook safe.) The
+        # duplicate bytes arrive as a .pdf so the (format, size) key
+        # matches the side-loaded row's.
+        payload = b"inserted behind the map"
+        wdb = WritableCalibreDB(self.db_path)
+        bid = wdb.add_book(
+            "Warmup", ["Audit"], formats=[self._seed_epub(b"warmup bytes" * 8)]
+        )
+        # The warmup probe built the map BEFORE this row existed.
+        wdb.add_format(bid, "PDF", "side loaded", len(payload))
+        book_dir = os.path.join(self.temp_dir, "Audit", f"Warmup ({bid})")
+        os.makedirs(book_dir, exist_ok=True)
+        with open(os.path.join(book_dir, "side loaded.pdf"), "wb") as f:
+            f.write(payload)
+        pdf = os.path.join(self.temp_dir, "dup.pdf")
+        with open(pdf, "wb") as f:
+            f.write(payload)
+        with self.assertRaises(ValueError):
+            wdb.add_book("Dup", ["Audit"], formats=[pdf])
+        wdb.close()
+
+    def test_external_committed_row_is_seen(self):
+        # PRAGMA data_version covers another connection's committed
+        # writes, which total_changes cannot see.
+        payload = b"external writer bytes"
+        wdb = WritableCalibreDB(self.db_path)
+        wdb.add_book(
+            "Warmup", ["Audit"], formats=[self._seed_epub(b"warmup bytes" * 8)]
+        )
+        ext = sqlite3.connect(self.db_path)
+        ext.execute("UPDATE books SET path = 'Audit/Warmup (1)' WHERE id = 1")
+        ext.commit()
+        ext.close()
+        os.makedirs(os.path.join(self.temp_dir, "Audit", "Warmup (1)"), exist_ok=True)
+        with open(
+            os.path.join(self.temp_dir, "Audit", "Warmup (1)", "side.pdf"), "wb"
+        ) as f:
+            f.write(payload)
+        ext = sqlite3.connect(self.db_path)
+        ext.execute(
+            "INSERT INTO data (book, format, uncompressed_size, name) "
+            "VALUES (1, 'PDF', ?, 'side')",
+            (len(payload),),
+        )
+        ext.commit()
+        ext.close()
+        pdf = os.path.join(self.temp_dir, "dup.pdf")
+        with open(pdf, "wb") as f:
+            f.write(payload)
+        with self.assertRaises(ValueError):
+            wdb.add_book("Dup", ["Audit"], formats=[pdf])
+        wdb.close()
+
+
+class TestDuplicateMapDriftEdges(unittest.TestCase):
+    """Review-pass regressions for the issue-#26 snapshot map: a nested
+    author re-case relayout must not be swallowed by add_book's closing
+    sync, and NULL-format rows must not crash the build."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.db_path = os.path.join(self.temp_dir, "metadata.db")
+        conn = sqlite3.connect(self.db_path)
+        conn.executescript(
+            """
+            CREATE TABLE books (
+                id INTEGER PRIMARY KEY, title TEXT, sort TEXT, author_sort TEXT,
+                timestamp TEXT, pubdate TEXT, series_index REAL,
+                has_cover INTEGER DEFAULT 0, uuid TEXT, path TEXT,
+                last_modified TEXT
+            );
+            CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT UNIQUE, sort TEXT);
+            CREATE TABLE books_authors_link (id INTEGER PRIMARY KEY, book INTEGER, author INTEGER);
+            CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT UNIQUE);
+            CREATE TABLE books_tags_link (id INTEGER PRIMARY KEY, book INTEGER, tag INTEGER);
+            CREATE TABLE publishers (id INTEGER PRIMARY KEY, name TEXT UNIQUE);
+            CREATE TABLE books_publishers_link (id INTEGER PRIMARY KEY, book INTEGER, publisher INTEGER);
+            CREATE TABLE series (id INTEGER PRIMARY KEY, name TEXT UNIQUE);
+            CREATE TABLE books_series_link (id INTEGER PRIMARY KEY, book INTEGER, series INTEGER);
+            CREATE TABLE ratings (id INTEGER PRIMARY KEY, rating INTEGER UNIQUE);
+            CREATE TABLE books_ratings_link (id INTEGER PRIMARY KEY, book INTEGER, rating INTEGER);
+            CREATE TABLE languages (id INTEGER PRIMARY KEY, lang_code TEXT UNIQUE);
+            CREATE TABLE books_languages_link (id INTEGER PRIMARY KEY, book INTEGER, lang_code INTEGER);
+            CREATE TABLE custom_columns (
+                id INTEGER PRIMARY KEY, label TEXT UNIQUE, name TEXT, datatype TEXT,
+                editable BOOL DEFAULT 1, display TEXT DEFAULT '{}',
+                is_multiple BOOL DEFAULT 0, normalized BOOL DEFAULT 0
+            );
+            CREATE TABLE metadata_dirtied (id INTEGER PRIMARY KEY,
+                book INTEGER NOT NULL, UNIQUE(book));
+            CREATE TABLE data (id INTEGER PRIMARY KEY, book INTEGER,
+                format TEXT, uncompressed_size INTEGER, name TEXT);
+            CREATE TRIGGER books_delete_trg AFTER DELETE ON books
+            BEGIN
+                DELETE FROM books_authors_link WHERE book = OLD.id;
+                DELETE FROM books_tags_link WHERE book = OLD.id;
+                DELETE FROM books_publishers_link WHERE book = OLD.id;
+                DELETE FROM books_series_link WHERE book = OLD.id;
+                DELETE FROM books_ratings_link WHERE book = OLD.id;
+                DELETE FROM books_languages_link WHERE book = OLD.id;
+                DELETE FROM data WHERE book = OLD.id;
+            END;
+            INSERT INTO books (id, title) VALUES (1, 'Doomed'), (2, 'Kept');
+            """
+        )
+        conn.commit()
+        conn.close()
+
+    def tearDown(self):
+        shutil.rmtree(self.temp_dir)
+
+    def _seed_epub(self, payload):
+        src = os.path.join(self.temp_dir, "seed.epub")
+        with open(src, "wb") as f:
+            f.write(payload)
+        return src
+
+    def test_author_recase_relayout_stays_a_duplicate_source(self):
+        # The reviewer's exact sequence: a lowercase author row from an
+        # earlier add, then an add_book resolving the same author in the
+        # display case re-cases the ROW and re-lays every OTHER book by
+        # that author (UPDATE data SET name). The closing sync used to
+        # swallow that drift, leaving stale pre-rename stems in the map,
+        # so a byte-identical re-import of a re-laid format slipped
+        # through the never-imported-twice invariant.
+        payload = b"recase then duplicate"
+        wdb = WritableCalibreDB(self.db_path)
+        bid = wdb.add_book(
+            "First Title", ["ann leckie"], formats=[self._seed_epub(payload)]
+        )
+        self.assertEqual(
+            self._sql(self._db_path(), "SELECT name FROM authors WHERE id = 1"),
+            [("ann leckie",)],
+        )
+        # The display-case spelling hits the NOCASE fallback, re-cases the
+        # row, and re-lays book `bid` inside this add's batch.
+        wdb.add_book(
+            "Second Title",
+            ["Ann Leckie"],
+            formats=[self._seed_epub(b"other bytes" * 8)],
+        )
+        self.assertEqual(
+            self._sql(self._db_path(), "SELECT name FROM authors WHERE id = 1"),
+            [("Ann Leckie",)],
+        )
+        self.assertEqual(
+            self._sql(
+                self._db_path(),
+                f"SELECT name FROM data WHERE book = {bid}",
+            ),
+            [("First Title - Ann Leckie",)],
+        )
+        # The re-laid format's bytes must still refuse a re-import: the
+        # map was invalidated by the relayout and rebuilt with fresh stems.
+        dup = self._seed_epub(payload)
+        with self.assertRaises(ValueError):
+            wdb.add_book("Dup", ["Ann Leckie"], formats=[dup])
+        wdb.close()
+
+    def test_null_format_row_is_skipped_not_fatal(self):
+        # A hand-built or corrupt row with a NULL format never matched the
+        # old per-probe query; the snapshot build must skip it too instead
+        # of raising AttributeError out of add_book.
+        conn = sqlite3.connect(self.db_path)
+        conn.execute(
+            "INSERT INTO books (id, title, path) VALUES (3, 'Broken', 'X/Broken (3)')"
+        )
+        conn.execute(
+            "INSERT INTO data (book, format, uncompressed_size, name) "
+            "VALUES (3, NULL, 12, 'weird')"
+        )
+        conn.commit()
+        conn.close()
+        wdb = WritableCalibreDB(self.db_path)
+        new_id = wdb.add_book(
+            "Fine", ["Audit"], formats=[self._seed_epub(b"fine bytes" * 8)]
+        )
+        self.assertTrue(new_id > 0)
+        wdb.close()
+
+    def _db_path(self):
+        return self.db_path
+
+    def _sql(self, db_path, query):
+        conn = sqlite3.connect(db_path)
+        try:
+            return [tuple(r) for r in conn.execute(query).fetchall()]
+        finally:
+            conn.close()

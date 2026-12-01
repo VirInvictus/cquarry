@@ -518,6 +518,21 @@ class WritableCalibreDB:
         # failure left its relayout/cover op queued and the batch's commit
         # executed it against resurrected rows.
         self._savepoint_stack: list[tuple[str, int]] = []
+        # The duplicate-check candidate map (1.29.8, issue #26): one
+        # snapshot of every data row keyed (format-upper, size) ->
+        # [(book, name)], built on the first add_book probe and then
+        # maintained incrementally by the bulk path's own inserts, so a
+        # B-book import does not run one full `data` scan per input
+        # (Calibre's real schema has NO index on data and the format
+        # column's NOCASE collation does not help a scan). Drift net:
+        # conn.total_changes covers this connection's unhooked mutations
+        # (remove_book's trigger deletes, relayout renames, one-shot
+        # setters) and PRAGMA data_version covers another process's
+        # committed writes; either mismatch forces a full rebuild, so a
+        # missed hook costs a scan, never a missed duplicate.
+        self._dup_map: dict[tuple[str, int], list[tuple[int, str]]] | None = None
+        self._dup_map_tc = -1
+        self._dup_map_dv = -1
 
     # -- lifecycle --
 
@@ -634,6 +649,7 @@ class WritableCalibreDB:
                                 with contextlib.suppress(sqlite3.Error):
                                     self.conn.rollback()
                                 self._pending_post_commit.clear()
+                                self._dup_map = None
                                 for orphan in self._batch_dirs:
                                     shutil.rmtree(orphan, ignore_errors=True)
                             raise
@@ -655,8 +671,13 @@ class WritableCalibreDB:
                         # The rollback resurrected whatever the queued ops
                         # were aimed at: the queue is dropped with the
                         # transaction, never flushed by a LATER batch against
-                        # rows the rollback brought back.
+                        # rows the rollback brought back. The duplicate map
+                        # dies too: its appended entries reference rows the
+                        # rollback undid (the drift net would also catch
+                        # this, but a rollback is exactly when to not trust
+                        # the snapshot).
                         self._pending_post_commit.clear()
+                        self._dup_map = None
                 finally:
                     # Reset BEFORE propagating: a flush failure after the
                     # COMMIT must not leave this batch's directories queued
@@ -3194,10 +3215,13 @@ class WritableCalibreDB:
         never changes for a same-format swap), and this only keeps ``data``
         truthful. The replacement is queued for FTS re-extraction (when the
         sidecar exists) and a pages rescan (always, since 1.29.2), so
-        Calibre's content index and page counts follow the repaired file.
-        Raises ValueError on a
-        negative size, an empty fmt/name, or a name carrying the format's
-        extension, exactly like :meth:`add_format`.
+        Calibre's content index and page counts follow the repaired file --
+        the identical-row path queues them too (1.29.8, issue #29): two
+        distinct files can share a byte length (attribute/ID repairs, ZIP
+        repacks), so a same-size swap still changed the bytes on disk and
+        only the ROW write is skipped behind the False return. Raises
+        ValueError on a negative size, an empty fmt/name, or a name
+        carrying the format's extension, exactly like :meth:`add_format`.
         """
         fmt = fmt.strip().upper()
         name = name.strip()
@@ -3222,7 +3246,13 @@ class WritableCalibreDB:
                 and old["name"] == name
                 and old["uncompressed_size"] == size
             ):
-                self._rollback()
+                # Same-size replacement (issue #29): queue the extraction/
+                # rescan/dirty pass like a changed row would. The False
+                # return keeps its documented meaning -- the ROW is
+                # unchanged -- nothing else is.
+                self._mark_fts_dirty(book_id, fmt)
+                self._touch_book(book_id)
+                self._commit()
                 return False
             if old is not None:
                 self.conn.execute("DELETE FROM data WHERE id = ?", (old["id"],))
@@ -4559,6 +4589,15 @@ class WritableCalibreDB:
                         "VALUES (?, ?, ?, ?)",
                         (book_id, fmt, placed, stem),
                     )
+                    # Issue #26: fold this row into the duplicate-check
+                    # snapshot so the NEXT add_book probe sees it without a
+                    # rebuild (the bulk path's whole point). A rolled-back
+                    # pass invalidates the map at the batch exit, so no
+                    # phantom entry survives a failure.
+                    if self._dup_map is not None:
+                        self._dup_map.setdefault((fmt.upper(), placed), []).append(
+                            (book_id, stem)
+                        )
                     # Upstream's own add path queues every data INSERT for
                     # extraction (the TEMP triggers); so does ours -- a new
                     # book's formats are indexed and page-counted like any
@@ -4583,6 +4622,9 @@ class WritableCalibreDB:
                 if clean_identifiers:
                     self.set_identifiers(book_id, clean_identifiers)
                 self._touch_book(book_id)
+                # Issue #26: this verb's own writes are now accounted for;
+                # the drift net must not count them as unhooked mutations.
+                self._dup_map_sync()
             return book_id
         except BaseException:
             # Failure compensation for the filesystem half: the SQL undoes
@@ -4591,6 +4633,51 @@ class WritableCalibreDB:
                 shutil.rmtree(book_dir, ignore_errors=True)
             raise
 
+    def _dup_candidates(self, fmt: str, size: int) -> list[tuple[int, str]]:
+        """The ``(book_id, name)`` candidates for one (format-upper, size)
+        probe, from the issue-#26 snapshot map: built once, maintained by
+        the bulk path's own inserts, rebuilt whenever the drift net smells
+        an unhooked mutation (this connection's other writes via
+        ``total_changes``, another process's committed writes via
+        ``PRAGMA data_version``). The build is a stable-read loop (review
+        pass): the baseline records the data_version read BEFORE the
+        snapshot SELECT, and a commit racing between the two forces a
+        rebuild, so the snapshot can never adopt a baseline newer than
+        the rows it holds."""
+        while True:
+            dv = self.conn.execute("PRAGMA data_version").fetchone()[0]
+            if (
+                self._dup_map is not None
+                and self.conn.total_changes == self._dup_map_tc
+                and dv == self._dup_map_dv
+            ):
+                break
+            m: dict[tuple[str, int], list[tuple[int, str]]] = {}
+            for r in self.conn.execute(
+                "SELECT book, format, uncompressed_size, name FROM data "
+                "WHERE name IS NOT NULL AND name != '' AND format IS NOT NULL"
+            ):
+                if not r[1]:
+                    continue  # a NULL/empty format matches nothing, skip
+                m.setdefault((r[1].upper(), r[2]), []).append((r[0], r[3]))
+            dv_after = self.conn.execute("PRAGMA data_version").fetchone()[0]
+            if dv_after != dv:
+                # An external commit raced the snapshot: rebuild around it.
+                continue
+            self._dup_map = m
+            self._dup_map_tc = self.conn.total_changes
+            self._dup_map_dv = dv_after
+            break
+        return self._dup_map.get((fmt.upper(), size), [])
+
+    def _dup_map_sync(self) -> None:
+        """Re-baseline the drift net after this verb's OWN writes (the
+        add_book hook): everything the verb changed is accounted for, so
+        the next probe must not rebuild. No-op when no map is held."""
+        if self._dup_map is not None:
+            self._dup_map_tc = self.conn.total_changes
+            self._dup_map_dv = self.conn.execute("PRAGMA data_version").fetchone()[0]
+
     def _reject_catalogued_duplicates(
         self, fmt_entries: list[tuple[str, str, str, int]]
     ) -> None:
@@ -4598,29 +4685,27 @@ class WritableCalibreDB:
 
         Any catalogued ``data`` row with the same format and byte size is a
         candidate; identical CONTENT raises, so a file that already lives in
-        the library can never be added twice. Content-agnostic duplicate
+        the library can never be added twice. Candidates come from the
+        issue-#26 snapshot map (one query per writer, not one scan per
+        input file -- Calibre's real schema carries no index on ``data``);
+        byte comparison stays conclusive. Content-agnostic duplicate
         SCREENING (metadata-based, fuzzier) stays a frontend concern.
         """
         root = os.path.dirname(self.db_path)
         for fmt, src, _ext, size in fmt_entries:
-            rows = self.conn.execute(
-                "SELECT d.name AS name, b.path AS path, d.book AS book "
-                "FROM data d JOIN books b ON b.id = d.book "
-                "WHERE d.uncompressed_size = ? AND upper(d.format) = ?",
-                (size, fmt),
-            ).fetchall()
-            for row in rows:
-                if not row["path"] or not row["name"]:
+            for book, name in self._dup_candidates(fmt, size):
+                path = self.conn.execute(
+                    "SELECT path FROM books WHERE id = ?", (book,)
+                ).fetchone()
+                if not path or not path[0] or not name:
                     continue
-                existing = os.path.join(
-                    root, row["path"], row["name"] + "." + fmt.lower()
-                )
+                existing = os.path.join(root, path[0], name + "." + fmt.lower())
                 if os.path.isfile(existing) and filecmp.cmp(
                     src, existing, shallow=False
                 ):
                     raise ValueError(
                         f"Refusing to import a duplicate: this file is already "
-                        f"catalogued as book {row['book']}'s {fmt} "
+                        f"catalogued as book {book}'s {fmt} "
                         "(byte-identical re-import)"
                     )
 
@@ -5463,6 +5548,14 @@ class WritableCalibreDB:
             return
         # SQL first: in-transaction, so a failed pass rolls the rows back.
         self.conn.execute("UPDATE books SET path = ? WHERE id = ?", (new_rel, book_id))
+        if renames and self._dup_map is not None:
+            # Issue #26 (review pass): this UPDATE rewrites other books'
+            # `data.name` when a case-different author re-case re-lays
+            # them; add_book's closing sync would swallow the drift and
+            # leave stale pre-rename stems in the snapshot, letting a
+            # byte-identical re-import of a re-laid format slip through.
+            # Invalidate outright: relayouts never ride the bulk path.
+            self._dup_map = None
         for fmt, _old_name in renames:
             self.conn.execute(
                 "UPDATE data SET name = ? WHERE book = ? AND format = ?",
@@ -5540,8 +5633,27 @@ class WritableCalibreDB:
             for fmt, old_name in renames:
                 src = os.path.join(new_dir, old_name + "." + fmt.lower())
                 dest = os.path.join(new_dir, new_stem + "." + fmt.lower())
-                if src != dest and os.path.exists(src):
-                    os.replace(src, dest)
+                if src == dest or not os.path.exists(src):
+                    continue
+                if os.path.isfile(dest) and not os.path.samefile(src, dest):
+                    # A DISTINCT file already occupies the destination stem
+                    # (issue #27: a side-by-side export, a manually placed
+                    # edition, a leftover format file). os.replace would
+                    # delete its bytes silently -- the old catalogued layout
+                    # became unreadable the moment the rows committed.
+                    # Preserve the occupant beside the book under a marked
+                    # collision name instead: nothing is overwritten and
+                    # both files survive the rename (case-only renames hit
+                    # samefile and skip this branch entirely).
+                    n = 1
+                    while os.path.lexists(
+                        spared := os.path.join(
+                            new_dir, f"{new_stem}.collision-{n}.{fmt.lower()}"
+                        )
+                    ):
+                        n += 1
+                    os.replace(dest, spared)
+                os.replace(src, dest)
 
     def _remove_book_dir(self, book_id: int, book_dir: str, mode: str) -> None:
         if not os.path.isdir(book_dir):
