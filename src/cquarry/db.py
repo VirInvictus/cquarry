@@ -2440,6 +2440,7 @@ class CalibreDB:
         this is :meth:`find_candidate_duplicates` (ISBN rule first);
         this is the stricter identity test.
         """
+
         def _norm(s: str) -> str:
             return re.sub(r"[^\w]", "", s, flags=re.UNICODE).lower()
 
@@ -2454,8 +2455,16 @@ class CalibreDB:
         q_title = _norm(title_sort(title)) if fuzzy_title else _norm(title)
         out: set[int] = set()
         for b in self.get_all_books():
-            b_raw = title_sort(b.get("title") or "") if fuzzy_title else (b.get("title") or "")
-            b_title = _norm(re.sub(r",\s*the$", "", b_raw, flags=re.IGNORECASE)) if fuzzy_title else _norm(b_raw)
+            b_raw = (
+                title_sort(b.get("title") or "")
+                if fuzzy_title
+                else (b.get("title") or "")
+            )
+            b_title = (
+                _norm(re.sub(r",\s*the$", "", b_raw, flags=re.IGNORECASE))
+                if fuzzy_title
+                else _norm(b_raw)
+            )
             if not b_title or b_title != q_title:
                 continue
             b_authors = {_norm(a) for a in (b.get("authors") or [])}

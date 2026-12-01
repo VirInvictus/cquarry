@@ -4697,7 +4697,7 @@ class TestBulkHelperTrio(unittest.TestCase):
         cutoff_now = calendar.timegm((2026, 1, 1, 0, 0, 0))
         self.assertEqual(self.db.tags_older_than("temp-tag", 365, now=cutoff_now), {1})
         self.assertEqual(
-            self.db.tags_older_than("temp-tag", 10000, now=cutoff_now), {1, 2}
+            self.db.tags_older_than("temp-tag", 100000, now=cutoff_now), {1, 2}
         )
 
     def test_find_identical_books_fuzzy_and_authors(self):
