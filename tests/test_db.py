@@ -4435,3 +4435,59 @@ class TestAnnotationsFts(unittest.TestCase):
             self.assertEqual(db.annotation_search_count(""), 0)
         finally:
             db.close()
+
+
+class TestEntityNotes(unittest.TestCase):
+    """Issue #35 (Brandon's recorded reversal): the .calnotes/notes.db
+    sidecar reads -- get_entity_notes, schema-guarded both sides."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.db_path = os.path.join(self.temp_dir, "metadata.db")
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT)")
+        conn.commit()
+        conn.close()
+        os.makedirs(os.path.join(self.temp_dir, ".calnotes"))
+        nconn = sqlite3.connect(os.path.join(self.temp_dir, ".calnotes", "notes.db"))
+        nconn.executescript(
+            """
+            CREATE TABLE notes_db.notes (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                item INTEGER NOT NULL, colname TEXT NOT NULL,
+                doc TEXT NOT NULL DEFAULT '', searchable_text TEXT DEFAULT '',
+                ctime REAL DEFAULT 0, mtime REAL DEFAULT 0,
+                UNIQUE(item, colname));
+            INSERT INTO notes_db.notes (item, colname, doc) VALUES
+                (1, 'authors', 'Author notes here'),
+                (1, 'series', 'Series notes'),
+                (2, 'authors', 'Other author');
+            """
+        )
+        nconn.commit()
+        nconn.close()
+
+    def tearDown(self):
+        shutil.rmtree(self.temp_dir)
+
+    def test_reads_all_and_scopes(self):
+        db = CalibreDB(self.db_path)
+        try:
+            notes = db.get_entity_notes()
+            self.assertEqual(len(notes), 3)
+            scoped = db.get_entity_notes(item=1)
+            self.assertEqual(
+                [(n["item"], n["colname"]) for n in scoped],
+                [(1, "authors"), (1, "series")],
+            )
+            one = db.get_entity_notes(item=2, colname="authors")
+            self.assertEqual(one[0]["doc"], "Other author")
+        finally:
+            db.close()
+
+    def test_absent_sidecar_degrades_to_empty(self):
+        shutil.rmtree(os.path.join(self.temp_dir, ".calnotes"))
+        db = CalibreDB(self.db_path)
+        try:
+            self.assertEqual(db.get_entity_notes(), [])
+        finally:
+            db.close()

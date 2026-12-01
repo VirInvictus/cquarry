@@ -260,6 +260,8 @@ class CalibreDB:
         # FTS sidecar (full-text-search.db) connection state; refresh()
         # drops it so sidecar reads re-open against current data.
         self._fts_conn: sqlite3.Connection | None = None
+        self._notes_conn: sqlite3.Connection | None = None
+        self._notes_tmp_path: str | None = None
         self._fts_tmp_path: str | None = None
         self._fts_missing = False
 
@@ -282,6 +284,9 @@ class CalibreDB:
         if self._fts_conn is not None:
             self._fts_conn.close()
         self._fts_conn = None
+        if self._notes_conn is not None:
+            self._notes_conn.close()
+        self._notes_conn = None
         self._fts_missing = False
         if self._fts_tmp_path:
             with contextlib.suppress(OSError):
@@ -315,6 +320,13 @@ class CalibreDB:
 
     def close(self) -> None:
         self.conn.close()
+        if self._notes_conn is not None:
+            self._notes_conn.close()
+            self._notes_conn = None
+        if self._notes_tmp_path:
+            with contextlib.suppress(OSError):
+                os.unlink(self._notes_tmp_path)
+            self._notes_tmp_path = None
         if self._fts_conn is not None:
             self._fts_conn.close()
             self._fts_conn = None
@@ -2324,6 +2336,66 @@ class CalibreDB:
         return cur.fetchone()["c"]
 
     # --- Metadata portability (Phase 2 extractors) ---
+
+    def _notes_connect(self) -> sqlite3.Connection | None:
+        """Open the library's ``.calnotes/notes.db`` read-only (cached),
+        the sidecar Calibre attaches as ``notes_db`` (issue #35; Brandon's
+        recorded 2026-12-01 reversal of the 2026-09-05 no-data decline --
+        the build goes in against synthetic fixtures, live-data risk
+        noted). A missing sidecar, or one without the ``notes_db.notes``
+        table, caches as absent so every read degrades to empty. Same
+        lock-escape as metadata.db: a locked sidecar snapshots through
+        the backup API and reads from the copy.
+        """
+        if self._notes_conn is not None:
+            return self._notes_conn
+        path = os.path.join(os.path.dirname(self.db_path), ".calnotes", "notes.db")
+        if not os.path.exists(path):
+            return None
+        conn = sqlite3.connect(db_uri_ro(path), uri=True)
+        try:
+            conn.execute("SELECT 1 FROM notes_db.notes LIMIT 1")
+        except sqlite3.OperationalError as e:
+            conn.close()
+            if "locked" in str(e).lower():
+                fd, tmp = tempfile.mkstemp(suffix=".db", prefix="cquarry_notes_")
+                os.close(fd)
+                _snapshot_copy(path, tmp, self.SNAPSHOT_LEASH)
+                self._notes_tmp_path = tmp
+                conn = sqlite3.connect(db_uri_ro(tmp), uri=True)
+            else:
+                return None
+        conn.row_factory = sqlite3.Row
+        self._notes_conn = conn
+        return conn
+
+    def get_entity_notes(
+        self, item: int | None = None, colname: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Read-only entity notes from ``.calnotes/notes.db`` (issue #35;
+        Brandon's recorded 2026-12-01 reversal of the 2026-09-05 decline):
+        one dict per note -- ``item`` (the entity's id in its own table),
+        ``colname`` (which field the note documents, ``"authors"``,
+        ``"publisher"``, ...), ``doc`` (the Markdown source), ``ctime``,
+        ``mtime`` -- ordered by item then colname. Scopes to one entity
+        with ``item``/``colname``. Empty list when the sidecar is absent
+        or predates the notes tables; the Markdown renders through
+        :func:`helpers.strip_html` if a caller wants plain text (it is
+        CommonMark upstream).
+        """
+        conn = self._notes_connect()
+        if conn is None:
+            return []
+        sql = "SELECT item, colname, doc, ctime, mtime FROM notes_db.notes"
+        params: list[Any] = []
+        if item is not None:
+            sql += " WHERE item = ?"
+            params.append(int(item))
+        if colname is not None:
+            sql += " AND colname = ?"
+            params.append(str(colname))
+        sql += " ORDER BY item, colname"
+        return [dict(r) for r in conn.execute(sql, params).fetchall()]
 
     def get_annotations(self, book_id: int | None = None) -> list[dict[str, Any]]:
         """Extract e-reader highlights, bookmarks and notes.
