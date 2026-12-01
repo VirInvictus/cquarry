@@ -1015,6 +1015,35 @@ against the unfixed tree; the review pass's doubly-fragmented-table
 pin rides the same batch). Downstream: no API changes; consumers get
 the fixes through the floor bump.
 
+## The batch-semantics wave (2026-11-30, issues #16, #18)
+
+The third batch of the eight-issue 2026-11-30 audit wave: the
+architectural pair, same subsystem (the batch transaction and its
+post-commit flush), shipped alone.
+
+- **One FIFO post-commit queue (#16).** The three type-grouped queues
+  flushed removals -> relayouts -> fs_ops regardless of the order the
+  operations ran; a cover queued before a rename landed in the ghost
+  old directory and a rename followed by `remove_book` stranded the
+  renamed directory outside `.caltrash`. One causal-ordered queue now
+  holds removals, re-lays, and closures; `move_book_from_trash` reads
+  the committed `books.path` for its directory move instead of the
+  pre-setter raw-creator guess.
+- **Savepoints under batch() (#18).** `_begin`/`_commit`/`_rollback`
+  issue SAVEPOINT/RELEASE inside a batch, so a caught setter failure
+  discards exactly that call's partial writes while the pass commits
+  its clean remainder -- the documented "nothing is written unless a
+  method returns normally" invariant finally holds for callers that
+  catch per-book errors inside one pass. A mid-batch raw commit
+  reopens the transaction on the next `_begin` so a savepoint release
+  cannot auto-commit.
+
+Suite 761 -> 776 (15 new tests including the review pass's four; three
+queue-internals tests migrated to the unified queue; every behavioral
+test verified red against the unfixed tree). Downstream: no API
+changes; callers that caught setter errors inside a batch stop
+committing torn writes through the floor bump.
+
 ## Logged hardening candidates (unchanged; trigger-gated, not program phases)
 
 - [ ] **Snapshot-retry hardening** (logged 2026-09-18, Calibre 9.15 watch; reference
