@@ -4557,3 +4557,85 @@ class TestPrefDecodeAndBackup(unittest.TestCase):
             self.assertIn("tags_plugin_restart_required", data)
         finally:
             db.close()
+
+
+class TestBulkHelperTrio(unittest.TestCase):
+    """Issue #35: tags_older_than, find_identical_books,
+    get_plugin_data_for_book."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.db_path = os.path.join(self.temp_dir, "metadata.db")
+        conn = sqlite3.connect(self.db_path)
+        conn.executescript(
+            """
+            CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, sort TEXT,
+                timestamp TEXT, series_index REAL, path TEXT, has_cover INTEGER DEFAULT 0);
+            CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT);
+            CREATE TABLE books_authors_link (id INTEGER PRIMARY KEY, book INTEGER, author INTEGER);
+            CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT);
+            CREATE TABLE books_tags_link (id INTEGER PRIMARY KEY, book INTEGER, tag INTEGER);
+            CREATE TABLE languages (id INTEGER PRIMARY KEY, lang_code TEXT);
+            CREATE TABLE books_languages_link (id INTEGER PRIMARY KEY, book INTEGER,
+                lang_code INTEGER, item_order INTEGER DEFAULT 0);
+            CREATE TABLE data (id INTEGER PRIMARY KEY, book INTEGER, format TEXT,
+                uncompressed_size INTEGER, name TEXT);
+            CREATE TABLE publishers (id INTEGER PRIMARY KEY, name TEXT, sort TEXT);
+            CREATE TABLE books_publishers_link (id INTEGER PRIMARY KEY, book INTEGER, publisher INTEGER);
+            CREATE TABLE series (id INTEGER PRIMARY KEY, name TEXT, sort TEXT);
+            CREATE TABLE books_series_link (id INTEGER PRIMARY KEY, book INTEGER, series INTEGER);
+            CREATE TABLE ratings (id INTEGER PRIMARY KEY, rating INTEGER);
+            CREATE TABLE books_ratings_link (id INTEGER PRIMARY KEY, book INTEGER, rating INTEGER);
+            CREATE TABLE books_plugin_data (id INTEGER PRIMARY KEY, book INTEGER,
+                name TEXT, val TEXT);
+            INSERT INTO books (id, title, sort, timestamp, path) VALUES
+                (1, 'Old Book', 'Old Book', '2020-01-01T00:00:00+00:00', 'A/Old Book (1)'),
+                (2, 'The Old Book', 'Old Book', '2025-06-01T00:00:00+00:00', 'A/The Old Book (2)'),
+                (3, 'Unrelated', 'Unrelated', '2025-06-01T00:00:00+00:00', 'B/Unrelated (3)');
+            INSERT INTO authors (id, name) VALUES (1, 'Alice');
+            INSERT INTO books_authors_link (book, author) VALUES (1, 1), (2, 1);
+            INSERT INTO tags (id, name) VALUES (1, 'temp-tag');
+            INSERT INTO books_tags_link (book, tag) VALUES (1, 1), (2, 1);
+            INSERT INTO languages (id, lang_code) VALUES (1, 'eng');
+            INSERT INTO books_languages_link (book, lang_code) VALUES (1, 1);
+            INSERT INTO books_plugin_data (book, name, val) VALUES
+                (1, 'reader', '{"position": 0.5}'),
+                (1, 'broken', 'not json');
+            """
+        )
+        conn.commit()
+        conn.close()
+        self.db = CalibreDB(self.db_path)
+
+    def tearDown(self):
+        self.db.close()
+        shutil.rmtree(self.temp_dir)
+
+    def test_tags_older_than(self):
+        # Book 1's 2020 timestamp is older than a 2025-06 cutoff minus 365
+        # days; book 2's June 2025 stamp is not.
+        import calendar
+
+        cutoff_now = calendar.timegm((2026, 1, 1, 0, 0, 0))
+        self.assertEqual(self.db.tags_older_than("temp-tag", 365, now=cutoff_now), {1})
+        self.assertEqual(
+            self.db.tags_older_than("temp-tag", 10000, now=cutoff_now), {1, 2}
+        )
+
+    def test_find_identical_books_fuzzy_and_authors(self):
+        # 'The Old Book' fuzzy-matches 'Old Book' (first word may differ),
+        # author Alice present on both.
+        self.assertEqual(self.db.find_identical_books("Old Book", ["Alice"]), {1, 2})
+        self.assertEqual(
+            self.db.find_identical_books("Old Book", ["Alice"], fuzzy_title=False), {1}
+        )
+        self.assertEqual(self.db.find_identical_books("Unrelated", ["Alice"]), set())
+        # Language filter: book 2 has no language row -> excluded.
+        self.assertEqual(
+            self.db.find_identical_books("Old Book", ["Alice"], language="eng"), {1}
+        )
+
+    def test_plugin_data_bulk_skips_broken_json(self):
+        data = self.db.get_plugin_data_for_book(1)
+        self.assertEqual(data, {"reader": {"position": 0.5}})
+        self.assertEqual(self.db.get_plugin_data_for_book(2), {})

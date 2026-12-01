@@ -2390,6 +2390,116 @@ class CalibreDB:
         self._notes_conn = conn
         return conn
 
+    def tags_older_than(
+        self, tag: str, days: float, now: float | None = None
+    ) -> set[int]:
+        """Books carrying ``tag`` whose timestamp is older than ``days``
+        days (issue #35, upstream ``tags_older_than`` cache.py:3717+):
+        the caller's housekeeping hook -- e.g. auto-clean a temporary tag
+        whose members have held it longer than a grace period. ``now``
+        overrides the comparison instant (epoch seconds; default the
+        current time). Timestamps parse via ``datetime.fromisoformat``
+        (Calibre's storage form); unparseable rows skip. Empty set when
+        the tag names no books.
+        """
+        import time as _time
+
+        cutoff = (now if now is not None else _time.time()) - days * 86400.0
+        tag = tag.strip()
+        out: set[int] = set()
+        for b in self.get_all_books():
+            if tag not in (b.get("tags") or []):
+                continue
+            ts = b.get("timestamp")
+            if not ts:
+                continue
+            try:
+                parsed = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            if parsed.timestamp() < cutoff:
+                out.add(b["id"])
+        return out
+
+    def find_identical_books(
+        self,
+        title: str,
+        authors: list[str],
+        *,
+        language: str | None = None,
+        fuzzy_title: bool = True,
+    ) -> set[int]:
+        """Books that look like the same work as (``title``, ``authors``,
+        ``language``) (issue #35, upstream ``find_identical_books``
+        cache.py:3764+): the title compared fuzzy (everything except
+        letters/digits stripped, case-folded; when ``fuzzy_title`` the
+        FIRST word -- a leading article or series label -- may differ),
+        every query author present among the book's authors, and the
+        book's language matching when ``language`` is given. Books with
+        no authors never match. The duplicate *screening* tier above
+        this is :meth:`find_candidate_duplicates` (ISBN rule first);
+        this is the stricter identity test.
+        """
+        import re as _re
+
+        def _norm(s: str) -> str:
+            return _re.sub(r"[^\w]", "", s, flags=_re.UNICODE).lower()
+
+        def _title_words(s: str) -> list[str]:
+            return [w for w in (_norm(x) for x in s.split()) if w]
+
+        q_words = _title_words(title)
+        if not q_words:
+            return set()
+        q_authors = {_norm(a) for a in authors if a and a.strip()}
+        q_lang = (language or "").strip().lower() or None
+        out: set[int] = set()
+        for b in self.get_all_books():
+            b_words = _title_words(b.get("title") or "")
+            if not b_words:
+                continue
+            if fuzzy_title:
+                a, c = q_words, b_words
+                if len(a) != len(c):
+                    # Same core words modulo the first word.
+                    if a[1:] != c[1:]:
+                        continue
+                elif a != c:
+                    continue
+            else:
+                if _norm(b.get("title") or "") != _norm(title):
+                    continue
+            b_authors = {_norm(a) for a in (b.get("authors") or [])}
+            if not b_authors or not q_authors <= b_authors:
+                continue
+            if q_lang is not None:
+                langs = {str(x).strip().lower() for x in (b.get("languages") or [])}
+                if q_lang not in langs:
+                    continue
+            out.add(b["id"])
+        return out
+
+    def get_plugin_data_for_book(self, book_id: int) -> dict[str, Any]:
+        """All of one book's ``books_plugin_data`` rows as
+        ``{name: decoded payload}`` (issue #35's bulk helper; the single
+        read is :meth:`get_plugin_data`). Payloads JSON-decode like the
+        writer's dumps; rows whose payload does not decode are skipped.
+        Empty dict on schemas predating the table."""
+        try:
+            rows = self.conn.execute(
+                "SELECT name, val FROM books_plugin_data WHERE book = ?",
+                (book_id,),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return {}
+        out: dict[str, Any] = {}
+        for r in rows:
+            try:
+                out[r["name"]] = json.loads(r["val"])
+            except json.JSONDecodeError, TypeError:
+                continue
+        return out
+
     def get_entity_notes(
         self, item: int | None = None, colname: str | None = None
     ) -> list[dict[str, Any]]:
