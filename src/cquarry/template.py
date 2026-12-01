@@ -85,7 +85,7 @@ def evaluate_template(
         text = text.strip()
         if len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", '"'):
             return text[1:-1]
-        return _render(_field_value(text))
+        return _render(_field_value(text), None)
 
     def _fn_ifempty(args: list[str]) -> str:
         rendered = _arg(args[0])
