@@ -4452,12 +4452,12 @@ class TestEntityNotes(unittest.TestCase):
         nconn = sqlite3.connect(os.path.join(self.temp_dir, ".calnotes", "notes.db"))
         nconn.executescript(
             """
-            CREATE TABLE notes_db.notes (id INTEGER PRIMARY KEY AUTOINCREMENT,
+            CREATE TABLE notes (id INTEGER PRIMARY KEY AUTOINCREMENT,
                 item INTEGER NOT NULL, colname TEXT NOT NULL,
                 doc TEXT NOT NULL DEFAULT '', searchable_text TEXT DEFAULT '',
                 ctime REAL DEFAULT 0, mtime REAL DEFAULT 0,
                 UNIQUE(item, colname));
-            INSERT INTO notes_db.notes (item, colname, doc) VALUES
+            INSERT INTO notes (item, colname, doc) VALUES
                 (1, 'authors', 'Author notes here'),
                 (1, 'series', 'Series notes'),
                 (2, 'authors', 'Other author');

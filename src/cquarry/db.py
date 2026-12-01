@@ -2354,7 +2354,7 @@ class CalibreDB:
             return None
         conn = sqlite3.connect(db_uri_ro(path), uri=True)
         try:
-            conn.execute("SELECT 1 FROM notes_db.notes LIMIT 1")
+            conn.execute("SELECT 1 FROM main.notes LIMIT 1")
         except sqlite3.OperationalError as e:
             conn.close()
             if "locked" in str(e).lower():
