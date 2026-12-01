@@ -4717,3 +4717,88 @@ class TestBulkHelperTrio(unittest.TestCase):
         data = self.db.get_plugin_data_for_book(1)
         self.assertEqual(data, {"reader": {"position": 0.5}})
         self.assertEqual(self.db.get_plugin_data_for_book(2), {})
+
+
+class TestCompositeTemplate(unittest.TestCase):
+    """Issue #35 (Brandon's recorded reversal): the minimal read-only
+    template evaluator."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.db_path = os.path.join(self.temp_dir, "metadata.db")
+        conn = sqlite3.connect(self.db_path)
+        conn.executescript(
+            """
+            CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, sort TEXT,
+                author_sort TEXT, timestamp TEXT, pubdate TEXT, series_index REAL,
+                has_cover INTEGER DEFAULT 0, last_modified TEXT, path TEXT);
+            CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT);
+            CREATE TABLE books_authors_link (id INTEGER PRIMARY KEY, book INTEGER, author INTEGER);
+            CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT);
+            CREATE TABLE books_tags_link (id INTEGER PRIMARY KEY, book INTEGER, tag INTEGER);
+            CREATE TABLE ratings (id INTEGER PRIMARY KEY, rating INTEGER);
+            CREATE TABLE books_ratings_link (id INTEGER PRIMARY KEY, book INTEGER, rating INTEGER);
+            CREATE TABLE series (id INTEGER PRIMARY KEY, name TEXT, sort TEXT);
+            CREATE TABLE books_series_link (id INTEGER PRIMARY KEY, book INTEGER, series INTEGER);
+            CREATE TABLE publishers (id INTEGER PRIMARY KEY, name TEXT, sort TEXT);
+            CREATE TABLE books_publishers_link (id INTEGER PRIMARY KEY, book INTEGER, publisher INTEGER);
+            CREATE TABLE languages (id INTEGER PRIMARY KEY, lang_code TEXT);
+            CREATE TABLE books_languages_link (id INTEGER PRIMARY KEY, book INTEGER, lang_code INTEGER, item_order INTEGER DEFAULT 0);
+            CREATE TABLE data (id INTEGER PRIMARY KEY, book INTEGER, format TEXT,
+                uncompressed_size INTEGER, name TEXT);
+            INSERT INTO books (id, title, sort, series_index, path) VALUES
+                (1, 'Old Book', 'Old Book', 2.0, 'A/Old Book (1)');
+            INSERT INTO authors (id, name) VALUES (1, 'Alice');
+            INSERT INTO books_authors_link (book, author) VALUES (1, 1);
+            INSERT INTO tags (id, name) VALUES (1, 'Fic'), (2, 'Sci');
+            INSERT INTO books_tags_link (book, tag) VALUES (1, 1), (1, 2);
+            """
+        )
+        conn.commit()
+        conn.close()
+        self.db = CalibreDB(self.db_path)
+
+    def tearDown(self):
+        self.db.close()
+        shutil.rmtree(self.temp_dir)
+
+    def test_field_and_literal(self):
+        self.assertEqual(
+            self.db.composite_value(1, "{title} by unknown"), "Old Book by unknown"
+        )
+
+    def test_multivalued_joins_with_commas(self):
+        self.assertEqual(self.db.composite_value(1, "{tags}"), "Fic, Sci")
+
+    def test_ifempty_function(self):
+        self.assertEqual(
+            self.db.composite_value(1, "{series}{ifempty(series, 'No Series')}"),
+            "No Series",
+        )
+
+    def test_strcat_and_switch(self):
+        self.assertEqual(
+            self.db.composite_value(1, "{strcat(title, '!', '!')}"), "Old Book!!"
+        )
+        self.assertEqual(
+            self.db.composite_value(1, "{switch(title, 'Old Book', 'FOUND', 'OTHER')}"),
+            "FOUND",
+        )
+
+    def test_list_union(self):
+        self.assertEqual(
+            self.db.composite_value(1, "{list_union(tags, authors, '|')}"),
+            "Fic|Sci|Alice",
+        )
+
+    def test_format_spec(self):
+        self.assertEqual(self.db.composite_value(1, "{series_index:06.1f}"), "0002.0")
+
+    def test_unknown_field_renders_empty(self):
+        self.assertEqual(self.db.composite_value(1, "[{nonexistent}]"), "[]")
+
+    def test_unbalanced_braces_raise_template_error(self):
+        from cquarry.template import TemplateError
+
+        with self.assertRaises(TemplateError):
+            self.db.composite_value(1, "{unclosed")

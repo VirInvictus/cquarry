@@ -3236,6 +3236,26 @@ class CalibreDB:
 
     # --- Preferences (generic accessor) ---
 
+    def composite_value(
+        self, book_id: int, template: str, *, custom: dict[str, Any] | None = None
+    ) -> str:
+        """Evaluate one composite/template expression against a book
+        (issue #35; Brandon's recorded 2026-12-01 reversal of §7's
+        blanket GPM decline -- the boundary moves to the SCOPED evaluator
+        in :mod:`cquarry.template`, whose docstring lists the supported
+        grammar; no Python expressions, no nested functions). ``custom``
+        is ``{#label: value}``; pass ``{f"#label": self.field(book_id,
+        "#label") ...}`` for the columns the template references.
+        Raises :class:`cquarry.template.TemplateError` for unbalanced
+        braces; unknown fields render empty like upstream.
+        """
+        from cquarry.template import evaluate_template
+
+        row = self.get_book(book_id)
+        if row is None:
+            return ""
+        return evaluate_template(template, row, custom)
+
     def metadata_db_prefs_backup(self) -> dict[str, Any] | None:
         """Read the library's ``metadata_db_prefs_backup.json`` (Calibre's
         own backup, written on every GUI close; issue #35). Returns the
