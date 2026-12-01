@@ -3156,7 +3156,8 @@ class WritableCalibreDB:
                 "AND d.name != ''"
             ).fetchall():
                 path = os.path.join(
-                    os.path.dirname(self.db_path), *rel_path.split("/"),
+                    os.path.dirname(self.db_path),
+                    *rel_path.split("/"),
                     name + "." + fmt.lower(),
                 )
                 if not os.path.isfile(path):
