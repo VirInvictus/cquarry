@@ -824,20 +824,23 @@ class WritableCalibreDB:
         self._begin()
         try:
             yield
-        except BaseException:
-            self._rollback()
-            if not self._batch_depth:
-                # A failed pass must not leave its fs ops queued for a
-                # LATER batch to flush against resurrected rows.
-                self._pending_post_commit.clear()
-            raise
-        else:
             self._commit()
             if flush and not self._batch_depth:
                 # The queued ops are this call's own: apply them now that
                 # the rows are committed (inside a batch the outermost
                 # exit flushes them instead).
                 self._flush_pending_post_commit()
+        except BaseException:
+            # A failed BODY or a failed COMMIT both land here (the old
+            # hand-rolled blocks committed inside their try too): the
+            # rollback undoes uncommitted SQL (a no-op after a landed
+            # commit), and outside a batch the queue clears so a failed
+            # pass never leaves its fs ops for a LATER flush against
+            # resurrected rows.
+            self._rollback()
+            if not self._batch_depth:
+                self._pending_post_commit.clear()
+            raise
 
     @staticmethod
     def _now() -> str:
@@ -894,8 +897,7 @@ class WritableCalibreDB:
         new_title = new_title.strip()
         if not new_title:
             raise ValueError("Title must not be empty")
-        self._begin()
-        try:
+        with self._write_tx(flush=True):
             self._require_book(book_id)
             self.conn.execute(
                 "UPDATE books SET title = ?, sort = ?, last_modified = ? WHERE id = ?",
@@ -904,19 +906,6 @@ class WritableCalibreDB:
             self._mark_dirty(book_id)
             first_author = self._first_author_name(book_id)
             self._relayout_book_path(book_id, new_title, first_author)
-            self._commit()
-            if not self._batch_depth:
-                # The queued re-lay is this call's own: apply it now that
-                # the rows are committed (inside a batch the outermost
-                # exit flushes it instead).
-                self._flush_pending_post_commit()
-        except BaseException:
-            self._rollback()
-            if not self._batch_depth:
-                # A failed commit must not leave its fs op queued for a
-                # LATER batch to flush against resurrected rows.
-                self._pending_post_commit.clear()
-            raise
 
     def _first_author_name(self, book_id: int) -> str:
         """The book's first author (link order) in the DISPLAY form, ''
@@ -957,8 +946,7 @@ class WritableCalibreDB:
         if not tag:
             raise ValueError("Tag must not be empty")
         cur = self.conn.cursor()
-        self._begin()
-        try:
+        with self._write_tx():
             self._require_book(book_id)
             row = cur.execute(
                 "SELECT id, name FROM tags WHERE name = ?", (tag,)
@@ -1001,9 +989,6 @@ class WritableCalibreDB:
                 self._touch_book(book_id)
             self._commit()
             return changed or recased
-        except BaseException:
-            self._rollback()
-            raise
 
     def remove_tag(self, book_id: int, tag: str) -> bool:
         """Detach a tag from a book. Returns True if a link was removed.
@@ -1016,8 +1001,7 @@ class WritableCalibreDB:
         """
         tag = tag.strip()
         cur = self.conn.cursor()
-        self._begin()
-        try:
+        with self._write_tx():
             row = cur.execute("SELECT id FROM tags WHERE name = ?", (tag,)).fetchone()
             if row is None:
                 row = cur.execute(
@@ -1026,7 +1010,6 @@ class WritableCalibreDB:
                     (tag,),
                 ).fetchone()
             if row is None:
-                self._rollback()
                 return False
             tag_id = row["id"]
             before = self.conn.total_changes
@@ -1044,9 +1027,6 @@ class WritableCalibreDB:
                 self._touch_book(book_id)
             self._commit()
             return changed
-        except BaseException:
-            self._rollback()
-            raise
 
     def clear_tags(self, book_id: int) -> int:
         """Detach every tag from a book. Returns how many links were removed.
@@ -1058,8 +1038,7 @@ class WritableCalibreDB:
         returned, no ``last_modified`` bump, nothing queued.
         """
         cur = self.conn.cursor()
-        self._begin()
-        try:
+        with self._write_tx():
             self._require_book(book_id)
             before = self.conn.total_changes
             cur.execute("DELETE FROM books_tags_link WHERE book = ?", (book_id,))
@@ -1069,9 +1048,6 @@ class WritableCalibreDB:
                 self._touch_book(book_id)
             self._commit()
             return removed
-        except BaseException:
-            self._rollback()
-            raise
 
     def set_identifier(self, book_id: int, id_type: str, val: str | None) -> bool:
         """Upsert one entry in the EAV ``identifiers`` table.
@@ -1090,8 +1066,7 @@ class WritableCalibreDB:
             raise ValueError("Identifier type must not be empty")
         clean_val = val.strip().replace(",", "|") if isinstance(val, str) else val
         cur = self.conn.cursor()
-        self._begin()
-        try:
+        with self._write_tx():
             self._require_book(book_id)
             row = cur.execute(
                 "SELECT id, val FROM identifiers WHERE book = ? AND type = ?",
@@ -1118,9 +1093,6 @@ class WritableCalibreDB:
                 self._touch_book(book_id)
             self._commit()
             return changed
-        except BaseException:
-            self._rollback()
-            raise
 
     def set_identifiers(self, book_id: int, pairs: dict[str, str | None]) -> int:
         """Batch-upsert identifiers. Returns how many entries changed."""
@@ -1143,8 +1115,7 @@ class WritableCalibreDB:
         if not id_type:
             raise ValueError("Identifier type must not be empty")
         cur = self.conn.cursor()
-        self._begin()
-        try:
+        with self._write_tx():
             self._require_book(book_id)
             row = cur.execute(
                 "SELECT id FROM identifiers WHERE book = ? AND type = ?",
@@ -1157,9 +1128,6 @@ class WritableCalibreDB:
                 changed = True
             self._commit()
             return changed
-        except BaseException:
-            self._rollback()
-            raise
 
     # -- Entity setters (Phase 6: write-side expansion) --
 
@@ -1397,8 +1365,7 @@ class WritableCalibreDB:
         cleaned = [n.strip().replace("|", ",") for n in names if n and n.strip()]
         if not cleaned:
             raise ValueError("Author list must not be empty")
-        self._begin()
-        try:
+        with self._write_tx(flush=True):
             self._require_book(book_id)
             new_ids: list[int] = []
             sorts: list[str] = []
@@ -1458,7 +1425,6 @@ class WritableCalibreDB:
                 and old_sort_row["author_sort"] == new_sort
                 and not renamed_any
             ):
-                self._rollback()
                 return False
             self.conn.execute(
                 "DELETE FROM books_authors_link WHERE book = ?", (book_id,)
@@ -1495,17 +1461,7 @@ class WritableCalibreDB:
                     other_title["title"] or "",
                     self._first_author_name(other),
                 )
-            self._commit()
-            if not self._batch_depth:
-                # Same post-commit flush rule as update_title.
-                self._flush_pending_post_commit()
             return True
-        except BaseException:
-            self._rollback()
-            if not self._batch_depth:
-                # Same no-leaked-fs-op rule as update_title.
-                self._pending_post_commit.clear()
-            raise
 
     # -- Entity-wide renames and removals (1.19; the approved C.2) --
 
@@ -2092,6 +2048,7 @@ class WritableCalibreDB:
             self._prune_orphans("series")
             self._mark_dirty(book_id)
             return True
+
     def set_series_index(self, book_id: int, index: float) -> bool:
         """Set the book's series index verbatim (the bare-setter completion
         of the 1.19 passthrough family; 1.23).
@@ -2110,8 +2067,7 @@ class WritableCalibreDB:
                 "series and its index is set_series(book_id, None)"
             )
         new = float(index)
-        self._begin()
-        try:
+        with self._write_tx():
             self._require_book(book_id)
             row = self.conn.execute(
                 "SELECT b.series_index AS idx, l.id AS link FROM books b "
@@ -2123,7 +2079,6 @@ class WritableCalibreDB:
                     f"Book {book_id} has no series to index; set_series() assigns one"
                 )
             if row["idx"] is not None and float(row["idx"]) == new:
-                self._rollback()
                 return False
             self.conn.execute(
                 "UPDATE books SET series_index = ?, last_modified = ? WHERE id = ?",
@@ -2132,9 +2087,6 @@ class WritableCalibreDB:
             self._mark_dirty(book_id)
             self._commit()
             return True
-        except BaseException:
-            self._rollback()
-            raise
 
     def set_publisher(self, book_id: int, name: str | None) -> bool:
         """Replace (or clear, with ``name=None`` or an empty/whitespace-only
@@ -2156,8 +2108,7 @@ class WritableCalibreDB:
         name = _normalize_ws(name) if name is not None else None
         if not name:
             name = None
-        self._begin()
-        try:
+        with self._write_tx():
             self._require_book(book_id)
             old = self.conn.execute(
                 "SELECT publisher FROM books_publishers_link WHERE book = ?",
@@ -2165,7 +2116,6 @@ class WritableCalibreDB:
             ).fetchone()
             if name is None:
                 if old is None:
-                    self._rollback()
                     return False
                 self.conn.execute(
                     "DELETE FROM books_publishers_link WHERE book = ?", (book_id,)
@@ -2178,7 +2128,6 @@ class WritableCalibreDB:
                     for other in recased:
                         self._touch_book(other)
                 elif old is not None and old["publisher"] == pid:
-                    self._rollback()
                     return False
                 self.conn.execute(
                     "DELETE FROM books_publishers_link WHERE book = ?", (book_id,)
@@ -2191,9 +2140,6 @@ class WritableCalibreDB:
             self._touch_book(book_id)
             self._commit()
             return True
-        except BaseException:
-            self._rollback()
-            raise
 
     def set_rating(self, book_id: int, stars: float | None) -> bool:
         """Set the rating in 0-5 stars (Calibre stores ``stars * 2``).
@@ -2202,8 +2148,7 @@ class WritableCalibreDB:
         UNIQUE(rating): rows are found-or-created accordingly and orphaned
         rows pruned. ``None`` clears the rating.
         """
-        self._begin()
-        try:
+        with self._write_tx():
             self._require_book(book_id)
             old = self.conn.execute(
                 "SELECT rating FROM books_ratings_link WHERE book = ?",
@@ -2211,7 +2156,6 @@ class WritableCalibreDB:
             ).fetchone()
             if stars is None:
                 if old is None:
-                    self._rollback()
                     return False
                 self.conn.execute(
                     "DELETE FROM books_ratings_link WHERE book = ?", (book_id,)
@@ -2224,7 +2168,6 @@ class WritableCalibreDB:
                     # Calibre maps 0 to unrated: no row (upstream purges
                     # 0-rating rows), so 0 stars clears like None.
                     if old is None:
-                        self._rollback()
                         return False
                     self.conn.execute(
                         "DELETE FROM books_ratings_link WHERE book = ?", (book_id,)
@@ -2241,7 +2184,6 @@ class WritableCalibreDB:
                         ).lastrowid
                     )
                     if old is not None and old["rating"] == rid:
-                        self._rollback()
                         return False
                     self.conn.execute(
                         "DELETE FROM books_ratings_link WHERE book = ?", (book_id,)
@@ -2254,9 +2196,6 @@ class WritableCalibreDB:
             self._touch_book(book_id)
             self._commit()
             return True
-        except BaseException:
-            self._rollback()
-            raise
 
     def clear_rating(self, book_id: int) -> bool:
         """Clear the book's rating. Self-documenting alias of
@@ -2288,8 +2227,7 @@ class WritableCalibreDB:
             canon = canonical_language(item)
             if canon and canon not in cleaned:
                 cleaned.append(canon)
-        self._begin()
-        try:
+        with self._write_tx():
             self._require_book(book_id)
             old_ids = [
                 r["lang_code"]
@@ -2301,7 +2239,6 @@ class WritableCalibreDB:
             ]
             if not cleaned:
                 if not old_ids:
-                    self._rollback()
                     return False
                 self.conn.execute(
                     "DELETE FROM books_languages_link WHERE book=?", (book_id,)
@@ -2318,7 +2255,6 @@ class WritableCalibreDB:
                     if lid not in new_ids:
                         new_ids.append(lid)
                 if new_ids == old_ids:
-                    self._rollback()
                     return False
                 self.conn.execute(
                     "DELETE FROM books_languages_link WHERE book=?", (book_id,)
@@ -2349,9 +2285,6 @@ class WritableCalibreDB:
             self._touch_book(book_id)
             self._commit()
             return True
-        except BaseException:
-            self._rollback()
-            raise
 
     def set_comments(self, book_id: int, text: str | None) -> bool:
         """Upsert (or clear, with ``None``/empty) the book's comments HTML.
@@ -2360,8 +2293,7 @@ class WritableCalibreDB:
         stored state changed. Raw HTML is stored verbatim - Calibre treats
         this column as HTML; readers sanitize via ``strip_html``.
         """
-        self._begin()
-        try:
+        with self._write_tx():
             self._require_book(book_id)
             clean = text.strip() if isinstance(text, str) else None
             row = self.conn.execute(
@@ -2369,7 +2301,6 @@ class WritableCalibreDB:
             ).fetchone()
             if not clean:
                 if row is None:
-                    self._rollback()
                     return False
                 self.conn.execute("DELETE FROM comments WHERE book = ?", (book_id,))
                 changed = True
@@ -2390,9 +2321,6 @@ class WritableCalibreDB:
                 self._touch_book(book_id)
             self._commit()
             return changed
-        except BaseException:
-            self._rollback()
-            raise
 
     def set_pubdate(self, book_id: int, value: str | date | datetime | None) -> bool:
         """Set the publication date. Returns True if the stored value changed.
@@ -2403,24 +2331,18 @@ class WritableCalibreDB:
         treat as "no pubdate".
         """
         new = _normalize_pubdate(value)
-        self._begin()
-        try:
+        with self._write_tx():
             self._require_book(book_id)
             row = self.conn.execute(
                 "SELECT pubdate FROM books WHERE id = ?", (book_id,)
             ).fetchone()
             if _same_instant(row["pubdate"] if row else None, new):
-                self._commit()
                 return False
             self.conn.execute(
                 "UPDATE books SET pubdate = ? WHERE id = ?", (new, book_id)
             )
             self._touch_book(book_id)
-            self._commit()
             return True
-        except BaseException:
-            self._rollback()
-            raise
 
     # -- Passthrough sort/timestamp setters (1.19; the approved C.6) --
 
@@ -2454,37 +2376,29 @@ class WritableCalibreDB:
         location reads this column; Calibre sorts "recently added" by it.
         """
         new = _normalize_pubdate(value)
-        self._begin()
-        try:
+        with self._write_tx():
             self._require_book(book_id)
             row = self.conn.execute(
                 "SELECT timestamp FROM books WHERE id = ?", (book_id,)
             ).fetchone()
             if _same_instant(row["timestamp"] if row else None, new):
-                self._commit()
                 return False
             self.conn.execute(
                 "UPDATE books SET timestamp = ? WHERE id = ?", (new, book_id)
             )
             self._touch_book(book_id)
-            self._commit()
             return True
-        except BaseException:
-            self._rollback()
-            raise
 
     def _set_book_text_column(self, book_id: int, column: str, value: str) -> bool:
         new = value.strip() if isinstance(value, str) else ""
         if not new:
             raise ValueError(f"{column} must not be empty")
-        self._begin()
-        try:
+        with self._write_tx():
             self._require_book(book_id)
             row = self.conn.execute(
                 f"SELECT {column} AS cur FROM books WHERE id = ?", (book_id,)
             ).fetchone()
             if row is not None and row["cur"] == new:
-                self._rollback()
                 return False
             self.conn.execute(
                 f"UPDATE books SET {column} = ?, last_modified = ? WHERE id = ?",
@@ -2493,9 +2407,6 @@ class WritableCalibreDB:
             self._mark_dirty(book_id)
             self._commit()
             return True
-        except BaseException:
-            self._rollback()
-            raise
 
     # -- Custom-column writers --
 
@@ -2589,8 +2500,7 @@ class WritableCalibreDB:
                 f"{'link-table' if has_link else 'direct'} storage; refusing to "
                 "write it (unsupported datatype or datatype/layout mismatch)"
             )
-        self._begin()
-        try:
+        with self._write_tx():
             self._require_book(book_id)
             changed = False
             if has_link:
@@ -2603,9 +2513,6 @@ class WritableCalibreDB:
                 self._touch_book(book_id)
             self._commit()
             return changed
-        except BaseException:
-            self._rollback()
-            raise
 
     def _clear_pattern_a(
         self, link_table: str, value_table: str, book_id: int, keep_values: bool = True
@@ -2894,8 +2801,7 @@ class WritableCalibreDB:
             raise ValueError(
                 f"#{label} has no link table (direct storage); use set_custom_column"
             )
-        self._begin()
-        try:
+        with self._write_tx():
             self._require_book(book_id)
             existing = {
                 r["v"]: r["vid"]
@@ -2954,9 +2860,6 @@ class WritableCalibreDB:
                 self._touch_book(book_id)
             self._commit()
             return added
-        except BaseException:
-            self._rollback()
-            raise
 
     # -- Format management --
 
@@ -3052,8 +2955,7 @@ class WritableCalibreDB:
         Calibre's job."""
         if not self._ensure_fts_attached():
             return 0
-        self._begin()
-        try:
+        with self._write_tx():
             self._require_book(book_id)
             if fmts is None:
                 rows = self.conn.execute(
@@ -3080,9 +2982,6 @@ class WritableCalibreDB:
                     )
             self._commit()
             return added
-        except BaseException:
-            self._rollback()
-            raise
 
     def fts_reindex_all(self) -> int:
         """Queue every catalogued format for FTS re-extraction (upstream's
@@ -3094,8 +2993,7 @@ class WritableCalibreDB:
         through its own triggers at its own pace."""
         if not self._ensure_fts_attached():
             return 0
-        self._begin()
-        try:
+        with self._write_tx():
             before = self.conn.total_changes
             self.conn.execute(
                 "INSERT OR IGNORE INTO fts_db.dirtied_formats(book, format) "
@@ -3107,9 +3005,6 @@ class WritableCalibreDB:
                     self.conn.execute("UPDATE books_pages_link SET needs_scan = 1")
             self._commit()
             return added
-        except BaseException:
-            self._rollback()
-            raise
 
     def fts_queue_clear(
         self, book_id: int | None = None, fmt: str | None = None
@@ -3127,8 +3022,7 @@ class WritableCalibreDB:
             raise ValueError("fmt without book_id is not a queue address")
         if not self._ensure_fts_attached():
             return 0
-        self._begin()
-        try:
+        with self._write_tx():
             before = self.conn.total_changes
             if book_id is None:
                 self.conn.execute("DELETE FROM fts_db.dirtied_formats")
@@ -3144,9 +3038,6 @@ class WritableCalibreDB:
             removed = self.conn.total_changes - before
             self._commit()
             return removed
-        except BaseException:
-            self._rollback()
-            raise
 
     def add_format(self, book_id: int, fmt: str, name: str, size: int) -> bool:
         """Register a format row in ``data``. Returns True when inserted.
@@ -3167,8 +3058,7 @@ class WritableCalibreDB:
             raise ValueError(f"Format size must not be negative, got {size}")
         # ATTACH must precede the transaction (see _ensure_fts_attached).
         self._ensure_fts_attached()
-        self._begin()
-        try:
+        with self._write_tx():
             self._require_book(book_id)
             exists = self.conn.execute(
                 "SELECT 1 FROM data WHERE book = ? AND upper(format) = ?",
@@ -3185,9 +3075,6 @@ class WritableCalibreDB:
             self._touch_book(book_id)
             self._commit()
             return True
-        except BaseException:
-            self._rollback()
-            raise
 
     def remove_format(self, book_id: int, fmt: str) -> bool:
         """Drop a format row from ``data``. Returns True when removed.
@@ -3197,8 +3084,7 @@ class WritableCalibreDB:
         stale ``books_text`` row is Calibre's own to clean (see
         :meth:`_clear_fts_dirty`)."""
         self._ensure_fts_attached()
-        self._begin()
-        try:
+        with self._write_tx():
             self._require_book(book_id)
             before = self.conn.total_changes
             self.conn.execute(
@@ -3223,9 +3109,6 @@ class WritableCalibreDB:
                 self._touch_book(book_id)
             self._commit()
             return changed
-        except BaseException:
-            self._rollback()
-            raise
 
     def set_format(self, book_id: int, fmt: str, name: str, size: int) -> bool:
         """Sanctioned replace of one format row, remove+add in one
@@ -3255,8 +3138,7 @@ class WritableCalibreDB:
         size = int(size)  # uncompressed_size stores integers, like add_format
         # ATTACH must precede the transaction (see _ensure_fts_attached).
         self._ensure_fts_attached()
-        self._begin()
-        try:
+        with self._write_tx():
             self._require_book(book_id)
             old = self.conn.execute(
                 "SELECT id, name, uncompressed_size FROM data "
@@ -3274,7 +3156,6 @@ class WritableCalibreDB:
                 # unchanged -- nothing else is.
                 self._mark_fts_dirty(book_id, fmt)
                 self._touch_book(book_id)
-                self._commit()
                 return False
             if old is not None:
                 self.conn.execute("DELETE FROM data WHERE id = ?", (old["id"],))
@@ -3285,11 +3166,7 @@ class WritableCalibreDB:
             )
             self._mark_fts_dirty(book_id, fmt)
             self._touch_book(book_id)
-            self._commit()
             return True
-        except BaseException:
-            self._rollback()
-            raise
 
     def set_pages(
         self,
@@ -3317,8 +3194,7 @@ class WritableCalibreDB:
         """
         if pages is None or int(pages) < 0:
             raise ValueError(f"pages must be a non-negative integer, got {pages!r}")
-        self._begin()
-        try:
+        with self._write_tx():
             self._require_book(book_id)
             exists = self.conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' "
@@ -3348,7 +3224,6 @@ class WritableCalibreDB:
                 )
                 == new
             ):
-                self._rollback()
                 return False
             self.conn.execute("DELETE FROM books_pages_link WHERE book = ?", (book_id,))
             self.conn.execute(
@@ -3359,9 +3234,6 @@ class WritableCalibreDB:
             self._touch_book(book_id)
             self._commit()
             return True
-        except BaseException:
-            self._rollback()
-            raise
 
     # -- Opaque-blob passthrough writers (1.25, Phase 17 item 18) --
     # None of these queue OPF resync or touch the book: the payloads are
@@ -3385,8 +3257,7 @@ class WritableCalibreDB:
         name = (name or "").strip()
         if not name:
             raise ValueError("Plugin-data name must not be empty")
-        self._begin()
-        try:
+        with self._write_tx():
             self._require_book(book_id)
             self._require_table("books_plugin_data")
             if val is None:
@@ -3395,9 +3266,7 @@ class WritableCalibreDB:
                     "DELETE FROM books_plugin_data WHERE book = ? AND name = ?",
                     (book_id, name),
                 )
-                changed = self.conn.total_changes > before
-                self._commit()
-                return changed
+                return self.conn.total_changes > before
             # Upstream add_custom_data json.dumps EVERY value (its reader
             # json.loads with a revive hook), so a verbatim plain string is
             # unreadable to Calibre -- the 1.25 str-verbatim shortcut is
@@ -3408,11 +3277,7 @@ class WritableCalibreDB:
                 "VALUES (?, ?, ?)",
                 (book_id, name, payload),
             )
-            self._commit()
             return True
-        except BaseException:
-            self._rollback()
-            raise
 
     def set_conversion_options(
         self,
@@ -3434,8 +3299,7 @@ class WritableCalibreDB:
         when a delete found nothing; unknown books and schemas predating
         the table raise ValueError.
         """
-        self._begin()
-        try:
+        with self._write_tx():
             self._require_book(book_id)
             self._require_table("conversion_options")
             fmt = (fmt or "").strip().upper()
@@ -3447,9 +3311,7 @@ class WritableCalibreDB:
                     "DELETE FROM conversion_options WHERE book = ? AND format = ?",
                     (book_id, fmt),
                 )
-                changed = self.conn.total_changes > before
-                self._commit()
-                return changed
+                return self.conn.total_changes > before
             raw = data.encode("utf-8") if isinstance(data, str) else bytes(data)
             # Upstream set_conversion_options wraps the payload in a fixed
             # protocol-2 BINSTRING pickle frame (backend.py:2955-2964:
@@ -3463,11 +3325,7 @@ class WritableCalibreDB:
                 "VALUES (?, ?, ?)",
                 (book_id, fmt, payload),
             )
-            self._commit()
             return True
-        except BaseException:
-            self._rollback()
-            raise
 
     # Upstream validate_book_storage (db/book_storage.py): the data map's
     # keys AND values must be str, the serialized size caps at 1 MiB counted
@@ -3533,8 +3391,7 @@ class WritableCalibreDB:
         fmt = (fmt or "").strip().upper()
         if not fmt:
             raise ValueError("Book-storage format must not be empty")
-        self._begin()
-        try:
+        with self._write_tx():
             self._require_book(book_id)
             self._require_table("book_storage")
             if data is not None and not isinstance(data, dict):
@@ -3546,9 +3403,7 @@ class WritableCalibreDB:
                     "AND user_type = ? AND user = ?",
                     (book_id, fmt, user_type, user),
                 )
-                changed = self.conn.total_changes > before
-                self._commit()
-                return changed
+                return self.conn.total_changes > before
             self._validate_book_storage(data)
             timestamp = time.time()
             existing = self.conn.execute(
@@ -3558,7 +3413,6 @@ class WritableCalibreDB:
             ).fetchone()
             if existing is not None and float(existing["timestamp"]) > timestamp:
                 # Upstream's guard: a newer stored entry never regresses.
-                self._rollback()
                 return False
             self.conn.execute(
                 "INSERT OR REPLACE INTO book_storage "
@@ -3573,11 +3427,7 @@ class WritableCalibreDB:
                     json.dumps(data, ensure_ascii=False),
                 ),
             )
-            self._commit()
             return True
-        except BaseException:
-            self._rollback()
-            raise
 
     def _require_table(self, name: str) -> None:
         """Raise the house ValueError when a table the verb targets predates
@@ -3604,8 +3454,7 @@ class WritableCalibreDB:
         on an equal value; unknown books/columns, a non-series column, or
         a book with no series in the column raise ValueError.
         """
-        self._begin()
-        try:
+        with self._write_tx():
             self._require_book(book_id)
             meta = self._custom_column_meta(label)
             if str(meta["datatype"]).lower() != "series":
@@ -3623,7 +3472,6 @@ class WritableCalibreDB:
                 )
             new = round(float(index), 2) if index is not None else 1.0
             if row["extra"] is not None and float(row["extra"]) == new:
-                self._rollback()
                 return False
             self.conn.execute(
                 f"UPDATE {link_table} SET extra = ? WHERE book = ? AND value = ?",
@@ -3632,22 +3480,17 @@ class WritableCalibreDB:
             self._touch_book(book_id)
             self._commit()
             return True
-        except BaseException:
-            self._rollback()
-            raise
 
     def set_has_cover(self, book_id: int, has_cover: bool) -> bool:
         """Toggle the catalogued ``has_cover`` flag (the cover FILE itself is
         the caller's responsibility). Returns True when the flag flipped."""
-        self._begin()
-        try:
+        with self._write_tx():
             self._require_book(book_id)
             current = self.conn.execute(
                 "SELECT has_cover FROM books WHERE id = ?", (book_id,)
             ).fetchone()["has_cover"]
             new = 1 if has_cover else 0
             if int(current or 0) == new:
-                self._rollback()
                 return False
             self.conn.execute(
                 "UPDATE books SET has_cover = ?, last_modified = ? WHERE id = ?",
@@ -3656,9 +3499,6 @@ class WritableCalibreDB:
             self._mark_dirty(book_id)
             self._commit()
             return True
-        except BaseException:
-            self._rollback()
-            raise
 
     # -- Cover management (1.19; the approved C.3) --
 
@@ -5204,17 +5044,13 @@ class WritableCalibreDB:
                 "column deletion needs a modern schema"
             )
         row = self._custom_column_meta(label)
-        self._begin()
-        try:
+        with self._write_tx():
             self.conn.execute(
                 "UPDATE custom_columns SET mark_for_delete = 1 WHERE id = ?",
                 (row["id"],),
             )
             self._commit()
             return True
-        except BaseException:
-            self._rollback()
-            raise
 
     def set_custom_column_metadata(
         self,
@@ -5274,8 +5110,7 @@ class WritableCalibreDB:
                 updates["display"] = json.dumps(display)
         if not updates:
             return False
-        self._begin()
-        try:
+        with self._write_tx():
             sets = ", ".join(f"{column} = ?" for column in updates)
             self.conn.execute(
                 f"UPDATE custom_columns SET {sets} WHERE id = ?",
@@ -5287,9 +5122,6 @@ class WritableCalibreDB:
             )
             self._commit()
             return True
-        except BaseException:
-            self._rollback()
-            raise
 
     # -- Typed preferences (1.24; the Phase 15 ring, the 2026-09-29
     # automation-set reversal) --
@@ -5388,13 +5220,11 @@ class WritableCalibreDB:
                 + ", ".join(sorted(self._TYPED_PREFERENCE_KEYS))
             )
         payload = self._validate_preference(key, value)
-        self._begin()
-        try:
+        with self._write_tx():
             row = self.conn.execute(
                 "SELECT val FROM preferences WHERE key = ?", (key,)
             ).fetchone()
             if row is not None and row["val"] == payload:
-                self._rollback()
                 return False
             self.conn.execute(
                 "INSERT OR REPLACE INTO preferences(key, val) VALUES (?, ?)",
@@ -5402,9 +5232,6 @@ class WritableCalibreDB:
             )
             self._commit()
             return True
-        except BaseException:
-            self._rollback()
-            raise
 
     def _read_pref_map(self, key: str) -> dict[str, Any]:
         row = self.conn.execute(
@@ -5430,11 +5257,9 @@ class WritableCalibreDB:
             raise ValueError("Saved search name must not be empty")
         if not expression:
             raise ValueError("Saved search expression must not be empty")
-        self._begin()
-        try:
+        with self._write_tx():
             searches = self._read_pref_map("saved_searches")
             if searches.get(name) == expression:
-                self._rollback()
                 return False
             searches[name] = expression
             self.conn.execute(
@@ -5443,9 +5268,6 @@ class WritableCalibreDB:
             )
             self._commit()
             return True
-        except BaseException:
-            self._rollback()
-            raise
 
     def saved_search_delete(self, name: str) -> bool:
         """Delete one saved search by its stored spelling. Returns True
@@ -5454,11 +5276,9 @@ class WritableCalibreDB:
         name = (name or "").strip()
         if not name:
             raise ValueError("Saved search name must not be empty")
-        self._begin()
-        try:
+        with self._write_tx():
             searches = self._read_pref_map("saved_searches")
             if name not in searches:
-                self._rollback()
                 return False
             del searches[name]
             self.conn.execute(
@@ -5467,9 +5287,6 @@ class WritableCalibreDB:
             )
             self._commit()
             return True
-        except BaseException:
-            self._rollback()
-            raise
 
     def saved_search_rename(self, old_name: str, new_name: str) -> bool:
         """Rename one saved search, keeping its expression. Returns True
@@ -5485,8 +5302,7 @@ class WritableCalibreDB:
         new_name = (new_name or "").strip()
         if not old_name or not new_name:
             raise ValueError("Saved search names must not be empty")
-        self._begin()
-        try:
+        with self._write_tx():
             searches = self._read_pref_map("saved_searches")
             if old_name in searches:
                 stored = old_name
@@ -5498,7 +5314,6 @@ class WritableCalibreDB:
                 if stored is None:
                     raise ValueError(f"No saved search named {old_name!r}")
             if stored == new_name:
-                self._rollback()
                 return False
             if new_name in searches:
                 raise ValueError(
@@ -5513,9 +5328,6 @@ class WritableCalibreDB:
             )
             self._commit()
             return True
-        except BaseException:
-            self._rollback()
-            raise
 
     # -- Book lifecycle --
 
@@ -5743,8 +5555,7 @@ class WritableCalibreDB:
         # ATTACH must precede the transaction (see _ensure_fts_attached):
         # the dirtied_formats clears below join it.
         self._ensure_fts_attached()
-        self._begin()
-        try:
+        with self._write_tx():
             self._require_book(book_id)
             # Capture the directory before the cascade: the row (and its
             # path) must exist to resolve it, and the fs step only runs
@@ -5818,7 +5629,6 @@ class WritableCalibreDB:
             # fkc_delete_on_* guards are satisfied.
             for table in self._ENTITY_TABLES:
                 self._prune_orphans(table)
-            self._commit()
             # File removal strictly after the rows commit: outside a batch
             # this runs now; inside one it defers to the outermost commit.
             if book_dir is not None:
@@ -5828,6 +5638,3 @@ class WritableCalibreDB:
                     )
                 else:
                     self._remove_book_dir(book_id, book_dir, delete_files)
-        except BaseException:
-            self._rollback()
-            raise
