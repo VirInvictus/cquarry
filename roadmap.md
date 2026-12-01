@@ -981,9 +981,9 @@ releases.
   each value's own link row now, and `custom_column_links`'s collapsed
   shape stays contract-frozen.
 
-Suite 729 -> 750 (21 new tests, every behavioral one verified red
+Suite 729 -> 754 (25 new tests, every behavioral one verified red
 against the unfixed tree; query counts pinned with
-`set_trace_callback`). Downstream: read-only fixes, no API shape
+`set_trace_callback`; the four review-fix tests ride the same batch). Downstream: read-only fixes, no API shape
 changes; consumers benefit through the floor bump (issues filed in the
 Phase 3 pass; the #22 per-value map is the one observable return-shape
 change, and it is the fix).
