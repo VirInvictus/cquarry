@@ -6178,3 +6178,37 @@ class TestCaseChangeParity(_WriteSideFixture, unittest.TestCase):
             self._sql2("SELECT id, name FROM publishers"), [(1, "Daw Books")]
         )
         self.assertEqual(self._sql2("SELECT COUNT(*) FROM metadata_dirtied"), [(0,)])
+
+
+class TestPipedAuthorRoundTrip(unittest.TestCase):
+    """add_book stores the piped create shape; every read API must answer
+    the display (comma) spelling (issue #23). The write side is only the
+    fixture generator here; the fixes live in the read paths."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.db_path = os.path.join(self.temp_dir, "metadata.db")
+        conn = sqlite3.connect(self.db_path)
+        register_udfs(conn)
+        conn.executescript(_ADD_BOOK_SCHEMA)
+        conn.commit()
+        conn.close()
+
+    def tearDown(self):
+        shutil.rmtree(self.temp_dir)
+
+    def test_add_book_comma_author_round_trips(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            bid = wdb.add_book("Round Trip", ["Leckie, Ann"])
+            wdb.add_tag(bid, "SciFi")
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(db.search('authors:="Leckie, Ann"'), {bid})
+            self.assertEqual(
+                db.find_candidate_duplicates("Round Trip", ["Leckie, Ann"]),
+                [{"id": bid, "matched_by": "title_author"}],
+            )
+            self.assertEqual(db.get_entity_book_ids("authors", "Leckie, Ann"), {bid})
+            self.assertEqual(db.precedent_tags(["Leckie, Ann"]), ["SciFi"])
+            # The hydrated rows keep the raw piped storage (compat contract).
+            row = next(b for b in db.get_all_books() if b["id"] == bid)
+            self.assertEqual(row["authors"], ["Leckie| Ann"])

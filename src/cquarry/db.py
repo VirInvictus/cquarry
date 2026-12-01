@@ -26,7 +26,7 @@ import sqlite3
 import sys
 import tempfile
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from typing import Any, Self
 
@@ -36,6 +36,7 @@ from cquarry.helpers import (
     isbn_normalize,
     strip_html,
     title_sort,
+    unpipe_author,
 )
 from cquarry.search import (
     DT_BOOL,
@@ -181,6 +182,7 @@ class CalibreDB:
         self._search_view: dict[int, dict[str, Any]] | None = None
         self._custom_loc_cache: dict[str, str] | None = None
         self._custom_label_cache: dict[str, dict[str, Any]] | None = None
+        self._custom_cols_cache: dict[str, dict[str, Any]] | None = None
         self._custom_val_cache: dict[str, dict[int, Any]] = {}
         self._custom_link_cache: dict[str, dict[int, str]] = {}
         self._comments_cache: dict[int, str] | None = None
@@ -594,7 +596,10 @@ class CalibreDB:
         b["identifiers"] = self.get_identifiers(book_id)
         b["pages"] = self._page_counts().get(book_id)
         if include_comments:
-            b["comments"] = self.field(book_id, "comments")
+            # The lazy single-book read, not field(): field() bulk-loads
+            # the whole comments table for the search sweeps, and a
+            # one-book fetch must not pay that (issue #21).
+            b["comments"] = self.get_comments(book_id).get(book_id, "")
         return b
 
     def get_book_by_uuid(self, uuid: str) -> dict[str, Any] | None:
@@ -716,6 +721,10 @@ class CalibreDB:
                 if value is None or value == "":
                     continue
                 values = value if isinstance(value, (list, tuple)) else [value]
+                if location == "authors":
+                    # Display form, matching the search view and
+                    # get_categories (issue #23); the rows stay raw.
+                    values = [unpipe_author(v) for v in values]
                 for one in values:
                     if one is None or (isinstance(one, str) and not one.strip()):
                         continue
@@ -1137,12 +1146,15 @@ class CalibreDB:
         ``{field: {value: link_url}}``.
 
         Builtin fields first -- authors, publisher, series, tags, the four
-        upstream maps -- then every custom column that carries a link for
-        this book through cquarry's ``custom_column_links`` seam, keyed by
-        ``#label``. Empty fields are omitted, so an unlinked book answers
-        ``{}``; unknown books answer ``{}`` too (upstream's ``_has_id``
-        rule). Schemas whose entity tables predate the ``link`` column
-        degrade field by field.
+        upstream maps -- then every normalized custom column whose values
+        carry a link for this book, keyed by ``#label``. Links are
+        per-value (issue #22): each value maps to its own stored URL, and
+        a value whose row carries no link is omitted. Empty fields are
+        omitted, so an unlinked book answers ``{}``; unknown books answer
+        ``{}`` too (upstream's ``_has_id`` rule). Schemas whose entity
+        tables predate the ``link`` column degrade field by field. The
+        collapsed ``{book_id: url}`` view stays on
+        :meth:`custom_column_links`, whose shape is contract-frozen.
         """
         out: dict[str, dict[str, str]] = {}
         for field, etable, ltable, fk in (
@@ -1159,18 +1171,40 @@ class CalibreDB:
                 ).fetchall()
             except sqlite3.OperationalError:
                 continue  # table or link column predates this schema
-            links = {r["name"]: r["link"] for r in rows if r["link"]}
+            if field == "authors":
+                # Display-form keys, matching the custom-column values and
+                # the search view (issue #23); the other entities have no
+                # piped storage.
+                links = {unpipe_author(r["name"]): r["link"] for r in rows if r["link"]}
+            else:
+                links = {r["name"]: r["link"] for r in rows if r["link"]}
             if links:
                 out[field] = links
         for col in self.get_custom_columns().values():
-            # custom_column_links fills as a side effect of load_custom_column:
-            # load first, then look the book's url up.
-            value = self.load_custom_column(col["name"]).get(book_id)
-            url = self.custom_column_links(col["name"]).get(book_id)
-            if not url:
+            if (col.get("datatype") or "").lower() == "composite":
+                continue  # computed, not stored
+            # Per-value links straight from the storage tables, mirroring
+            # the builtin loop above: the old path read load_custom_column's
+            # collapsed {book: url} map and stamped one URL on EVERY value
+            # the book holds, so a multi-valued column's links all landed on
+            # the last-seen URL and unlinked values sprouted phantom links
+            # (issue #22).
+            cid = int(col["id"])  # f-string SQL below; never interpolate raw ids
+            try:
+                rows = self.conn.execute(
+                    f"SELECT c.value AS value, c.link AS link "
+                    f"FROM books_custom_column_{cid}_link l "
+                    f"JOIN custom_column_{cid} c ON c.id = l.value "
+                    f"WHERE l.book = ? AND c.link != ''",
+                    (book_id,),
+                ).fetchall()
+            except sqlite3.OperationalError:
+                # Direct-storage column (no link table), or the value
+                # table predates the link column.
                 continue
-            names = value if isinstance(value, (list, tuple)) else [value]
-            out["#" + col["label"]] = {str(v): url for v in names if v is not None}
+            links = {str(r["value"]): r["link"] for r in rows if r["link"]}
+            if links:
+                out["#" + col["label"]] = links
         return out
 
     def list_data_files(self, book_id: int) -> list[dict[str, Any]]:
@@ -1338,7 +1372,10 @@ class CalibreDB:
         if isinstance(authors, str):
             authors = [a.strip() for a in authors.split(",") if a.strip()]
         want_isbn = isbn_normalize(isbn) if isbn else ""
-        want_author = _fold(authors[0]) if authors else ""
+        # Display form on both sides (issue #23): stored rows keep the
+        # piped create shape, so a comma-spelling probe missed them and
+        # duplicate imports slipped past screening.
+        want_author = _fold(unpipe_author(authors[0])) if authors else ""
         want_title = _duplicate_title_key(title)
         out: list[dict[str, Any]] = []
         for b in self.get_all_books():
@@ -1354,7 +1391,7 @@ class CalibreDB:
                 and want_author
                 and b["authors"]
                 and _duplicate_title_key(b["title"]) == want_title
-                and _fold(b["authors"][0]) == want_author
+                and _fold(unpipe_author(b["authors"][0])) == want_author
             ):
                 rule = "title_author"
             if rule is not None:
@@ -1375,16 +1412,24 @@ class CalibreDB:
         formatting are the renderer's job. ``ids`` restricts the result;
         rows are ordered as ``get_all_books()`` orders them.
         """
+        # Resolve the column set once, over the cached schema mapping: the
+        # uncached per-book calls inside the loop were an N+1 (issue #21).
+        custom_cols = (
+            [
+                meta
+                for meta in self.get_custom_columns().values()
+                if (meta.get("datatype") or "").lower() != "composite"
+            ]
+            if include_custom
+            else []
+        )
         out: list[dict[str, Any]] = []
         for b in self.get_all_books():
             if ids is not None and b["id"] not in ids:
                 continue
             row = dict(b)
             if include_custom:
-                for meta in self.get_custom_columns().values():
-                    datatype = (meta.get("datatype") or "").lower()
-                    if datatype == "composite":
-                        continue
+                for meta in custom_cols:
                     row["#" + (meta.get("label") or "")] = self.field(
                         b["id"], "#" + (meta.get("label") or "")
                     )
@@ -1422,10 +1467,18 @@ class CalibreDB:
         }
         for meta in self.get_custom_columns().values():
             label = "#" + (meta.get("label") or "")
+            if (meta.get("datatype") or "").lower() == "comments":
+                # Huge text: the lazy single-book read, not field()'s
+                # sweep-shape bulk load -- a one-book dossier must not
+                # pull the column's whole table (1.29.3 review; the
+                # values stay identical either way).
+                value = self._custom_comments_value_one(book_id, meta)
+            else:
+                value = self.field(book_id, label)
             dossier["custom_columns"][label] = {
                 "name": meta.get("name", ""),
                 "datatype": meta.get("datatype", ""),
-                "value": self.field(book_id, label),
+                "value": value,
             }
         if include_comments:
             html = self.get_comments(book_id).get(book_id, "")
@@ -1521,14 +1574,25 @@ class CalibreDB:
 
         The curation prompt's suggestion source (a fresh import carries no
         tags; the same author's catalogued books do). Authors match
-        case-insensitively; the result is capped at ``limit`` names,
-        alphabetically ordered for stability. Promoted from
+        case-insensitively in either storage spelling (the display comma
+        form or the piped create shape, issue #23); the result is capped
+        at ``limit`` names, alphabetically ordered for stability. Promoted from
         CalibreQuarry's run.py (1.22): a four-table JOIN is an engine
         read, not frontend logic.
         """
         if not authors:
             return []
-        marks = ",".join("?" * len(authors))
+        # Stored author rows keep the piped create shape, so the display
+        # (comma) spelling alone missed every piped row (issue #23); both
+        # spellings go into the probe.
+        needles: set[str] = set()
+        for a in authors:
+            a = (a or "").strip()
+            if a:
+                needles.update((a, a.replace(",", "|"), a.replace("|", ",")))
+        if not needles:
+            return []
+        marks = ",".join("?" * len(needles))
         rows = self.conn.execute(
             f"SELECT DISTINCT t.name FROM books_tags_link l "
             f"JOIN tags t ON t.id = l.tag "
@@ -1536,7 +1600,7 @@ class CalibreDB:
             f"JOIN authors a ON a.id = al.author "
             f"WHERE a.name COLLATE NOCASE IN ({marks}) "
             f"ORDER BY t.name LIMIT ?",
-            (*authors, limit),
+            (*needles, limit),
         ).fetchall()
         return [row[0] for row in rows]
 
@@ -1726,8 +1790,18 @@ class CalibreDB:
 
         The mapping stays keyed by display name (the historical key); column
         lookup that accepts ``#label`` or a bare label goes through
-        :meth:`find_custom_column` / :meth:`load_custom_column`.
+        :meth:`find_custom_column` / :meth:`load_custom_column`. The schema
+        read is cached (one query per connection lifetime): every custom
+        read path funnels through this mapping, and the old uncached probe
+        inside per-book loops was an N+1 (issue #21). :meth:`refresh`
+        clears the cache like every other.
         """
+        if self._custom_cols_cache is None:
+            self._custom_cols_cache = self._load_custom_columns()
+        return self._custom_cols_cache
+
+    def _load_custom_columns(self) -> dict[str, dict[str, Any]]:
+        """The uncached schema probe behind :meth:`get_custom_columns`."""
         cur = self.conn.cursor()
         schema = self._custom_columns_schema()
         extra = []
@@ -1850,12 +1924,18 @@ class CalibreDB:
         # is singular where the kind is plural (_BOOK_SELECT projects
         # ``p.name as publisher``), so the kind never indexes the row.
         row_key = "publisher" if kind == "publishers" else kind
+        if kind == "authors":
+            # Stored rows keep the piped create shape; both the display
+            # (comma) and piped spellings resolve (issue #23).
+            name = unpipe_author(name)
         low = name.lower()
         out: set[int] = set()
         for b in self.get_all_books():
             values = b.get(row_key) or []
             if isinstance(values, str):
                 values = [values]
+            if kind == "authors":
+                values = [unpipe_author(v) for v in values]
             if kind == "tags":
                 if any(
                     v.lower() == low or v.lower().startswith(low + ".") for v in values
@@ -1967,10 +2047,15 @@ class CalibreDB:
                     # `#label_index` float location. An exact label that
                     # literally ends in `_index` keeps the token (exact
                     # label wins, mirroring find_custom_column), so the
-                    # stash only happens for the derived spelling.
-                    token = "#" + col["label"] + "_index"
-                    if token not in self._custom_by_label():
-                        self._custom_val_cache[token] = index_map
+                    # stash only happens for the derived spelling. The
+                    # probe is the derived BARE label against
+                    # _custom_by_label()'s bare-label keys: probing with
+                    # the `#`-prefixed token always missed, so the stash
+                    # clobbered a real `#<label>_index` column's cache
+                    # (issue #20).
+                    derived = col["label"] + "_index"
+                    if derived not in self._custom_by_label():
+                        self._custom_val_cache["#" + derived] = index_map
                 if col["is_multiple"]:
                     # Native lists, never a comma-joined string: a stored
                     # value like "Doe, John" is ONE value, and re-splitting
@@ -2675,11 +2760,19 @@ class CalibreDB:
             }
 
         def _from_rows(
-            field: str, location: str, entity_kind: str | None = None
+            field: str,
+            location: str,
+            entity_kind: str | None = None,
+            display: Callable[[str], str] | None = None,
         ) -> list[dict[str, Any]]:
             meta: dict[str, dict[str, Any]] = {}
             if entity_kind is not None:
-                meta = {e["name"]: e for e in self.get_entities(entity_kind)}
+                # Same display transform as the bucket keys, so the node
+                # metadata (entity id, sort) still resolves for authors.
+                meta = {
+                    (display(e["name"]) if display else e["name"]): e
+                    for e in self.get_entities(entity_kind)
+                }
             buckets: dict[str, set[int]] = {}
             for b in restricted:
                 value = b[field]
@@ -2687,7 +2780,9 @@ class CalibreDB:
                 # publisher) are one value, never iterated as a string.
                 for one in value if isinstance(value, (list, tuple)) else [value]:
                     if one:
-                        buckets.setdefault(str(one), set()).add(b["id"])
+                        buckets.setdefault(
+                            display(one) if display else str(one), set()
+                        ).add(b["id"])
             nodes = [
                 _node(
                     meta.get(name, {}).get("id"),
@@ -2702,7 +2797,11 @@ class CalibreDB:
             return nodes
 
         out: dict[str, list[dict[str, Any]]] = {
-            "authors": _from_rows("authors", "authors", "authors"),
+            # Authors bucket in display form (issue #23): the search view is
+            # unpiped now, so a piped node expression would answer empty.
+            "authors": _from_rows(
+                "authors", "authors", "authors", display=unpipe_author
+            ),
             "series": _from_rows("series", "series", "series"),
             "publisher": _from_rows("publisher", "publisher", "publishers"),
             "tags": _from_rows("tags", "tags", "tags"),
@@ -2715,7 +2814,10 @@ class CalibreDB:
         # expression is the keypair presence form, exact on the key.
         ident_buckets: dict[str, set[int]] = {}
         for b in restricted:
-            for key in self.get_identifiers(b["id"]) or {}:
+            # The hydrated rows already carry identifiers; the per-book
+            # get_identifiers() probe was an N+1 over the whole restriction
+            # (issue #21).
+            for key in b.get("identifiers") or {}:
                 ident_buckets.setdefault(key, set()).add(b["id"])
         out["identifiers"] = [
             _node(
@@ -3257,19 +3359,19 @@ class CalibreDB:
             return self._custom_value(book_id, location)
 
         if location == "comments":
+            # The whole table in ONE query (the _annotations_text shape):
+            # a bare search term sweeps this location for every candidate
+            # book, and the old per-book probe was an N+1 (issue #21).
+            # Single-book fetches keep the lazy path via get_comments().
             if self._comments_cache is None:
-                self._comments_cache = {}
-            if book_id not in self._comments_cache:
                 try:
-                    cur = self.conn.cursor()
-                    cur.execute("SELECT text FROM comments WHERE book = ?", (book_id,))
-                    row = cur.fetchone()
-                    self._comments_cache[book_id] = (
-                        row["text"] if row and row["text"] else ""
-                    )
+                    self._comments_cache = {
+                        row["book"]: row["text"] or ""
+                        for row in self.conn.execute("SELECT book, text FROM comments")
+                    }
                 except sqlite3.OperationalError:
-                    self._comments_cache[book_id] = ""  # no comments table
-            return self._comments_cache[book_id]
+                    self._comments_cache = {}  # schema predates the table
+            return self._comments_cache.get(book_id, "")
 
         if location == "pages":
             # Native books_pages_link first (upstream-managed); an int custom
@@ -3327,7 +3429,12 @@ class CalibreDB:
             view[b["id"]] = {
                 "title": b["title"] or "",
                 "title_sort": b["title_sort"] or "",
-                "authors": b["authors"],
+                # Display form: upstream's AuthorsTable unserializes the
+                # stored pipe separator on load, so `authors:="Leckie, Ann"`
+                # matches a comma-bearing author (issue #23). The hydrated
+                # rows keep the raw piped storage (compat); the search view
+                # is the grammar's boundary and shows what Calibre's bar sees.
+                "authors": [unpipe_author(a) for a in b["authors"]],
                 "author_sort": b["author_sort"] or "",
                 "series": series or "",
                 "series_sort": (
@@ -3421,6 +3528,20 @@ class CalibreDB:
             self.load_custom_column(col["name"])
         return self._custom_link_cache.get(token, {})
 
+    def _custom_comments_value_one(self, book_id: int, col: dict[str, Any]) -> Any:
+        """One book's comments-column value WITHOUT the sweep-shape bulk
+        load: the dossier's single-book path (``field()`` bulk-loads the
+        column's whole table for the search sweeps). ``None`` when the
+        book has no value or the storage predates the column."""
+        cid = int(col["id"])  # f-string SQL below; never interpolate raw ids
+        try:
+            row = self.conn.execute(
+                f"SELECT value FROM custom_column_{cid} WHERE book = ?", (book_id,)
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return None
+        return row["value"] if row else None
+
     def _custom_value(self, book_id: int, location: str) -> Any:
         label = location[1:]
         # The derived series-index location (`#myseries_index`): a float the
@@ -3431,8 +3552,16 @@ class CalibreDB:
             base = self._custom_by_label().get(label[: -len("_index")])
             if base is not None and base["datatype"] == "series":
                 base_token = "#" + base["label"]
+                # Cache the load: load_custom_column RETURNS the value map,
+                # it never stores it, so an unchecked call here re-ran the
+                # full-table JOIN once per candidate book (issue #20).
                 if base_token not in self._custom_val_cache:
-                    self.load_custom_column(base["name"])
+                    try:
+                        self._custom_val_cache[base_token] = self.load_custom_column(
+                            base["name"]
+                        )
+                    except ValueError, sqlite3.OperationalError:
+                        self._custom_val_cache[base_token] = {}
                 return self._custom_val_cache.get(base_token + "_index", {}).get(
                     book_id
                 )
@@ -3441,23 +3570,21 @@ class CalibreDB:
             return None
 
         if col["datatype"] == "comments":
+            # The whole column in ONE query (the _annotations_text shape):
+            # bare search terms sweep comments-typed columns per book, and
+            # the old per-book probe was an N+1 (issue #21).
             if location not in self._custom_val_cache:
-                self._custom_val_cache[location] = {}
-            if book_id not in self._custom_val_cache[location]:
                 cid = int(col["id"])  # f-string SQL below; never interpolate raw ids
                 try:
-                    cur = self.conn.cursor()
-                    cur.execute(
-                        f"SELECT value FROM custom_column_{cid} WHERE book = ?",
-                        (book_id,),
-                    )
-                    row = cur.fetchone()
-                    self._custom_val_cache[location][book_id] = (
-                        row["value"] if row else None
-                    )
+                    self._custom_val_cache[location] = {
+                        row["book"]: row["value"]
+                        for row in self.conn.execute(
+                            f"SELECT book, value FROM custom_column_{cid}"
+                        )
+                    }
                 except sqlite3.OperationalError:
-                    self._custom_val_cache[location][book_id] = None
-            return self._custom_val_cache[location][book_id]
+                    self._custom_val_cache[location] = {}  # storage predates it
+            return self._custom_val_cache[location].get(book_id)
 
         if location not in self._custom_val_cache:
             try:

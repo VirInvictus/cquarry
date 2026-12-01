@@ -3617,3 +3617,458 @@ class TestBookStorageRead(unittest.TestCase):
         con.close()
         with CalibreDB(path2) as db:
             self.assertIsNone(db.get_book_storage(1, "EPUB"))
+
+
+# ------------------------------------------------------------------
+# The v1.29.3 read-side wave (issues #20-#23). One fixture carries all
+# four: author rows in both storage spellings (the piped create shape,
+# the verbatim-comma rename shape), a series column with a real
+# `<label>_index` twin, a second series column for the derived-index
+# path, comments in the builtin table and a comments-typed column, and
+# a multi-valued text column with per-value links.
+# ------------------------------------------------------------------
+
+_SCHEMA_1293 = """
+CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, sort TEXT, author_sort TEXT,
+    timestamp TEXT, pubdate TEXT, has_cover INT, last_modified TEXT,
+    series_index REAL DEFAULT 1.0, path TEXT, uuid TEXT);
+CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT, sort TEXT, link TEXT);
+CREATE TABLE books_authors_link (id INTEGER PRIMARY KEY, book INT, author INT);
+CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT, link TEXT);
+CREATE TABLE books_tags_link (id INTEGER PRIMARY KEY, book INT, tag INT);
+CREATE TABLE series (id INTEGER PRIMARY KEY, name TEXT, sort TEXT, link TEXT);
+CREATE TABLE books_series_link (id INTEGER PRIMARY KEY, book INT, series INT);
+CREATE TABLE publishers (id INTEGER PRIMARY KEY, name TEXT, sort TEXT, link TEXT);
+CREATE TABLE books_publishers_link (id INTEGER PRIMARY KEY, book INT, publisher INT);
+CREATE TABLE languages (id INTEGER PRIMARY KEY, lang_code TEXT, link TEXT);
+CREATE TABLE books_languages_link (id INTEGER PRIMARY KEY, book INT, lang_code INT,
+    item_order INT NOT NULL DEFAULT 0);
+CREATE TABLE ratings (id INTEGER PRIMARY KEY, rating INT, link TEXT DEFAULT '');
+CREATE TABLE books_ratings_link (id INTEGER PRIMARY KEY, book INT, rating INT);
+CREATE TABLE data (id INTEGER PRIMARY KEY, book INT, format TEXT, name TEXT,
+    uncompressed_size INT);
+CREATE TABLE identifiers (book INT, type TEXT, val TEXT);
+CREATE TABLE comments (id INTEGER PRIMARY KEY, book INT, text TEXT);
+CREATE TABLE custom_columns (id INTEGER PRIMARY KEY, label TEXT, name TEXT,
+    datatype TEXT, editable BOOL, display TEXT, is_multiple BOOL DEFAULT 0,
+    normalized BOOL DEFAULT 0);
+CREATE TABLE custom_column_1 (id INTEGER PRIMARY KEY, value TEXT, link TEXT DEFAULT '');
+CREATE TABLE books_custom_column_1_link (id INTEGER PRIMARY KEY, book INT,
+    value INT, extra REAL);
+CREATE TABLE custom_column_2 (id INTEGER PRIMARY KEY, book INT, value INT);
+CREATE TABLE custom_column_3 (id INTEGER PRIMARY KEY, book INT, value TEXT);
+CREATE TABLE custom_column_4 (id INTEGER PRIMARY KEY, value TEXT, link TEXT DEFAULT '');
+CREATE TABLE books_custom_column_4_link (id INTEGER PRIMARY KEY, book INT, value INT);
+CREATE TABLE custom_column_5 (id INTEGER PRIMARY KEY, value TEXT, link TEXT DEFAULT '');
+CREATE TABLE books_custom_column_5_link (id INTEGER PRIMARY KEY, book INT,
+    value INT, extra REAL);
+CREATE TABLE preferences (id INTEGER PRIMARY KEY, key TEXT, val TEXT);
+CREATE TABLE library_id (id INTEGER PRIMARY KEY, uuid TEXT);
+"""
+
+
+class _ReadSide1293(unittest.TestCase):
+    """The shared v1.29.3 read-side fixture. Carries no tests itself."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.db_path = os.path.join(self.temp_dir, "metadata.db")
+        con = sqlite3.connect(self.db_path)
+        con.executescript(_SCHEMA_1293)
+        con.executemany(
+            "INSERT INTO books (id,title,sort,path) VALUES (?,?,?,?)",
+            [
+                (
+                    1,
+                    "Ancillary Justice",
+                    "Ancillary Justice",
+                    "Leckie, Ann/Ancillary Justice (1)",
+                ),
+                (2, "Provenance", "Provenance", "Cherryh, C. J./Provenance (2)"),
+                (
+                    3,
+                    "Counting Heads",
+                    "Counting Heads",
+                    "Gibson, William/Counting Heads (3)",
+                ),
+            ],
+        )
+        # Author rows in BOTH storage spellings: the piped create shape
+        # (book 1) and the verbatim-comma rename shape (book 3).
+        con.executemany(
+            "INSERT INTO authors (id,name,sort,link) VALUES (?,?,?,?)",
+            [
+                (1, "Leckie| Ann", "Leckie, Ann", ""),
+                (2, "C. J. Cherryh", "Cherryh, C. J.", ""),
+                (3, "Gibson, William", "Gibson, William", ""),
+            ],
+        )
+        con.executemany(
+            "INSERT INTO books_authors_link (book,author) VALUES (?,?)",
+            [(1, 1), (2, 2), (3, 3)],
+        )
+        con.execute(
+            "INSERT INTO tags (id,name,link) VALUES (1,'SciFi','https://scifi.example')"
+        )
+        con.execute("INSERT INTO books_tags_link (book,tag) VALUES (1,1)")
+        con.executemany(
+            "INSERT INTO comments (book,text) VALUES (?,?)",
+            [(1, "<p>comments one</p>"), (2, "<p>comments two</p>")],
+        )
+        con.execute("INSERT INTO identifiers (book,type,val) VALUES (1,'isbn','123')")
+        # Custom columns: 1 series 'myseries', 2 int 'myseries_index' (the
+        # real twin), 3 comments 'notes', 4 multi text 'topics', 5 series
+        # 'saga' (no twin, so #saga_index stays the derived float).
+        con.executemany(
+            "INSERT INTO custom_columns (id,label,name,datatype,editable,display,"
+            "is_multiple,normalized) VALUES (?,?,?,?,?,?,?,?)",
+            [
+                (1, "myseries", "My Series", "series", 1, "{}", 0, 1),
+                (2, "myseries_index", "Real Index", "int", 1, "{}", 0, 0),
+                (3, "notes", "Notes", "comments", 1, "{}", 0, 0),
+                (4, "topics", "Topics", "text", 1, "{}", 1, 1),
+                (5, "saga", "Saga", "series", 1, "{}", 0, 1),
+            ],
+        )
+        con.executemany(
+            "INSERT INTO custom_column_1 (id,value,link) VALUES (?,?,?)",
+            [(1, "Saga", ""), (2, "Imperial Radch", "")],
+        )
+        con.executemany(
+            "INSERT INTO books_custom_column_1_link (book,value,extra) VALUES (?,?,?)",
+            [(1, 1, 1.0), (2, 1, 30.0)],
+        )
+        con.execute("INSERT INTO custom_column_2 (book,value) VALUES (1,999)")
+        con.executemany(
+            "INSERT INTO custom_column_3 (book,value) VALUES (?,?)",
+            [(1, "<p>note one</p>"), (2, "<p>note two</p>")],
+        )
+        con.executemany(
+            "INSERT INTO custom_column_4 (id,value,link) VALUES (?,?,?)",
+            [
+                (1, "Math", "https://math.example"),
+                (2, "Physics", "https://physics.example"),
+                (3, "Film", ""),
+            ],
+        )
+        con.executemany(
+            "INSERT INTO books_custom_column_4_link (book,value) VALUES (?,?)",
+            [(1, 1), (1, 2), (1, 3), (3, 3)],
+        )
+        con.executemany(
+            "INSERT INTO custom_column_5 (id,value,link) VALUES (?,?,?)",
+            [(1, "Alpha Saga", ""), (2, "Beta Saga", "")],
+        )
+        con.executemany(
+            "INSERT INTO books_custom_column_5_link (book,value,extra) VALUES (?,?,?)",
+            [(1, 1, 1.0), (2, 1, 30.0), (3, 2, 2.0)],
+        )
+        con.commit()
+        con.close()
+
+
+class TestPipedAuthorLookups(_ReadSide1293):
+    """Read-side pipe handling (issue #23): author rows stored in
+    Calibre's piped create shape must answer the display (comma)
+    spelling everywhere, while the hydrated rows themselves stay raw."""
+
+    def test_search_matches_display_form(self):
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(db.search('authors:="Leckie, Ann"'), {1})
+            self.assertEqual(db.search("authors:Leckie"), {1})
+            # The bare-term sweep sees the display names too.
+            self.assertEqual(db.search("Leckie"), {1})
+            # The verbatim-comma storage spelling keeps matching.
+            self.assertEqual(db.search('authors:="Gibson, William"'), {3})
+
+    def test_piped_query_matches_nothing_like_upstream(self):
+        with CalibreDB(self.db_path) as db:
+            # The grammar sees display names only (upstream's AuthorsTable
+            # unserializes the pipe on load), so the pipe spelling is not
+            # a query form; pinning that boundary against over-normalizing.
+            self.assertEqual(db.search('authors:="Leckie| Ann"'), set())
+
+    def test_duplicate_screening_unpipes_both_sides(self):
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(
+                db.find_candidate_duplicates("Ancillary Justice", ["Leckie, Ann"]),
+                [{"id": 1, "matched_by": "title_author"}],
+            )
+            # The piped spelling answers too (callers holding raw rows).
+            self.assertEqual(
+                db.find_candidate_duplicates("Ancillary Justice", ["Leckie| Ann"]),
+                [{"id": 1, "matched_by": "title_author"}],
+            )
+
+    def test_entity_lookup_matches_both_spellings(self):
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(db.get_entity_book_ids("authors", "Leckie, Ann"), {1})
+            self.assertEqual(db.get_entity_book_ids("authors", "Leckie| Ann"), {1})
+
+    def test_precedent_tags_matches_both_spellings(self):
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(db.precedent_tags(["Leckie, Ann"]), ["SciFi"])
+            self.assertEqual(db.precedent_tags(["Leckie| Ann"]), ["SciFi"])
+
+    def test_categories_authors_nodes_display_and_roundtrip(self):
+        with CalibreDB(self.db_path) as db:
+            nodes = db.get_categories()["authors"]
+            by_name = {n["name"]: n for n in nodes}
+            self.assertIn("Leckie, Ann", by_name)
+            self.assertEqual(by_name["Leckie, Ann"]["id_set"], frozenset({1}))
+            # Every node's expression reproduces its own id set.
+            for node in nodes:
+                self.assertEqual(
+                    db.search(node["search_expression"]), set(node["id_set"])
+                )
+
+    def test_rows_stay_raw_piped(self):
+        with CalibreDB(self.db_path) as db:
+            row = next(b for b in db.get_all_books() if b["id"] == 1)
+            self.assertEqual(row["authors"], ["Leckie| Ann"])
+
+    def test_facet_authors_display_form(self):
+        with CalibreDB(self.db_path) as db:
+            facets = db.facet_counts_for_ids(None, locations=["authors"])
+            self.assertEqual(
+                facets["authors"],
+                [("C. J. Cherryh", 1), ("Gibson, William", 1), ("Leckie, Ann", 1)],
+            )
+
+
+class TestDerivedSeriesIndexCache(_ReadSide1293):
+    """Derived `#<series>_index` cache handling (issue #20): the collision
+    guard must probe the bare label, and the derived path must load its
+    base column once instead of once per book."""
+
+    def test_real_index_column_survives_series_load(self):
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(db.field(1, "#myseries_index"), 999)
+            db.load_custom_column("My Series")
+            self.assertEqual(db.field(1, "#myseries_index"), 999)
+            self.assertEqual(db.search("#myseries_index:=999"), {1})
+
+    def test_derived_index_values_unchanged(self):
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(db.field(2, "#saga_index"), 30.0)
+            self.assertEqual(db.search("#saga_index:>5"), {2})
+            self.assertEqual(db.search("#saga:Alpha"), {1, 2})
+
+    def test_derived_index_loads_its_column_once(self):
+        with CalibreDB(self.db_path) as db:
+            db.get_all_books()
+            joins = []
+
+            def trace(sql):
+                if "custom_column_5" in sql and "JOIN" in sql:
+                    joins.append(sql)
+
+            db.conn.set_trace_callback(trace)
+            try:
+                self.assertEqual(db.search("#saga_index:>5"), {2})
+            finally:
+                db.conn.set_trace_callback(None)
+            self.assertEqual(len(joins), 1)
+
+
+class TestReadQueryCounts(_ReadSide1293):
+    """Constant query counts over the cached rows (issue #21): the
+    per-book probes in get_categories / export_rows / the comments
+    sweep were N+1s scaling with the library."""
+
+    def test_get_categories_reads_hydrated_identifiers(self):
+        with CalibreDB(self.db_path) as db:
+            db.get_all_books()
+            hits = []
+
+            def trace(sql):
+                if "FROM identifiers WHERE book" in sql:
+                    hits.append(sql)
+
+            db.conn.set_trace_callback(trace)
+            try:
+                cats = db.get_categories()
+            finally:
+                db.conn.set_trace_callback(None)
+            self.assertEqual(hits, [])
+            # The behavior stays: book 1's isbn still builds its node.
+            self.assertEqual([n["name"] for n in cats["identifiers"]], ["isbn"])
+
+    def test_export_rows_loads_the_column_schema_once(self):
+        with CalibreDB(self.db_path) as db:
+            db.get_all_books()
+            hits = []
+
+            def trace(sql):
+                if "FROM custom_columns" in sql:
+                    hits.append(sql)
+
+            db.conn.set_trace_callback(trace)
+            try:
+                rows = db.export_rows()
+            finally:
+                db.conn.set_trace_callback(None)
+            # At most one schema read regardless of book count: the warm
+            # cache may even answer with zero.
+            self.assertLessEqual(len(hits), 1)
+            row = next(r for r in rows if r["id"] == 1)
+            self.assertEqual(row["#myseries_index"], 999)
+
+    def test_bare_search_bulk_loads_comments_once(self):
+        with CalibreDB(self.db_path) as db:
+            db.get_all_books()
+            bulk, per_book = [], []
+
+            def trace(sql):
+                if "SELECT book, text FROM comments" in sql:
+                    bulk.append(sql)
+                elif "FROM comments WHERE book" in sql:
+                    per_book.append(sql)
+
+            db.conn.set_trace_callback(trace)
+            try:
+                self.assertEqual(db.search("zzznomatch"), set())
+            finally:
+                db.conn.set_trace_callback(None)
+            self.assertEqual(len(bulk), 1)
+            self.assertEqual(per_book, [])
+
+    def test_comments_location_bulk_loads_once(self):
+        with CalibreDB(self.db_path) as db:
+            db.get_all_books()
+            bulk, per_book = [], []
+
+            def trace(sql):
+                if "SELECT book, text FROM comments" in sql:
+                    bulk.append(sql)
+                elif "FROM comments WHERE book" in sql:
+                    per_book.append(sql)
+
+            db.conn.set_trace_callback(trace)
+            try:
+                self.assertEqual(db.search('comments:"comments one"'), {1})
+            finally:
+                db.conn.set_trace_callback(None)
+            self.assertEqual(len(bulk), 1)
+            self.assertEqual(per_book, [])
+
+    def test_get_book_comments_stays_lazy(self):
+        with CalibreDB(self.db_path) as db:
+            bulk = []
+
+            def trace(sql):
+                if "SELECT book, text FROM comments" in sql:
+                    bulk.append(sql)
+
+            db.conn.set_trace_callback(trace)
+            try:
+                b = db.get_book(1, include_comments=True)
+            finally:
+                db.conn.set_trace_callback(None)
+            self.assertEqual(b["comments"], "<p>comments one</p>")
+            self.assertEqual(bulk, [])
+
+    def test_custom_comments_column_bulk_loads_once(self):
+        with CalibreDB(self.db_path) as db:
+            db.get_all_books()
+            bulk, per_book = [], []
+
+            def trace(sql):
+                flat = " ".join(sql.split())
+                if "FROM custom_column_3" in flat:
+                    (per_book if "WHERE book" in flat else bulk).append(sql)
+
+            db.conn.set_trace_callback(trace)
+            try:
+                rows = db.export_rows()
+            finally:
+                db.conn.set_trace_callback(None)
+            self.assertEqual(len(bulk), 1)
+            self.assertEqual(per_book, [])
+            row = next(r for r in rows if r["id"] == 2)
+            self.assertEqual(row["#notes"], "<p>note two</p>")
+
+    def test_dossier_comments_stay_lazy(self):
+        with CalibreDB(self.db_path) as db:
+            bulk, per_book = [], []
+
+            def trace(sql):
+                flat = " ".join(sql.split())
+                if "FROM custom_column_3" in flat:
+                    (per_book if "WHERE book" in flat else bulk).append(sql)
+
+            db.conn.set_trace_callback(trace)
+            try:
+                d = db.get_book_dossier(1)
+            finally:
+                db.conn.set_trace_callback(None)
+            # A one-book dossier reads its own row, never the column table
+            # (the trace callback reports parameters expanded).
+            self.assertEqual(bulk, [])
+            self.assertEqual(len(per_book), 1)
+            self.assertIn("WHERE book", per_book[0])
+            self.assertEqual(d["custom_columns"]["#notes"]["value"], "<p>note one</p>")
+
+
+class TestPerValueLinkMaps(_ReadSide1293):
+    """Per-value link maps (issue #22): a multi-valued normalized
+    column's links must land on their own values, never collapse onto
+    the last-seen URL; the {book_id: url} seam keeps its shape."""
+
+    def test_multi_valued_links_stay_per_value(self):
+        with CalibreDB(self.db_path) as db:
+            maps = db.get_all_link_maps_for_book(1)
+            self.assertEqual(
+                maps["#topics"],
+                {"Math": "https://math.example", "Physics": "https://physics.example"},
+            )
+
+    def test_unlinked_value_is_omitted(self):
+        with CalibreDB(self.db_path) as db:
+            # Book 3 holds 'Film', whose value row carries no link, and
+            # its other fields are unlinked too.
+            self.assertEqual(db.get_all_link_maps_for_book(3), {})
+
+    def test_custom_column_links_contract_untouched(self):
+        with CalibreDB(self.db_path) as db:
+            # The frozen {book_id: url} seam keeps its collapsed shape.
+            self.assertEqual(
+                db.custom_column_links("Topics"), {1: "https://physics.example"}
+            )
+
+    def test_builtin_link_fields_still_mapped(self):
+        with CalibreDB(self.db_path) as db:
+            maps = db.get_all_link_maps_for_book(1)
+            self.assertEqual(maps["tags"], {"SciFi": "https://scifi.example"})
+
+    def test_author_link_keys_display_form(self):
+        # Give book 1's piped-stored author row a link.
+        con = sqlite3.connect(self.db_path)
+        con.execute("UPDATE authors SET link = 'https://leckie.example' WHERE id = 1")
+        con.commit()
+        con.close()
+        with CalibreDB(self.db_path) as db:
+            maps = db.get_all_link_maps_for_book(1)
+            self.assertEqual(maps["authors"], {"Leckie, Ann": "https://leckie.example"})
+
+    def test_link_column_less_value_table_degrades(self):
+        # A normalized column whose value table predates the link column
+        # skips the field instead of raising (the PRAGMA-probe outcome the
+        # old path produced).
+        con = sqlite3.connect(self.db_path)
+        con.executescript(
+            """
+            INSERT INTO custom_columns (id,label,name,datatype,editable,display,
+                is_multiple,normalized) VALUES (6,'era','Era','text',1,'{}',0,1);
+            CREATE TABLE custom_column_6 (id INTEGER PRIMARY KEY, value TEXT);
+            CREATE TABLE books_custom_column_6_link (id INTEGER PRIMARY KEY,
+                book INT, value INT);
+            INSERT INTO custom_column_6 (id,value) VALUES (1,'Golden Age');
+            INSERT INTO books_custom_column_6_link (book,value) VALUES (1,1);
+            """
+        )
+        con.commit()
+        con.close()
+        with CalibreDB(self.db_path) as db:
+            maps = db.get_all_link_maps_for_book(1)
+            self.assertNotIn("#era", maps)
