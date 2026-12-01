@@ -136,6 +136,31 @@ _ALL_FIELDS = (
     "comments",
 )
 
+# Operator prefixes that bind a following quoted word to their location
+# token (issue #30). The `=`-ending ones also ride the legacy
+# `endswith("=")` rule; listed here so the set reads as the whole table.
+_QUOTED_OPERATOR_SUFFIXES = frozenset(
+    {
+        "=",
+        "~",
+        "^",
+        "\\",
+        "=.",
+        "=..",
+        ">",
+        "<",
+        ">=",
+        "<=",
+        "!=",
+        "#=",
+        "#>",
+        "#<",
+        "#>=",
+        "#<=",
+        "#!=",
+    }
+)
+
 # English language names -> ISO 639-2 codes, mirroring Calibre's
 # lang_map so `languages:English` matches books stored with `eng`.
 _LANG_MAP: dict[str, str] = {
@@ -401,8 +426,16 @@ class _Parser:
             loc = words[0].lower()
             words = words[1:]
             suffix = ":".join(words)
+            # A quoted word right after a location binds to it when the
+            # location carries no query yet, a match-kind or relational
+            # prefix (issue #30: `title:~"foo bar"` is one regex token),
+            # or a trailing colon. The operator survives; upstream drops
+            # it and runs a plain contains match (spec §5.10).
             if self._ttype() == self.QUOTED_WORD and (
-                not suffix or suffix.endswith("=") or suffix.endswith(":")
+                not suffix
+                or suffix.endswith("=")
+                or suffix.endswith(":")
+                or suffix in _QUOTED_OPERATOR_SUFFIXES
             ):
                 suffix += self._token(advance=True)
             return ["token", loc, suffix]
@@ -553,15 +586,30 @@ def _num_predicate(query: str, datatype: str):
             break
 
     mult = 1.0
+    scaled = False
     if len(query) > 1 and query[-1].lower() in _SIZE_MULT:
         mult = _SIZE_MULT[query[-1].lower()]
         query = query[:-1]
+        scaled = True
 
     cast = float if datatype in (DT_FLOAT, DT_RATING) else int
     try:
-        q = cast(query) * mult
+        q = cast(query)
     except (ValueError, TypeError) as e:
         raise ParseException(f"Non-numeric value in query: {query!r}") from e
+    if scaled:
+        # A suffix scales through float (10m = 10485760.0), and a huge
+        # integer operand overflows that int->float conversion. Upstream
+        # converts every conversion failure to ParseException
+        # (NumericSearch's bare `except Exception`), so the leak-free
+        # contract matches even where the unscaled integer path below is
+        # cquarry's own exactness tightening (issue #32; spec §5.19).
+        try:
+            q = q * mult
+        except OverflowError as e:
+            raise ParseException(
+                f"Numeric value out of range in query: {query!r}"
+            ) from e
     return lambda v: v is not None and op(v, q)
 
 
@@ -757,7 +805,10 @@ class _DateQuery:
             if len(parts) == 2:
                 return date(int(parts[0]), int(parts[1]), 1), 2
             return date(int(parts[0]), int(parts[1]), int(parts[2])), 3
-        except (ValueError, IndexError) as e:
+        except (ValueError, IndexError, OverflowError) as e:
+            # OverflowError: a component past date's C-int range fails in
+            # the constructor before calendar validation ever runs (issue
+            # #33, same contract as the relative-date branches above).
             raise ParseException(f"Invalid date in query: {q!r}") from e
 
     def matches(self, value: date | None) -> bool:
@@ -1023,7 +1074,13 @@ class SearchEngine:
                 )
                 matches |= found
             if invert:
-                return set(self.provider.all_ids()) - matches
+                # Scoped to the candidates like every other matcher
+                # (issue #30): the evaluator's and/or re-intersect and
+                # re-union the result, so this is result-neutral today
+                # (upstream's own all_book_ids subtraction reduces the
+                # same way through its candidate loop), and honest the
+                # day a restricted search calls in.
+                return candidates - matches
             return matches
 
         # Multi-valued count operator: tags:#>3, authors:#=2, identifiers:#<5.
@@ -1110,13 +1167,19 @@ class SearchEngine:
             # than raising on the failed number parse.
             return set()
         pred = _num_predicate(query.lower().strip(), datatype)
+        exact_int = datatype == DT_INT
         out = set()
         for b in candidates:
             val = self.provider.field(b, location)
             if val is not None:
                 try:
-                    val = float(val)
-                except ValueError, TypeError:
+                    # Integer locations compare as ints (issue #32): the
+                    # float round-trip rounded adjacent SQLite ids to the
+                    # same double, so one exact query matched both. Float
+                    # and rating keep the float comparison (ratings arrive
+                    # as stars, series_index/size are real floats).
+                    val = int(val) if exact_int else float(val)
+                except ValueError, TypeError, OverflowError:
                     continue
             if pred(val):
                 out.add(b)
@@ -1281,16 +1344,24 @@ class SearchEngine:
                     out.add(b)
                     continue
                 if n is not None:
+                    # Integer fields compare exactly (upstream parses
+                    # int(query) "directly to avoid losing precision",
+                    # DS:910-917, and the sweep's int branch matches it
+                    # exactly, DS:958-962); `pages` is the one int field
+                    # in the builtin sweep today. Same issue-#32 class.
+                    ni = int(n) if n.is_integer() else None
                     for loc in self._ALL_NUMERIC_FIELDS:
                         val = self.provider.field(b, loc)
                         if val is None:
                             continue
                         try:
-                            if float(val) == n:
-                                out.add(b)
-                                break
+                            fv = float(val)
                         except TypeError, ValueError:
                             continue
+                        target = ni if (loc == "pages" and ni is not None) else n
+                        if fv == target:
+                            out.add(b)
+                            break
         return out
 
     def _match_user_category(
@@ -1326,8 +1397,14 @@ class SearchEngine:
         if key in seen:
             raise ParseException(f"Recursive virtual library reference: {name!r}")
         expr = self.provider.vl_expression(name)
-        if expr is None:
+        if not expr:
+            # Upstream's falsy probe: an EMPTY stored expression is "no
+            # such virtual library" (db/search.py:672-675), while a
+            # whitespace-only one drops the blank search restriction and
+            # matches everything (_do_search:1224,1242) -- issue #30.
             raise ParseException(f"Unknown virtual library: {name!r}")
+        if not expr.strip():
+            return set(candidates)
         try:
             tree = _Parser(self.locations).parse(expr.strip())
             return candidates & self._evaluate(
@@ -1349,6 +1426,9 @@ class SearchEngine:
         expr = self.provider.saved_search(name)
         if expr is None:
             raise ParseException(f"Unknown saved search: {name!r}")
+        # An empty/whitespace stored expression falls through to the
+        # parse below and raises ParseException there, exactly like
+        # upstream's evaluate_token -> _parse("") (issue #30).
         try:
             tree = _Parser(self.locations).parse(expr.strip())
             return candidates & self._evaluate(

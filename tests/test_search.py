@@ -1497,3 +1497,261 @@ class TestCoverVocabulary(unittest.TestCase):
             self.e.search("cover:yes")
         with self.assertRaises(ParseException):
             self.e.search("cover:checked")
+
+
+class TestQuotedOperatorAttach(unittest.TestCase):
+    """A quoted word after a match-kind, relational, or count prefix binds
+    to the location token (issue #30): `title:~"foo bar"` is one regex
+    query, not an implicit AND against all:"foo bar". The operator
+    survives the attach; upstream drops it and runs a plain contains
+    (spec 5.10). A quoted word after a NON-operator suffix ("title:a:b\"c
+    d\"") stays a separate token, like upstream."""
+
+    def setUp(self):
+        self.locations = _engine().locations
+
+    def parse(self, expr):
+        return _Parser(self.locations).parse(expr)
+
+    def test_kind_prefixes_attach(self):
+        self.assertEqual(self.parse('title:~"foo bar"'), ["token", "title", "~foo bar"])
+        self.assertEqual(self.parse('title:^"foo bar"'), ["token", "title", "^foo bar"])
+        # The \\ escape unescapes to one literal backslash.
+        self.assertEqual(
+            self.parse(r'title:\\"foo bar"'), ["token", "title", "\\foo bar"]
+        )
+
+    def test_exact_dot_forms_attach(self):
+        self.assertEqual(self.parse('tags:=."Sci Fi"'), ["token", "tags", "=.Sci Fi"])
+        self.assertEqual(self.parse('tags:=.."Sci Fi"'), ["token", "tags", "=..Sci Fi"])
+
+    def test_relational_prefixes_attach(self):
+        self.assertEqual(
+            self.parse('pubdate:>"2020-01-01"'), ["token", "pubdate", ">2020-01-01"]
+        )
+        self.assertEqual(
+            self.parse('pubdate:<="2020-01-01"'), ["token", "pubdate", "<=2020-01-01"]
+        )
+        self.assertEqual(
+            self.parse('pubdate:<"2020-01-01"'), ["token", "pubdate", "<2020-01-01"]
+        )
+        self.assertEqual(self.parse('rating:!="4"'), ["token", "rating", "!=4"])
+
+    def test_count_prefixes_attach(self):
+        self.assertEqual(self.parse('tags:#>"2"'), ["token", "tags", "#>2"])
+        self.assertEqual(self.parse('tags:#="1"'), ["token", "tags", "#=1"])
+        self.assertEqual(self.parse('tags:#<="2"'), ["token", "tags", "#<=2"])
+        self.assertEqual(self.parse('tags:#!="1"'), ["token", "tags", "#!=1"])
+
+    def test_legacy_shapes_unchanged(self):
+        self.assertEqual(self.parse('title:="foo bar"'), ["token", "title", "=foo bar"])
+        self.assertEqual(
+            self.parse('tags:"=Fic.Fantasy"'), ["token", "tags", "=Fic.Fantasy"]
+        )
+
+    def test_space_separated_still_implicit_and(self):
+        self.assertEqual(
+            self.parse('tags:=foo "bar"'),
+            ["and", ["token", "tags", "=foo"], ["token", "all", "bar"]],
+        )
+
+    def test_non_operator_suffix_not_attached(self):
+        # 'a:b' is a plain (non-operator) suffix: the quoted word after it
+        # is a separate implicit AND term, exactly like upstream.
+        self.assertEqual(
+            self.parse('title:a:b"c d"'),
+            ["and", ["token", "title", "a:b"], ["token", "all", "c d"]],
+        )
+
+
+class TestQuotedOperatorSearch(unittest.TestCase):
+    """End to end: the attached operator drives the match kind."""
+
+    def setUp(self):
+        self.s = lambda q: _engine().search(q)
+
+    def test_quoted_regex_matches(self):
+        self.assertEqual(self.s('title:~"Game of"'), {1})
+
+    def test_quoted_accent_matches(self):
+        self.assertEqual(self.s('title:^"Game of Thrones"'), {1})
+
+    def test_quoted_exact_dot_subtree(self):
+        # '=.' subtree form: every tag under the Fic root.
+        self.assertEqual(self.s('tags:=."Fic"'), {1, 2, 3})
+
+    def test_quoted_relational_date(self):
+        self.assertEqual(self.s('pubdate:>"1999-01-01"'), {2, 4})
+
+    def test_quoted_relational_rating(self):
+        # '!=' strips, float-compares; a None rating matches nothing.
+        self.assertEqual(self.s('rating:!="4"'), {1, 4})
+
+
+class TestEmptyStoredExpressions(unittest.TestCase):
+    """Empty stored expressions follow upstream's own shapes (issue #30):
+    a whitespace-only VL expression drops the blank restriction and
+    matches everything; an EMPTY VL expression is 'no such virtual
+    library' (upstream's falsy probe); an empty saved search fails the
+    parse like upstream's evaluate_token -> _parse("")."""
+
+    def provider(self):
+        class _EmptyProvider(_FakeProvider):
+            def vl_expression(self, name):
+                if name.lower() == "blank":
+                    return "   "
+                if name.lower() == "hollow":
+                    return ""
+                return None
+
+            def saved_search(self, name):
+                return "" if name.lower() == "emptyss" else None
+
+        return _EmptyProvider()
+
+    def s(self, q):
+        return SearchEngine(self.provider()).search(q)
+
+    def test_whitespace_only_vl_matches_all(self):
+        self.assertEqual(self.s("vl:Blank"), {1, 2, 3, 4})
+
+    def test_empty_vl_is_unknown(self):
+        with self.assertRaises(ParseException):
+            self.s("vl:Hollow")
+
+    def test_empty_saved_search_raises_parse_exception(self):
+        with self.assertRaises(ParseException):
+            self.s("search:EmptySS")
+
+    def test_unknown_still_raises(self):
+        with self.assertRaises(ParseException):
+            self.s("vl:Nope")
+        with self.assertRaises(ParseException):
+            self.s("search:Nope")
+
+    def test_whitespace_vl_composes(self):
+        self.assertEqual(self.s("vl:Blank and rating:5"), {1})
+
+
+class TestGroupedFalseScoped(unittest.TestCase):
+    """GroupName:false subtracts from the candidates like every other
+    matcher (issue #30). Result-neutral under the evaluator's algebra
+    (upstream's all_book_ids subtraction reduces identically); pinned so
+    the invariant stays honest."""
+
+    def provider(self):
+        class _GroupProvider(_FakeProvider):
+            def grouped_search_terms(self):
+                return {"Fav": ["tags"]}
+
+        return _GroupProvider()
+
+    def s(self, q):
+        return SearchEngine(self.provider()).search(q)
+
+    def test_false_subtracts_matches(self):
+        # Every fixture book holds a tag, so nothing is absent.
+        self.assertEqual(self.s("Fav:false"), set())
+
+    def test_or_composition_stays_scoped(self):
+        self.assertEqual(self.s("rating:5 or Fav:false"), {1})
+
+
+class TestExactIntegerSearch(unittest.TestCase):
+    """Integer locations compare as exact ints (issue #32): the float
+    round-trip rounded adjacent SQLite ids to the same double, so one
+    exact query matched both books. Float and rating semantics are
+    unchanged."""
+
+    BIG1 = 9007199254740992
+    BIG2 = 9007199254740993
+
+    def provider(self):
+        big1, big2 = self.BIG1, self.BIG2
+        back = {big1: 1, big2: 2}
+
+        class _BigIdProvider(_FakeProvider):
+            def all_ids(self):
+                return {big1, big2}
+
+            def field(self, b, loc):
+                if loc == "id":
+                    return b
+                return BOOKS[back[b]].get(loc)
+
+        return _BigIdProvider()
+
+    def s(self, q):
+        return SearchEngine(self.provider()).search(q)
+
+    def test_adjacent_ids_distinguish(self):
+        self.assertEqual(self.s(f"id:={self.BIG1}"), {self.BIG1})
+        self.assertEqual(self.s(f"id:={self.BIG2}"), {self.BIG2})
+
+    def test_huge_operand_compares_safely(self):
+        # A 310-digit id can never exist in SQLite; the exact-int rule
+        # compares it as a defined no-match instead of leaking
+        # OverflowError.
+        self.assertEqual(self.s("id:" + "9" * 310), set())
+
+    def test_suffix_overflow_is_parse_exception(self):
+        with self.assertRaises(ParseException):
+            self.s("pages:" + "9" * 400 + "g")
+
+    def test_float_semantics_unchanged(self):
+        # On this provider book ids ARE the big ints; book 2 (rating 4)
+        # surfaces as BIG2 and book 1 (rating 5) as BIG1.
+        self.assertEqual(self.s("rating:4"), {self.BIG2})
+        self.assertEqual(self.s("rating:>3"), {self.BIG1, self.BIG2})
+
+
+class TestAbsoluteDateOverflow(unittest.TestCase):
+    """An absolute date component past date's C-int range is a
+    ParseException, like the relative forms (issue #33)."""
+
+    def setUp(self):
+        self.s = lambda q: _engine().search(q)
+
+    def test_year_only_overflow(self):
+        with self.assertRaises(ParseException):
+            self.s("pubdate:9999999999")
+
+    def test_full_date_overflow(self):
+        with self.assertRaises(ParseException):
+            self.s("pubdate:9999999999-01-01")
+
+    def test_relative_control_unchanged(self):
+        with self.assertRaises(ParseException):
+            self.s("pubdate:9999999999daysago")
+
+    def test_valid_dates_still_match(self):
+        self.assertEqual(self.s("pubdate:1996"), {1})
+        self.assertEqual(self.s("pubdate:2006-07"), {2})
+
+
+class TestAllSweepExactPages(unittest.TestCase):
+    """The bare-term numeric sweep compares int fields exactly (issue
+    #32's class): '412' matches pages 412 without a float round-trip, an
+    integral float spelling still matches, and a non-integral term
+    matches no int field."""
+
+    def provider(self):
+        class _PagesProvider(_FakeProvider):
+            def field(self, b, loc):
+                if loc == "pages":
+                    return {1: 412, 2: 413}.get(b)
+                return BOOKS[b].get(loc)
+
+        return _PagesProvider()
+
+    def s(self, q):
+        return SearchEngine(self.provider()).search(q)
+
+    def test_bare_int_matches_pages_exactly(self):
+        self.assertEqual(self.s("412"), {1})
+
+    def test_integral_float_spelling_matches(self):
+        self.assertEqual(self.s("413.0"), {2})
+
+    def test_non_integral_matches_nothing(self):
+        self.assertEqual(self.s("412.5"), set())
