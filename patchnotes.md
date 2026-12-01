@@ -1,3 +1,53 @@
+## v1.29.6 (2026-12-01)
+
+### The search-fidelity wave (issues #30, #32, #33)
+
+Three parser and evaluator fixes from the 2026-11-30 audit wave, one
+patch release over `search.py` alone.
+
+- **Quoted operands bind to operator prefixes (#30).** `_base_token`
+  only attached a following quoted word when the suffix was empty or
+  ended in `=`/`:`, so `title:~"foo bar"`, `title:^"foo bar"`,
+  `tags:=."Sci Fi"`, `tags:=.."Sci Fi"`, and `pubdate:>"2020-01-01"`
+  split into an implicit AND against `all:` and matched nothing (the
+  date form errored outright). Every match-kind, relational, and count
+  prefix now attaches the adjacent quoted word and keeps its operator:
+  multi-word regex, accent, hierarchical-exact, and quoted relational
+  queries work for the first time. Upstream drops the operator and
+  contains-matches instead (spec 5.10 extended, 5.16 noted); a
+  non-operator suffix (`title:a:b"c d"`) and a space before the quote
+  (`tags:=foo "bar"`) still split, exactly like upstream. Empty stored
+  expressions follow upstream's own shapes now: a whitespace-only
+  virtual-library expression matches everything (upstream drops the
+  blank restriction) where cquarry used to raise, an EMPTY
+  virtual-library expression raises as unknown (upstream's falsy
+  probe), and an empty saved search fails the parse like upstream's
+  empty `_parse`. `GroupName:false` subtracts from the candidates like
+  every other matcher (result-neutral under the evaluator's algebra,
+  verified against upstream's own evaluator). The bare-term numeric
+  sweep compares integer fields exactly too (`all:412` on pages, the
+  same issue-#32 class).
+- **Exact integer comparison (#32, spec 5.19).** Integer locations
+  (id, pages, int custom columns) compared through binary doubles on
+  both the operand and the stored value: `id:=9007199254740993`
+  matched the adjacent 9007199254740992 too (both round to the same
+  double above 2^53). The unscaled integer path now compares as exact
+  Python ints on both sides; a size suffix still scales through float
+  like upstream, with its overflow raising ParseException (upstream's
+  bare-except shape) instead of leaking `int too large to convert to
+  float`. Ratings and float columns are unchanged.
+- **Absolute date overflow is a ParseException (#33).**
+  `pubdate:9999999999` and `pubdate:9999999999-01-01` escaped the
+  parser's error contract as a raw `OverflowError` from `date()`'s
+  C-int conversion; both now raise ParseException like the relative
+  forms always did.
+- 776 -> 806 tests (30 new: seven parser-attach shapes, five
+  end-to-end quoted-operator matches, seven empty-expression and
+  scoping cases pinning upstream's own shapes, four exact-int/overflow
+  cases, four date cases of which two are the valid-date controls, and
+  three exact-pages sweep cases; the 15 behavioral tests verified red
+  against the unfixed tree, the other 15 pin unchanged behavior).
+
 ## v1.29.5 (2026-11-30)
 
 ### The batch-semantics wave (issues #16, #18)

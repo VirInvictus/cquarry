@@ -3,7 +3,7 @@
 The full per-method reference. The [README](README.md) keeps the hero, the
 quick-starts, and the search grammar; everything callable lives here.
 
-**Version:** 1.29.5
+**Version:** 1.29.6
 
 ## Public API
 
@@ -125,7 +125,7 @@ All of these degrade to `[]`/`{}` on databases whose schema predates the tables;
 
 | Method | Returns | Description |
 |--------|---------|-------------|
-| `search(query)` | `set[int]` | Parse and evaluate a Calibre search expression, returning matching book IDs. An empty query returns all IDs. Raises `ParseException` for unknown virtual libraries or saved searches. |
+| `search(query)` | `set[int]` | Parse and evaluate a Calibre search expression, returning matching book IDs. An empty query returns all IDs. Raises `ParseException` for unknown virtual libraries or saved searches, for a `vl:` whose stored expression is EMPTY (upstream's falsy probe), and for a `search:` whose stored expression is empty/whitespace (upstream's empty `_parse`); a `vl:` whose stored expression is whitespace-only matches everything (1.29.6, upstream drops the blank restriction -- issue #30). Quoted operands bind to match-kind and relational prefixes since 1.29.6 (issue #30), and integer locations compare exactly since 1.29.6 (issue #32, spec §5.19). |
 | `resolve_vl(vl_name)` | `set[int]` | Resolve a virtual library by name to its set of book IDs. Case-insensitive, with surrounding padding and quotes stripped (since 1.16.0, matching the `vl_expression()` lookup); raises `ValueError` if the name is not found. |
 | `resolve_saved_search(name)` | `set[int]` | Resolve a saved-search name to its set of book IDs. Case-insensitive, with surrounding padding and quotes stripped (since 1.16.0, matching the `saved_search()` lookup); raises `ValueError` if the name is not found. |
 
