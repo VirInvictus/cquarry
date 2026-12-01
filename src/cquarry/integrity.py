@@ -26,6 +26,7 @@ import uuid
 from typing import TYPE_CHECKING, Any
 
 from cquarry.helpers import (
+    SENTINEL_DATE_PREFIXES,
     detect_series_gaps,
     get_image_size,
     normalize_author_display,
@@ -239,7 +240,7 @@ def find_sentinel_pubdates(db: CalibreDB) -> list[int]:
         b["id"]
         for b in _books(db)
         if isinstance(b.get("pubdate"), str)
-        and b["pubdate"].startswith(("0101-01-01", "0100-01-01"))
+        and b["pubdate"].startswith(SENTINEL_DATE_PREFIXES)
     )
 
 

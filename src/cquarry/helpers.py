@@ -1,5 +1,10 @@
 import math
 import os
+
+# The undefined-date sentinel pair every Calibre library carries for
+# books without a date (the 1.01 ancestor precedes Calibre's own 0101
+# form; both compare before every real date).
+SENTINEL_DATE_PREFIXES = ("0101-01-01", "0100-01-01")
 import re
 import struct
 import sys

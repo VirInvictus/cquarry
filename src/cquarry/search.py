@@ -62,6 +62,8 @@ import unicodedata
 from datetime import date, datetime, timedelta
 from typing import Any, Protocol
 
+from cquarry.helpers import SENTINEL_DATE_PREFIXES
+
 # --- Match kinds ---
 CONTAINS = 0
 EQUALS = 1
@@ -879,7 +881,7 @@ def _parse_date(raw: str | None) -> date | None:
         return None
     s = str(raw).strip()
     # Calibre's undefined-date sentinel
-    if s.startswith("0101-01-01") or s.startswith("0100-01-01"):
+    if s.startswith(SENTINEL_DATE_PREFIXES):
         return None
     try:
         return datetime.fromisoformat(s.replace("Z", "+00:00")).date()

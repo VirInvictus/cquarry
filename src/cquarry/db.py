@@ -30,6 +30,7 @@ from datetime import UTC, datetime
 from typing import Any, Self
 
 from cquarry.helpers import (
+    SENTINEL_DATE_PREFIXES,
     calibre_rating_to_stars,
     db_uri_ro,
     isbn_normalize,
@@ -1743,7 +1744,7 @@ class CalibreDB:
             if (
                 row_key == "pubdate"
                 and isinstance(val, str)
-                and val.startswith(("0101-01-01", "0100-01-01"))
+                and val.startswith(SENTINEL_DATE_PREFIXES)
             ):
                 return None
             return val

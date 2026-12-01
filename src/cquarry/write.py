@@ -533,6 +533,9 @@ class WritableCalibreDB:
         self._dup_map: dict[tuple[str, int], list[tuple[int, str]]] | None = None
         self._dup_map_tc = -1
         self._dup_map_dv = -1
+        # The sqlite_master existence cache (1.31.0, issue #36); see
+        # _table_exists.
+        self._table_cache: set[str] = set()
 
     # -- lifecycle --
 
@@ -1916,10 +1919,7 @@ class WritableCalibreDB:
         cid = int(meta["id"])
         value_table = f"custom_column_{cid}"
         link_table = f"books_custom_column_{cid}_link"
-        has_link_table = self.conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
-            (link_table,),
-        ).fetchone()
+        has_link_table = self._table_exists(link_table)
         cols = {r[1] for r in self.conn.execute(f"PRAGMA table_info({value_table})")}
         if not has_link_table or "link" not in cols:
             raise ValueError(
@@ -2484,12 +2484,7 @@ class WritableCalibreDB:
             )
         link_table = f"books_custom_column_{cid}_link"
         value_table = f"custom_column_{cid}"
-        has_link = bool(
-            self.conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
-                (link_table,),
-            ).fetchone()
-        )
+        has_link = self._table_exists(link_table)
         # Datatype dispatch: only the datatypes Calibre ships may be written,
         # each through its own storage pattern. Unknown datatypes (and known
         # datatypes on the wrong layout) raise rather than being stringified.
@@ -2794,10 +2789,7 @@ class WritableCalibreDB:
         cid = int(meta["id"])  # f-string SQL below; never interpolate raw ids
         link_table = f"books_custom_column_{cid}_link"
         value_table = f"custom_column_{cid}"
-        if not self.conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
-            (link_table,),
-        ).fetchone():
+        if not self._table_exists(link_table):
             raise ValueError(
                 f"#{label} has no link table (direct storage); use set_custom_column"
             )
@@ -3098,10 +3090,7 @@ class WritableCalibreDB:
                 # (cache.py:2576-2577) -- page counts may reflect the
                 # removed format until one is recomputed. Schema-guarded
                 # like set_pages.
-                if self.conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' "
-                    "AND name='books_pages_link'"
-                ).fetchone():
+                if self._table_exists("books_pages_link"):
                     self.conn.execute(
                         "UPDATE books_pages_link SET needs_scan = 1 WHERE book = ?",
                         (book_id,),
@@ -3196,11 +3185,7 @@ class WritableCalibreDB:
             raise ValueError(f"pages must be a non-negative integer, got {pages!r}")
         with self._write_tx():
             self._require_book(book_id)
-            exists = self.conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' "
-                "AND name='books_pages_link'"
-            ).fetchone()
-            if exists is None:
+            if not self._table_exists("books_pages_link"):
                 raise ValueError("Schema predates books_pages_link")
             old = self.conn.execute(
                 "SELECT pages, algorithm, format, format_size, needs_scan "
@@ -3432,12 +3417,23 @@ class WritableCalibreDB:
     def _require_table(self, name: str) -> None:
         """Raise the house ValueError when a table the verb targets predates
         this schema."""
-        row = self.conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
-            (name,),
-        ).fetchone()
-        if row is None:
+        if not self._table_exists(name):
             raise ValueError(f"Schema predates the {name} table")
+
+    def _table_exists(self, name: str) -> bool:
+        """One sqlite_master probe per (connection, table), cached for the
+        writer's lifetime (1.31.0, issue #36): the old inline probes
+        re-queried sqlite_master on every call. The cache invalidates on
+        the only DDL this module issues (create_custom_column) -- drops
+        are mark_for_delete flags, never table drops."""
+        if name not in self._table_cache:
+            row = self.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                (name,),
+            ).fetchone()
+            if row is not None:
+                self._table_cache.add(name)
+        return name in self._table_cache
 
     def set_custom_series_index(
         self, book_id: int, label: str, index: float | None
@@ -5021,6 +5017,8 @@ class WritableCalibreDB:
                 "INSERT OR REPLACE INTO preferences(key, val) VALUES (?, ?)",
                 ("update_all_last_mod_dates_on_start", "true"),
             )
+        # The DDL invalidated the sqlite_master cache (1.31.0).
+        self._table_cache.clear()
         return num
 
     def delete_custom_column(self, label: str) -> bool:
@@ -5582,10 +5580,7 @@ class WritableCalibreDB:
             for cid in col_ids:
                 link_table = f"books_custom_column_{cid}_link"
                 value_table = f"custom_column_{cid}"
-                if self.conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
-                    (link_table,),
-                ).fetchone():
+                if self._table_exists(link_table):
                     self.conn.execute(
                         f"DELETE FROM {link_table} WHERE book = ?", (book_id,)
                     )
@@ -5618,10 +5613,7 @@ class WritableCalibreDB:
             # any later move_book_from_trash of the same id abort with
             # IntegrityError. Schema-guarded like every optional table.
             for table in ("books_pages_link", "book_storage"):
-                if self.conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
-                    (table,),
-                ).fetchone():
+                if self._table_exists(table):
                     self.conn.execute(f"DELETE FROM {table} WHERE book = ?", (book_id,))
             # The cascade trigger does the rest.
             self.conn.execute("DELETE FROM books WHERE id = ?", (book_id,))
