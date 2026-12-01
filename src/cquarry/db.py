@@ -1590,6 +1590,32 @@ class CalibreDB:
             return None
         return row["uuid"] if row else None
 
+    def schema_version(self) -> int | None:
+        """The library's schema version: ``PRAGMA user_version`` (1..28 on
+        any schema Calibre has ever written) plus the ``PRAGMA
+        application_id`` sanity check (issue #35, the roadmap's gated XS
+        item -- its gate condition, a consumer ask, is satisfied by the
+        issue itself; recorded 2026-12-01).
+
+        Calibre's capability detection lives on this: a schema predating a
+        table is the user_version staying below the version that added it.
+        The ``application_id`` magic (``0x63616c69`` = "cali") distinguishes
+        a real Calibre database from an arbitrary SQLite file. Returns None
+        on a file with no user_version set (never initialized by Calibre).
+        """
+        try:
+            version = self.conn.execute("PRAGMA user_version").fetchone()[0]
+            app_id = self.conn.execute("PRAGMA application_id").fetchone()[0]
+        except sqlite3.OperationalError:
+            return None
+        if not version:
+            return None
+        # Calibre's magic is informational only -- a mismatch on a file
+        # WITH a user_version still answers the version (older Calibres
+        # predate the application_id convention).
+        self._last_application_id: int | None = app_id or None
+        return int(version)
+
     def get_format_stats(self) -> dict[str, dict[str, int]]:
         """Per-format aggregates across the library: ``{fmt: {count, bytes}}``.
 

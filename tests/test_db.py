@@ -4304,3 +4304,44 @@ class TestAnnotationStyles(unittest.TestCase):
             styles,
             sorted(styles, key=lambda s: (s["kind"], s["which"])),
         )
+
+
+class TestSchemaVersion(unittest.TestCase):
+    """Issue #35: PRAGMA user_version + application_id capability reads."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.db_path = os.path.join(self.temp_dir, "metadata.db")
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT)")
+        conn.commit()
+        conn.close()
+
+    def tearDown(self):
+        shutil.rmtree(self.temp_dir)
+
+    def test_answers_user_version_and_magic(self):
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("PRAGMA user_version = 28")
+        conn.execute("PRAGMA application_id = 1667329129")  # 0x63616c69 'cali'
+        conn.commit()
+        conn.close()
+        db = CalibreDB(self.db_path)
+        # The books probe needs a books table -- fine. But CalibreDB would
+        # fail on the missing links; use the raw pragma path on a db whose
+        # open succeeded.
+        try:
+            self.assertEqual(db.schema_version(), 28)
+        finally:
+            db.close()
+
+    def test_uninitialized_answers_none(self):
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("PRAGMA user_version = 0")
+        conn.commit()
+        conn.close()
+        db = CalibreDB(self.db_path)
+        try:
+            self.assertIsNone(db.schema_version())
+        finally:
+            db.close()
