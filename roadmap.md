@@ -1106,6 +1106,34 @@ shapes). Downstream: no API changes; callers that catch commit or
 setter failures inside batches stop stranding files and ghost
 directories through the floor bump.
 
+## The write-side file-safety wave (2026-12-01, issues #27, #29, #26)
+
+The third batch of the 13-issue 2026-12-01 audit wave: two file
+integrity bugs and one bulk-path scan. [x] shipped in v1.29.8.
+
+- **Renames preserve a same-stem occupant (#27).** The relayout's
+  `os.replace` used to delete a distinct file sitting at the new
+  format stem; the occupant is now preserved as
+  `<stem>.collision-<n>.<ext>` (case-only renames samefile-skip), so
+  nothing is overwritten and both files are identified on disk.
+- **A same-size format swap queues its dirtiness (#29).** The
+  identical-row path of `set_format` now runs the FTS/pages/dirty
+  writes a changed row does (a same-byte-length repair changed the
+  bytes); the False return keeps its row-unchanged meaning.
+- **Bulk imports stop paying one `data` scan per input (#26).** The
+  duplicate check rides a snapshot map built once per writer and
+  folded forward by add_book's own inserts, with a
+  total_changes/data_version drift net that rebuilds on any unhooked
+  mutation or external commit -- a missed hook costs a scan, never a
+  missed duplicate.
+
+Suite 812 -> 822 (10 new tests; six verified red against the trees
+that lacked their fixes, the rest are pins that hold on both trees;
+the review pass's re-case regression and stable-read rebuild close
+the snapshot's own holes). Downstream: no API changes; bindery
+install_format and CQ run_polish stop silently skipping Calibre's
+FTS/pages/OPF follow-up on same-size repairs through the floor bump.
+
 ## Logged hardening candidates (unchanged; trigger-gated, not program phases)
 
 - [ ] **Snapshot-retry hardening** (logged 2026-09-18, Calibre 9.15 watch; reference
