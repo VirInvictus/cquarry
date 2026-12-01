@@ -3143,7 +3143,7 @@ class CalibreDB:
         try:
             with open(path, "rb") as f:
                 return json.load(f, object_hook=_decode_calibre_json)
-        except (json.JSONDecodeError, OSError):
+        except json.JSONDecodeError, OSError:
             return None
 
     def _preferences(self) -> dict[str, Any]:

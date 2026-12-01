@@ -3225,10 +3225,7 @@ class WritableCalibreDB:
         rewrites this on every GUI close, so a cquarry-written copy is a
         snapshot, not an authority.
         """
-        prefs = {
-            k: v
-            for k, v in self._write_preferences_dump().items()
-        }
+        prefs = {k: v for k, v in self._write_preferences_dump().items()}
         path = os.path.join(
             os.path.dirname(self.db_path), "metadata_db_prefs_backup.json"
         )

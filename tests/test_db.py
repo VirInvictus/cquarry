@@ -4507,8 +4507,11 @@ class TestPrefDecodeAndBackup(unittest.TestCase):
             "CREATE TABLE preferences (key TEXT PRIMARY KEY, val TEXT NOT NULL DEFAULT '')"
         )
         conn.execute(
-            'INSERT INTO preferences (key, val) VALUES (?, ?)',
-            ("tags_plugin_restart_required", '{"__class__": "set", "__value__": ["a", "b"]}'),
+            "INSERT INTO preferences (key, val) VALUES (?, ?)",
+            (
+                "tags_plugin_restart_required",
+                '{"__class__": "set", "__value__": ["a", "b"]}',
+            ),
         )
         conn.commit()
         conn.close()
