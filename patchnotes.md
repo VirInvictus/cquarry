@@ -1,3 +1,65 @@
+## v1.29.3 (2026-11-30)
+
+### The read-side wave (issues #20-#23)
+
+Four confirmed read-path bugs from the 2026-11-30 audit wave over 1.29.2, one patch release.
+
+- **Piped-stored comma authors answer everywhere on the read side (#23).**
+  `add_book` and Calibre store comma-bearing author names piped
+  (`Leckie| Ann`); v1.27 taught the WRITE verbs display-form parity, but
+  the read paths still compared display spellings against the raw piped
+  rows, so every comma-bearing author went invisible to
+  `search('authors:="Leckie, Ann"')`, `find_candidate_duplicates`,
+  `get_entity_book_ids("authors", ...)`, and `precedent_tags`. The search
+  view now carries display form (upstream's AuthorsTable unserializes the
+  pipe on load; Perfect Parity), `get_categories` buckets authors unpiped
+  so every node's expression reproduces its own id set, duplicate
+  screening and entity lookup unpipe both sides, and `precedent_tags`
+  probes both spellings in its IN clause. Facet counts and the builtin
+  link-map author keys unpipe too, so every read surface answers the
+  display form (only the hydrated rows stay raw; consumers keep
+  unpiping at display), and piped spellings in search QUERIES still
+  match nothing, exactly like upstream's bar.
+- **Derived `#<series>_index` caches fixed (#20).** Two defects. The
+  collision guard protecting a real column literally labeled
+  `<label>_index` probed the `#`-prefixed token against bare-label keys,
+  always missed, and let loading `#myseries` overwrite the real column's
+  cached values (999 read back as 1.0 after one load). And the
+  derived-index read discarded `load_custom_column`'s return, so its
+  cache check stayed true forever and a `#saga_index:>25` search re-ran
+  a full-table JOIN once per candidate book (O(N^2) row reads at library
+  scale). The guard probes the bare derived label now; the load result
+  is cached with the same failure guard as the other custom paths.
+- **Three N+1 query loops removed (#21).** `get_categories` read
+  identifiers per book though the hydrated rows already carry them;
+  `export_rows` re-queried the custom-columns schema inside the book
+  loop; and `field(book_id, "comments")` plus comments-typed
+  `_custom_value` probed one book at a time, so any bare search term
+  that reached the comments sweep fired one query per candidate. All
+  four read bulk or cached now: the custom-columns schema mapping is
+  cached (`get_custom_columns`, cleared by `refresh()` like every
+  cache), identifiers come off the rows, and the comments paths load
+  their table in one query (the `_annotations_text` shape).
+  `get_book(include_comments=True)` and `get_book_dossier`'s
+  comments-typed columns keep the lazy single-book reads, so a
+  one-book fetch never pulls a comments table.
+- **Per-value custom-column links (#22).** `get_all_link_maps_for_book`
+  stamped `custom_column_links`'s single `{book_id: url}` onto EVERY
+  value a book holds, so a multi-valued column's links collapsed onto
+  the last-seen URL and unlinked values sprouted phantom links. The map
+  now reads each value's own link row straight from the storage tables;
+  the collapsed `{book_id: url}` seam on `custom_column_links` keeps
+  its contract-frozen shape.
+- 729 -> 754 tests (25 new: the four-issue battery in test_db.py, every
+  behavioral test verified red against the unfixed tree, plus the
+  add_book round-trip in test_write.py; query counts pinned with
+  `set_trace_callback`).
+- Also riding the tag: the release workflow now mints the Release body
+  from the annotated tag object (`0394500`, 2026-11-17, sixteen
+  v1.9.0-v1.21.0 bodies repaired in place) and two dependabot action
+  bumps (`actions/setup-python` 7.1.0, `pypa/gh-action-pypi-publish`
+  1.14.3).
+
 ## v1.29.2 (2026-11-16)
 
 ### The audit-fix wave (issues #12-#15)
