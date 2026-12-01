@@ -3152,6 +3152,77 @@ class CalibreDB:
             }
         return self._annotations_text_cache.get(book_id, "")
 
+    def search_annotations(
+        self,
+        query: str,
+        *,
+        book_id: int | None = None,
+        stemmed: bool = True,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """FTS5 annotation search over ``annotations_fts`` /
+        ``annotations_fts_stemmed`` (issue #35; Brandon's recorded
+        2026-12-01 reversal: these two tables use SQLite's BUILT-IN
+        ``unicode61`` / ``porter unicode61`` tokenizers -- no custom C
+        tokenizer -- so they are fully queryable outside Calibre, unlike
+        the full-text-search.db side whose ``calibre`` tokenizer keeps
+        that sidecar opaque).
+
+        ``query`` is raw FTS5 MATCH syntax (the caller's responsibility;
+        an FTS5 syntax error surfaces as ``sqlite3.OperationalError``).
+        Rows carry the annotation columns joined back from ``annotations``
+        (the same shape :meth:`get_annotations` yields, plus ``rank`` --
+        FTS5's bm25 ordering, best first). ``book_id`` scopes to one book,
+        ``stemmed=False`` searches the unstemmed table, ``limit`` caps the
+        rows. Empty list on schemas without the FTS tables (they arrived
+        with Calibre 6) or on an empty query.
+        """
+        if not (query or "").strip():
+            return []
+        table = "annotations_fts_stemmed" if stemmed else "annotations_fts"
+        sql = (
+            f"SELECT a.id, a.book, a.format, a.user_type, a.user,"
+            f" a.timestamp, a.annot_id, a.annot_type, a.annot_data, rank"
+            f" FROM {table} f JOIN annotations a ON a.id = f.rowid"
+        )
+        params: list[Any] = []
+        if book_id is not None:
+            sql += " WHERE a.book = ?"
+            params.append(int(book_id))
+        sql += " ORDER BY rank"
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(int(limit))
+        try:
+            rows = self.conn.execute(sql, params).fetchall()
+        except sqlite3.OperationalError as e:
+            if "no such table" in str(e).lower():
+                return []  # schema predates the FTS tables
+            raise
+        return [dict(r) for r in rows]
+
+    def annotation_search_count(
+        self, query: str, *, book_id: int | None = None, stemmed: bool = True
+    ) -> int:
+        """How many annotations match the FTS5 ``query`` (issue #35) --
+        the COUNT half of :meth:`search_annotations` without fetching
+        rows. 0 on schemas without the FTS tables or on an empty query.
+        """
+        if not (query or "").strip():
+            return 0
+        table = "annotations_fts_stemmed" if stemmed else "annotations_fts"
+        sql = f"SELECT COUNT(*) FROM {table} f JOIN annotations a ON a.id = f.rowid"
+        params: list[Any] = []
+        if book_id is not None:
+            sql += " WHERE a.book = ?"
+            params.append(int(book_id))
+        try:
+            return self.conn.execute(sql, params).fetchone()[0]
+        except sqlite3.OperationalError as e:
+            if "no such table" in str(e).lower():
+                return 0
+            raise
+
     def get_annotations_decoded(
         self, book_id: int | None = None
     ) -> list[dict[str, Any]]:

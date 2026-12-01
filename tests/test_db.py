@@ -4345,3 +4345,93 @@ class TestSchemaVersion(unittest.TestCase):
             self.assertIsNone(db.schema_version())
         finally:
             db.close()
+
+
+class TestAnnotationsFts(unittest.TestCase):
+    """Issue #35 (Brandon's recorded reversal): the annotations_fts tables
+    use SQLite's BUILT-IN tokenizers, so they are queryable outside
+    Calibre -- unlike full-text-search.db's custom tokenizer."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.db_path = os.path.join(self.temp_dir, "metadata.db")
+        conn = sqlite3.connect(self.db_path)
+        conn.executescript(
+            """
+            CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT);
+            CREATE TABLE annotations (id INTEGER PRIMARY KEY, book INTEGER,
+                format TEXT, user_type TEXT, user TEXT, timestamp TEXT,
+                annot_id TEXT, annot_type TEXT, annot_data TEXT,
+                searchable_text TEXT);
+            CREATE VIRTUAL TABLE annotations_fts USING fts5(searchable_text,
+                content='annotations', content_rowid='id',
+                tokenize='unicode61 remove_diacritics 2');
+            CREATE VIRTUAL TABLE annotations_fts_stemmed USING fts5(searchable_text,
+                content='annotations', content_rowid='id',
+                tokenize='porter unicode61 remove_diacritics 2');
+            CREATE TRIGGER annotations_fts_insert_trg AFTER INSERT ON annotations
+            BEGIN
+                INSERT INTO annotations_fts(rowid, searchable_text)
+                    VALUES (NEW.id, NEW.searchable_text);
+                INSERT INTO annotations_fts_stemmed(rowid, searchable_text)
+                    VALUES (NEW.id, NEW.searchable_text);
+            END;
+            INSERT INTO annotations (id, book, format, annot_id, annot_type,
+                annot_data, searchable_text) VALUES
+                (1, 1, 'EPUB', 'a1', 'highlight',
+                 '{"type": "highlight"}',
+                 'the mind is its own place and in itself'),
+                (2, 1, 'EPUB', 'a2', 'highlight',
+                 '{"type": "highlight"}',
+                 'can make a heaven of hell, a hell of heaven'),
+                (3, 2, 'EPUB', 'a3', 'bookmark',
+                 '{"type": "bookmark"}', 'chapter twelve notes');
+            """
+        )
+        # The triggers were added AFTER the inserts -- populate the FTS
+        # tables the way Calibre's triggers would have.
+        conn.execute(
+            "INSERT INTO annotations_fts(rowid, searchable_text)"
+            " SELECT id, searchable_text FROM annotations"
+        )
+        conn.execute(
+            "INSERT INTO annotations_fts_stemmed(rowid, searchable_text)"
+            " SELECT id, searchable_text FROM annotations"
+        )
+        conn.commit()
+        conn.close()
+
+    def tearDown(self):
+        shutil.rmtree(self.temp_dir)
+
+    def test_search_matches_and_ranks(self):
+        db = CalibreDB(self.db_path)
+        try:
+            rows = db.search_annotations("heaven")
+            self.assertEqual([r["id"] for r in rows], [2])
+            rows = db.search_annotations("heaven OR mind")
+            self.assertEqual(len(rows), 2)  # ranked, best first
+            self.assertIn("rank", rows[0])
+            # book scoping
+            self.assertEqual(
+                [r["id"] for r in db.search_annotations("heaven", book_id=2)], []
+            )
+            # stemmed table matches plural/derived forms the raw table misses
+            self.assertEqual(
+                [r["id"] for r in db.search_annotations("heavens", stemmed=False)], []
+            )
+            self.assertEqual(
+                [r["id"] for r in db.search_annotations("heavens", stemmed=True)], [2]
+            )
+        finally:
+            db.close()
+
+    def test_count_and_empty_query(self):
+        db = CalibreDB(self.db_path)
+        try:
+            self.assertEqual(db.annotation_search_count("heaven"), 1)
+            self.assertEqual(db.annotation_search_count("heaven", book_id=2), 0)
+            self.assertEqual(db.search_annotations("   "), [])
+            self.assertEqual(db.annotation_search_count(""), 0)
+        finally:
+            db.close()

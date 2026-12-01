@@ -3177,6 +3177,44 @@ class WritableCalibreDB:
                     changed += 1
         return changed
 
+    def reindex_annotations(self, book_ids: list[int] | None = None) -> int:
+        """Rebuild the ``annotations_fts`` / ``annotations_fts_stemmed``
+        rows for one book list or the whole library (issue #35): the FTS
+        tables are content-less external-content tables (content=
+        'annotations', content_rowid='id'), so the rebuild is DELETE by
+        rowid + reINSERT of the annotations table's searchable_text --
+        exactly what the insert triggers do. ``None`` reindexes every
+        annotation; returns the count. Raises ``ValueError`` on schemas
+        without the FTS tables (they arrived with Calibre 6; the writer
+        refuses instead of silently no-oping a schema Calibre itself
+        would have indexed).
+        """
+        if not self._table_exists("annotations_fts"):
+            raise ValueError("Schema predates the annotations_fts tables")
+        scope = ""
+        params: list[Any] = []
+        if book_ids is not None:
+            ids = [int(b) for b in book_ids]
+            scope = " WHERE " + ",".join("?" * len(ids)) if ids else " WHERE 0"
+            params = list(ids)
+        with self._write_tx():
+            for table in ("annotations_fts", "annotations_fts_stemmed"):
+                self.conn.execute(f"DELETE FROM {table}{scope}", params)
+            self.conn.execute(
+                f"INSERT INTO annotations_fts(rowid, searchable_text)"
+                f" SELECT id, searchable_text FROM annotations{scope}",
+                params,
+            )
+            self.conn.execute(
+                f"INSERT INTO annotations_fts_stemmed(rowid, searchable_text)"
+                f" SELECT id, searchable_text FROM annotations{scope}",
+                params,
+            )
+            count = self.conn.execute(
+                "SELECT COUNT(*) FROM annotations" + scope, params
+            ).fetchone()[0]
+        return count
+
     def mark_for_pages_recount(
         self, book_ids: int | list[int] | tuple[int, ...]
     ) -> int:
