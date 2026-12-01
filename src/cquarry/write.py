@@ -3173,8 +3173,7 @@ class WritableCalibreDB:
         return [
             r[0]
             for r in self.conn.execute(
-                "SELECT book FROM books_pages_link WHERE needs_scan = 1 "
-                "ORDER BY book"
+                "SELECT book FROM books_pages_link WHERE needs_scan = 1 ORDER BY book"
             ).fetchall()
         ]
 
