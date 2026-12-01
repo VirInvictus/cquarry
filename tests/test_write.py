@@ -5972,6 +5972,20 @@ class TestBlobWriters(unittest.TestCase):
             self.assertTrue(wdb.set_book_storage(1, "EPUB", None))
             self.assertFalse(wdb.set_book_storage(1, "EPUB", None))
 
+    def test_book_storage_limit_counts_code_units_like_upstream(self):
+        # Issue #34.2: upstream book_storage_size sums the UTF-16 code
+        # units of keys and values -- the old check encoded the whole JSON
+        # as utf-16-le, counting syntax punctuation and 2 bytes per BMP
+        # character, and rejected valid payloads past ~512 KiB of
+        # content. ~600 KiB of plain-ASCII content is accepted now (it
+        # encoded to >1 MiB before) and an over-cap payload still raises.
+        big_value = "x" * (600 * 1024)
+        with WritableCalibreDB(self.db_path) as wdb:
+            self.assertTrue(wdb.set_book_storage(1, "EPUB", {"position": big_value}))
+            oversized = {"position": "y" * (1024 * 1024 + 1)}
+            with self.assertRaises(ValueError):
+                wdb.set_book_storage(1, "MOBI", oversized)
+
     def test_book_storage_non_string_values_raise(self):
         # Upstream validate_book_storage: keys AND values must be str. The
         # 1.25 test used a float value, which upstream's reader rejects.

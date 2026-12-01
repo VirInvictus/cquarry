@@ -1274,12 +1274,24 @@ class SearchEngine:
     def _match_all(self, query, candidates) -> set[int]:
         kind, q = _matchkind(query)
         fields = list(_ALL_FIELDS) + ["formats", "languages"]
-        # Calibre's bare-term search also sweeps user text columns; date
-        # custom columns are excluded from 'all'.
+        # Calibre's bare-term search sweeps every searchable user column
+        # (issue #34.4, upstream DS:884-978): text columns join the text
+        # sweep below, int/float/rating columns join the numeric
+        # exact-equality probes, and int/float/rating/bool/datetime columns
+        # all join the true/false presence sweep -- the old text-only
+        # restriction skipped them entirely.
         fields += [
             loc
             for loc, dt in self._custom.items()
             if dt in (DT_TEXT, DT_TEXT_MULTI, DT_HIER)
+        ]
+        numeric_custom = [
+            loc
+            for loc, dt in self._custom.items()
+            if dt in (DT_INT, DT_FLOAT, DT_RATING)
+        ]
+        presence_extra = numeric_custom + [
+            loc for loc, dt in self._custom.items() if dt in (DT_BOOL, DT_DATE)
         ]
         # The bare true/false presence branch (upstream DS:849-866): with
         # contains semantics, exactly these words test field PRESENCE across
@@ -1304,7 +1316,7 @@ class SearchEngine:
             # agreed and is unchanged).
             matches: set[int] = set()
             current = set(candidates)
-            for loc in fields + ["identifiers", "cover"]:
+            for loc in fields + presence_extra + ["identifiers", "cover"]:
                 current -= matches
                 present = {b for b in current if _present(self.provider.field(b, loc))}
                 if ql == "true":
@@ -1320,6 +1332,12 @@ class SearchEngine:
             n = float(q)
         except ValueError:
             n = None
+        # Hoisted past the candidate loop (the #20/#22 lineage: no
+        # per-book re-derivation).
+        int_locs = ("pages",) + tuple(
+            loc for loc, dt in self._custom.items() if dt == DT_INT
+        )
+        float_locs = tuple(self._ALL_NUMERIC_FIELDS) + tuple(numeric_custom)
         out = set()
         for b in candidates:
             for loc in fields:
@@ -1347,10 +1365,13 @@ class SearchEngine:
                     # Integer fields compare exactly (upstream parses
                     # int(query) "directly to avoid losing precision",
                     # DS:910-917, and the sweep's int branch matches it
-                    # exactly, DS:958-962); `pages` is the one int field
-                    # in the builtin sweep today. Same issue-#32 class.
+                    # exactly, DS:958-962); `pages` is the one int builtin
+                    # in the sweep, and int custom columns join it (issue
+                    # #34.4). Float and rating custom columns compare like
+                    # upstream's float branch (ratings arrive as stars;
+                    # the stars-exact divergence is recorded at §5.20).
                     ni = int(n) if n.is_integer() else None
-                    for loc in self._ALL_NUMERIC_FIELDS:
+                    for loc in float_locs:
                         val = self.provider.field(b, loc)
                         if val is None:
                             continue
@@ -1358,7 +1379,7 @@ class SearchEngine:
                             fv = float(val)
                         except TypeError, ValueError:
                             continue
-                        target = ni if (loc == "pages" and ni is not None) else n
+                        target = ni if (loc in int_locs and ni is not None) else n
                         if fv == target:
                             out.add(b)
                             break

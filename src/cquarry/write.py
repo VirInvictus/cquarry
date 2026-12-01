@@ -3448,10 +3448,20 @@ class WritableCalibreDB:
             raise
 
     # Upstream validate_book_storage (db/book_storage.py): the data map's
-    # keys AND values must be str, the serialized UTF-16 size caps at 1 MiB,
-    # and the timestamp is a non-negative float. Matching the rule here keeps
-    # every cquarry-written row readable by Calibre's viewer.
-    _BOOK_STORAGE_MAX_BYTES = 1024 * 1024
+    # keys AND values must be str, the serialized size caps at 1 MiB counted
+    # as the SUM OF UTF-16 CODE UNITS of keys and values (book_storage_size;
+    # the old utf-16-le encoding of the whole JSON counted syntax punctuation
+    # and 2 bytes per BMP character, rejecting valid payloads past ~512 KiB
+    # of content -- issue #34.2), and the timestamp is a non-negative float.
+    # Matching the rule here keeps every cquarry-written row readable by
+    # Calibre's viewer.
+    _BOOK_STORAGE_MAX_CODE_UNITS = 1024 * 1024
+
+    @staticmethod
+    def _utf16_length(text: str) -> int:
+        # Upstream utf16_length: UTF-16 code units, so a non-BMP
+        # character is 2.
+        return sum(2 if ord(ch) > 0xFFFF else 1 for ch in text)
 
     @staticmethod
     def _validate_book_storage(data: dict[str, Any]) -> None:
@@ -3464,8 +3474,12 @@ class WritableCalibreDB:
                     "Book-storage keys and values must be strings "
                     "(upstream validate_book_storage rejects anything else)"
                 )
-        encoded = json.dumps(data, ensure_ascii=False).encode("utf-16-le")
-        if len(encoded) > WritableCalibreDB._BOOK_STORAGE_MAX_BYTES:
+        size = sum(
+            WritableCalibreDB._utf16_length(key)
+            + WritableCalibreDB._utf16_length(value)
+            for key, value in data.items()
+        )
+        if size > WritableCalibreDB._BOOK_STORAGE_MAX_CODE_UNITS:
             raise ValueError("Book-storage payload exceeds the 1 MiB cap")
 
     def set_book_storage(

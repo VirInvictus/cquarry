@@ -1755,3 +1755,89 @@ class TestAllSweepExactPages(unittest.TestCase):
 
     def test_non_integral_matches_nothing(self):
         self.assertEqual(self.s("412.5"), set())
+
+
+class TestAllSweepCustomColumns(unittest.TestCase):
+    """Issue #34.4: the bare-term sweep reaches every searchable custom
+    column (upstream DS:884-978) -- int/float/rating via the exact-equality
+    probes, and int/float/rating/bool/datetime via the true/false presence
+    sweep. The old text-only restriction skipped them entirely."""
+
+    def provider(self):
+        # Datatypes are the ENGINE's vocabulary (DT_INT/DT_FLOAT/DT_RATING/
+        # DT_BOOL/DT_DATE -- the real provider maps Calibre's "datetime"
+        # storage name to "date" on the way in; the review pass caught the
+        # fixture's "datetime" label joining nothing). Books 2 and 3 are
+        # the membership witnesses: each holds ONLY a bool/date custom
+        # value (no title, no builtin fields), so `all:true` reaches them
+        # solely through the new presence sweep -- the unfixed tree
+        # answered {1}.
+        class _CustomProvider(_FakeProvider):
+            def custom_locations(self):
+                return {
+                    "#num": "int",
+                    "#score": "float",
+                    "#stars": "rating",
+                    "#flag": "bool",
+                    "#when": "date",
+                }
+
+            def field(self, book_id, location):
+                custom = {
+                    1: {
+                        "#num": 412,
+                        "#score": 4.5,
+                        "#stars": 4,
+                        "#flag": True,
+                        "#when": "2020-01-01",
+                    },
+                    2: {"#flag": True},
+                    3: {"#when": "2019-05-01"},
+                }.get(book_id, {})
+                if location in custom:
+                    return custom[location]
+                if book_id == 1:
+                    if location == "title":
+                        return "Alpha"
+                    return BOOKS[1].get(location)
+                # Books 2-4 hold no builtin fields at all: book 4 is the
+                # blank control (unrealistic in a real library, exact for
+                # a presence fixture).
+                return None
+
+            def all_ids(self):
+                return {1, 2, 3, 4}
+
+        return _CustomProvider()
+
+    def s(self, q):
+        return SearchEngine(self.provider()).search(q)
+
+    def test_int_column_joins_the_numeric_sweep(self):
+        self.assertEqual(self.s("412"), {1})
+
+    def test_int_column_compares_exactly(self):
+        # The #32 class: integral spellings match exactly, non-integral
+        # never matches an int column.
+        self.assertEqual(self.s("412.0"), {1})
+        self.assertEqual(self.s("412.5"), set())
+
+    def test_float_column_joins_the_numeric_sweep(self):
+        self.assertEqual(self.s("4.5"), {1})
+
+    def test_rating_column_joins_the_numeric_sweep(self):
+        # Ratings arrive as stars; the stored-provider form compares like
+        # the builtin rating's float branch (the stars-exact divergence
+        # from upstream's floor is recorded at spec 5.20). Pre-1.29.9 the
+        # custom column took no part and this matched nothing.
+        self.assertEqual(self.s("4"), {1})
+
+    def test_presence_sweep_covers_bool_and_datetime_columns(self):
+        # The membership witnesses: books 2 and 3 hold ONLY a bool /
+        # datetime custom value, so `all:true` reaches them solely through
+        # the new presence sweep (pre-1.29.9 this answered {1} -- the
+        # unfixed-tree red proof). Book 4 is the blank control.
+        self.assertEqual(self.s("true"), {1, 2, 3})
+        # false: missing at least one swept field, per the sequential loop;
+        # the titleless book is absent everywhere.
+        self.assertIn(4, self.s("false"))

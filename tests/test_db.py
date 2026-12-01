@@ -5,6 +5,8 @@ import os
 import shutil
 import sqlite3
 import tempfile
+import threading
+import time
 import unittest
 from datetime import UTC
 
@@ -1688,9 +1690,13 @@ class TestRefreshBoundary(TestReadApis):
 
 
 class TestLockedDBSnapshot(unittest.TestCase):
-    """The locked-database snapshot fallback: a README headline feature the
-    sweep found untested, including the -wal/-shm sidecar copies and the
-    temp cleanup on close()."""
+    """The locked-database snapshot path (1.23): a README headline feature
+    the sweep found untested, including the temp cleanup on close(). Since
+    1.29.9 (issue #25) there is NO raw file-copy fallback -- a spilled
+    rollback-journal writer makes a raw main-file copy read uncommitted
+    rows -- so a lock that outlasts the leash raises an actionable error
+    and cleans up its temp artifacts, and a writer releasing in time
+    still yields a consistent snapshot."""
 
     def setUp(self):
         self.temp_dir = tempfile.mkdtemp()
@@ -1702,44 +1708,114 @@ class TestLockedDBSnapshot(unittest.TestCase):
         conn.close()
         # The holder keeps the lock for the whole test; the backup-API
         # snapshot would wait it out on the production leash (10 s), so the
-        # test shortens it to exercise the fallback path instead.
+        # test shortens it to exercise the timeout path instead.
         self._real_leash = CalibreDB.SNAPSHOT_LEASH
         CalibreDB.SNAPSHOT_LEASH = 0.2
+        # mkstemp defaults to the global temp dir; pointing it here makes
+        # the leak scans real (the review pass's vacuous-assertion catch).
+        self._real_tempdir = tempfile.tempdir
+        tempfile.tempdir = self.temp_dir
 
     def tearDown(self):
+        tempfile.tempdir = self._real_tempdir
         CalibreDB.SNAPSHOT_LEASH = self._real_leash
         shutil.rmtree(self.temp_dir)
 
-    def test_locked_db_falls_back_to_snapshot_and_cleans_up(self):
+    def _stray_snapshots(self):
+        return sorted(p for p in os.listdir(self.temp_dir) if p.startswith("cquarry_"))
+
+    def test_locked_db_past_the_leash_raises_and_cleans_up(self):
         holder = sqlite3.connect(self.db_path)
-        # BEGIN EXCLUSIVE defers its lock to the first statement, so write
-        # once (to a scratch table; books must stay untouched so the
-        # snapshot holds only committed state) to actually take it.
         holder.execute("CREATE TABLE scratch (x)")
         holder.commit()
         holder.execute("BEGIN EXCLUSIVE")
         holder.execute("INSERT INTO scratch VALUES (1)")
-        # Stray sidecars, created after the lock is held (sidecars present
-        # at first open would switch SQLite's locking model): these exercise
-        # the sidecar-copy and sidecar-cleanup branches.
-        for suffix in ("-wal", "-shm"):
-            with open(self.db_path + suffix, "wb") as f:
-                f.write(b"sidecar")
         err = io.StringIO()
-        with contextlib.redirect_stderr(err):
-            db = CalibreDB(self.db_path)
+        with (
+            contextlib.redirect_stderr(err),
+            self.assertRaises(sqlite3.OperationalError) as caught,
+        ):
+            CalibreDB(self.db_path)
+        # Actionable, not a bare lock error: it names the leash knob.
+        message = str(caught.exception)
+        self.assertIn("locked", message.lower())
+        self.assertIn("SNAPSHOT_LEASH", message)
         self.assertIn("locked", err.getvalue().lower())  # the stderr notice
-        self.assertIsNotNone(db._tmp_path)  # the snapshot exists
-        tmp = db._tmp_path
-        self.assertTrue(os.path.exists(tmp))
-        self.assertEqual(db.count_books(), 1)  # committed state only
-        db.close()
-        self.assertFalse(os.path.exists(tmp))  # main copy removed
-        self.assertFalse(os.path.exists(tmp + "-wal"))  # sidecars removed
-        self.assertFalse(os.path.exists(tmp + "-shm"))
-        self.assertIsNone(db._tmp_path)
+        # The failed snapshot's temp artifacts never leak (mkstemp's real
+        # target, pointed at the test dir so the scan can see it).
+        self.assertEqual(self._stray_snapshots(), [])
         holder.rollback()
         holder.close()
+
+    def test_snapshot_succeeds_once_the_writer_releases(self):
+        # The holder must be usable from the releaser thread
+        # (check_same_thread=False); its default would silently kill the
+        # thread on the first touch and never release the lock. The
+        # release lands at ~6s: after the probe's own 5s busy window has
+        # failed into the snapshot path (so a snapshot is actually taken)
+        # and well before the 10s leash.
+        holder = sqlite3.connect(self.db_path, check_same_thread=False)
+        holder.execute("CREATE TABLE scratch (x)")
+        holder.commit()
+        holder.execute("BEGIN EXCLUSIVE")
+        holder.execute("INSERT INTO scratch VALUES (1)")
+        CalibreDB.SNAPSHOT_LEASH = 10.0
+        thread_errors: list[Exception] = []
+
+        def release_soon():
+            try:
+                # 6s: after the probe's own 5s busy window has failed into
+                # the snapshot path, well before the 10s leash.
+                time.sleep(6.0)
+                holder.rollback()
+                holder.close()
+            except Exception as e:  # surfaced below, never silent
+                thread_errors.append(e)
+
+        releaser = threading.Thread(target=release_soon)
+        releaser.start()
+        try:
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                db = CalibreDB(self.db_path)
+            self.assertEqual(thread_errors, [])
+            self.assertIsNotNone(db._tmp_path)  # the snapshot exists
+            tmp = db._tmp_path
+            self.assertTrue(os.path.exists(tmp))
+            self.assertEqual(db.count_books(), 1)  # committed state only
+            db.close()
+            self.assertFalse(os.path.exists(tmp))  # cleaned up on close
+        finally:
+            releaser.join()
+
+    def test_fts_sidecar_snapshot_raises_cleanly_when_locked(self):
+        # The FTS sidecar rides the same snapshot helper: a held sidecar
+        # past the leash raises the same actionable error and leaves no
+        # stray cquarry_fts_* artifacts.
+        fts_path = os.path.join(self.temp_dir, "full-text-search.db")
+        fcon = sqlite3.connect(fts_path)
+        fcon.execute(
+            "CREATE TABLE books_text (book INTEGER, format TEXT, format_size INTEGER,"
+            " format_hash TEXT, searchable_text TEXT, text_size INTEGER,"
+            " text_hash TEXT, err_msg TEXT, timestamp TEXT)"
+        )
+        fcon.commit()
+        holder = sqlite3.connect(fts_path)
+        holder.execute("BEGIN EXCLUSIVE")
+        holder.execute("INSERT INTO books_text (book, format) VALUES (1, 'EPUB')")
+        db = CalibreDB(self.db_path)
+        try:
+            with self.assertRaises(sqlite3.OperationalError) as caught:
+                db._fts_connect()
+            self.assertIn("SNAPSHOT_LEASH", str(caught.exception))
+        finally:
+            self.assertEqual(
+                [p for p in os.listdir(self.temp_dir) if p.startswith("cquarry_fts_")],
+                [],
+            )
+            holder.rollback()
+            holder.close()
+            db.close()
 
 
 class TestPageMetadata(unittest.TestCase):
@@ -2509,7 +2585,12 @@ class TestAnnotationsDecoded(unittest.TestCase):
                     1,
                     "a1",
                     "highlight",
-                    '{"type": "highlight", "text": "quoted words", "notes": "a note"}',
+                    (
+                        '{"type": "highlight", "highlighted_text": "quoted words",'
+                        ' "notes": "a note", "style": {"kind": "color", "which": "yellow"},'
+                        ' "start_cfi": "epubcfi(/4)", "end_cfi": "epubcfi(/4/2)",'
+                        ' "spine_index": 3, "spine_name": "chapter1"}'
+                    ),
                     "quoted words\x1f a note",
                 ),
                 (1, "a2", "bookmark", '{"type": "bookmark", "title": "Mark"}', "Mark"),
@@ -2550,6 +2631,16 @@ class TestAnnotationsDecoded(unittest.TestCase):
                 },
             ],
         )
+
+    def test_decoded_view_reads_real_highlight_payloads(self):
+        # Issue #34.1: the reader now takes the passage from
+        # `highlighted_text`, Calibre's real JSON key -- the old bare
+        # `text` probe read None on every real highlight while the
+        # synthetic fixture happened to carry `text`.
+        with CalibreDB(self.db_path) as db:
+            rows = db.get_annotations_decoded(1)
+        self.assertEqual(rows[0]["text"], "quoted words")
+        self.assertEqual(rows[0]["notes"], "a note")
 
     def test_decoded_view_survives_unparseable_payloads(self):
         with CalibreDB(self.db_path) as db:
@@ -4072,3 +4163,122 @@ class TestPerValueLinkMaps(_ReadSide1293):
         with CalibreDB(self.db_path) as db:
             maps = db.get_all_link_maps_for_book(1)
             self.assertNotIn("#era", maps)
+
+
+class TestAnnotationStyles(unittest.TestCase):
+    """Issue #34.3: the styles reader folds in custom highlight styles
+    (type=custom, keyed by friendly_name or which) and preserves their
+    arbitrary fields, instead of dropping both via the bare kind/which
+    probe."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.db_path = os.path.join(self.temp_dir, "metadata.db")
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT)")
+        conn.execute("INSERT INTO books (id, title) VALUES (1, 'One')")
+        conn.execute(
+            "CREATE TABLE annotations (id INTEGER PRIMARY KEY, book INTEGER,"
+            " format TEXT, user_type TEXT, user TEXT, timestamp TEXT,"
+            " annot_id TEXT, annot_type TEXT, annot_data TEXT,"
+            " searchable_text TEXT)"
+        )
+        conn.executemany(
+            "INSERT INTO annotations (book, format, annot_id, annot_type,"
+            " annot_data, searchable_text) VALUES (1, 'EPUB', ?, 'highlight', ?, ?)",
+            [
+                (
+                    "a1",
+                    (
+                        '{"type": "highlight", "highlighted_text": "one",'
+                        ' "style": {"kind": "color", "which": "yellow",'
+                        ' "light": "#fff59d"}}'
+                    ),
+                    "one",
+                ),
+                (
+                    "a2",
+                    (
+                        '{"type": "highlight", "highlighted_text": "two",'
+                        ' "style": {"kind": "color", "which": "yellow",'
+                        ' "light": "#fff59d"}}'
+                    ),
+                    "two",
+                ),
+                (
+                    "a3",
+                    (
+                        '{"type": "highlight", "highlighted_text": "three",'
+                        ' "style": {"type": "custom", "friendly_name": "Omnibus set",'
+                        ' "which": "omni", "background-color": "#123456"}}'
+                    ),
+                    "three",
+                ),
+                (
+                    "a4",
+                    (
+                        '{"type": "highlight", "highlighted_text": "four",'
+                        ' "style": {"type": "custom", "which": "plain"}}'
+                    ),
+                    "four",
+                ),
+            ],
+        )
+        conn.commit()
+        conn.close()
+
+    def tearDown(self):
+        shutil.rmtree(self.temp_dir)
+
+    def test_builtin_styles_keep_kind_and_which(self):
+        with CalibreDB(self.db_path) as db:
+            styles = db.get_annotation_styles()
+        self.assertIn({"kind": "color", "which": "yellow", "light": "#fff59d"}, styles)
+
+    def test_custom_styles_fold_in_keyed_custom(self):
+        # The custom style keyed by friendly_name; arbitrary fields ride.
+        with CalibreDB(self.db_path) as db:
+            styles = db.get_annotation_styles()
+        self.assertIn(
+            {
+                "kind": "custom",
+                "which": "Omnibus set",
+                "background-color": "#123456",
+            },
+            styles,
+        )
+
+    def test_custom_without_friendly_name_uses_which(self):
+        with CalibreDB(self.db_path) as db:
+            styles = db.get_annotation_styles()
+        self.assertIn({"kind": "custom", "which": "plain"}, styles)
+
+    def test_removed_tombstone_contributes_no_style(self):
+        # Review pass: upstream's discovery filters removed annotations
+        # ($.removed IS NULL); a tombstone retaining its style dict must
+        # not leak into the legend.
+        conn = sqlite3.connect(self.db_path)
+        conn.execute(
+            "INSERT INTO annotations (book, format, annot_id, annot_type,"
+            " annot_data, searchable_text) VALUES (1, 'EPUB', 'a5',"
+            " 'highlight', ?, 'gone')",
+            (
+                (
+                    '{"removed": true, "type": "highlight",'
+                    ' "style": {"kind": "color", "which": "yellow"}}'
+                ),
+            ),
+        )
+        conn.commit()
+        conn.close()
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(len(db.get_annotation_styles()), 3)
+
+    def test_duplicates_dedupe_and_output_stays_sorted(self):
+        with CalibreDB(self.db_path) as db:
+            styles = db.get_annotation_styles()
+        self.assertEqual(len(styles), 3)
+        self.assertEqual(
+            styles,
+            sorted(styles, key=lambda s: (s["kind"], s["which"])),
+        )

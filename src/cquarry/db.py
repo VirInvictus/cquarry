@@ -21,7 +21,6 @@ import json
 import math
 import os
 import re
-import shutil
 import sqlite3
 import sys
 import tempfile
@@ -59,13 +58,17 @@ def _snapshot_copy(src_path: str, tmp: str, leash: float = 10.0) -> None:
     """Snapshot a live database into ``tmp`` through sqlite3's backup API.
 
     The backup API takes one consistent page image (WAL content folded
-    in), where the earlier hand-rolled main+``-wal``+``-shm`` copy2 could
-    tear when Calibre checkpointed mid-copy -- the same defect shape Wave
-    14 flagged in CalibreQuarry's own backup. Python's backup retries a
-    busy source forever, so the copy runs on a leash: a writer holding the
-    lock past ``leash`` seconds trips the fallback to the raw file trio,
-    trading the tear risk back for that pathological case rather than
-    hanging the reader.
+    in), where a hand-rolled main+``-wal``+``-shm`` copy2 tears when
+    Calibre checkpointed mid-copy -- and, worse (issue #25), a
+    rollback-journal writer that spills dirty pages into the main file
+    before its commit makes a raw main-file copy read UNCOMMITTED rows:
+    the old leash fallback to that raw trio could serve a catalog mixing
+    committed and pending titles with a clean integrity check. Since
+    1.29.9 there is no raw fallback: a backup that trips the leash (or
+    fails) cleans up its temp artifacts and raises an actionable
+    ``sqlite3.OperationalError`` instead -- release the lock or raise
+    ``CalibreDB.SNAPSHOT_LEASH`` when Calibre legitimately holds long
+    transactions.
     """
     deadline = time.monotonic() + leash
 
@@ -77,22 +80,38 @@ def _snapshot_copy(src_path: str, tmp: str, leash: float = 10.0) -> None:
 
     src = sqlite3.connect(db_uri_ro(src_path), uri=True)
     dst = sqlite3.connect(tmp)
-    consistent = False
+    failure: Exception | None = None
     try:
         try:
             src.backup(dst, progress=_leash)
-            consistent = True
-        except TimeoutError, sqlite3.Error:
-            pass  # leashed or failed: the fallback below takes over
+        except (TimeoutError, sqlite3.Error) as e:
+            failure = e
     finally:
+        # Close BEFORE discarding: an open handle defeats the unlink on
+        # Windows (review pass).
         dst.close()
         src.close()
-    if not consistent:
-        shutil.copy2(src_path, tmp)
-        for suffix in ("-wal", "-shm"):
-            side = src_path + suffix
-            if os.path.exists(side):
-                shutil.copy2(side, tmp + suffix)
+    if failure is not None:
+        _discard_snapshot(tmp)
+        if isinstance(failure, TimeoutError):
+            raise sqlite3.OperationalError(
+                f"Database is locked (Calibre is running) and no consistent "
+                f"snapshot could be taken within {leash} seconds; release "
+                f"the lock or raise CalibreDB.SNAPSHOT_LEASH"
+            ) from failure
+        raise sqlite3.OperationalError(
+            f"Snapshot backup of {src_path!r} failed ({failure}); the live "
+            f"database is untouched -- retry when the writer settles"
+        ) from failure
+
+
+def _discard_snapshot(tmp: str) -> None:
+    # The failed snapshot's temp artifacts never leak: no CalibreDB holds
+    # them yet (callers set their cleanup paths only after a successful
+    # copy), so cleanup happens here.
+    for suffix in ("", "-wal", "-shm"):
+        with contextlib.suppress(OSError):
+            os.unlink(tmp + suffix)
 
 
 _DUPLICATE_ARTICLE_RE = re.compile(r"^(the|a|an)\s+", re.IGNORECASE)
@@ -155,8 +174,10 @@ class CalibreDB:
     """
 
     #: Seconds a held write lock may delay the lock-escape snapshot before
-    #: it degrades to the raw file copy (see :func:`_snapshot_copy`). Class
-    #: attribute so embedders and tests can tune it.
+    #: it fails with an actionable OperationalError (see :func:`_snapshot_copy`;
+    #: since 1.29.9 there is no raw file-copy fallback -- a raw main-file
+    #: copy can read uncommitted rows). Class attribute so embedders and
+    #: tests can tune it.
     SNAPSHOT_LEASH = 10.0
 
     def __init__(self, db_path: str):
@@ -3057,7 +3078,11 @@ class CalibreDB:
                     "kind": row.get("annot_type"),
                     "annot_id": row.get("annot_id"),
                     "timestamp": row.get("timestamp"),
-                    "text": _str(data.get("text")),
+                    # Upstream stores a highlight's passage under
+                    # `highlighted_text` (annotations.py/backend.py); the old
+                    # bare `text` probe read None on every real highlight
+                    # (issue #34.1).
+                    "text": _str(data.get("highlighted_text")),
                     "notes": _str(data.get("notes")),
                     "title": _str(data.get("title")),
                 }
@@ -3125,7 +3150,9 @@ class CalibreDB:
                     "kind": row.get("annot_type"),
                     "annot_id": row.get("annot_id"),
                     "timestamp": row.get("timestamp"),
-                    "text": _str(data.get("text")),
+                    # Upstream stores a highlight's passage under
+                    # `highlighted_text` (issue #34.1, see the decoded read).
+                    "text": _str(data.get("highlighted_text")),
                     "notes": _str(data.get("notes")),
                     "title": _str(data.get("title")),
                     "user_type": row.get("user_type"),
@@ -3168,28 +3195,53 @@ class CalibreDB:
             return []
         return [r["annot_type"] for r in rows]
 
-    def get_annotation_styles(self) -> list[dict[str, str]]:
+    def get_annotation_styles(self) -> list[dict[str, Any]]:
         """The highlight styles this library actually holds (the DB half of
         upstream ``all_annotation_styles``).
 
         Each highlight payload can carry a ``style`` dict (``kind`` =
-        color/decoration, ``which`` = the viewer's name); the distinct
+        color/decoration, ``which`` = the viewer's name); since 1.29.9
+        (issue #34.3) custom highlight styles (``type`` = ``custom``,
+        keyed by ``friendly_name`` or ``which``, upstream's keying) are
+        folded in keyed ``kind: "custom"`` with their arbitrary fields
+        (``light``/``dark``/``background-color``) preserved, instead of
+        being dropped by the old bare kind/which probe; removed
+        tombstones are excluded like upstream's ``$.removed IS NULL``
+        discovery filter (review pass). The distinct
         values come back sorted, so a frontend can build a legend from
-        what is really in the library. Upstream also folds in its viewer's
-        builtin style catalog, which is GUI constants, not data -- the
-        styles nobody used appear in Calibre's picker and not here.
+        what is really in the library. Upstream also folds in its
+        viewer's builtin style catalog, which is GUI constants, not
+        data -- the styles nobody used appear in Calibre's picker and
+        not here.
         """
-        styles: set[tuple[str, str]] = set()
+        styles: dict[tuple[str, str], dict[str, Any]] = {}
         for row in self.get_annotations():
             data = row.get("annot_data")
             if isinstance(data, dict):
+                if data.get("removed"):
+                    # Upstream's discovery filters tombstones
+                    # (`$.removed IS NULL`); a deleted highlight's skeleton
+                    # contributes no style.
+                    continue
                 style = data.get("style")
                 if isinstance(style, dict):
-                    which = style.get("which")
-                    kind = style.get("kind")
+                    if style.get("type") == "custom":
+                        kind = "custom"
+                        which = style.get("friendly_name") or style.get("which")
+                    else:
+                        kind = style.get("kind")
+                        which = style.get("which")
                     if isinstance(kind, str) and isinstance(which, str):
-                        styles.add((kind, which))
-        return [{"kind": k, "which": w} for k, w in sorted(styles)]
+                        key = (kind, which)
+                        if key not in styles:
+                            entry: dict[str, Any] = {"kind": kind, "which": which}
+                            for field, value in style.items():
+                                if field in ("kind", "type", "which", "friendly_name"):
+                                    continue
+                                if isinstance(value, (str, int, float, bool)):
+                                    entry[field] = value
+                            styles[key] = entry
+        return sorted(styles.values(), key=lambda e: (e["kind"], e["which"]))
 
     # --- Search & virtual library resolution ---
 
