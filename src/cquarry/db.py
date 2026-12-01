@@ -55,6 +55,39 @@ from cquarry.search import (
 _UNSET = object()
 
 
+def _backup_into(
+    src_conn: sqlite3.Connection,
+    dst: sqlite3.Connection,
+    *,
+    leash: float | None = None,
+    retries: int = 10,
+) -> None:
+    """One consistent backup-API copy (issue #36.6, executing the logged
+    snapshot-retry hardening candidate from the 2026-09-18 watch): step
+    128 pages at a time, optionally leashed (raising TimeoutError past
+    the deadline -- Python's backup retries a busy source forever, so the
+    leash is what bounds a held write lock), and restarting the whole
+    backup on transient SQLITE_IOERR / SQLITE_IOERR_SHORT_READ (upstream
+    ``_backup_database``'s shape: once a step fails with those the backup
+    object is dead, so it restarts; any other error is genuine). The
+    destination is removed between retries."""
+    for attempt in range(retries):
+        deadline = time.monotonic() + leash if leash is not None else None
+
+        def _leash(_status: int, _remaining: int, _total: int, _deadline: float | None = deadline) -> None:
+            if _deadline is not None and time.monotonic() > _deadline:
+                raise TimeoutError("snapshot backup leash tripped")
+
+        try:
+            src_conn.backup(dst, pages=128, progress=_leash)
+            return
+        except sqlite3.Error as e:
+            transient = "IOERR" in str(e) or "disk I/O error" in str(e).lower()
+            if attempt >= retries - 1 or not transient:
+                raise
+            time.sleep(0.2)
+
+
 def _snapshot_copy(src_path: str, tmp: str, leash: float = 10.0) -> None:
     """Snapshot a live database into ``tmp`` through sqlite3's backup API.
 
@@ -84,7 +117,7 @@ def _snapshot_copy(src_path: str, tmp: str, leash: float = 10.0) -> None:
     failure: Exception | None = None
     try:
         try:
-            src.backup(dst, progress=_leash)
+            _backup_into(src, dst, leash=leash)
         except (TimeoutError, sqlite3.Error) as e:
             failure = e
     finally:
@@ -310,7 +343,7 @@ class CalibreDB:
             os.makedirs(parent, exist_ok=True)
         dst = sqlite3.connect(dest)
         try:
-            self.conn.backup(dst)
+            _backup_into(self.conn, dst)
         finally:
             dst.close()
         return dest
@@ -352,7 +385,13 @@ class CalibreDB:
         reads are :meth:`get_comments` and ``get_book(include_comments=True)``.
         """
         if self._books_cache is not None:
-            return self._books_cache
+            # A shallow COPY (1.31.0, issue #36): the cached list itself
+            # never escapes, so a caller mutating the returned list (append,
+            # sort, remove) cannot corrupt the cache for every other reader.
+            # The row DICTS are still shared -- mutating a row's fields was
+            # always caller-owned data loss, documented; the list is what
+            # the issue names.
+            return list(self._books_cache)
         cur = self.conn.cursor()
         cur.execute(_BOOK_SELECT + " ORDER BY b.author_sort, b.sort")
         # First row wins per book: odd schemas carry duplicate
@@ -464,7 +503,8 @@ class CalibreDB:
             b["identifiers"] = imap.get(b["id"], {})
 
         self._books_cache = books
-        return self._books_cache
+        # Same shallow-copy contract as the cached return above (issue #36).
+        return list(self._books_cache)
 
     def _page_counts(self) -> dict[int, int]:
         """Book-id -> page-count map, native table first, custom column second.
