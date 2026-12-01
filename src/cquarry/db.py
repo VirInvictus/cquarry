@@ -3185,9 +3185,10 @@ class CalibreDB:
             f" a.timestamp, a.annot_id, a.annot_type, a.annot_data, rank"
             f" FROM {table} f JOIN annotations a ON a.id = f.rowid"
         )
-        params: list[Any] = []
+        params: list[Any] = [query]
+        sql += f" WHERE {table} MATCH ?"
         if book_id is not None:
-            sql += " WHERE a.book = ?"
+            sql += " AND a.book = ?"
             params.append(int(book_id))
         sql += " ORDER BY rank"
         if limit is not None:
@@ -3213,8 +3214,10 @@ class CalibreDB:
         table = "annotations_fts_stemmed" if stemmed else "annotations_fts"
         sql = f"SELECT COUNT(*) FROM {table} f JOIN annotations a ON a.id = f.rowid"
         params: list[Any] = []
+        params: list[Any] = [query]
+        sql += f" WHERE {table} MATCH ?"
         if book_id is not None:
-            sql += " WHERE a.book = ?"
+            sql += " AND a.book = ?"
             params.append(int(book_id))
         try:
             return self.conn.execute(sql, params).fetchone()[0]
