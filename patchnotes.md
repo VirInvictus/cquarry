@@ -1,3 +1,35 @@
+## v1.29.4 (2026-11-30)
+
+### The write-side surgical wave (issues #17, #19)
+
+Two contained fixes from the same 2026-11-30 audit wave, one patch release.
+
+- **Trash restores stop promoting editors to authors (#17).** Real
+  Calibre sidecars qualify the creator role in the OPF namespace
+  (`opf:role="edt"`), and ElementTree stores that under the Clark key,
+  so `_read_trash_opf`'s bare `role` probe defaulted every creator to
+  `aut`: restoring a trashed book rebuilt its author list with its
+  editors, translators, and illustrators in it. The role now resolves
+  both spellings, exactly like the identifier scheme beside it; only
+  `aut`/`author`/roleless creators become authors.
+- **Entity resolution goes exact-spelling first (#19).** The resolver's
+  NOCASE-only probe on a table holding pre-existing case-variant rows
+  (legacy fragmentation, binary UNIQUE) picked the lower-id variant and
+  the 1.28 re-case UPDATE then collided with the requested spelling's
+  own row: `set_publisher`/`set_series`/`set_authors` raised
+  IntegrityError on the exact spelling. The exact match wins before the
+  NOCASE fallback now, the same shape `add_tag`/`_write_pattern_a`
+  already use. On the same probe, the author re-case UPDATE stores the
+  piped create shape: it wrote the raw comma, breaking the
+  serialization invariant the INSERT path and upstream's AuthorsTable
+  write keep. The reconciled test pins the piped storage; hand-tuned
+  sorts still survive a re-case untouched.
+- 754 -> 761 tests (7 new: three exact-spelling-among-case-duplicates
+  resolver pins, the doubly-fragmented-table pin from the review pass,
+  the namespaced-role OPF parse, and the end-to-end restore; the
+  re-cased-storage test reconciled to the piped contract; every
+  behavioral test verified red against the unfixed tree).
+
 ## v1.29.3 (2026-11-30)
 
 ### The read-side wave (issues #20-#23)
