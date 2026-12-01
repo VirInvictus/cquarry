@@ -11,6 +11,7 @@ import unittest
 from datetime import UTC
 
 from cquarry.db import CalibreDB
+from cquarry.write import WritableCalibreDB
 
 
 class TestListBooks(unittest.TestCase):
@@ -4489,5 +4490,67 @@ class TestEntityNotes(unittest.TestCase):
         db = CalibreDB(self.db_path)
         try:
             self.assertEqual(db.get_entity_notes(), [])
+        finally:
+            db.close()
+
+
+class TestPrefDecodeAndBackup(unittest.TestCase):
+    """Issue #35: __class__-tagged pref values revive; the backup JSON
+    reads on the read side and writes on the write side."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.db_path = os.path.join(self.temp_dir, "metadata.db")
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT)")
+        conn.execute(
+            "CREATE TABLE preferences (key TEXT PRIMARY KEY, val TEXT NOT NULL DEFAULT '')"
+        )
+        conn.execute(
+            'INSERT INTO preferences (key, val) VALUES (?, ?)',
+            ("tags_plugin_restart_required", '{"__class__": "set", "__value__": ["a", "b"]}'),
+        )
+        conn.commit()
+        conn.close()
+
+    def tearDown(self):
+        shutil.rmtree(self.temp_dir)
+
+    def test_set_values_revive(self):
+        db = CalibreDB(self.db_path)
+        try:
+            self.assertEqual(
+                db.get_preference("tags_plugin_restart_required"), {"a", "b"}
+            )
+        finally:
+            db.close()
+
+    def test_backup_read(self):
+        with open(
+            os.path.join(self.temp_dir, "metadata_db_prefs_backup.json"), "wb"
+        ) as f:
+            f.write(b'{"library_uuid": "abc"}')
+        db = CalibreDB(self.db_path)
+        try:
+            self.assertEqual(db.metadata_db_prefs_backup(), {"library_uuid": "abc"})
+        finally:
+            db.close()
+
+    def test_backup_read_absent_is_none(self):
+        db = CalibreDB(self.db_path)
+        try:
+            self.assertIsNone(db.metadata_db_prefs_backup())
+        finally:
+            db.close()
+
+    def test_backup_write_round_trip(self):
+        wdb = WritableCalibreDB(self.db_path)
+        wdb.write_metadata_db_prefs_backup()
+        wdb.close()
+        db = CalibreDB(self.db_path)
+        try:
+            data = db.metadata_db_prefs_backup()
+            self.assertIsInstance(data, dict)
+            self.assertIn("tags_plugin_restart_required", data)
         finally:
             db.close()

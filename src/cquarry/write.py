@@ -3216,6 +3216,58 @@ class WritableCalibreDB:
             ).fetchone()[0]
         return count
 
+    def write_metadata_db_prefs_backup(self) -> str:
+        """Write ``metadata_db_prefs_backup.json`` beside metadata.db
+        (issue #35, upstream ``write_serialized``): the whole preferences
+        table JSON-encoded, ``set``/``datetime``/``bytearray`` values
+        tagged with their ``__class__`` so Calibre's own
+        ``read_serialized`` revives them. Returns the path. Calibre
+        rewrites this on every GUI close, so a cquarry-written copy is a
+        snapshot, not an authority.
+        """
+        prefs = {
+            k: v
+            for k, v in self._write_preferences_dump().items()
+        }
+        path = os.path.join(
+            os.path.dirname(self.db_path), "metadata_db_prefs_backup.json"
+        )
+
+        def _to_json(obj):
+            if isinstance(obj, set):
+                return {"__class__": "set", "__value__": tuple(obj)}
+            if isinstance(obj, datetime):
+                return {
+                    "__class__": "datetime.datetime",
+                    "__value__": obj.isoformat(),
+                }
+            if isinstance(obj, bytearray):
+                import base64
+
+                return {
+                    "__class__": "bytearray",
+                    "__value__": base64.standard_b64encode(bytes(obj)).decode("ascii"),
+                }
+            raise TypeError(repr(obj) + " is not JSON serializable")
+
+        with open(path, "wb") as f:
+            f.write(json.dumps(prefs, indent=2, default=_to_json).encode("utf-8"))
+        return path
+
+    def _write_preferences_dump(self) -> dict[str, Any]:
+        rows = self.conn.execute("SELECT key, val FROM preferences").fetchall()
+        prefs: dict[str, Any] = {}
+        for row in rows:
+            raw = row["val"]
+            if isinstance(raw, str) and raw.strip():
+                try:
+                    prefs[row["key"]] = json.loads(raw)
+                    continue
+                except json.JSONDecodeError:
+                    pass
+            prefs[row["key"]] = raw
+        return prefs
+
     def mark_for_pages_recount(
         self, book_ids: int | list[int] | tuple[int, ...]
     ) -> int:

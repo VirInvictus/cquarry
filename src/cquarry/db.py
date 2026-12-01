@@ -144,6 +144,27 @@ def _snapshot_copy(src_path: str, tmp: str, leash: float = 10.0) -> None:
         ) from failure
 
 
+def _decode_calibre_json(obj: dict) -> Any:
+    """json.load's object_hook reviving Calibre's ``__class__``-tagged
+    pref values (issue #35): ``set``, ``datetime.datetime`` (its ISO form,
+    assumed UTC), and ``bytearray`` (base64) -- upstream ``from_json``
+    (config_base.py:84). Anything else falls through unchanged, like
+    upstream's hook."""
+    custom = obj.get("__class__") if isinstance(obj, dict) else None
+    if custom == "set":
+        return set(obj["__value__"])
+    if custom == "datetime.datetime":
+        try:
+            return datetime.fromisoformat(obj["__value__"].replace("Z", "+00:00"))
+        except ValueError:
+            return obj
+    if custom == "bytearray":
+        import base64
+
+        return bytearray(base64.standard_b64decode(obj["__value__"]))
+    return obj
+
+
 def _discard_snapshot(tmp: str) -> None:
     # The failed snapshot's temp artifacts never leak: no CalibreDB holds
     # them yet (callers set their cleanup paths only after a successful
@@ -3107,6 +3128,24 @@ class CalibreDB:
 
     # --- Preferences (generic accessor) ---
 
+    def metadata_db_prefs_backup(self) -> dict[str, Any] | None:
+        """Read the library's ``metadata_db_prefs_backup.json`` (Calibre's
+        own backup, written on every GUI close; issue #35). Returns the
+        decoded dict or None when the file is absent/unreadable. The
+        same ``__class__`` decode as :meth:`_preferences` applies
+        (``set``/``datetime.datetime``/``bytearray`` revived).
+        """
+        path = os.path.join(
+            os.path.dirname(self.db_path), "metadata_db_prefs_backup.json"
+        )
+        if not os.path.exists(path):
+            return None
+        try:
+            with open(path, "rb") as f:
+                return json.load(f, object_hook=_decode_calibre_json)
+        except (json.JSONDecodeError, OSError):
+            return None
+
     def _preferences(self) -> dict[str, Any]:
         """Every row of the ``preferences`` table, JSON-decoded where it parses.
 
@@ -3123,7 +3162,9 @@ class CalibreDB:
                     raw = row["val"]
                     if isinstance(raw, str) and raw.strip():
                         try:
-                            prefs[row["key"]] = json.loads(raw)
+                            prefs[row["key"]] = json.loads(
+                                raw, object_hook=_decode_calibre_json
+                            )
                             continue
                         except json.JSONDecodeError:
                             pass
