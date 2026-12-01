@@ -2440,35 +2440,24 @@ class CalibreDB:
         this is :meth:`find_candidate_duplicates` (ISBN rule first);
         this is the stricter identity test.
         """
-        import re as _re
-
         def _norm(s: str) -> str:
-            return _re.sub(r"[^\w]", "", s, flags=_re.UNICODE).lower()
+            return re.sub(r"[^\w]", "", s, flags=re.UNICODE).lower()
 
-        def _title_words(s: str) -> list[str]:
-            return [w for w in (_norm(x) for x in s.split()) if w]
-
-        q_words = _title_words(title)
-        if not q_words:
-            return set()
         q_authors = {_norm(a) for a in authors if a and a.strip()}
         q_lang = (language or "").strip().lower() or None
+        # Upstream compares the TITLE SORT key (fuzzy) or the raw title
+        # (exact): title_sort strips the leading article, which is exactly
+        # why 'The Old Book' identifies as 'Old Book'.
+        # fuzzy: the FROZEN title_sort with its article suffix normalized
+        # away ('Old Book, The' -> 'old book'), which is upstream's
+        # fuzzy_title shape: leading articles may differ.
+        q_title = _norm(title_sort(title)) if fuzzy_title else _norm(title)
         out: set[int] = set()
         for b in self.get_all_books():
-            b_words = _title_words(b.get("title") or "")
-            if not b_words:
+            b_raw = title_sort(b.get("title") or "") if fuzzy_title else (b.get("title") or "")
+            b_title = _norm(re.sub(r",\s*the$", "", b_raw, flags=re.IGNORECASE)) if fuzzy_title else _norm(b_raw)
+            if not b_title or b_title != q_title:
                 continue
-            if fuzzy_title:
-                a, c = q_words, b_words
-                if len(a) != len(c):
-                    # Same core words modulo the first word.
-                    if a[1:] != c[1:]:
-                        continue
-                elif a != c:
-                    continue
-            else:
-                if _norm(b.get("title") or "") != _norm(title):
-                    continue
             b_authors = {_norm(a) for a in (b.get("authors") or [])}
             if not b_authors or not q_authors <= b_authors:
                 continue
