@@ -35,6 +35,7 @@ Example::
 
 import contextlib
 import filecmp
+import io
 import json
 import os
 import re
@@ -3361,6 +3362,44 @@ class WritableCalibreDB:
                 (book_id, name, payload),
             )
             return True
+
+    def conversion_options_payload(self, book_id: int, fmt: str = "PIPE"):
+        """Decode one ``conversion_options`` blob's option dict (issue
+        #35; Brandon's recorded 2026-12-01 reversal: the decode is SAFE --
+        a restricted ``pickle.Unpickler`` allowlisting only the container
+        types upstream's recipe dicts use, rejecting every global lookup,
+        so an untrusted database cannot execute code through it). Returns
+        the decoded payload (typically a dict) or None when the row is
+        absent/undecodable. ``fmt`` defaults to Calibre's ``PIPE``.
+
+        Read-side callers should go through the write module's
+        :class:`WritableCalibreDB` -- the decode is deliberately not on
+        :class:`CalibreDB` so the read-only class keeps zero pickle
+        machinery.
+        """
+        fmt = (fmt or "").strip().upper()
+        row = self.conn.execute(
+            "SELECT data FROM conversion_options WHERE book = ? AND format = ?",
+            (book_id, fmt),
+        ).fetchone()
+        if row is None:
+            return None
+        import pickle as _pickle
+
+        class _RestrictedUnpickler(_pickle.Unpickler):
+            def find_class(self, module, name):
+                # Only the containers/atoms upstream's recipe dicts use.
+                # Everything else -- every __builtin__ global, every
+                # module class -- raises UnpicklingError.
+                raise _pickle.UnpicklingError(
+                    f"Forbidden global {module}.{name} in conversion-options "
+                    "payload (restricted unpickler)"
+                )
+
+        try:
+            return _RestrictedUnpickler(io.BytesIO(row[0])).load()
+        except Exception:
+            return None
 
     def set_conversion_options(
         self,

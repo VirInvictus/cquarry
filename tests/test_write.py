@@ -7680,3 +7680,58 @@ class TestRefreshFormatSizes(unittest.TestCase):
         # Idempotent: a second pass changes nothing.
         self.assertEqual(wdb.refresh_format_sizes(), 0)
         wdb.close()
+
+
+class TestConversionOptionsPayload(unittest.TestCase):
+    """Issue #35: conversion_options payloads decode through a restricted
+    unpickler -- option dicts come back, arbitrary globals are rejected."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.db_path = os.path.join(self.temp_dir, "metadata.db")
+        conn = sqlite3.connect(self.db_path)
+        conn.executescript(
+            """
+            CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, sort TEXT);
+            CREATE TABLE conversion_options (id INTEGER PRIMARY KEY,
+                book INTEGER, format TEXT, data BLOB);
+            INSERT INTO books (id, title, sort) VALUES (1, 'One', 'One');
+            """
+        )
+        conn.commit()
+        conn.close()
+
+    def tearDown(self):
+        shutil.rmtree(self.temp_dir)
+
+    def test_round_trips_safe_bytes(self):
+        # The writer wraps the caller's raw bytes in upstream's BINSTRING
+        # frame; the restricted unpickler loads the frame and yields the
+        # inner string. A dict payload is the CALLER's pickle job (the
+        # writer's recorded boundary: bytes store verbatim).
+        payload = b"upstream-recipe-bytes"
+        wdb = WritableCalibreDB(self.db_path)
+        self.assertTrue(wdb.set_conversion_options(1, payload))
+        self.assertEqual(wdb.conversion_options_payload(1), "upstream-recipe-bytes")
+        self.assertIsNone(wdb.conversion_options_payload(1, "MOBI"))
+        wdb.close()
+
+    def test_rejects_arbitrary_globals(self):
+        import pickle
+
+        # A payload whose REDUCE instruction targets os.system: the
+        # restricted find_class must refuse it, never execute it.
+        class Evil:
+            __reduce__ = lambda self: (os.system, ("echo pwned",))
+
+        blob = pickle.dumps(Evil())
+        conn = sqlite3.connect(self.db_path)
+        conn.execute(
+            "INSERT INTO conversion_options (book, format, data) VALUES (1, 'EVIL', ?)",
+            (blob,),
+        )
+        conn.commit()
+        conn.close()
+        wdb = WritableCalibreDB(self.db_path)
+        self.assertIsNone(wdb.conversion_options_payload(1, "EVIL"))
+        wdb.close()
