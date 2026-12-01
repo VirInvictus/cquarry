@@ -212,7 +212,16 @@ def _read_trash_opf(opf_path: str) -> dict[str, Any]:
     for el in metadata:
         if _opf_localname(el.tag) != "creator":
             continue
-        role = (el.get("role") or "aut").strip().lower()
+        # Real Calibre sidecars qualify the role in the OPF namespace
+        # (opf:role="edt"); ElementTree stores it under the Clark key,
+        # so the bare probe alone defaulted every creator to "aut" and
+        # promoted editors and translators to authors (issue #17). The
+        # identifier scheme resolves the same pair of spellings below.
+        role = (
+            (el.get("role") or el.get("{http://www.idpf.org/2007/opf}role") or "aut")
+            .strip()
+            .lower()
+        )
         if role not in ("aut", "author"):
             continue
         name = "".join(el.itertext()).strip()
@@ -1053,15 +1062,27 @@ class WritableCalibreDB:
     def _author_row_for_name(self, name: str) -> sqlite3.Row | None:
         """The authors row an incoming display name resolves to, or None.
 
-        The raw spelling wins (rename_entity stores comma forms verbatim);
-        failing that, the piped form the create path stores. Upstream
-        resolves comma-name lookups against display-form keys (AuthorsTable
-        unserializes stored pipes back to commas on load), so its comma
-        inputs already reuse piped rows; direct SQL sees stored spellings,
-        so both forms are tried here to match that for comma inputs
-        (issue #5). Pipe-bearing inputs are handled at the set_authors/
-        add_book boundary instead, which normalizes them to display forms
-        exactly like upstream's authors write adapter (1.27).
+        The EXACT match wins before the NOCASE fallback, and the exact
+        probes run across BOTH spellings (raw first -- rename_entity
+        stores comma forms verbatim -- then the piped form the create
+        path stores) before any NOCASE probe: on a doubly-fragmented
+        table (a comma case-variant coexisting with the piped exact
+        row) a per-candidate order resolved the comma variant's NOCASE
+        hit and the re-case UPDATE then collided with the piped row's
+        UNIQUE spelling, while the exact piped row is the row to reuse
+        with no re-case at all (issue #19; the same exact-first shape
+        add_tag, _write_pattern_a, and add_custom_column_values use --
+        on Calibre-authored schemas the name columns declare COLLATE
+        NOCASE and both probes coincide, so the distinction is real on
+        binary-UNIQUE schemas, cquarry's fixtures included). Upstream
+        resolves comma-name lookups against display-form keys
+        (AuthorsTable unserializes stored pipes back to commas on load),
+        so its comma inputs already reuse piped rows; direct SQL sees
+        stored spellings, so both forms are tried here to match that for
+        comma inputs (issue #5). Pipe-bearing inputs are handled at the
+        set_authors/add_book boundary instead, which normalizes them to
+        display forms exactly like upstream's authors write adapter
+        (1.27).
 
         The row carries its stored ``name`` so the caller can detect a
         case-only hit (the 1.28 change_case re-case); NOCASE hits resolve
@@ -1069,6 +1090,13 @@ class WritableCalibreDB:
         fragmentation this library no longer creates) renames
         deterministically.
         """
+        for candidate in dict.fromkeys((name, name.replace(",", "|"))):
+            row = self.conn.execute(
+                "SELECT id, sort, name FROM authors WHERE name = ?",
+                (candidate,),
+            ).fetchone()
+            if row is not None:
+                return row
         for candidate in dict.fromkeys((name, name.replace(",", "|"))):
             row = self.conn.execute(
                 "SELECT id, sort, name FROM authors WHERE name = ? COLLATE NOCASE "
@@ -1122,9 +1150,12 @@ class WritableCalibreDB:
         ``change_case``, db/write.py: the ``allow_case_change=True`` default
         of the new-API write path), and the books linked to the renamed row
         are returned so the caller can touch them — every one of them shows
-        the entity under the new spelling now. Author rows are compared and
-        re-cased in the display form (stored pipes flip to commas); the
-        row's ``sort`` is deliberately NOT recomputed, matching upstream's
+        the entity under the new spelling now. Resolution is exact-spelling
+        first with the NOCASE fallback second (issue #19), and author rows
+        are compared in the display form (stored pipes flip to commas)
+        while the re-cased name stores in the piped create shape, Calibre's
+        serialization invariant on both sides (issue #19); the row's
+        ``sort`` is deliberately NOT recomputed, matching upstream's
         persisted shape (``change_case`` writes only the name column -- the
         recomputation it shows lives in session memory and reverts on
         reopen -- so a hand-tuned sort survives a case fix, and
@@ -1137,17 +1168,29 @@ class WritableCalibreDB:
         if table == "authors":
             row = self._author_row_for_name(name)
         else:
+            # Exact spelling first (issue #19, the add_tag shape): on a
+            # table holding pre-existing case-variant rows the NOCASE-only
+            # probe picked the lower-id variant and the re-case UPDATE
+            # below then collided with the exact spelling's own row.
             row = self.conn.execute(
-                f"SELECT id, {name_col} AS name FROM {table} "
-                f"WHERE {name_col} = ? COLLATE NOCASE ORDER BY id LIMIT 1",
+                f"SELECT id, {name_col} AS name FROM {table} WHERE {name_col} = ?",
                 (name,),
             ).fetchone()
+            if row is None:
+                row = self.conn.execute(
+                    f"SELECT id, {name_col} AS name FROM {table} "
+                    f"WHERE {name_col} = ? COLLATE NOCASE ORDER BY id LIMIT 1",
+                    (name,),
+                ).fetchone()
         if row is not None:
             if case_change:
                 stored = row["name"]
                 if table == "authors":
                     # Compare in the display form (upstream's id_map holds
-                    # unserialized names); the new spelling stores verbatim.
+                    # unserialized names); the new spelling stores in the
+                    # piped create shape (issue #19: the UPDATE wrote the
+                    # raw comma, breaking the serialization invariant the
+                    # INSERT path and upstream's AuthorsTable write keep).
                     stored_display = stored.replace("|", ",")
                     differs = stored_display != name and (
                         stored_display.lower() == name.lower()
@@ -1159,9 +1202,10 @@ class WritableCalibreDB:
                     # persisted shape (hand-tuned sorts survive; the
                     # asort_map recompute upstream shows is session memory
                     # that reverts on reopen).
+                    new_stored = name.replace(",", "|") if table == "authors" else name
                     self.conn.execute(
                         f"UPDATE {table} SET {name_col} = ? WHERE id = ?",
-                        (name, row["id"]),
+                        (new_stored, row["id"]),
                     )
                     fk = next(
                         fk

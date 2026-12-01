@@ -15,7 +15,7 @@ import unittest
 from datetime import UTC, datetime, timedelta, timezone
 
 from cquarry.db import CalibreDB
-from cquarry.write import WritableCalibreDB, register_udfs, title_sort
+from cquarry.write import WritableCalibreDB, _read_trash_opf, register_udfs, title_sort
 
 
 class TestTitleSort(unittest.TestCase):
@@ -4714,6 +4714,73 @@ class TestRestoreFromTrash(unittest.TestCase):
             wdb.move_book_from_trash(9)
         self.assertEqual(self._sql("SELECT COUNT(*) FROM books WHERE id = 9"), [(0,)])
 
+    # ------------------------------------------------------------------
+    # Issue #17: real Calibre sidecars qualify the creator role in the
+    # OPF namespace (opf:role="edt"); reading only the bare attribute
+    # defaulted every creator to "aut" and promoted editors and
+    # translators to authors on restore.
+    # ------------------------------------------------------------------
+
+    _NAMESPACED_OPF = (
+        "<?xml version='1.0' encoding='utf-8'?>\n"
+        '<package xmlns="http://www.idpf.org/2007/opf"'
+        ' unique-identifier="uuid_id" version="2.0">\n'
+        '  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"'
+        ' xmlns:opf="http://www.idpf.org/2007/opf">\n'
+        "    <dc:title>Role Test</dc:title>\n"
+        '    <dc:creator opf:role="aut">Real Author</dc:creator>\n'
+        '    <dc:creator opf:role="edt">Some Editor</dc:creator>\n'
+        '    <dc:creator opf:role="trl">Some Translator</dc:creator>\n'
+        '    <dc:identifier opf:scheme="UUID">role-test-uuid</dc:identifier>\n'
+        "  </metadata>\n"
+        "</package>"
+    )
+
+    def test_read_trash_opf_namespaced_creator_roles(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "metadata.opf")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(self._NAMESPACED_OPF)
+            parsed = _read_trash_opf(path)
+        self.assertEqual(parsed["authors"], ["Real Author"])
+        self.assertEqual(parsed["uuid"], "role-test-uuid")
+
+    def test_read_trash_opf_bare_roles_still_parse(self):
+        # The unprefixed spellings keep working for bare fixtures.
+        bare = self._NAMESPACED_OPF.replace('opf:role="', 'role="').replace(
+            'opf:scheme="', 'scheme="'
+        )
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "metadata.opf")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(bare)
+            parsed = _read_trash_opf(path)
+        self.assertEqual(parsed["authors"], ["Real Author"])
+
+    def test_restore_reads_namespaced_creator_roles(self):
+        rel, _book_dir = self._seed_book_dir(3)
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.conn.execute(
+                "INSERT INTO books (id, title, series_index, author_sort, path) "
+                "VALUES (3, 'Role Test', 1.0, 'Author, Real', ?)",
+                (rel,),
+            )
+            wdb.conn.commit()  # the raw INSERT opened an implicit transaction
+            wdb.set_authors(3, ["Real Author"])
+            wdb.remove_book(3, delete_files="trash")
+        # Overwrite the sidecar with the real Calibre shape (namespaced
+        # roles, one editor and one translator along for the ride).
+        opf_path = os.path.join(self.temp_dir, ".caltrash", "b", "3", "metadata.opf")
+        with open(opf_path, "w", encoding="utf-8") as f:
+            f.write(self._NAMESPACED_OPF)
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.move_book_from_trash(3)
+        # Only the aut creator becomes an author row.
+        self.assertEqual(
+            self._sql("SELECT name FROM authors WHERE id > 1"),
+            [("Real Author",)],
+        )
+
     def test_move_book_inside_failed_batch_rolls_back(self):
         _rel, book_dir = self._seed_book_dir(3)
         trashed = os.path.join(self.temp_dir, ".caltrash", "b", "3")
@@ -5786,8 +5853,12 @@ class TestAuthorCreationParity(unittest.TestCase):
 
     def test_piped_row_recases_to_display_form(self):
         # 1.28 (upstream change_case): a case-different display input
-        # re-cases the shared row; the stored all-caps pipe spelling gives
-        # way to the incoming display form and the sort recomputes from it.
+        # re-cases the shared row. Since 1.29.4 (issue #19) the stored
+        # spelling follows Calibre's serialization invariant -- the
+        # re-case UPDATE pipes the comma exactly like the INSERT path
+        # and upstream's AuthorsTable write does -- so the all-caps
+        # piped row converges to the display-cased PIPED spelling; the
+        # row's sort is untouched either way.
         conn = sqlite3.connect(self.db_path)
         conn.execute("INSERT INTO authors VALUES (1, 'LECKIE| ANN', 'Leckie, Ann')")
         conn.commit()
@@ -5796,7 +5867,7 @@ class TestAuthorCreationParity(unittest.TestCase):
             wdb.set_authors(1, ["Leckie, Ann"])
         self.assertEqual(
             self._sql("SELECT id, name, sort FROM authors"),
-            [(1, "Leckie, Ann", "Leckie, Ann")],
+            [(1, "Leckie| Ann", "Leckie, Ann")],
         )
 
     def test_comma_row_wins_over_piped_variant(self):
@@ -6178,6 +6249,108 @@ class TestCaseChangeParity(_WriteSideFixture, unittest.TestCase):
             self._sql2("SELECT id, name FROM publishers"), [(1, "Daw Books")]
         )
         self.assertEqual(self._sql2("SELECT COUNT(*) FROM metadata_dirtied"), [(0,)])
+
+    # ------------------------------------------------------------------
+    # Issue #19: the resolver's NOCASE-first probe on tables holding
+    # PRE-EXISTING case-variant rows (legacy fragmentation, binary
+    # UNIQUE) picked the lower-id variant and the re-case UPDATE then
+    # collided with the exact spelling's own row. The exact spelling
+    # resolves first now, matching add_tag/_write_pattern_a.
+    # ------------------------------------------------------------------
+
+    def test_exact_spelling_resolves_among_case_duplicates_publisher(self):
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("INSERT INTO publishers (id, name, sort) VALUES (1, 'daw', 'daw')")
+        conn.execute("INSERT INTO publishers (id, name, sort) VALUES (2, 'DAW', 'DAW')")
+        # The old variant stays linked, so the orphan prune can't eat it:
+        # both rows must survive the exact-spelling resolve untouched.
+        conn.execute("INSERT INTO books_publishers_link VALUES (2, 2, 1)")
+        conn.commit()
+        conn.close()
+        with self._wdb() as wdb:
+            self.assertTrue(wdb.set_publisher(1, "DAW"))
+        self.assertEqual(
+            self._sql2("SELECT id, name FROM publishers ORDER BY id"),
+            [(1, "daw"), (2, "DAW")],
+        )
+        self.assertEqual(
+            self._sql2("SELECT publisher FROM books_publishers_link ORDER BY book"),
+            [(2,), (1,)],
+        )
+
+    def test_exact_spelling_resolves_among_case_duplicates_series(self):
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("INSERT INTO series (id, name, sort) VALUES (1, 'daw', 'daw')")
+        conn.execute("INSERT INTO series (id, name, sort) VALUES (2, 'DAW', 'DAW')")
+        conn.execute("INSERT INTO books_series_link VALUES (2, 2, 1)")
+        conn.commit()
+        conn.close()
+        with self._wdb() as wdb:
+            self.assertTrue(wdb.set_series(1, "DAW"))
+        self.assertEqual(
+            self._sql2("SELECT id, name FROM series ORDER BY id"),
+            [(1, "daw"), (2, "DAW")],
+        )
+        self.assertEqual(
+            self._sql2("SELECT series FROM books_series_link ORDER BY book"),
+            [(2,), (1,)],
+        )
+
+    def test_exact_spelling_resolves_among_case_duplicates_author(self):
+        conn = sqlite3.connect(self.db_path)
+        conn.executescript(
+            """
+            INSERT INTO authors VALUES (3, 'daw', 'daw', '');
+            INSERT INTO authors VALUES (4, 'DAW', 'DAW', '');
+            INSERT INTO books_authors_link VALUES (3, 2, 3)
+            """
+        )
+        # Book 2 keeps the old variant linked, so the orphan prune cannot
+        # eat it: both rows survive the exact-spelling resolve untouched.
+        conn.commit()
+        conn.close()
+        with self._wdb() as wdb:
+            self.assertTrue(wdb.set_authors(1, ["DAW"]))
+        self.assertEqual(
+            self._sql2("SELECT id, name FROM authors ORDER BY id"),
+            [(1, "Zed A. Writer"), (3, "daw"), (4, "DAW")],
+        )
+        self.assertEqual(
+            self._sql2("SELECT author FROM books_authors_link WHERE book = 1"),
+            [(4,)],
+        )
+
+    def test_exact_across_spellings_wins_on_doubly_fragmented_table(self):
+        # The review pass over issue #19: rows 'LECKIE, ANN' (the
+        # rename_entity verbatim comma shape, case-variant) and
+        # 'Leckie| Ann' (the requested spelling's piped create shape)
+        # coexisting -- legacy/external SQL only, no cquarry verb
+        # produces this. A per-candidate probe resolved the comma
+        # variant's NOCASE hit and the piped re-case UPDATE then
+        # collided with row 4's UNIQUE spelling; the exact piped row
+        # must win resolution instead, with no re-case at all.
+        conn = sqlite3.connect(self.db_path)
+        conn.executescript(
+            """
+            INSERT INTO authors VALUES (3, 'LECKIE, ANN', 'Leckie, Ann', '');
+            INSERT INTO authors VALUES (4, 'Leckie| Ann', 'Leckie, Ann', '');
+            INSERT INTO books_authors_link VALUES (3, 2, 3)
+            """
+        )
+        conn.commit()
+        conn.close()
+        with self._wdb() as wdb:
+            self.assertTrue(wdb.set_authors(1, ["Leckie, Ann"]))
+        # The exact piped row (id 4) is the one linked; the case-variant
+        # comma row (still linked through book 2) stays untouched.
+        self.assertEqual(
+            self._sql2("SELECT author FROM books_authors_link WHERE book = 1"),
+            [(4,)],
+        )
+        self.assertEqual(
+            self._sql2("SELECT id, name FROM authors ORDER BY id"),
+            [(1, "Zed A. Writer"), (3, "LECKIE, ANN"), (4, "Leckie| Ann")],
+        )
 
 
 class TestPipedAuthorRoundTrip(unittest.TestCase):
