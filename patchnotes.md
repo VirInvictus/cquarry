@@ -1,3 +1,51 @@
+## v1.29.8 (2026-12-01)
+
+### The write-side file-safety wave (issues #27, #29, #26)
+
+The third batch of the 2026-12-01 audit wave: two file-integrity bugs
+and one bulk-path scan, shipped together over the write module.
+
+- **Renaming a book can no longer destroy a same-stem file (#27).**
+  The relayout's format rename verified the source existed and treated
+  the destination as freely replaceable: `os.replace` deleted a
+  distinct file a user had placed at the new stem (a side-by-side
+  export, a manually placed edition), taking its bytes with it, and
+  database snapshots could not restore them. The relayout now
+  preserves the occupant beside the book as
+  `<stem>.collision-<n>.<ext>` before the catalogued file takes its
+  name -- nothing overwritten, both files identified on disk -- and
+  case-only renames (samefile) rename in place exactly as before.
+- **A same-size format swap queues its dirtiness (#29).** `set_format`
+  short-circuited to a bare `return False` whenever the row's name and
+  size already matched, so a repaired/polished EPUB that happened to
+  land at the same byte length (attribute or ID repairs, ZIP repacks)
+  left the FTS extraction queue, the pages rescan flag, and the OPF
+  dirty marker untouched -- bindery-cli's install and CalibreQuarry's
+  polish both silently skipped Calibre's follow-up. The identical-row
+  path now runs the same queue writes a changed row does; only the row
+  write is skipped, so the False return keeps its documented meaning.
+- **Bulk imports stop paying one `data` scan per input (#26).** The
+  duplicate check's candidate query ran once per input file over
+  Calibre's `data` table, which has NO index (the `upper()` in the
+  probe defeated what little existed), making a B-book import
+  O(B x F). Candidates now come from a snapshot map built once per
+  writer and folded forward by `add_book`'s own inserts; a drift net
+  (`conn.total_changes` for this connection's unhooked mutations,
+  `PRAGMA data_version` for another process's committed writes) forces
+  a rebuild on anything else, so a missed hook costs a scan, never a
+  missed duplicate -- the never-imported-twice invariant stays
+  absolute, and batch rollbacks and failed commits invalidate the map.
+- 812 -> 822 tests (10 new: four relayout-collision shapes including
+  the batched and chained renames and the case-only control, the
+  one-build-per-batch scaling proof, the same-batch refusal, two
+  drift-net pins, and two review-pass regressions -- the author
+  re-case relayout staying a duplicate source and the NULL-format row
+  skipping the snapshot build; six of the new tests verified red
+  against the trees that lacked their fixes, the rest pin behavior
+  that holds on both trees. The pre-existing pin
+  `test_identical_set_format_queues_nothing` was rewritten to the new
+  contract -- the old no-op queueing was the bug.)
+
 ## v1.29.7 (2026-12-01)
 
 ### The commit-integrity wave (issues #24, #28)
