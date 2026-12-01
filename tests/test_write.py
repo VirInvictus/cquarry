@@ -3233,6 +3233,333 @@ class TestBatchFlushFailure(unittest.TestCase):
             wdb.close()
 
 
+class _KiCommitProxy:
+    """Forwards everything to a real connection; commit() raises
+    KeyboardInterrupt either before the real commit runs (after=False) or
+    right after it succeeded (after=True). sqlite3.Connection.commit is
+    read-only, so the injection rides a forwarding proxy (the review-pass
+    gate tests)."""
+
+    def __init__(self, real, after):
+        self._real = real
+        self._after = after
+
+    def commit(self):
+        if not self._after:
+            raise KeyboardInterrupt
+        self._real.commit()
+        raise KeyboardInterrupt
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+class TestFailedBatchCommit(unittest.TestCase):
+    """Issues #24 and #28: a REAL SQLITE_BUSY at the outermost commit must
+    end the pass exactly like a failed one (SQL undone, queued fs work
+    dropped, add_book's directories compensated), and a savepoint rollback
+    inside a batch must discard the fs ops its setter queued (the queue
+    watermark), never flush them against resurrected rows."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.db_path = os.path.join(self.temp_dir, "metadata.db")
+        conn = sqlite3.connect(self.db_path)
+        conn.executescript(
+            """
+            CREATE TABLE books (
+                id INTEGER PRIMARY KEY, title TEXT, sort TEXT, author_sort TEXT,
+                timestamp TEXT, pubdate TEXT, series_index REAL,
+                has_cover INTEGER DEFAULT 0, uuid TEXT, path TEXT,
+                last_modified TEXT
+            );
+            CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT UNIQUE, sort TEXT);
+            CREATE TABLE books_authors_link (id INTEGER PRIMARY KEY, book INTEGER, author INTEGER);
+            CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT UNIQUE);
+            CREATE TABLE books_tags_link (id INTEGER PRIMARY KEY, book INTEGER, tag INTEGER);
+            CREATE TABLE publishers (id INTEGER PRIMARY KEY, name TEXT UNIQUE);
+            CREATE TABLE books_publishers_link (id INTEGER PRIMARY KEY, book INTEGER, publisher INTEGER);
+            CREATE TABLE series (id INTEGER PRIMARY KEY, name TEXT UNIQUE);
+            CREATE TABLE books_series_link (id INTEGER PRIMARY KEY, book INTEGER, series INTEGER);
+            CREATE TABLE ratings (id INTEGER PRIMARY KEY, rating INTEGER UNIQUE);
+            CREATE TABLE books_ratings_link (id INTEGER PRIMARY KEY, book INTEGER, rating INTEGER);
+            CREATE TABLE languages (id INTEGER PRIMARY KEY, lang_code TEXT UNIQUE);
+            CREATE TABLE books_languages_link (id INTEGER PRIMARY KEY, book INTEGER, lang_code INTEGER);
+            CREATE TABLE custom_columns (
+                id INTEGER PRIMARY KEY, label TEXT UNIQUE, name TEXT, datatype TEXT,
+                editable BOOL DEFAULT 1, display TEXT DEFAULT '{}',
+                is_multiple BOOL DEFAULT 0, normalized BOOL DEFAULT 0
+            );
+            CREATE TABLE metadata_dirtied (id INTEGER PRIMARY KEY,
+                book INTEGER NOT NULL, UNIQUE(book));
+            CREATE TABLE data (id INTEGER PRIMARY KEY, book INTEGER,
+                format TEXT, uncompressed_size INTEGER, name TEXT);
+            CREATE TRIGGER books_delete_trg AFTER DELETE ON books
+            BEGIN
+                DELETE FROM books_authors_link WHERE book = OLD.id;
+                DELETE FROM books_tags_link WHERE book = OLD.id;
+                DELETE FROM books_publishers_link WHERE book = OLD.id;
+                DELETE FROM books_series_link WHERE book = OLD.id;
+                DELETE FROM books_ratings_link WHERE book = OLD.id;
+                DELETE FROM books_languages_link WHERE book = OLD.id;
+                DELETE FROM data WHERE book = OLD.id;
+            END;
+            INSERT INTO books (id, title) VALUES (1, 'Doomed'), (2, 'Kept');
+            """
+        )
+        conn.commit()
+        conn.close()
+
+    def tearDown(self):
+        shutil.rmtree(self.temp_dir)
+
+    def _sql(self, query):
+        conn = sqlite3.connect(self.db_path)
+        try:
+            return [tuple(r) for r in conn.execute(query).fetchall()]
+        finally:
+            conn.close()
+
+    def _book_path(self, book_id):
+        return self._sql(f"SELECT path FROM books WHERE id = {book_id}")[0][0]
+
+    def _book_dir(self, book_id):
+        return os.path.join(self.temp_dir, *self._book_path(book_id).split("/"))
+
+    def _seed_epub(self, payload=b"EPUBPAYLOAD"):
+        src = os.path.join(self.temp_dir, "seed.epub")
+        with open(src, "wb") as f:
+            f.write(payload)
+        return src
+
+    def _hold_shared_lock(self):
+        """An independent reader holding SHARED: BEGIN + SELECT in DELETE
+        journal mode. The writer's RESERVED (its BEGIN IMMEDIATE) coexists
+        with SHARED, so the batch body proceeds; only the COMMIT's
+        EXCLUSIVE promotion blocks."""
+        reader = sqlite3.connect(self.db_path)
+        reader.execute("BEGIN")
+        reader.execute("SELECT id FROM books").fetchall()
+        return reader
+
+    def test_failed_commit_unwound_compensates_like_a_failed_batch(self):
+        # Issue #24, case 1: the commit exception unwinds both contexts.
+        wdb = WritableCalibreDB(self.db_path)
+        wdb.conn.execute("PRAGMA busy_timeout=0")
+        reader = self._hold_shared_lock()
+        try:
+            with (
+                self.assertRaises(sqlite3.OperationalError),
+                wdb,
+                wdb.batch(),
+            ):
+                new_id = wdb.add_book(
+                    "Commit Failure", ["Audit"], formats=[self._seed_epub()]
+                )
+                # Inside the batch the queue and dirs are still live
+                # (the compensation has not run yet); only the SQL
+                # is pending.
+                self.assertEqual(len(wdb._batch_dirs), 1)
+            # The compensation ran during the unwind (the connection closes
+            # with the writer context, so the state probes come from disk).
+            expected_dir = os.path.join(
+                self.temp_dir, "Audit", f"Commit Failure ({new_id})"
+            )
+            self.assertEqual(
+                self._sql("SELECT id FROM books WHERE title = 'Commit Failure'"), []
+            )
+            self.assertFalse(os.path.exists(expected_dir))
+            self.assertEqual(wdb._pending_post_commit, [])
+            self.assertEqual(wdb._savepoint_stack, [])
+        finally:
+            reader.rollback()
+            reader.close()
+        # Books 1/2 survive untouched.
+        self.assertEqual(
+            self._sql("SELECT id FROM books WHERE id IN (1, 2) ORDER BY id"),
+            [(1,), (2,)],
+        )
+
+    def test_failed_commit_caught_inside_writer_cannot_publish_through_exit(self):
+        # Issue #24, case 2: the caller catches the commit error INSIDE the
+        # writer context and exits normally. The old shape left the pass's
+        # SQL pending and the context exit's bare _commit() published it --
+        # the book row committed with has_cover=1 while its deferred cover
+        # never landed. The failed pass must be dead: rollback + queue drop
+        # at the batch exit, so the context exit commits nothing.
+        png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 24
+        wdb = WritableCalibreDB(self.db_path)
+        wdb.conn.execute("PRAGMA busy_timeout=0")
+        reader = self._hold_shared_lock()
+        caught = None
+        new_id = None
+        try:
+            with wdb:
+                try:
+                    with wdb.batch():
+                        new_id = wdb.add_book(
+                            "Commit Failure", ["Audit"], formats=[self._seed_epub()]
+                        )
+                        wdb.set_cover(new_id, png)
+                except sqlite3.OperationalError as e:
+                    caught = e
+                # Still inside the writer context: the failed pass must be
+                # fully dead already, so the context exit's bare _commit()
+                # runs against a rolled-back, queue-less connection.
+                self.assertFalse(wdb.conn.in_transaction)
+                self.assertEqual(wdb._pending_post_commit, [])
+                self.assertEqual(wdb._savepoint_stack, [])
+        finally:
+            reader.rollback()
+            reader.close()
+        self.assertIsNotNone(caught)
+        expected_dir = os.path.join(
+            self.temp_dir, "Audit", f"Commit Failure ({new_id})"
+        )
+        self.assertEqual(
+            self._sql("SELECT id FROM books WHERE title = 'Commit Failure'"), []
+        )
+        self.assertFalse(os.path.exists(expected_dir))
+        wdb.close()
+
+    def test_savepoint_rollback_discards_its_setters_queued_fs_ops(self):
+        # Issue #28: setter 1 queues a relayout then fails; the caught
+        # failure's savepoint rollback must trim the queue back to the
+        # watermark, so the batch's commit never moves book 1's directory.
+        wdb = WritableCalibreDB(self.db_path)
+        b1 = wdb.add_book("Anchor", ["Audit"])
+        b2 = wdb.add_book("Keeper", ["Audit"])
+        anchor_dir = self._book_dir(b1)
+        keeper_dir = self._book_dir(b2)
+        self.assertTrue(os.path.isdir(anchor_dir))
+        orig_commit = wdb._commit
+
+        def fail_once():
+            wdb._commit = orig_commit
+            raise sqlite3.OperationalError(
+                "simulated failure after the relayout queued"
+            )
+
+        wdb._commit = fail_once
+        with wdb.batch():
+            with self.assertRaises(sqlite3.OperationalError):
+                wdb.update_title(b1, "Ghost Title")
+            wdb.update_title(b2, "Keeper Renamed")
+        self.assertEqual(wdb._savepoint_stack, [])
+        # Book 1: rows AND directory stay at the old spelling.
+        self.assertEqual(
+            self._sql(f"SELECT title, path FROM books WHERE id = {b1}"),
+            [("Anchor", f"Audit/Anchor ({b1})")],
+        )
+        self.assertTrue(os.path.isdir(anchor_dir))
+        self.assertFalse(
+            os.path.exists(os.path.join(self.temp_dir, "Audit", f"Ghost Title ({b1})"))
+        )
+        # Book 2: the clean setter's rename went through end to end.
+        self.assertEqual(
+            self._sql(f"SELECT title, path FROM books WHERE id = {b2}"),
+            [("Keeper Renamed", f"Audit/Keeper Renamed ({b2})")],
+        )
+        self.assertTrue(
+            os.path.isdir(
+                os.path.join(self.temp_dir, "Audit", f"Keeper Renamed ({b2})")
+            )
+        )
+        self.assertFalse(os.path.exists(keeper_dir))
+        wdb.close()
+
+    def test_savepoint_rollback_keeps_earlier_setters_queue_entries(self):
+        # Issue #28's other half: an EARLIER clean setter's queued relayout
+        # survives a later setter's caught failure and still flushes at the
+        # batch commit.
+        wdb = WritableCalibreDB(self.db_path)
+        b1 = wdb.add_book("First", ["Audit"])
+        b2 = wdb.add_book("Doomed", ["Audit"])
+        first_dir = self._book_dir(b1)
+        orig_commit = wdb._commit
+
+        def fail_once():
+            wdb._commit = orig_commit
+            raise sqlite3.OperationalError("simulated failure after queueing")
+
+        with wdb.batch():
+            # The FIRST setter must succeed (it is the entry the test
+            # protects), so the poison lands only on the second call.
+            wdb.update_title(b1, "Renamed First")
+            wdb._commit = fail_once
+            with self.assertRaises(sqlite3.OperationalError):
+                wdb.update_title(b2, "Ghost Second")
+        # The first rename flushed (its op predates the failing savepoint).
+        self.assertTrue(
+            os.path.isdir(os.path.join(self.temp_dir, "Audit", f"Renamed First ({b1})"))
+        )
+        self.assertFalse(os.path.exists(first_dir))
+        # The failing setter's rename did not.
+        self.assertEqual(
+            self._sql(f"SELECT title, path FROM books WHERE id = {b2}"),
+            [("Doomed", f"Audit/Doomed ({b2})")],
+        )
+        self.assertTrue(os.path.isdir(self._book_dir(b2)))
+        self.assertEqual(wdb._savepoint_stack, [])
+        wdb.close()
+
+    def test_keyboardinterrupt_before_the_commit_compensates(self):
+        # The gate's other half: BaseException breadth is deliberate. A
+        # Ctrl-C BEFORE the commit ran (in_transaction True) is a failed
+        # pass and compensates, the same rule the setters' BaseException
+        # rollbacks follow.
+        wdb = WritableCalibreDB(self.db_path)
+        wdb.conn = _KiCommitProxy(wdb.conn, after=False)
+        with self.assertRaises(KeyboardInterrupt), wdb.batch():
+            new_id = wdb.add_book("Vanished", ["Audit"], formats=[self._seed_epub()])
+            expected_dir = os.path.join(self.temp_dir, "Audit", f"Vanished ({new_id})")
+        self.assertEqual(self._sql("SELECT id FROM books WHERE title = 'Vanished'"), [])
+        self.assertFalse(os.path.exists(expected_dir))
+        self.assertEqual(wdb._pending_post_commit, [])
+        self.assertEqual(wdb._batch_dirs, [])
+        self.assertEqual(wdb._savepoint_stack, [])
+        wdb.close()
+
+    def test_keyboardinterrupt_after_a_landed_commit_keeps_committed_books(self):
+        # Review pass on #24: the ungated compensation arm rmtree'd
+        # committed books' directories when an async exception was
+        # delivered after the commit's C call returned (in_transaction
+        # False). The gate skips compensation then: rows and files agree,
+        # and the committed pass's retry tail stays queued (1.20.1).
+        wdb = WritableCalibreDB(self.db_path)
+        wdb.conn = _KiCommitProxy(wdb.conn, after=True)
+        d2 = os.path.join(self.temp_dir, "Doomed (2)")
+        os.makedirs(d2)
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("UPDATE books SET path = 'Doomed (2)' WHERE id = 2")
+        conn.commit()
+        conn.close()
+        with self.assertRaises(KeyboardInterrupt), wdb.batch():
+            new_id = wdb.add_book("Survivor", ["Audit"], formats=[self._seed_epub()])
+            expected_dir = os.path.join(self.temp_dir, "Audit", f"Survivor ({new_id})")
+            wdb.remove_book(2, delete_files="permanent")
+        # The commit LANDED: both rows are as committed ...
+        self.assertEqual(
+            self._sql(f"SELECT id, title FROM books WHERE id = {new_id}"),
+            [(new_id, "Survivor")],
+        )
+        self.assertEqual(self._sql("SELECT id FROM books WHERE id = 2"), [])
+        # ... the new book's directory SURVIVES (no compensation ran) ...
+        self.assertTrue(os.path.isdir(expected_dir))
+        self.assertTrue(
+            os.path.isfile(os.path.join(expected_dir, "Survivor - Audit.epub"))
+        )
+        # ... book 2's removal is still pending for a retried flush ...
+        self.assertEqual(
+            len([e for e in wdb._pending_post_commit if e[0] == "removal"]), 1
+        )
+        self.assertTrue(os.path.isdir(d2))
+        # ... and the batch state reset as always.
+        self.assertEqual(wdb._batch_dirs, [])
+        self.assertEqual(wdb._savepoint_stack, [])
+        wdb.close()
+
+
 class TestFtsDirtying(unittest.TestCase):
     """C.4: format writes keep Calibre's FTS index and page counts honest
     (dirtied_formats queue + books_pages_link.needs_scan)."""

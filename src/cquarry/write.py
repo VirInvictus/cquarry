@@ -511,8 +511,13 @@ class WritableCalibreDB:
         # Per-setter SAVEPOINT stack while inside a batch() (1.29.5, issue
         # #18): _begin opens one, _commit releases it, and a caught failure
         # rolls back to it -- this setter's partial writes vanish while the
-        # pass stays usable.
-        self._savepoint_stack: list[str] = []
+        # pass stays usable. Each entry carries the _pending_post_commit
+        # watermark at open (1.29.7, issue #28): rolling the savepoint back
+        # also discards every fs op queued since it opened, exactly like
+        # the SQL it rolls back -- without the watermark a caught setter
+        # failure left its relayout/cover op queued and the batch's commit
+        # executed it against resurrected rows.
+        self._savepoint_stack: list[tuple[str, int]] = []
 
     # -- lifecycle --
 
@@ -557,7 +562,7 @@ class WritableCalibreDB:
                 self.conn.execute("BEGIN IMMEDIATE")
             name = f"cq_sp_{len(self._savepoint_stack) + 1}"
             self.conn.execute(f"SAVEPOINT {name}")
-            self._savepoint_stack.append(name)
+            self._savepoint_stack.append((name, len(self._pending_post_commit)))
             return
         self.conn.execute("BEGIN IMMEDIATE")
 
@@ -597,7 +602,41 @@ class WritableCalibreDB:
             if self._batch_depth == 0:
                 try:
                     if ok and not self._batch_poisoned:
-                        self.conn.commit()
+                        try:
+                            self.conn.commit()
+                        except BaseException:
+                            # A REJECTED commit (issue #24): SQLite commit is
+                            # atomic, so a busy/IO rejection leaves the
+                            # transaction open and uncommitted. The pass
+                            # must end exactly like a failed one: undo the
+                            # SQL, drop the queued fs work (its rows no
+                            # longer exist), and compensate the directories
+                            # add_book created -- then re-raise. Skipping
+                            # this arm stranded copied files with no rows,
+                            # and a caller that caught the error inside a
+                            # writer context published the dead pass through
+                            # the context exit's bare _commit().
+                            #
+                            # The in_transaction gate: an async exception
+                            # (Ctrl-C) delivered after the commit's C call
+                            # returned lands here with the rows ALREADY
+                            # COMMITTED -- in_transaction False. Compensating
+                            # then would delete committed books' directories
+                            # and drop the committed pass's retry tail; such
+                            # an exception propagates untouched instead,
+                            # rows and files in agreement, the queue left for
+                            # a retried flush (the 1.20.1 post-commit
+                            # contract). The breadth is deliberate: a Ctrl-C
+                            # BEFORE the commit ran (in_transaction True) is
+                            # a failed pass and compensates, the same rule
+                            # the setters' BaseException rollbacks follow.
+                            if self.conn.in_transaction:
+                                with contextlib.suppress(sqlite3.Error):
+                                    self.conn.rollback()
+                                self._pending_post_commit.clear()
+                                for orphan in self._batch_dirs:
+                                    shutil.rmtree(orphan, ignore_errors=True)
+                            raise
                         # CAUSAL order (issue #16): the queue is one FIFO
                         # list now, so a cover queued before a rename rides
                         # that rename's directory move, and a removal queued
@@ -622,9 +661,13 @@ class WritableCalibreDB:
                     # Reset BEFORE propagating: a flush failure after the
                     # COMMIT must not leave this batch's directories queued
                     # for a LATER failed exit to rmtree -- those directories
-                    # hold committed books now.
+                    # hold committed books now. The savepoint stack clears
+                    # here too (issue #24/#28): no entry may survive ANY
+                    # outermost exit, or the next batch's watermarks and
+                    # savepoint releases stack onto stale names.
                     self._batch_dirs.clear()
                     self._batch_poisoned = False
+                    self._savepoint_stack.clear()
             elif not ok:
                 # An inner batch's exception must stick even when the caller
                 # catches it: the inner segment's partial writes are still
@@ -718,7 +761,7 @@ class WritableCalibreDB:
         and the savepoint slot is freed."""
         if self._batch_depth:
             if self._savepoint_stack:
-                name = self._savepoint_stack.pop()
+                name, _mark = self._savepoint_stack.pop()
                 self.conn.execute(f"RELEASE SAVEPOINT {name}")
             return
         self.conn.commit()
@@ -731,10 +774,14 @@ class WritableCalibreDB:
         discarded and the batch keeps everything before them. Both the
         exception-unwind calls and the benign no-op early returns land
         here; an empty savepoint discards nothing, so the benign path is
-        a harmless release."""
+        a harmless release. The queue is trimmed to the savepoint's
+        watermark (issue #28): entries appended since it opened die with
+        the rolled-back SQL, entries queued by earlier clean setters
+        stay."""
         if self._batch_depth:
             if self._savepoint_stack:
-                name = self._savepoint_stack.pop()
+                name, queue_mark = self._savepoint_stack.pop()
+                del self._pending_post_commit[queue_mark:]
                 self.conn.execute(f"ROLLBACK TO SAVEPOINT {name}")
                 self.conn.execute(f"RELEASE SAVEPOINT {name}")
             return
