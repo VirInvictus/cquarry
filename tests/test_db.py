@@ -4584,9 +4584,42 @@ class TestBulkHelperTrio(unittest.TestCase):
             " pubdate, last_modified, series_index, path, has_cover)"
             " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [
-                (1, "Old Book", "Old Book", "Alice", "2020-01-01T00:00:00+00:00", "2020-01-01", "2020-01-01", 1.0, "A/Old Book (1)", 0),
-                (2, "The Old Book", "Old Book", "Alice", "2025-06-01T00:00:00+00:00", "2025-06-01", "2025-06-01", 2.0, "A/The Old Book (2)", 0),
-                (3, "Unrelated", "Unrelated", "Bob", "2025-06-01T00:00:00+00:00", "2025-06-01", "2025-06-01", 3.0, "B/Unrelated (3)", 0),
+                (
+                    1,
+                    "Old Book",
+                    "Old Book",
+                    "Alice",
+                    "2020-01-01T00:00:00+00:00",
+                    "2020-01-01",
+                    "2020-01-01",
+                    1.0,
+                    "A/Old Book (1)",
+                    0,
+                ),
+                (
+                    2,
+                    "The Old Book",
+                    "Old Book",
+                    "Alice",
+                    "2025-06-01T00:00:00+00:00",
+                    "2025-06-01",
+                    "2025-06-01",
+                    2.0,
+                    "A/The Old Book (2)",
+                    0,
+                ),
+                (
+                    3,
+                    "Unrelated",
+                    "Unrelated",
+                    "Bob",
+                    "2025-06-01T00:00:00+00:00",
+                    "2025-06-01",
+                    "2025-06-01",
+                    3.0,
+                    "B/Unrelated (3)",
+                    0,
+                ),
             ],
         )
         c.execute("CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT)")
@@ -4642,7 +4675,7 @@ class TestBulkHelperTrio(unittest.TestCase):
         )
         c.execute(
             "INSERT INTO books_plugin_data (book, name, val) VALUES"
-            " (1, 'reader', '{\"position\": 0.5}'),"
+            " (1, 'reader', '{\"position\": 0.5}')"
         )
         c.execute(
             "INSERT INTO books_plugin_data (book, name, val) VALUES"
