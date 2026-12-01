@@ -3,7 +3,7 @@
 The full per-method reference. The [README](README.md) keeps the hero, the
 quick-starts, and the search grammar; everything callable lives here.
 
-**Version:** 1.29.9
+**Version:** 1.30.0
 
 ## Public API
 
@@ -36,7 +36,7 @@ with CalibreDB("/path/to/metadata.db") as db:
 |--------|---------|-------------|
 | `get_all_books()` | `list[dict[str, Any]]` | Every book in the library, pre-hydrated with `authors`, `author_sorts`, `author_links` (parallel arrays), `tags`, `series`, `rating`, `publisher`, `languages`, `formats`, `title_sort`, `author_sort`, `timestamp`, `pubdate`, `last_modified`, `has_cover`, `series_index`, `size`, `pages`, `uuid`, `identifiers`, and `path`. `authors`, `tags`, `languages`, and `formats` are exposed natively as `list[str]` arrays. Results are cached after the first call. |
 | `get_book(book_id, include_comments=False)` | `dict[str, Any] \| None` | Fetch one hydrated record (same shape as a `get_all_books()` row, including `size`, `uuid`, and `identifiers`) without scanning the library. `include_comments=True` adds the raw stored HTML under `comments` via the lazy single-book read (since 1.29.3 it never triggers the bulk comments load the search sweep uses). |
-| `get_book_by_uuid(uuid)` | `dict[str, Any] \| None` | One hydrated book by its per-book uuid (since 1.24.0, the Calibre-Companion endpoint shape; upstream `lookup_by_uuid`): case-insensitive match, `None` on miss. |
+| `get_book_by_uuid(uuid)` | `dict[str, Any] \| None` | One hydrated book by its per-book uuid (since 1.24.0, the Calibre-Companion endpoint shape; upstream `lookup_by_uuid`): case-insensitive match, `None` on miss. Since 1.30.0 (issue #36) the lookup rides a lazy `{uuid.lower(): id}` map off the cached rows (Calibre's schema has no uuid index; the old per-call SQL scanned `books`). |
 | `get_all_formats()` | `dict[int, list[str]]` | Every book's format list in one cached map (since 1.24.0): the bulk shape of `get_formats()`'s keys for whole-shelf rendering. |
 | `get_entity_book_ids(kind, name)` | `set[int]` | The id-set half of `get_entities` (since 1.24.0): books carrying one entity value, case-insensitive. Tags follow the engine's anchored rule (`Foo` includes `Foo.*`); kinds are authors/series/publishers/tags/languages (ratings have no name; a rating slice is `search("rating:...")`). Unknown names are an empty set. Author names resolve in either storage spelling since 1.29.3 (issue #23): the display comma form and Calibre's piped create shape both answer, while the hydrated rows stay raw. |
 | `get_comments(book_id=None)` | `dict[int, str]` | Raw comments HTML keyed by book id. Pass `book_id` to scope the read, otherwise returns all catalogued comments. |
@@ -263,7 +263,7 @@ Utility functions used across the ecosystem. All are importable from `cquarry.he
 
 | Function | Returns | Description |
 |----------|-----------|-------------|
-| `detect_series_gaps(indices_str, max_index)` | `list[int]` | Given a comma-separated string of series indices and the maximum index, return the sorted list of missing integer entries (e.g. indices `"1,3,5"` with max 5 returns `[2, 4]`). |
+| `detect_series_gaps(indices_str, max_index)` | `list[int]` | Given a comma-separated string of series indices and the maximum index, return the sorted list of missing integer entries (e.g. indices `"1,3,5"` with max 5 returns `[2, 4]`). The gaps walk the sorted present indices since 1.30.0 (issue #31), so a year-indexed series no longer materializes a 2000-entry expected set and a non-finite `max_index` returns `[]` instead of crashing. |
 
 #### Image dimensions
 
@@ -278,7 +278,7 @@ Utility functions used across the ecosystem. All are importable from `cquarry.he
 
 | Function | Returns | Description |
 |----------|-----------|-------------|
-| `color(text, code)` | `str` | Wrap text in ANSI escape codes if stdout is a TTY; return the text unchanged otherwise. Predefined codes: `C_HEADER` (bold yellow), `C_TITLE` (bold cyan), `C_ERR` (bold red), `C_WARN` (bold magenta), `C_DIM` (dim). |
+| `color(text, code)` | `str` | Wrap text in ANSI escape codes if stdout is a TTY and `NO_COLOR` is unset (no-color.org: any non-empty value suppresses, empty counts as unset; since 1.30.0, issue #31); return the text unchanged otherwise. Predefined codes: `C_HEADER` (bold yellow), `C_TITLE` (bold cyan), `C_ERR` (bold red), `C_WARN` (bold magenta), `C_DIM` (dim). |
 
 ### Config (from `cquarry.config`)
 
@@ -424,7 +424,7 @@ appear here.
 | `author_stats(db)` | `list[dict[str, Any]]` | Per primary author: `{author, book_count, avg_rating, rated_count, formats}`; star-scale average over rated books only (`0.0` when none), sorted count-descending then name; authorless books skipped. |
 | `genre_distribution(db)` | `dict[str, float]` | Share of the whole library per hierarchical-tag node: subtree rollup (a book counted once per node even when its tags share an ancestor, so multi-genre books can push the sum over 1.0), depth-first with parents before children, siblings share-descending then name, `"untagged"` last. |
 | `rating_distribution(db)` | `dict[float \| str, int]` | Books per star rating, ascending on the half-step scale, `"unrated"` last. |
-| `vl_overlap(db, names=None)` | `dict[tuple[str, ...], list[int]]` | Books shared by two or more virtual libraries, wing names sorted in each key. `names` restricts the wings (unknown names raise through `resolve_vl`); single-wing books appear nowhere. |
+| `vl_overlap(db, names=None, *, max_arity=None)` | `dict[tuple[str, ...], list[int]]` | Books shared by two or more virtual libraries, wing names sorted in each key. `names` restricts the wings (unknown names raise through `resolve_vl`); single-wing books appear nowhere. `max_arity` (since 1.30.0, issue #31) caps the combination size -- a book in W wings contributes 2^W-W-1 keys; None (the default) stays unbounded. |
 
 
 ## Search Grammar

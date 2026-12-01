@@ -1,3 +1,48 @@
+## v1.30.0 (2026-12-01)
+
+### The scale wave (issues #31, #36)
+
+The fifth batch of the 2026-12-01 audit wave: the performance work,
+shipped as the minor release (one new keyword argument).
+
+- **integrity.py lost its N+1 queries (#31).** The disk predicates now
+  resolve everything in bulk: `find_missing_format_files` rides
+  `format_path_index`'s single query (the old shape called
+  `get_format_path` per format, two queries each -- 200k queries on a
+  50k-book library), `check_library_disk` reads the catalogued-format
+  side from the same one query, and the two cover checks join
+  `<root>/<books.path>/cover.jpg` from the cached rows directly (zero
+  SQL; `get_image_size` still does the sniffing). Answers unchanged
+  on healthy libraries, pinned by trace-callback query counts; three
+  corrupt-row corners answer differently now, all recorded and all
+  in the direction of sanity (spec 5.21: empty-format rows stop
+  flagging books missing, duplicate-format rows verify all their
+  files, blank names stop cataloguing a literal `.epub`).
+- **search.py stopped re-folding per book (#31).** Regex patterns
+  compile once per query text through an lru_cache (invalid patterns
+  still raise ParseException every call -- the cache does not memoize
+  raises), and `_fold` takes an ASCII fast path: for pure ASCII,
+  `lower()` IS `casefold()` and the NFKD pass measured ~18x slower. A
+  bare-term search on a 100k-book library ran `_fold` ~500k times.
+- **helpers/analytics bounds (#31).** `detect_series_gaps` walks the
+  sorted present indices instead of materializing `set(range(1,
+  max+1))` -- a year-indexed series no longer builds a 2000-entry set
+  and a non-finite max_index returns no gaps instead of crashing
+  int(); `color()` honors NO_COLOR (any non-empty value suppresses,
+  empty counts as unset); `vl_overlap` gains `max_arity` to cap the
+  2^W-W-1 combination blowup (None stays unbounded).
+- **#36's small perf items.** `facet_counts_for_ids` tallies every
+  requested facet in ONE pass over the rows (the old shape walked the
+  cache once per location); `user_categories_for_books` sweeps
+  `field()` once per distinct member location instead of per book x
+  category x member; `get_book_by_uuid` rides a lazy
+  `{uuid.lower(): id}` map off the cached rows (Calibre's schema has
+  no uuid index; the old SQL scanned `books` per call).
+- 836 -> 850 tests (14 new: the query-count shapes, the ASCII fold
+  parity sweep over chr(0)..chr(127), the NO_COLOR trio, the series-
+  gaps bounds, and the max_arity cap; six verified red against the
+  unfixed tree, the rest pin unchanged answers).
+
 ## v1.29.9 (2026-12-01)
 
 ### The read-parity wave (issues #34, #25)
