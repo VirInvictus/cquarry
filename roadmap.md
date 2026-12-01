@@ -944,6 +944,50 @@ call site (Carrel-calibre-web `cps/helper.py:1013`) asks for the
 setters with no client-side adjustment (the floor issue records the
 bump).
 
+## The read-side wave (2026-11-30, issues #20-#23)
+
+Eight-issue audit wave over 1.29.2 shipped in three patch releases by
+domain; this is the first (read-side) batch, all four issues confirmed
+reproduced against HEAD before planning. The write-side surgical fixes
+(#17, #19) and the batch-semantics pair (#16, #18) follow in their own
+releases.
+
+- **Piped-stored comma authors went invisible on the read side (#23).**
+  The v1.27 display-form parity covered the WRITE verbs only; the read
+  paths compared display spellings against raw piped rows. The search
+  view now carries display form (upstream's AuthorsTable unserializes
+  on load), `get_categories` buckets authors unpiped so node expressions
+  reproduce their id sets, duplicate screening and
+  `get_entity_book_ids("authors", ...)` unpipe both sides, and
+  `precedent_tags` probes both spellings. Hydrated rows stay raw (the
+  compat contract consumers display against); piped search queries still
+  match nothing, like upstream.
+- **Derived `#<series>_index` cache defects (#20).** The collision guard
+  protecting a real `<label>_index` column probed a `#`-prefixed token
+  against bare-label keys (always missed, so loading `#myseries`
+  clobbered the real column's cache), and the derived-index read
+  discarded `load_custom_column`'s return (cache check always true, one
+  full-table JOIN per candidate book, O(N^2) at scale). Guard probes
+  the bare label; the load result is cached.
+- **Three N+1 loops (#21).** `get_categories` per-book identifier probes
+  (rows already carry them), `export_rows` per-book schema re-reads
+  (`get_custom_columns` is cached now, in `_init_caches` so `refresh()`
+  covers it), and the per-book comments probes in `field()` /
+  comments-typed `_custom_value` (both bulk-load their table now, the
+  `_annotations_text` shape). `get_book(include_comments=True)` keeps
+  the lazy single-book read.
+- **Multi-valued link collapse (#22).** `get_all_link_maps_for_book`
+  stamped one `{book_id: url}` onto every value a book holds; it reads
+  each value's own link row now, and `custom_column_links`'s collapsed
+  shape stays contract-frozen.
+
+Suite 729 -> 750 (21 new tests, every behavioral one verified red
+against the unfixed tree; query counts pinned with
+`set_trace_callback`). Downstream: read-only fixes, no API shape
+changes; consumers benefit through the floor bump (issues filed in the
+Phase 3 pass; the #22 per-value map is the one observable return-shape
+change, and it is the fix).
+
 ## Logged hardening candidates (unchanged; trigger-gated, not program phases)
 
 - [ ] **Snapshot-retry hardening** (logged 2026-09-18, Calibre 9.15 watch; reference
