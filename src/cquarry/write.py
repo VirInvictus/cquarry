@@ -3137,6 +3137,47 @@ class WritableCalibreDB:
             self._touch_book(book_id)
             return True
 
+    def mark_for_pages_recount(
+        self, book_ids: int | list[int] | tuple[int, ...]
+    ) -> int:
+        """Queue books for Calibre's page-count rescan: ``needs_scan = 1``
+        on their ``books_pages_link`` rows (upstream ``mark_for_counts``,
+        issue #35). Accepts one id or a sequence; returns how many rows
+        flipped. Books with no ``books_pages_link`` row are skipped
+        (nothing to flag -- a row appears when Calibre or
+        :meth:`set_pages` records counts), and a schema predating the
+        table raises ``ValueError`` like :meth:`set_pages`.
+        """
+        if isinstance(book_ids, int):
+            book_ids = [book_ids]
+        book_ids = list(book_ids)
+        if not self._table_exists("books_pages_link"):
+            raise ValueError("Schema predates books_pages_link")
+        changed = 0
+        with self._write_tx():
+            for book_id in book_ids:
+                cur = self.conn.execute(
+                    "UPDATE books_pages_link SET needs_scan = 1 WHERE book = ?",
+                    (int(book_id),),
+                )
+                changed += cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+        return changed
+
+    def pages_needs_scan(self) -> list[int]:
+        """The book ids queued for Calibre's page-count rescan
+        (``needs_scan = 1``), sorted -- the read half of
+        :meth:`mark_for_pages_recount` (issue #35). Empty list on schemas
+        predating the table."""
+        if not self._table_exists("books_pages_link"):
+            return []
+        return [
+            r[0]
+            for r in self.conn.execute(
+                "SELECT book FROM books_pages_link WHERE needs_scan = 1 "
+                "ORDER BY book"
+            ).fetchall()
+        ]
+
     def set_pages(
         self,
         book_id: int,

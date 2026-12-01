@@ -7587,3 +7587,53 @@ class TestDuplicateMapDriftEdges(unittest.TestCase):
             return [tuple(r) for r in conn.execute(query).fetchall()]
         finally:
             conn.close()
+
+
+class TestPagesDirtyQueue(unittest.TestCase):
+    """Issue #35: mark_for_pages_recount / pages_needs_scan manage the
+    needs_scan flag upstream's rescan waits on."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.db_path = os.path.join(self.temp_dir, "metadata.db")
+        conn = sqlite3.connect(self.db_path)
+        conn.executescript(
+            """
+            CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, sort TEXT,
+                timestamp TEXT, last_modified TEXT, series_index REAL, path TEXT);
+            CREATE TABLE books_pages_link (book INTEGER PRIMARY KEY,
+                pages INTEGER DEFAULT 0 NOT NULL, needs_scan INTEGER NOT NULL DEFAULT 0);
+            INSERT INTO books (id, title, sort) VALUES (1, 'One', 'One'), (2, 'Two', 'Two');
+            INSERT INTO books_pages_link (book, pages, needs_scan) VALUES (1, 100, 0), (2, 200, 0);
+            """
+        )
+        conn.commit()
+        conn.close()
+
+    def tearDown(self):
+        shutil.rmtree(self.temp_dir)
+
+    def test_mark_single_and_list(self):
+        wdb = WritableCalibreDB(self.db_path)
+        self.assertEqual(wdb.mark_for_pages_recount(1), 1)
+        self.assertEqual(wdb.pages_needs_scan(), [1])
+        self.assertEqual(wdb.mark_for_pages_recount([1, 2]), 2)
+        self.assertEqual(wdb.pages_needs_scan(), [1, 2])
+        wdb.close()
+
+    def test_missing_rows_and_schema(self):
+        wdb = WritableCalibreDB(self.db_path)
+        # Book 99 has no pages row: nothing to flag.
+        self.assertEqual(wdb.mark_for_pages_recount(99), 0)
+        wdb.close()
+        # A schema predating the table raises from the write verb and
+        # answers [] from the read verb.
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("DROP TABLE books_pages_link")
+        conn.commit()
+        conn.close()
+        wdb = WritableCalibreDB(self.db_path)
+        self.assertEqual(wdb.pages_needs_scan(), [])
+        with self.assertRaises(ValueError):
+            wdb.mark_for_pages_recount(1)
+        wdb.close()
