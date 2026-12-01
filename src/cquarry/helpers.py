@@ -1,3 +1,4 @@
+import math
 import os
 import re
 import struct
@@ -79,8 +80,10 @@ def title_sort(title: str) -> str:
 
 
 def color(text: str, code: str) -> str:
-    """Wrap text in ANSI color codes if stdout is a TTY."""
-    if sys.stdout.isatty():
+    """Wrap text in ANSI color codes if stdout is a TTY and NO_COLOR is
+    unset (the https://no-color.org convention, issue #31: an empty value
+    counts as unset, any non-empty value suppresses)."""
+    if sys.stdout.isatty() and not os.environ.get("NO_COLOR"):
         return f"\033[{code}m{text}\033[0m"
     return text
 
@@ -555,8 +558,19 @@ def identifier_link(id_type: str, value: str | None) -> tuple[str, str] | None:
 
 
 def detect_series_gaps(indices_str: str, max_index: float | None) -> list[int]:
-    """Detect missing entries in a series based on index numbers."""
+    """Detect missing entries in a series based on index numbers.
+
+    The gaps come from walking the sorted present indices (issue #31):
+    the old `set(range(1, max + 1))` materialized the whole expected set
+    up front, which a year-indexed series (2025.0) turned into a 2000-
+    entry set and bad metadata (99999999.0) into a hundred-million-entry
+    one, and a non-finite max_index crashed int(). The walk allocates
+    only the actual gaps; a non-finite max_index returns no gaps rather
+    than crashing (there is no finite top to compare against).
+    """
     if not indices_str or max_index is None:
+        return []
+    if isinstance(max_index, float) and not math.isfinite(max_index):
         return []
     indices = set()
     for s in indices_str.split(","):
@@ -564,10 +578,23 @@ def detect_series_gaps(indices_str: str, max_index: float | None) -> list[int]:
             idx = float(s)
             if idx == int(idx):
                 indices.add(int(idx))
-        except ValueError:
+        except ValueError, OverflowError:
             continue
-    expected = set(range(1, int(max_index) + 1))
-    return sorted(expected - indices)
+    top = int(max_index)
+    missing: list[int] = []
+    expect = 1
+    for idx in sorted(indices):
+        if idx > top:
+            # Present indices above the declared max are outside the
+            # range; the old expected-set subtraction ignored them too
+            # (review pass: the walk must not report gaps past the top).
+            continue
+        if idx > expect:
+            missing.extend(range(expect, idx))
+        expect = max(expect, idx + 1)
+    if top >= expect:
+        missing.extend(range(expect, top + 1))
+    return missing
 
 
 def _resolve_path(path: str) -> str | None:

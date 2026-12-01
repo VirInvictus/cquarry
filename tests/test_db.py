@@ -2299,6 +2299,21 @@ class TestResidueReads(TestCalibreDB):
         self.assertIsNone(self.db.get_book_by_uuid(""))
         self.assertIsNone(self.db.get_book_by_uuid(None))
 
+    def test_get_book_by_uuid_duplicate_rows_first_wins(self):
+        # Review pass on #36: the old SQL fetchone returned the lowest
+        # rowid among duplicate-uuid rows (corrupt/hand-built tables only;
+        # real libraries have unique uuids). The lazy map preserves that:
+        # first row wins, the later duplicate never overrides.
+        self.conn.execute("UPDATE books SET uuid = ? WHERE id = 2", ("dup",))
+        self.conn.execute("UPDATE books SET uuid = ? WHERE id = 1", ("dup",))
+        self.conn.commit()
+        # The rows were hydrated before the updates: refresh() is the
+        # documented coherence boundary for long-lived holders.
+        self.db.refresh()
+        row = self.db.get_book_by_uuid("dup")
+        self.assertIsNotNone(row)
+        self.assertEqual(row["id"], 1)
+
     def test_get_entity_book_ids_tags_are_anchored_subtrees(self):
         # 'Fiction' covers the tag and its whole subtree; 'History' is exact.
         self.assertEqual(self.db.get_entity_book_ids("tags", "Fiction"), {1})
@@ -2341,6 +2356,13 @@ class TestResidueReads(TestCalibreDB):
 
 
 class TestFacetCounts(TestCalibreDB):
+    def test_duplicate_locations_dedupe(self):
+        # Review pass on #36: the single-pass shape shares one counts dict
+        # per location; a repeated location must dedupe, not double-tally.
+        single = self.db.facet_counts_for_ids(None, ["tags"])
+        duped = self.db.facet_counts_for_ids(None, ["tags", "tags"])
+        self.assertEqual(single, duped)
+
     """facet_counts / facet_counts_for_ids (1.24, Phase 14): per-value
     counts over a restricted result set, the seam Phase 18's restricted
     tag browser reuses."""

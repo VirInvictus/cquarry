@@ -3,12 +3,14 @@
 import os
 import sqlite3
 import struct
+import sys
 import tempfile
 import unittest
 
 from cquarry.helpers import (
     author_to_author_sort,
     calibre_rating_to_stars,
+    color,
     db_uri_ro,
     detect_series_gaps,
     format_stars,
@@ -402,3 +404,59 @@ class TestAuthorToAuthorSort(unittest.TestCase):
 
     def test_whitespace_runs_collapse_in_the_flip(self):
         self.assertEqual(author_to_author_sort("  Paul   S.  Kemp  "), "Kemp, Paul S.")
+
+
+class TestColorNoColor(unittest.TestCase):
+    """Issue #31: color() honors the no-color.org convention -- NO_COLOR
+    set to any non-empty value suppresses ANSI even on a TTY; an empty
+    value counts as unset."""
+
+    class _FakeTTY:
+        def isatty(self):
+            return True
+
+    def setUp(self):
+        self._real_stdout = sys.stdout
+        sys.stdout = self._FakeTTY()
+
+    def tearDown(self):
+        sys.stdout = self._real_stdout
+        os.environ.pop("NO_COLOR", None)
+
+    def test_no_color_set_suppresses(self):
+        os.environ["NO_COLOR"] = "1"
+        self.assertEqual(color("x", "31"), "x")
+
+    def test_no_color_empty_counts_as_unset(self):
+        os.environ["NO_COLOR"] = ""
+        self.assertEqual(color("x", "31"), "\033[31mx\033[0m")
+
+    def test_no_color_unset_colors(self):
+        os.environ.pop("NO_COLOR", None)
+        self.assertEqual(color("x", "31"), "\033[31mx\033[0m")
+
+
+class TestDetectSeriesGapsBounds(unittest.TestCase):
+    """Issue #31: the gap walk no longer materializes the whole expected
+    set, a year-indexed series answers fast, and a non-finite max_index
+    returns no gaps instead of crashing int()."""
+
+    def test_year_indexed_series(self):
+        gaps = detect_series_gaps("1,3,5", 2025.0)
+        self.assertEqual(gaps[:3], [2, 4, 6])
+        self.assertEqual(len(gaps), 2022)
+
+    def test_non_finite_max_index_returns_no_gaps(self):
+        self.assertEqual(detect_series_gaps("1,2", float("inf")), [])
+        self.assertEqual(detect_series_gaps("1,2", float("nan")), [])
+
+    def test_present_index_above_max_is_ignored(self):
+        # Review pass: the walk must not report gaps past the declared
+        # top (the old expected-set subtraction ignored such indices).
+        self.assertEqual(detect_series_gaps("5", 3.0), [1, 2, 3])
+        self.assertEqual(detect_series_gaps("1,9", 3.0), [2, 3])
+
+    def test_normal_shapes_unchanged(self):
+        self.assertEqual(detect_series_gaps("1,2,4", 5.0), [3, 5])
+        self.assertEqual(detect_series_gaps("1,2,3", 3.0), [])
+        self.assertEqual(detect_series_gaps("2,3", 3.0), [1])

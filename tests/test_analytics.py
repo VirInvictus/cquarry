@@ -254,3 +254,27 @@ class TestAnalytics(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestVlOverlapMaxArity(unittest.TestCase):
+    """Issue #31: vl_overlap grows 2^W - W - 1 combinations per book;
+    max_arity caps the combination size (None stays unbounded)."""
+
+    def test_max_arity_caps_combinations(self):
+        from cquarry.analytics import vl_overlap
+
+        class _Db:
+            def get_virtual_libraries(self):
+                return {f"W{n}": "title:x" for n in range(5)}
+
+            def resolve_vl(self, name):
+                return {1}  # book 1 sits in all five wings
+
+        out = vl_overlap(_Db(), max_arity=2)
+        self.assertTrue(all(len(k) <= 2 for k in out))
+        self.assertIn(("W0", "W1"), out)
+        self.assertNotIn(("W0", "W1", "W2"), out)
+        # Unbounded keeps the full lattice: 5 choose 2..5 = 26 keys.
+        full = vl_overlap(_Db())
+        self.assertEqual(len(full), 26)
+        self.assertEqual(len(vl_overlap(_Db(), max_arity=3)), 10 + 10)

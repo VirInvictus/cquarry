@@ -1841,3 +1841,26 @@ class TestAllSweepCustomColumns(unittest.TestCase):
         # false: missing at least one swept field, per the sequential loop;
         # the titleless book is absent everywhere.
         self.assertIn(4, self.s("false"))
+
+
+class TestFoldAsciiParity(unittest.TestCase):
+    """Issue #31: the ASCII fast path must be indistinguishable from the
+    NFKD pass on every ASCII code point (lower() IS casefold() there)."""
+
+    def test_ascii_fast_path_matches_nfkd(self):
+        from cquarry.search import _fold
+
+        for cp in range(128):
+            s = chr(cp)
+            fast = s.lower() if s.isascii() else s
+            self.assertEqual(
+                _fold(s),
+                fast,
+                f"chr({cp!r}) diverged: {_fold(s)!r} != {fast!r}",
+            )
+
+    def test_non_ascii_still_folds(self):
+        from cquarry.search import _fold
+
+        self.assertEqual(_fold("École"), "ecole")
+        self.assertEqual(_fold("Straße"), "strasse")

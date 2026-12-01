@@ -11,9 +11,11 @@ Everything here is a pure function over the cached rows
 (:meth:`cquarry.db.CalibreDB.get_all_books`); there is no SQL in this module.
 The cover-file checks and :func:`find_failed_text_extraction` are the
 exceptions that prove the rule: a flag over cached rows cannot see the disk,
-and the FTS sidecar is a separate database, so they ride
-:meth:`get_cover_path` + :func:`get_image_size` and
-:meth:`get_text_extractions` respectively. Every id list is sorted.
+and the FTS sidecar is a separate database, so since 1.30.0 (issue #31)
+the disk predicates resolve in bulk -- :meth:`format_path_index`'s one
+query and cover paths joined from the rows' ``books.path`` -- with
+:func:`get_image_size` and :meth:`get_text_extractions` respectively.
+Every id list is sorted.
 """
 
 from __future__ import annotations
@@ -87,18 +89,27 @@ def find_coverless(db: CalibreDB) -> list[int]:
     return sorted(b["id"] for b in _books(db) if not b["has_cover"])
 
 
+def _cover_path_for(db: CalibreDB, book_path: str) -> str:
+    """The book's cover.jpg, built the way :meth:`CalibreDB.get_cover_path`
+    builds it (library root from the original DB location, cover.jpg only)
+    -- inlined so a whole-library audit does not run one SQL query per
+    book (issue #31)."""
+    return os.path.join(os.path.dirname(db.db_path), book_path, "cover.jpg")
+
+
 def find_missing_cover_files(db: CalibreDB) -> list[int]:
     """Books where the flag says yes but no cover file resolves on disk.
 
     Deliberately skips books with an empty ``books.path`` — there is nowhere
     to look, so the flag cannot be contradicted. This is the answer to the
-    question :func:`find_low_res_covers` excludes.
+    question :func:`find_low_res_covers` excludes. Zero SQL per book since
+    1.30.0 (issue #31): the rows already carry ``books.path``.
     """
     out: list[int] = []
     for b in _books(db):
         if not b["has_cover"] or not b["path"]:
             continue
-        if db.get_cover_path(b["id"]) is None:
+        if not os.path.exists(_cover_path_for(db, b["path"])):
             out.append(b["id"])
     return sorted(out)
 
@@ -110,21 +121,19 @@ def find_missing_format_files(db: CalibreDB) -> list[int]:
     catches books with no ``data`` rows, :func:`find_missing_cover_files`
     the cover, and this one the format rows whose file is gone (deleted by
     hand, a moved library, a partial restore) while the catalog keeps
-    offering it. Rides :meth:`CalibreDB.get_format_path`'s
-    verified-by-default resolution, the same way the cover checks ride
-    ``get_cover_path``. Books with an empty ``books.path`` are skipped:
-    there is nowhere to look, so the check cannot be contradicted (the
-    same rule as the cover check)."""
-    out: list[int] = []
-    for b in _books(db):
-        if not b["path"] or not b["formats"]:
+    offering it. Since 1.30.0 (issue #31) the check rides
+    :meth:`CalibreDB.format_path_index`'s single bulk query -- the old
+    shape called :meth:`CalibreDB.get_format_path` per format, two SQL
+    queries each, 200k queries on a 50k-book library. Books with an empty
+    ``books.path`` are skipped: there is nowhere to look, so the check
+    cannot be contradicted (the same rule as the cover check)."""
+    pathless = {b["id"] for b in _books(db) if not b["path"]}
+    out: set[int] = set()
+    for path, book in db.format_path_index().items():
+        if book in pathless:
             continue
-        for fmt in b["formats"]:
-            try:
-                db.get_format_path(b["id"], fmt)
-            except FileNotFoundError:
-                out.append(b["id"])
-                break
+        if not os.path.exists(path):
+            out.add(book)
     return sorted(out)
 
 
@@ -162,8 +171,8 @@ def find_low_res_covers(
     for b in _books(db):
         if not b["has_cover"] or not b["path"]:
             continue
-        cover = db.get_cover_path(b["id"])
-        if not cover:
+        cover = _cover_path_for(db, b["path"])
+        if not os.path.exists(cover):
             continue
         size = get_image_size(cover)
         if not size:
@@ -393,6 +402,18 @@ def check_library_disk(
     rows = db.get_all_books()
     row_by_id = {b["id"]: b for b in rows}
     books_by_path = {b["path"]: b for b in rows if b["path"]}
+    # One bulk query replaces the per-book get_formats probe (issue #31):
+    # the index builds each path exactly as get_format_path does, so the
+    # basenames grouped per book are the catalogued `name.ext` strings.
+    catalogued_by_book: dict[int, set[str]] = {}
+    for indexed_path, indexed_book in db.format_path_index().items():
+        basename = os.path.basename(indexed_path)
+        if basename.startswith("."):
+            # check_library_disk's own old comprehension skipped falsy
+            # data.name rows; the index's "<empty stem>.<ext>" basename
+            # filter mirrors exactly that corner (review pass).
+            continue
+        catalogued_by_book.setdefault(indexed_book, set()).add(basename)
     ignores = frozenset(name_ignores)
     ext_ignores = {"." + str(e).lower().lstrip(".") for e in extension_ignores}
     out: dict[str, list[dict[str, Any]]] = {
@@ -495,11 +516,7 @@ def check_library_disk(
             )
             continue
         on_disk_formats = {f for f in filenames if _looks_like_ebook_file(f)}
-        catalogued = {
-            b["name"] + "." + fmt.lower()
-            for fmt, b in db.get_formats(book_id).items()
-            if b.get("name")
-        }
+        catalogued = catalogued_by_book.get(book_id, set())
         # upstream's case-sensitive shape: an on-disk format file the
         # catalog names only under a different case is malformed; one it
         # does not name at all is extra.

@@ -197,6 +197,9 @@ class CalibreDB:
         self._books_cache: list[dict[str, Any]] | None = None
         self._all_ids_cache: set[int] | None = None
         self._all_formats_cache: dict[int, list[str]] | None = None
+        # Lazy {uuid.lower(): book_id} for get_book_by_uuid (1.30.0,
+        # issue #36); refresh() drops it with the rest.
+        self._uuid_map: dict[str, int] | None = None
 
         # Search-engine state (lazily built).
         self._search_engine: SearchEngine | None = None
@@ -631,15 +634,27 @@ class CalibreDB:
         come back asking for the row. Matching is case-insensitive (uuids
         are stored lowercase, but hand-built rows may not be); an unknown
         uuid is None, never an error. The row is the standard
-        :meth:`get_book` shape."""
+        :meth:`get_book` shape. Since 1.30.0 (issue #36) the lookup rides a
+        lazy ``{uuid.lower(): id}`` map off the cached rows -- Calibre's
+        schema carries no uuid index, so the old per-call
+        ``WHERE uuid = ? COLLATE NOCASE`` scanned ``books`` linearly.
+        """
         if not uuid or not str(uuid).strip():
             return None
-        row = self.conn.execute(
-            "SELECT id FROM books WHERE uuid = ? COLLATE NOCASE", (str(uuid).strip(),)
-        ).fetchone()
-        if row is None:
+        if self._uuid_map is None:
+            # First-wins (review pass): deterministic on duplicate-uuid
+            # rows (corrupt/hand-built tables only). The old SQL fetchone
+            # returned the first row in table order; this map's first is
+            # the first in get_all_books' sort order, which can differ in
+            # that corner -- unreachable for spec'd behavior.
+            self._uuid_map = {}
+            for b in self.get_all_books():
+                if b["uuid"]:
+                    self._uuid_map.setdefault(b["uuid"].lower(), b["id"])
+        book_id = self._uuid_map.get(str(uuid).strip().lower())
+        if book_id is None:
             return None
-        return self.get_book(row["id"])
+        return self.get_book(book_id)
 
     def get_comments(self, book_id: int | None = None) -> dict[int, str]:
         """Raw comments HTML keyed by book id.
@@ -725,12 +740,17 @@ class CalibreDB:
                 + "; custom columns by #label"
             )
         wanted = ids
-        out: dict[str, list[tuple[Any, int]]] = {}
-        for location in locations:
-            counts: dict[Any, int] = {}
-            for b in self.get_all_books():
-                if wanted is not None and b["id"] not in wanted:
-                    continue
+        # One pass over the rows tallies every requested location at once
+        # (1.30.0, issue #36): the old shape walked the whole cache once
+        # PER location, L x N row visits on an L-facet shelf. Duplicate
+        # locations dedupe (review pass): sharing one counts dict would
+        # double-tally a repeated location.
+        locations = list(dict.fromkeys(locations))
+        out: dict[str, dict[Any, int]] = {location: {} for location in locations}
+        for b in self.get_all_books():
+            if wanted is not None and b["id"] not in wanted:
+                continue
+            for location in locations:
                 if location.startswith("#"):
                     value: Any = self._custom_value(b["id"], location)
                 elif location == "rating":
@@ -746,12 +766,15 @@ class CalibreDB:
                     # Display form, matching the search view and
                     # get_categories (issue #23); the rows stay raw.
                     values = [unpipe_author(v) for v in values]
+                counts = out[location]
                 for one in values:
                     if one is None or (isinstance(one, str) and not one.strip()):
                         continue
                     counts[one] = counts.get(one, 0) + 1
-            out[location] = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
-        return out
+        return {
+            location: sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+            for location, counts in out.items()
+        }
 
     def _date_field_values(
         self, field: str, ids: Sequence[int] | None
@@ -3350,8 +3373,30 @@ class CalibreDB:
         """
         user_cats = self.get_user_categories()
         ids = self._get_all_book_ids() if book_ids is None else book_ids
+        # One field() sweep per distinct member location (1.30.0, issue
+        # #36): the old triple loop called field() per book x category x
+        # member, re-reading the same location for every category sharing
+        # it. Same answers; the per-location maps are read-only here.
+        member_locations = sorted(
+            {
+                member[1]
+                for members in user_cats.values()
+                for member in members
+                if isinstance(member, (list, tuple)) and len(member) >= 2
+            }
+        )
+        ids_list = list(ids)
+        values_by_loc: dict[str, dict[int, Any]] = {}
+        for location in member_locations:
+            location_values: dict[int, Any] = {}
+            for book_id in ids_list:
+                try:
+                    location_values[book_id] = self.field(book_id, location)
+                except sqlite3.OperationalError, ValueError:
+                    location_values[book_id] = None
+            values_by_loc[location] = location_values
         out: dict[int, dict[str, list[list[str]]]] = {}
-        for book_id in ids:
+        for book_id in ids_list:
             per_book: dict[str, list[list[str]]] = {}
             for ucat, members in user_cats.items():
                 held: list[list[str]] = []
@@ -3359,10 +3404,7 @@ class CalibreDB:
                     if not isinstance(member, (list, tuple)) or len(member) < 2:
                         continue  # corrupt member entry: degrade like the prefs do
                     name, location = member[0], member[1]
-                    try:
-                        value = self.field(book_id, location)
-                    except sqlite3.OperationalError, ValueError:
-                        value = None
+                    value = values_by_loc[location].get(book_id)
                     if isinstance(value, (list, tuple)):
                         if name in value:
                             held.append([name, location])

@@ -56,6 +56,7 @@ Deliberate, documented deviations from Calibre (dependency-bound):
     long-standing cquarry invariant; see the project's AGENTS.md.
 """
 
+import functools
 import re
 import unicodedata
 from datetime import date, datetime, timedelta
@@ -447,8 +448,25 @@ class _Parser:
 # ============================================================================
 
 
+@functools.lru_cache(maxsize=512)
+def _compiled_regex(query: str) -> re.Pattern[str]:
+    """One compiled pattern per query text (issue #31): the matcher runs
+    per candidate book, so compiling inside the loop recompiled the same
+    pattern up to once per book. lru_cache does not memoize raises, so an
+    invalid pattern re-raises its ParseException on every call."""
+    try:
+        return re.compile(query, re.IGNORECASE | re.UNICODE)
+    except re.error as e:
+        raise ParseException(f"Invalid regular expression {query!r}: {e}") from e
+
+
 def _fold(s: str) -> str:
-    """Case- and accent-fold a string (approximates Calibre's primary match)."""
+    """Case- and accent-fold a string (approximates Calibre's primary
+    match). ASCII strings (the vast majority of catalog text) take the
+    lower() fast path: for pure ASCII, lower() is exactly casefold(), and
+    the NFKD pass measured ~18x slower (issue #31)."""
+    if s.isascii():
+        return s.lower()
     s = unicodedata.normalize("NFKD", s)
     s = "".join(c for c in s if not unicodedata.combining(c))
     return s.casefold()
@@ -479,10 +497,7 @@ def _match_text(query: str, values: list[str], kind: int) -> bool:
     matches a single dot-delimited *component* exactly.
     """
     if kind == REGEXP:
-        try:
-            pat = re.compile(query, re.IGNORECASE | re.UNICODE)
-        except re.error as e:
-            raise ParseException(f"Invalid regular expression {query!r}: {e}") from e
+        pat = _compiled_regex(query)
         return any(pat.search(v) is not None for v in values)
 
     q = _fold(query)
@@ -520,10 +535,7 @@ def _match_hier(query: str, values: list[str], kind: int) -> bool:
     ``~`` regex / ``^`` accent: applied to the tag name directly.
     """
     if kind == REGEXP:
-        try:
-            pat = re.compile(query, re.IGNORECASE | re.UNICODE)
-        except re.error as e:
-            raise ParseException(f"Invalid regular expression {query!r}: {e}") from e
+        pat = _compiled_regex(query)
         return any(pat.search(v) is not None for v in values)
 
     q = _fold(query)

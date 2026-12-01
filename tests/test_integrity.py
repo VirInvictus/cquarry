@@ -6,6 +6,7 @@ PNGs, which get_image_size can sniff) and a gapped series.
 """
 
 import os
+import shutil
 import sqlite3
 import tempfile
 import unittest
@@ -596,3 +597,173 @@ class TestCheckLibraryDisk(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestBulkQueryShape(unittest.TestCase):
+    """Issue #31: the disk predicates resolve paths in O(1) queries --
+    a trace callback counts the SELECT statements a whole-library audit
+    issues, so the N+1 shapes cannot creep back in."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.db_path = os.path.join(self.temp_dir, "metadata.db")
+        conn = sqlite3.connect(self.db_path)
+        # The proven hydration schema (mirrors TestIntegrity's fixture so
+        # get_all_books' 6-JOIN works).
+        c = conn
+        c.execute(
+            "CREATE TABLE identifiers (id INTEGER PRIMARY KEY, book INTEGER,"
+            " type TEXT, val TEXT)"
+        )
+        c.execute(
+            "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, sort TEXT,"
+            " author_sort TEXT, timestamp TEXT, pubdate TEXT, last_modified TEXT,"
+            " series_index REAL, path TEXT, has_cover INTEGER)"
+        )
+        c.executemany(
+            "INSERT INTO books (id, title, sort, author_sort, timestamp,"
+            " pubdate, last_modified, series_index, path, has_cover)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    1,
+                    "One",
+                    "One",
+                    "A",
+                    "2024-01-01",
+                    "2024-01-01",
+                    "2024-01-01",
+                    1.0,
+                    "A/One (1)",
+                    1,
+                ),
+                (
+                    2,
+                    "Two",
+                    "Two",
+                    "A",
+                    "2024-01-02",
+                    "2024-01-02",
+                    "2024-01-02",
+                    2.0,
+                    "A/Two (2)",
+                    1,
+                ),
+                (
+                    3,
+                    "Three",
+                    "Three",
+                    "A",
+                    "2024-01-03",
+                    "2024-01-03",
+                    "2024-01-03",
+                    3.0,
+                    "B/Three (3)",
+                    0,
+                ),
+            ],
+        )
+        c.execute("CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT)")
+        c.execute("INSERT INTO authors (id, name) VALUES (1, 'A')")
+        c.execute(
+            "CREATE TABLE books_authors_link (id INTEGER PRIMARY KEY,"
+            " book INTEGER, author INTEGER)"
+        )
+        c.executemany(
+            "INSERT INTO books_authors_link (book, author) VALUES (?, ?)",
+            [(1, 1), (2, 1), (3, 1)],
+        )
+        c.execute("CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT)")
+        c.execute(
+            "CREATE TABLE books_tags_link (id INTEGER PRIMARY KEY,"
+            " book INTEGER, tag INTEGER)"
+        )
+        c.execute("CREATE TABLE ratings (id INTEGER PRIMARY KEY, rating INTEGER)")
+        c.execute(
+            "CREATE TABLE books_ratings_link (id INTEGER PRIMARY KEY,"
+            " book INTEGER, rating INTEGER)"
+        )
+        c.execute("CREATE TABLE series (id INTEGER PRIMARY KEY, name TEXT, sort TEXT)")
+        c.execute(
+            "CREATE TABLE books_series_link (id INTEGER PRIMARY KEY,"
+            " book INTEGER, series INTEGER)"
+        )
+        c.execute(
+            "CREATE TABLE publishers (id INTEGER PRIMARY KEY, name TEXT, sort TEXT)"
+        )
+        c.execute(
+            "CREATE TABLE books_publishers_link (id INTEGER PRIMARY KEY,"
+            " book INTEGER, publisher INTEGER)"
+        )
+        c.execute("CREATE TABLE languages (id INTEGER PRIMARY KEY, lang_code TEXT)")
+        c.execute(
+            "CREATE TABLE books_languages_link (id INTEGER PRIMARY KEY,"
+            " book INTEGER, lang_code INTEGER, item_order INTEGER DEFAULT 0)"
+        )
+        c.execute(
+            "CREATE TABLE data (id INTEGER PRIMARY KEY, book INTEGER,"
+            " format TEXT, uncompressed_size INTEGER, name TEXT)"
+        )
+        c.executemany(
+            "INSERT INTO data (book, format, uncompressed_size, name) VALUES (?, ?, 1, ?)",
+            [(1, "EPUB", "One - A"), (2, "EPUB", "Two - A"), (3, "EPUB", "Three - B")],
+        )
+        conn.commit()
+        conn.close()
+        for rel, stem in (
+            ("A/One (1)", "One - A"),
+            ("A/Two (2)", "Two - A"),
+            ("B/Three (3)", "Three - B"),
+        ):
+            book_dir = os.path.join(self.temp_dir, rel)
+            os.makedirs(book_dir)
+            with open(os.path.join(book_dir, "cover.jpg"), "wb") as f:
+                f.write(b"\x89PNG\r\n\x1a\n" + b"\x00" * 24)
+            with open(os.path.join(book_dir, stem + ".epub"), "wb") as f:
+                f.write(b"EPUB bytes")
+        self.db = CalibreDB(self.db_path)
+
+    def tearDown(self):
+        self.db.close()
+        shutil.rmtree(self.temp_dir)
+
+    def _select_count(self, fn, *args):
+        # Warm the row cache first: the audit's own bulk queries are what
+        # we count, not the one-time hydration (the N+1 claim was about
+        # PER-FORMAT queries on top of the cached rows).
+        fn(*args)
+        statements: list[str] = []
+        self.db.conn.set_trace_callback(statements.append)
+        try:
+            fn(*args)
+        finally:
+            self.db.conn.set_trace_callback(None)
+        return sum(1 for s in statements if s.lstrip().upper().startswith("SELECT"))
+
+    def test_missing_format_files_is_one_query(self):
+        # 1 when the path index is cold, 0 once cached; either is O(1).
+        selects = self._select_count(find_missing_format_files, self.db)
+        self.assertLessEqual(selects, 1)
+
+    def test_missing_cover_files_is_zero_queries(self):
+        selects = self._select_count(find_missing_cover_files, self.db)
+        self.assertEqual(selects, 0)
+
+    def test_low_res_covers_is_zero_queries(self):
+        selects = self._select_count(find_low_res_covers, self.db)
+        self.assertEqual(selects, 0)
+
+    def test_check_library_disk_is_one_query_for_formats(self):
+        # The walk itself touches the disk; the catalogued-format side
+        # must come from ONE bulk query (0 once cached), not two per book.
+        selects = self._select_count(check_library_disk, self.db)
+        self.assertLessEqual(selects, 1)
+
+    def test_answers_unchanged_by_the_bulk_shape(self):
+        # The books' format files exist, covers exist: no missing rows,
+        # and the disk walk reports nothing in the format categories.
+        self.assertEqual(find_missing_format_files(self.db), [])
+        self.assertEqual(find_missing_cover_files(self.db), [])
+        report = check_library_disk(self.db)
+        self.assertEqual(report["malformed_formats"], [])
+        self.assertEqual(report["extra_formats"], [])

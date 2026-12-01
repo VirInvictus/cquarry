@@ -178,7 +178,10 @@ def rating_distribution(db: CalibreDB) -> dict[float | str, int]:
 
 
 def vl_overlap(
-    db: CalibreDB, names: list[str] | tuple[str, ...] | None = None
+    db: CalibreDB,
+    names: list[str] | tuple[str, ...] | None = None,
+    *,
+    max_arity: int | None = None,
 ) -> dict[tuple[str, ...], list[int]]:
     """Books shared by two or more virtual libraries (wings).
 
@@ -187,7 +190,11 @@ def vl_overlap(
     ``names`` restricts the wings considered (unknown names raise through
     :meth:`CalibreDB.resolve_vl`); None means every virtual library. Books
     in exactly one wing appear nowhere — single-wing membership is not
-    overlap.
+    overlap. ``max_arity`` (1.30.0, issue #31) caps the combination size:
+    a book sitting in W wings contributes 2^W - W - 1 combos, which a
+    20-wing hoarder turns into a million keys per book; ``max_arity=r``
+    keeps combinations up to r wings (None, the default, is unbounded and
+    matches the pre-1.30 answers).
     """
     if names is None:
         names = sorted(db.get_virtual_libraries())
@@ -198,11 +205,12 @@ def vl_overlap(
         for book_id in ids:
             wings_of.setdefault(book_id, []).append(wing)
 
+    top = len(names) if max_arity is None else min(max_arity, len(names))
     out: dict[tuple[str, ...], list[int]] = {}
     for book_id, wings in wings_of.items():
         if len(wings) < 2:
             continue
-        for r in range(2, len(wings) + 1):
+        for r in range(2, min(len(wings), top) + 1):
             for combo in itertools.combinations(sorted(wings), r):
                 out.setdefault(combo, []).append(book_id)
     return {k: sorted(v) for k, v in sorted(out.items())}
