@@ -1079,6 +1079,33 @@ against the unfixed tree, the rest pin unchanged behavior). Downstream:
 no API changes; consumer searches that mixed quoted operators get
 first-time-correct results through the floor bump.
 
+## The commit-integrity wave (2026-12-01, issues #24, #28)
+
+The second batch of the 13-issue 2026-12-01 audit wave: the two High
+transaction bugs, shipped alone. [x] shipped in v1.29.7.
+
+- **A rejected commit ends the pass like a failed one (#24).** The
+  commit-failure arm now does rollback + queue drop + `_batch_dirs`
+  compensation + re-raise, gated on `conn.in_transaction`: a rejection
+  leaves the transaction open and compensates (an unwound writer leaves
+  neither row nor copied file, and a caller catching the error inside a
+  writer context can no longer publish the dead pass through the
+  exit's bare `_commit()`), while an async exception after a LANDED
+  commit propagates untouched -- compensating there would have deleted
+  committed books' directories (the review pass's catch).
+- **A savepoint rollback discards its setter's queued fs ops (#28).**
+  The savepoint stack carries the queue watermark; the caught-failure
+  rollback trims the FIFO back to it, so a failed relayout/cover op
+  can never flush against rows its SQL brought back, and the
+  outermost exit clears the stack on every path.
+
+Suite 806 -> 812 (6 new tests in a two-connection rollback-journal
+class; the four behavioral ones verified red against the unfixed tree,
+the two in_transaction-gate pins from the review pass hold both
+shapes). Downstream: no API changes; callers that catch commit or
+setter failures inside batches stop stranding files and ghost
+directories through the floor bump.
+
 ## Logged hardening candidates (unchanged; trigger-gated, not program phases)
 
 - [ ] **Snapshot-retry hardening** (logged 2026-09-18, Calibre 9.15 watch; reference
