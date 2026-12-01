@@ -1,3 +1,63 @@
+## v1.29.9 (2026-12-01)
+
+### The read-parity wave (issues #34, #25)
+
+The fourth batch of the 2026-12-01 audit wave: four parity bugs found
+against upstream's source, plus the snapshot-fallback removal.
+
+- **Highlights read their real JSON key (#34.1).**
+  `get_annotations_decoded`/`get_annotations_filtered` extracted a
+  highlight's passage from `data["text"]`; upstream stores it under
+  `highlighted_text` (annotations.py/backend.py), so every REAL
+  highlight decoded as `text: None` while the synthetic test fixture
+  (which happened to carry `text`) kept the suite green. The reader
+  now takes `highlighted_text`, and the fixture seeds the real Calibre
+  payload shape (`highlighted_text`, `style`, `start_cfi`/`end_cfi`,
+  `spine_index`/`spine_name`).
+- **Custom highlight styles survive (#34.3).**
+  `get_annotation_styles` kept only bare `(kind, which)` pairs, so
+  custom highlight styles (`type: "custom"`, keyed upstream by
+  `friendly_name` or `which`) vanished and arbitrary style fields
+  (`light`/`dark`/`background-color`) were dropped. Custom styles now
+  fold in keyed `kind: "custom"` with their fields preserved; builtin
+  entries dedupe and sort as before.
+- **book_storage caps at upstream's arithmetic (#34.2).** The 1 MiB
+  limit was computed as the utf-16-le BYTE length of the whole JSON,
+  counting syntax punctuation and 2 bytes per BMP character; upstream
+  `book_storage_size` sums the UTF-16 CODE UNITS of keys and values.
+  The old rule rejected valid payloads past ~512 KiB of content that
+  Calibre accepts; the rule now matches upstream's arithmetic exactly.
+- **The bare-term sweep reaches every custom column (#34.4).** `all:`
+  restricted its numeric probes to four builtin fields and its
+  presence sweep to text-family custom columns, so int/float/rating
+  custom columns never answered bare numbers and bool/datetime
+  columns never answered `all:true`/`all:false`. The sweep now covers
+  every searchable custom column per datatype (int columns compare
+  exactly, the #32 rule; ratings as stars per the new spec 5.20 --
+  upstream floors its stored 0-10 form, cquarry compares the star
+  form exactly, the single-field shape all along; bool/datetime via
+  presence), like upstream DS:884-978.
+- **The snapshot's raw fallback is gone (#25).** A lock past
+  `SNAPSHOT_LEASH` used to fall back to a raw main+sidecar file copy;
+  a rollback-journal writer that spills dirty pages into the main
+  file before its commit makes such a copy read UNCOMMITTED rows
+  (confirmed live: a held writer with spilled pages served a snapshot
+  mixing pending and committed titles with a clean integrity check).
+  The backup API failing or tripping the leash now cleans up its temp
+  artifacts and raises an actionable `OperationalError` (release the
+  lock or raise the leash); a writer releasing in time still yields a
+  consistent snapshot, and a lock that clears inside the probe's own
+  busy window never needs one. The FTS sidecar's snapshot rides the
+  same helper and the same rule.
+- 822 -> 836 tests (14 new: the real-shape highlight payload, four
+  styles shapes, the code-unit limit parity, five all-sweep shapes
+  with a blank-book presence control, and the three lock snapshots --
+  timeout raise + cleanup, release-in-time success, and the locked
+  FTS sidecar; thirteen of the new or rewritten tests verified red
+  against the unfixed tree, the removed-tombstone exclusion is red
+  against the pre-review shape by construction, and the rest pin
+  behavior that holds on both).
+
 ## v1.29.8 (2026-12-01)
 
 ### The write-side file-safety wave (issues #27, #29, #26)
