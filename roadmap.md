@@ -322,7 +322,7 @@ every item: a cquarry ship is not done until the named consumers adopt or waive.
 
 - [ ] **`merge_books(book, duplicate, policy)`**: waits for the acquisition-importer lane
   to pull it (standing gate). Size M.
-- [ ] **`schema_version()`**: requester-less; only on a consumer ask. Size XS.
+- [x] **`schema_version()`**: shipped in v1.31.0 (issue #35, reopened on consumer ask).
 - [ ] **pypi environment tag-deployment policy**: UI-only on GitHub today (Settings ->
   Environments -> pypi -> Deployment branches and tags); the REST API creates
   branch-type policies only, and any branch policy rejects tag deployments outright
@@ -1175,31 +1175,14 @@ max_arity); no behavior changes on healthy libraries (spec 5.21
 records the corrupt-row corners, and a duplicate-uuid table can pick
 a different survivor).
 
-## The deepening wave (2026-12-01, issues #36 remainder, #35 first tranche)
+## The deepening wave (2026-12-01, issues #35, #36)
 
-Batch F (the refactor, minus the file split which is the documented
-follow-up) and Batch G's first tranche. [x] shipped in v1.31.0.
-Decisions recorded by Brandon 2026-12-01: BUILD notes.db read-only
-(reverses 2026-09-05 decline), BUILD the minimal read-only GPM subset
-(§7's blanket decline moves to the scoped commitment -- spec §7
-amended), BUILD the restricted-unpickler decoder, schema_version
-reopened by its own consumer ask, merge_books STAYS gated, BUILD the
-portable annotations_fts reads (the built-in-tokenizer fact removes
-the old blocker). Remaining from #35: add_book defaults, CFI sort +
-Markdown export, language-aware title_sort, is_names columns,
-get_categories parity. Remaining from #36: the file decomposition.
+- [x] **v1.31.0 (2026-12-01)**: Batch F refactor (`_write_tx`, `SENTINEL_DATE_PREFIXES`, `_table_exists` cache, `_recompute_books_author_sort`, `get_all_books` shallow-copy, unified retrying `_backup_into`) and Batch G first tranche (`schema_version`, pages dirty-queue verbs, `has_format`/`refresh_format_sizes`, portable `annotations_fts` search/count/reindex, read-only `.calnotes/notes.db` reader, restricted-unpickler `conversion_options_payload`, `__class__` preference revival + `metadata_db_prefs_backup.json` read/write, VL-scoped `rename_entity`, housekeeping trio, minimal read-only `cquarry.template` evaluator). Recorded decisions (Brandon, 2026-12-01): `notes.db` reversed, GPM §7 moved to scoped commitment, `merge_books` stays gated.
+- [x] **v1.32.0 (2026-12-01)**: Closes the remaining six items of issue #35 (composite column search wiring in `#label:query` and bare-term sweep, `add_book` defaults via `new_book_tags` and custom-column `display.default_value`, pure-stdlib `cquarry.annotations` CFI sort + `ChapterGroup` Markdown export, language-aware `title_sort` + NFKD ASCII path transliteration, `display.is_names` author-like custom columns, and `get_categories` sort modes / custom-series `title_sort` / `categories_using_hierarchy`) and the final item of issue #36 (decomposition of `db.py` into `_db_*.py` mixins and `write.py` into `_write_*.py` mixins, preserving public API and strict read-only isolation). Suite 880 -> 911 tests. `merge_books` stays gated.
 
 ## Logged hardening candidates (unchanged; trigger-gated, not program phases)
 
-- [ ] **Snapshot-retry hardening** (logged 2026-09-18, Calibre 9.15 watch; reference
-  shape updated 2026-10-09, 9.16 watch). Upstream's `_backup_database` retries
-  transient `SQLITE_IOERR`/`SQLITE_IOERR_SHORT_READ` during SQLite backup-API steps;
-  cquarry's `SNAPSHOT_LEASH` snapshot fallback and `backup_to()` use the same API in
-  the same concurrent-write scenario with no retry, so a transient step failure
-  surfaces as an error rather than a retry. 9.16 reworked the retry into a 60-second
-  busy-time budget (0.05 s sleeps, reset on progress) plus a `can_use_sqlite_in`
-  filesystem-lock probe and a /tmp fallback; THAT is the shape to mirror, not the
-  9.15 ten-attempt loop. Trigger: the snapshot path failing in the field. Size S.
+- [x] **Snapshot-retry hardening** (logged 2026-09-18; shipped in v1.31.0, issue #36.6): `_snapshot_copy` and `backup_to` now share the unified `_backup_into` core with transient `SQLITE_IOERR` retries.
 - [ ] **`find_orphan_custom_column_links`** (design-time waiver, Phase 9 expansion).
   Schema-probing integrity predicate for link rows pointing at purged columns; needs
   its own fixture work. Trigger: an integrity consumer asks (the bindery OPF audits

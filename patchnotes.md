@@ -1,3 +1,76 @@
+## v1.32.0 (2026-12-01)
+
+### Issue #35 completion and #36 module decomposition
+
+Closes the remaining six items of issue #35 (feature deepening) and the
+final item of issue #36 (file decomposition of `db.py` and `write.py`).
+`merge_books` remains gated per the 2026-12-01 recorded decision.
+
+**Feature deepening (issue #35 remainder):**
+- **Composite column search wiring.** Composite custom columns now register
+  in `custom_locations()` (`DT_TEXT` or `DT_TEXT_MULTI` when `is_multiple`)
+  and evaluate lazily per book through `cquarry.template.evaluate_template`
+  against the cached rows, answering both `#label:query` (including count
+  operators on multi-valued composites) and bare-term `all:` sweeps.
+  Referenced `#other` custom columns resolve automatically (with a cycle
+  guard), per-book results cache in `_custom_val_cache` (cleared by
+  `refresh()`), and `program:`/`python:`/malformed templates degrade safely
+  to empty. `template.py`'s function argument splitter now respects quoted
+  commas (`{list_union(tags, authors, ', ')}`), and `composite_value()`
+  auto-resolves referenced `#label` columns when `custom` is omitted.
+- **`add_book` library defaults.** `WritableCalibreDB.add_book()` now honors
+  `preferences.new_book_tags` and each editable non-composite custom column's
+  `display.default_value` (including `'now'` for datetime columns and
+  `&`/`,` splitting for multi-valued text defaults) inside the creation
+  batch, controlled by `apply_defaults=True` (`copy_book_from_library` passes
+  `apply_defaults=False`). Minimal fixtures lacking `preferences` or
+  `custom_columns` degrade cleanly, and an invalid column default rolls back
+  only its own savepoint without aborting book creation.
+- **EPUB CFI reading-order sort and Markdown export (`cquarry.annotations`).**
+  Pure-stdlib port of upstream `cfi_sort_key` (handling `!` indirections,
+  ID assertions, text offsets, and temporal/spatial offsets with vertical
+  Y-before-X ordering), `bookmark_sort_key`, `highlight_sort_key`,
+  `annotation_sort_key`, `sort_annotations`, `format_annotation_timestamp`,
+  `render_highlight_as_text`, `render_bookmark_as_text`, `ChapterGroup`, and
+  `annotations_to_markdown`. `CalibreDB.get_annotations()` gains
+  `sort_by_cfi=False`, and `CalibreDB.export_annotations_markdown()` renders
+  chapter-grouped Markdown or plain text in reading order.
+- **Language-aware `title_sort` and NFKD ASCII path transliteration.**
+  `helpers.title_sort(title, order=None, lang=None, *, articles=None)` now
+  ships Calibre's full `PER_LANGUAGE_TITLE_SORT_ARTICLES` table (plus
+  `get_title_sort_pat`), honors explicit empty-article languages such as
+  Polish (`pol`), supports `order='strictly_alphabetic'`, and reads
+  `per_language_title_sort_articles` and `title_series_sorting` from
+  `preferences` on both read (`get_tag_browser_counts`, `get_categories`)
+  and write (`add_book`, `update_title`, surviving Calibre's 1-arg SQLite
+  triggers). `_ascii_filename` applies NFKD diacritic decomposition before
+  ASCII encoding (`Le Carré` becomes `Le Carre` instead of `Le Carr_`).
+- **Author-like custom columns (`display.is_names`).** Multi-valued text
+  custom columns flagged `display.is_names=True` split on `&` on read
+  (`load_custom_column`, `field()`, search) and bare-string write
+  (`set_custom_column`) while preserving commas inside names, and compute
+  `author_to_author_sort` sort keys in `get_categories()`.
+- **`get_categories` parity.** `CalibreDB.get_categories(book_ids=None, sort='name')`
+  now supports `sort='name'|'popularity'|'rating'` (unknown values raise
+  `ValueError`), applies language-aware `title_sort` (majority book language)
+  to custom `series` columns, and honors the `categories_using_hierarchy`
+  preference by mapping `.` to `\t` during name sorting so `Foo.Bar` sorts
+  ahead of `Foo A.Bar`.
+
+**Architectural decomposition (issue #36 remainder):**
+- **`db.py` (4,092 -> 234 lines) and `write.py` (5,829 -> 180 lines) split
+  into cohesive private mixins.** Read side: `_db_snapshot.py`,
+  `_db_hydration.py`, `_db_annotations.py`, `_db_categories.py`,
+  `_db_search_provider.py`, assembled in `CalibreDB`. Write side:
+  `_write_tx.py`, `_write_entities.py`, `_write_custom_columns.py`,
+  `_write_paths.py`, `_write_trash.py`, `_write_extras.py`,
+  `_write_books.py`, `_write_prefs.py`, assembled in `WritableCalibreDB`.
+  `_safe_data_relpath` deduplicated into `helpers.safe_data_relpath`. Public
+  imports, class surfaces, and read-only import isolation (`cquarry.db` never
+  imports any write module) stay 100% preserved.
+- 880 -> 911 tests (31 new tests covering every #35 surface and read-only
+  decomposition isolation; all 911 pass under pytest and unittest discover).
+
 ## v1.31.0 (2026-12-01)
 
 ### The deepening wave (issues #36 remainder, #35 first tranche)
