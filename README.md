@@ -139,6 +139,8 @@ The full per-method reference lives in [API.md](API.md). One line per module:
 | `cquarry.integrity` | The shared library-integrity predicates: untagged, unrated, authorless, formatless, coverless, missing cover files, deprecated formats, low-res covers, duplicates, failed text extractions, series gaps, plus the metadata-quality trio (invalid UUIDs, sentinel pubdates, bad language codes) and the extra-side disk walk (`check_library_disk`). |
 | `cquarry.analytics` | Shared derivations: addition timeline, per-author stats, rating distribution, genre distribution (hierarchical tag shares), virtual library (wing) overlap. |
 | `cquarry.write` | The opt-in mutation path (`WritableCalibreDB`): trigger-safe setters, `batch()` transactions, `remove_book` and the restore-from-trash family, the `add_book` creation path, typed preference writes (saved searches, virtual libraries, user categories), and the FTS queue/maintenance verbs. Every row mutation queues OPF resync. |
+| `cquarry.annotations` | Pure-stdlib EPUB CFI reading-order sort keys (`cfi_sort_key`, `annotation_sort_key`, `sort_annotations`) and `ChapterGroup` Markdown/plain-text annotation export. |
+| `cquarry.template` | Scoped minimal read-only composite/template evaluator (`{field}`, `{field:format}`, `ifempty`/`strcat`/`list_union`/`switch`), also wired into composite custom-column searches. |
 | `cquarry.config` | Saved database-path configuration (`~/.config/cquarry/config.json`). |
 
 ## Development
@@ -150,7 +152,7 @@ python -m pytest tests/ -v        # verbose
 
 Run with `PYTHONPATH=src` to exercise this checkout rather than any installed copy.
 
-Nine test modules: `test_db.py` (CalibreDB against fixture databases), `test_helpers.py` (utility functions), `test_search.py` (parser, matcher, and integration tests), `test_write.py` (opt-in write module with trigger-hazard fixtures), `test_integrity.py` (library integrity predicates), `test_analytics.py` (analytics derivations), `test_config.py`, `test_coverage_fills.py`, and `test_version_sync.py` (the eight-carrier version guard).
+Ten test modules: `test_db.py` (CalibreDB against fixture databases), `test_helpers.py` (utility functions), `test_search.py` (parser, matcher, and integration tests), `test_write.py` (opt-in write module with trigger-hazard fixtures), `test_integrity.py` (library integrity predicates), `test_analytics.py` (analytics derivations), `test_annotations.py` (EPUB CFI sort keys and ChapterGroup Markdown export), `test_config.py`, `test_coverage_fills.py`, and `test_version_sync.py` (the eight-carrier version guard).
 
 See [spec.md](spec.md) for the full contract and [roadmap.md](roadmap.md) for planned work.
 
