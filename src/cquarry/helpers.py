@@ -1,3 +1,4 @@
+import functools
 import math
 import os
 
@@ -8,6 +9,7 @@ SENTINEL_DATE_PREFIXES = ("0101-01-01", "0100-01-01")
 import re
 import struct
 import sys
+from collections.abc import Mapping, Sequence
 from typing import Any
 from urllib.parse import quote
 
@@ -58,17 +60,204 @@ _QUOTE_PAIRS: dict[str, tuple[str, ...]] = {
 }
 
 
-def title_sort(title: str) -> str:
+# Upstream Calibre's default per_language_title_sort_articles
+# (resources/default_tweaks.py:235-288). Keys are ISO 639-2 codes; an empty
+# tuple (such as 'pol') explicitly suppresses article stripping for that
+# language instead of falling back to English.
+PER_LANGUAGE_TITLE_SORT_ARTICLES: dict[str, tuple[str, ...]] = {
+    "eng": (r"A\s+", r"The\s+", r"An\s+"),
+    "epo": (r"La\s+", r"L'", "L´"),
+    "spa": (
+        r"El\s+",
+        r"La\s+",
+        r"Lo\s+",
+        r"Los\s+",
+        r"Las\s+",
+        r"Un\s+",
+        r"Una\s+",
+        r"Unos\s+",
+        r"Unas\s+",
+    ),
+    "fra": (
+        r"Le\s+",
+        r"La\s+",
+        r"L'",
+        "L´",
+        "L\u2019",
+        r"Les\s+",
+        r"Un\s+",
+        r"Une\s+",
+        r"Des\s+",
+        r"De\s+(La\s+)?",
+        r"D'",
+        "D´",
+        "D\u2019",
+    ),
+    "pol": (),
+    "ita": (
+        r"Lo\s+",
+        r"Il\s+",
+        r"L'",
+        "L´",
+        r"La\s+",
+        r"Gli\s+",
+        r"I\s+",
+        r"Le\s+",
+        r"Uno\s+",
+        r"Un\s+",
+        r"Una\s+",
+        r"Un'",
+        "Un´",
+        r"Dei\s+",
+        r"Degli\s+",
+        r"Delle\s+",
+        r"Del\s+",
+        r"Della\s+",
+        r"Dello\s+",
+        r"Dell'",
+        "Dell´",
+    ),
+    "por": (
+        r"A\s+",
+        r"O\s+",
+        r"Os\s+",
+        r"As\s+",
+        r"Um\s+",
+        r"Uns\s+",
+        r"Uma\s+",
+        r"Umas\s+",
+    ),
+    "ron": (r"Un\s+", r"O\s+", r"Ni\u015fte\s+"),
+    "deu": (
+        r"Der\s+",
+        r"Die\s+",
+        r"Das\s+",
+        r"Den\s+",
+        r"Ein\s+",
+        r"Eine\s+",
+        r"Einen\s+",
+        r"Dem\s+",
+        r"Des\s+",
+        r"Einem\s+",
+        r"Eines\s+",
+    ),
+    "nld": (
+        r"De\s+",
+        r"Het\s+",
+        r"Een\s+",
+        r"'n\s+",
+        r"'s\s+",
+        r"Ene\s+",
+        r"Ener\s+",
+        r"Enes\s+",
+        r"Den\s+",
+        r"Der\s+",
+        r"Des\s+",
+        r"'t\s+",
+    ),
+    "swe": (r"En\s+", r"Ett\s+", r"Det\s+", r"Den\s+", r"De\s+"),
+    "tur": (r"Bir\s+",),
+    "afr": (r"'n\s+", r"Die\s+"),
+    "ell": (
+        r"O\s+",
+        r"I\s+",
+        r"To\s+",
+        r"Ta\s+",
+        r"Tus\s+",
+        r"Tis\s+",
+        r"'Enas\s+",
+        r"'Mia\s+",
+        r"'Ena\s+",
+        r"'Enan\s+",
+    ),
+    "hun": (r"A\s+", r"Az\s+", r"Egy\s+"),
+}
+
+_DEFAULT_ENG_TITLE_PAT = re.compile(r"^(A|The|An)\s+", re.IGNORECASE)
+_NEVER_MATCH_PAT = re.compile(r"^$")
+
+
+@functools.lru_cache(maxsize=64)
+def _compile_article_pat(pats: tuple[str, ...]) -> re.Pattern[str]:
+    if not pats:
+        return _NEVER_MATCH_PAT
+    expr = f"^({'|'.join(pats)})"
+    try:
+        return re.compile(expr, re.IGNORECASE)
+    except re.error:
+        return _DEFAULT_ENG_TITLE_PAT
+
+
+def get_title_sort_pat(
+    lang: str | None = None,
+    articles: Mapping[str, Sequence[str]] | None = None,
+) -> re.Pattern[str]:
+    """Compiled leading-article pattern for ``lang`` (upstream
+    ``ebooks/metadata/__init__.py:get_title_sort_pat``).
+
+    Accepts ISO 639-2 codes (``'fra'``), ISO 639-1 codes (``'fr'``), or
+    English language names (``'French'``). When ``articles`` (e.g. a
+    library's ``per_language_title_sort_articles`` preference) supplies an
+    entry for the resolved code, it takes precedence over
+    :data:`PER_LANGUAGE_TITLE_SORT_ARTICLES`; an empty sequence explicitly
+    disables article stripping for that language rather than falling back
+    to English. Unknown codes fall back to ``'eng'``.
+    """
+    code = "eng"
+    if lang:
+        raw = str(lang).strip()
+        if raw:
+            low = raw.lower()
+            if (
+                articles is not None
+                and isinstance(articles, Mapping)
+                and low in articles
+            ) or low in PER_LANGUAGE_TITLE_SORT_ARTICLES:
+                code = low
+            else:
+                from cquarry.search import canonical_language
+
+                code = canonical_language(raw).lower()
+    pats: Sequence[str] | None = None
+    if isinstance(articles, Mapping):
+        cand = articles.get(code)
+        if isinstance(cand, (list, tuple, set, frozenset)):
+            pats = tuple(str(p) for p in cand)
+    if pats is None:
+        pats = PER_LANGUAGE_TITLE_SORT_ARTICLES.get(code)
+    if pats is None:
+        if isinstance(articles, Mapping):
+            eng = articles.get("eng")
+            if isinstance(eng, (list, tuple, set, frozenset)):
+                pats = tuple(str(p) for p in eng)
+        if pats is None:
+            pats = PER_LANGUAGE_TITLE_SORT_ARTICLES["eng"]
+    return _compile_article_pat(tuple(pats))
+
+
+def title_sort(
+    title: str,
+    order: str | None = None,
+    lang: str | None = None,
+    *,
+    articles: Mapping[str, Sequence[str]] | None = None,
+) -> str:
     """Calibre's title sort key: leading articles move to the end.
 
-    A wrapping quote pair is stripped first, exactly like upstream
-    (``"The Foo"`` sorts as ``Foo, The``, not as a quote-leading title).
+    Mirrors upstream ``ebooks/metadata/__init__.py:title_sort``. A wrapping
+    quote pair is stripped first (``"The Foo"`` sorts as ``Foo, The``),
+    ``order='strictly_alphabetic'`` skips article movement, and ``lang``
+    selects language-specific articles from ``articles`` (a library's
+    ``per_language_title_sort_articles`` preference) or
+    :data:`PER_LANGUAGE_TITLE_SORT_ARTICLES` (defaulting to English).
     """
     if not title:
         return ""
     stripped = title.strip()
+    if order == "strictly_alphabetic":
+        return stripped
     if (
-        stripped
+        len(stripped) >= 2
         and stripped[0] in _QUOTE_PAIRS
         and stripped[-1] in _QUOTE_PAIRS[stripped[0]]
     ):
@@ -76,12 +265,31 @@ def title_sort(title: str) -> str:
         # behind simply blocks the article match, exactly as upstream's
         # anchored pattern does.
         stripped = stripped[1:-1]
-    lowered = stripped.lower()
-    for art in ("the ", "a ", "an "):
-        if lowered.startswith(art):
-            rest = stripped[len(art) :].strip()
-            return f"{rest}, {stripped[: len(art) - 1]}"
+    pat = get_title_sort_pat(lang, articles)
+    m = pat.search(stripped)
+    if m:
+        prep = m.group(1)
+        if prep:
+            rest = stripped[len(prep) :]
+            return f"{rest}, {prep}".strip()
     return stripped
+
+
+def safe_data_relpath(relpath: str) -> list[str] | None:
+    """Split a ``data/`` relpath into components, returning None when unsafe.
+
+    Absolute spellings, empty components, ``.``, and ``..`` all refuse:
+    shared by both ``CalibreDB`` and ``WritableCalibreDB``.
+    """
+    if not isinstance(relpath, str) or not relpath.strip():
+        return None
+    normalized = relpath.replace("\\", "/")
+    if normalized.startswith("/"):
+        return None
+    parts = list(normalized.split("/"))
+    if any(p in ("", ".", "..") for p in parts):
+        return None
+    return parts
 
 
 def color(text: str, code: str) -> str:

@@ -1,0 +1,1289 @@
+"""Book creation/copy/removal, format & original-format management, FTS queue, and pages mixin."""
+
+from __future__ import annotations
+
+import contextlib
+import filecmp
+import json
+import os
+import shutil
+import sqlite3
+from datetime import UTC, date, datetime
+from typing import TYPE_CHECKING, Any
+
+from cquarry._write_paths import (
+    _construct_file_name,
+    _construct_path_name,
+    _place_bytes,
+    _place_stream,
+    _reject_extension_name,
+)
+from cquarry._write_prefs import _unframe_conversion_blob
+from cquarry._write_tx import _normalize_pubdate
+from cquarry.helpers import sniff_image_format, title_sort
+
+if TYPE_CHECKING:
+    from cquarry.db import CalibreDB
+
+
+class _BooksMixin:
+    def _ensure_fts_attached(self) -> bool:
+        """Attach the library's full-text-search.db for writing, once.
+
+        Returns True when ``fts_db`` is attached and the dirty-queue writes
+        can run. The attach happens BEFORE a transaction opens so the queue
+        is guaranteed available once writes begin (SQLite builds before
+        3.21.0 forbid ATTACH inside a transaction; resolving the state up
+        front keeps the queue working on those and keeps the queue-vs-
+        transaction coupling uniform). Format setters call this before
+        ``_begin()``; a missing sidecar or a failed attach (locked,
+        unreadable) marks this connection FTS-unavailable -- dirtying is
+        best-effort and degrades to a no-op, never blocks a format write.
+        """
+        if self._fts_state is None:
+            path = os.path.join(os.path.dirname(self.db_path), "full-text-search.db")
+            if not os.path.exists(path):
+                self._fts_state = False
+            else:
+                try:
+                    self.conn.execute("ATTACH DATABASE ? AS fts_db", (path,))
+                    self._fts_state = True
+                except sqlite3.Error:
+                    self._fts_state = False
+        return self._fts_state
+
+    def _mark_fts_dirty(self, book_id: int, fmt: str) -> None:
+        """Queue (book, format) for FTS re-extraction and a pages rescan.
+
+        Upstream's TEMP triggers (``fts_triggers.sql``) insert into the
+        sidecar's ``dirtied_formats`` on every data INSERT/UPDATE, and
+        format adds queue a pages scan (``cache.py:2472``). Without this, a
+        repaired format file leaves Calibre's content index and page counts
+        stale forever -- Calibre never re-reads a file on its own; it only
+        processes its queues. The writes join the caller's transaction, so
+        a batch rollback undoes them. ``needs_scan`` is skipped on schemas
+        predating ``books_pages_link``.
+
+        Since 1.29.2 the pages rescan flips BEFORE the sidecar gate: page
+        scanning is independent of the content index (remove_format already
+        queued it unconditionally), so a missing or unattachable sidecar
+        degrades only the extraction queue to a no-op, never the rescan.
+        """
+        with contextlib.suppress(sqlite3.OperationalError):
+            self.conn.execute(
+                "UPDATE books_pages_link SET needs_scan = 1 WHERE book = ?",
+                (book_id,),
+            )
+        if not self._ensure_fts_attached():
+            return
+        self.conn.execute(
+            "INSERT OR IGNORE INTO fts_db.dirtied_formats(book, format) VALUES (?, ?)",
+            (book_id, fmt.upper()),
+        )
+
+    def _clear_fts_dirty(self, book_id: int, fmt: str) -> None:
+        """Drop the (book, format) FTS queue entry alongside a removal, so
+        Calibre never re-extracts a vanished file.
+
+        The stale ``books_text`` row stays: only Calibre itself can delete
+        it, because the sidecar's delete triggers maintain the FTS5 index
+        through Calibre's custom tokenizer, which does not exist here --
+        deleting from ``books_text`` outside Calibre would corrupt the
+        index, so this deliberately does not try (Calibre's re-extraction
+        or next index maintenance cleans the row).
+        """
+        if not self._ensure_fts_attached():
+            return
+        self.conn.execute(
+            "DELETE FROM fts_db.dirtied_formats WHERE book = ? AND format = ?",
+            (book_id, fmt.upper()),
+        )
+
+    def fts_reindex_book(self, book_id: int, fmts: list[str] | None = None) -> int:
+        """Queue a book's formats for FTS re-extraction and a pages rescan
+        (upstream ``reindex_fts_book`` / ``dirty_book``). Returns how many
+        queue rows were inserted; an already-queued pair is not duplicated,
+        and 0 means "nothing new queued" -- including the missing-sidecar
+        case, where there is no queue to write to. ``fmts=None`` queues
+        every catalogued format the book carries; explicit formats queue
+        verbatim (extraction of a file that turns out to be missing is the
+        worker's finding, not this verb's). Extraction itself stays
+        Calibre's job."""
+        if not self._ensure_fts_attached():
+            return 0
+        with self._write_tx():
+            self._require_book(book_id)
+            if fmts is None:
+                rows = self.conn.execute(
+                    "SELECT format FROM data WHERE book = ?", (book_id,)
+                ).fetchall()
+                fmts = [r[0] for r in rows if r[0]]
+            added = 0
+            for fmt in fmts:
+                fmt = str(fmt).strip().upper()
+                if not fmt:
+                    continue
+                before = self.conn.total_changes
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO fts_db.dirtied_formats(book, format) "
+                    "VALUES (?, ?)",
+                    (book_id, fmt),
+                )
+                added += self.conn.total_changes - before
+            if added:
+                with contextlib.suppress(sqlite3.OperationalError):
+                    self.conn.execute(
+                        "UPDATE books_pages_link SET needs_scan = 1 WHERE book = ?",
+                        (book_id,),
+                    )
+            self._commit()
+            return added
+
+    def fts_reindex_all(self) -> int:
+        """Queue every catalogued format for FTS re-extraction (upstream's
+        ``dirty_existing`` sweep, the shape ``enable_fts(True)`` uses when
+        nothing is indexed yet). Returns the inserted-row count; 0 when the
+        sidecar is absent. The closer cousin of upstream's
+        delete-the-sidecar ``reindex_fts``: this keeps the index tables
+        untouched and lets Calibre's extraction pool re-write every row
+        through its own triggers at its own pace."""
+        if not self._ensure_fts_attached():
+            return 0
+        with self._write_tx():
+            before = self.conn.total_changes
+            self.conn.execute(
+                "INSERT OR IGNORE INTO fts_db.dirtied_formats(book, format) "
+                "SELECT book, format FROM main.data"
+            )
+            added = self.conn.total_changes - before
+            if added:
+                with contextlib.suppress(sqlite3.OperationalError):
+                    self.conn.execute("UPDATE books_pages_link SET needs_scan = 1")
+            self._commit()
+            return added
+
+    def fts_queue_clear(
+        self, book_id: int | None = None, fmt: str | None = None
+    ) -> int:
+        """Remove entries from the FTS extraction queue. Returns the number
+        of queue rows removed: everything (no arguments), one book's
+        entries (``book_id``), or one pair (``book_id`` + ``fmt``).
+
+        This is the queue half of upstream's ``fts_unindex`` /
+        ``remove_dirty`` / ``clear_all_dirty``. The index rows themselves
+        are process-bound (see the section note above), so "unindex" in the
+        full upstream sense stays Calibre's job. A ``fmt`` without a
+        ``book_id`` raises: the queue is keyed by pairs."""
+        if book_id is None and fmt is not None:
+            raise ValueError("fmt without book_id is not a queue address")
+        if not self._ensure_fts_attached():
+            return 0
+        with self._write_tx():
+            before = self.conn.total_changes
+            if book_id is None:
+                self.conn.execute("DELETE FROM fts_db.dirtied_formats")
+            elif fmt is None:
+                self.conn.execute(
+                    "DELETE FROM fts_db.dirtied_formats WHERE book = ?", (book_id,)
+                )
+            else:
+                self.conn.execute(
+                    "DELETE FROM fts_db.dirtied_formats WHERE book = ? AND format = ?",
+                    (book_id, str(fmt).strip().upper()),
+                )
+            removed = self.conn.total_changes - before
+            self._commit()
+            return removed
+
+    def add_format(self, book_id: int, fmt: str, name: str, size: int) -> bool:
+        """Register a format row in ``data``. Returns True when inserted.
+
+        ``name`` is the filename stem (Calibre's ``data.name``) and ``size``
+        the uncompressed byte size; the file itself is the caller's
+        responsibility - cquarry never touches files. Raises ValueError if
+        the book already carries that format, or if ``name`` carries the
+        format's own extension (the stem is stored verbatim and every
+        consumer resolves the file as ``<name>.<fmt.lower()>``).
+        """
+        fmt = fmt.strip().upper()
+        name = name.strip()
+        if not fmt or not name:
+            raise ValueError("Format and name must not be empty")
+        _reject_extension_name(fmt, name)
+        if size < 0:
+            raise ValueError(f"Format size must not be negative, got {size}")
+        # ATTACH must precede the transaction (see _ensure_fts_attached).
+        self._ensure_fts_attached()
+        with self._write_tx():
+            self._require_book(book_id)
+            exists = self.conn.execute(
+                "SELECT 1 FROM data WHERE book = ? AND upper(format) = ?",
+                (book_id, fmt),
+            ).fetchone()
+            if exists is not None:
+                raise ValueError(f"Book {book_id} already has a {fmt} format")
+            self.conn.execute(
+                "INSERT INTO data (book, format, uncompressed_size, name) "
+                "VALUES (?, ?, ?, ?)",
+                (book_id, fmt, int(size), name),
+            )
+            self._mark_fts_dirty(book_id, fmt)
+            self._touch_book(book_id)
+            self._commit()
+            return True
+
+    def remove_format(self, book_id: int, fmt: str) -> bool:
+        """Drop a format row from ``data``. Returns True when removed.
+
+        The FTS sidecar's queue entry for the pair is cleared too (when the
+        sidecar exists), so Calibre never re-extracts a vanished file; the
+        stale ``books_text`` row is Calibre's own to clean (see
+        :meth:`_clear_fts_dirty`)."""
+        self._ensure_fts_attached()
+        with self._write_tx():
+            self._require_book(book_id)
+            before = self.conn.total_changes
+            self.conn.execute(
+                "DELETE FROM data WHERE book = ? AND upper(format) = upper(?)",
+                (book_id, fmt.strip()),
+            )
+            changed = self.conn.total_changes > before
+            if changed:
+                self._clear_fts_dirty(book_id, fmt.strip().upper())
+                # Upstream's remove_formats queues a pages rescan
+                # (cache.py:2576-2577) -- page counts may reflect the
+                # removed format until one is recomputed. Schema-guarded
+                # like set_pages.
+                if self._table_exists("books_pages_link"):
+                    self.conn.execute(
+                        "UPDATE books_pages_link SET needs_scan = 1 WHERE book = ?",
+                        (book_id,),
+                    )
+                self._touch_book(book_id)
+            self._commit()
+            return changed
+
+    def set_format(self, book_id: int, fmt: str, name: str, size: int) -> bool:
+        """Sanctioned replace of one format row, remove+add in one
+        transaction. Returns True when a row was written, False when the
+        identical row (same format, name, and size) already exists.
+
+        This is the row half of swapping a repaired file into place: the
+        file itself stays the caller's atomic-replace job (Calibre's layout
+        never changes for a same-format swap), and this only keeps ``data``
+        truthful. The replacement is queued for FTS re-extraction (when the
+        sidecar exists) and a pages rescan (always, since 1.29.2), so
+        Calibre's content index and page counts follow the repaired file --
+        the identical-row path queues them too (1.29.8, issue #29): two
+        distinct files can share a byte length (attribute/ID repairs, ZIP
+        repacks), so a same-size swap still changed the bytes on disk and
+        only the ROW write is skipped behind the False return. Raises
+        ValueError on a negative size, an empty fmt/name, or a name
+        carrying the format's extension, exactly like :meth:`add_format`.
+        """
+        fmt = fmt.strip().upper()
+        name = name.strip()
+        if not fmt or not name:
+            raise ValueError("Format and name must not be empty")
+        _reject_extension_name(fmt, name)
+        if size < 0:
+            raise ValueError(f"Format size must not be negative, got {size}")
+        size = int(size)  # uncompressed_size stores integers, like add_format
+        # ATTACH must precede the transaction (see _ensure_fts_attached).
+        self._ensure_fts_attached()
+        with self._write_tx():
+            self._require_book(book_id)
+            old = self.conn.execute(
+                "SELECT id, name, uncompressed_size FROM data "
+                "WHERE book = ? AND upper(format) = ?",
+                (book_id, fmt),
+            ).fetchone()
+            if (
+                old is not None
+                and old["name"] == name
+                and old["uncompressed_size"] == size
+            ):
+                # Same-size replacement (issue #29): queue the extraction/
+                # rescan/dirty pass like a changed row would. The False
+                # return keeps its documented meaning -- the ROW is
+                # unchanged -- nothing else is.
+                self._mark_fts_dirty(book_id, fmt)
+                self._touch_book(book_id)
+                return False
+            if old is not None:
+                self.conn.execute("DELETE FROM data WHERE id = ?", (old["id"],))
+            self.conn.execute(
+                "INSERT INTO data (book, format, uncompressed_size, name) "
+                "VALUES (?, ?, ?, ?)",
+                (book_id, fmt, size, name),
+            )
+            self._mark_fts_dirty(book_id, fmt)
+            self._touch_book(book_id)
+            return True
+
+    def refresh_format_sizes(self) -> int:
+        """Sync every ``data.uncompressed_size`` against the file on disk
+        (issue #35, upstream ``cache.refresh_format_sizes``): one pass
+        over :meth:`CalibreDB.format_path_index`, missing files skipped.
+        Returns how many rows changed; the rows commit through the write
+        connection, and a read-side holder must
+        :meth:`refresh() <CalibreDB.refresh>` before its cache sees them.
+        """
+        changed = 0
+        with self._write_tx():
+            # One join builds every catalogued format path exactly like the
+            # read side's format_path_index (the writer has no CalibreDB
+            # read connection to borrow it from).
+            for book_id, fmt, rel_path, name in self.conn.execute(
+                "SELECT d.book, d.format, b.path, d.name FROM data d "
+                "JOIN books b ON b.id = d.book WHERE b.path != '' "
+                "AND d.name != ''"
+            ).fetchall():
+                path = os.path.join(
+                    os.path.dirname(self.db_path),
+                    *rel_path.split("/"),
+                    name + "." + fmt.lower(),
+                )
+                if not os.path.isfile(path):
+                    continue
+                actual = os.path.getsize(path)
+                stored = self.conn.execute(
+                    "SELECT uncompressed_size FROM data WHERE book = ? "
+                    "AND upper(format) = ?",
+                    (book_id, fmt),
+                ).fetchone()
+                if stored is not None and stored[0] != actual:
+                    self.conn.execute(
+                        "UPDATE data SET uncompressed_size = ? WHERE "
+                        "book = ? AND upper(format) = ?",
+                        (actual, book_id, fmt),
+                    )
+                    changed += 1
+        return changed
+
+    def mark_for_pages_recount(
+        self, book_ids: int | list[int] | tuple[int, ...]
+    ) -> int:
+        """Queue books for Calibre's page-count rescan: ``needs_scan = 1``
+        on their ``books_pages_link`` rows (upstream ``mark_for_counts``,
+        issue #35). Accepts one id or a sequence; returns how many rows
+        flipped. Books with no ``books_pages_link`` row are skipped
+        (nothing to flag -- a row appears when Calibre or
+        :meth:`set_pages` records counts), and a schema predating the
+        table raises ``ValueError`` like :meth:`set_pages`.
+        """
+        if isinstance(book_ids, int):
+            book_ids = [book_ids]
+        book_ids = list(book_ids)
+        if not self._table_exists("books_pages_link"):
+            raise ValueError("Schema predates books_pages_link")
+        changed = 0
+        with self._write_tx():
+            for book_id in book_ids:
+                cur = self.conn.execute(
+                    "UPDATE books_pages_link SET needs_scan = 1 WHERE book = ?",
+                    (int(book_id),),
+                )
+                changed += cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+        return changed
+
+    def pages_needs_scan(self) -> list[int]:
+        """The book ids queued for Calibre's page-count rescan
+        (``needs_scan = 1``), sorted -- the read half of
+        :meth:`mark_for_pages_recount` (issue #35). Empty list on schemas
+        predating the table."""
+        if not self._table_exists("books_pages_link"):
+            return []
+        return [
+            r[0]
+            for r in self.conn.execute(
+                "SELECT book FROM books_pages_link WHERE needs_scan = 1 ORDER BY book"
+            ).fetchall()
+        ]
+
+    def set_pages(
+        self,
+        book_id: int,
+        pages: int,
+        *,
+        algorithm: int = 0,
+        format: str = "",
+        format_size: int = 0,
+    ) -> bool:
+        """Set the page-count row (upstream ``set_pages``): a frontend that
+        computes page counts itself records the value and clears
+        ``needs_scan``.
+
+        One ``books_pages_link`` row per book (the column is the table's
+        PRIMARY KEY): an existing row is replaced, ``needs_scan`` lands as 0
+        -- a real value is exactly what the pending rescan was waiting for
+        -- and the book is touched and queued for OPF resync like every
+        setter. ``algorithm`` is the producing profile (Calibre's CountPages
+        ids), ``format``/``format_size`` the provenance of the file the
+        count came from. Returns True when a row was written, False when an
+        identical row with ``needs_scan`` already 0 exists. Raises
+        ValueError for a negative ``pages``, an unknown book, or a schema
+        predating the native table.
+        """
+        if pages is None or int(pages) < 0:
+            raise ValueError(f"pages must be a non-negative integer, got {pages!r}")
+        with self._write_tx():
+            self._require_book(book_id)
+            if not self._table_exists("books_pages_link"):
+                raise ValueError("Schema predates books_pages_link")
+            old = self.conn.execute(
+                "SELECT pages, algorithm, format, format_size, needs_scan "
+                "FROM books_pages_link WHERE book = ?",
+                (book_id,),
+            ).fetchone()
+            new = (
+                int(pages),
+                int(algorithm),
+                (format or "").upper(),
+                int(format_size),
+            )
+            if (
+                old is not None
+                and not old["needs_scan"]
+                and (
+                    int(old["pages"]),
+                    int(old["algorithm"]),
+                    old["format"] or "",
+                    int(old["format_size"]),
+                )
+                == new
+            ):
+                return False
+            self.conn.execute("DELETE FROM books_pages_link WHERE book = ?", (book_id,))
+            self.conn.execute(
+                "INSERT INTO books_pages_link (book, pages, algorithm, format, "
+                "format_size, timestamp, needs_scan) VALUES (?,?,?,?,?,?,0)",
+                (book_id, new[0], new[1], new[2], new[3], self._now()),
+            )
+            self._touch_book(book_id)
+            self._commit()
+            return True
+
+    def save_original_format(self, book_id: int, fmt: str) -> bool:
+        """Save a copy of the format as ``ORIGINAL_<FMT>`` (upstream
+        cache.py:1581), overwriting any previously saved original.
+
+        The undo-able repair primitive: call before swapping a repaired
+        file into place, and :meth:`restore_original_format` can put the
+        bytes back. The copy is a real ``data`` row plus a
+        ``<stem>.original_<ext>`` file beside the original, so Calibre sees
+        it exactly as it sees one of its own. Returns True when saved,
+        False when the book has no such format (or its file is missing on
+        disk). Raises ValueError when ``fmt`` is itself an ORIGINAL
+        format."""
+        fmt = (fmt or "").strip().upper()
+        if not fmt:
+            raise ValueError("Format must not be empty")
+        if "ORIGINAL" in fmt:
+            raise ValueError("Cannot save an original of an original format")
+        # Attach before the batch opens so the nested add_format/set_format
+        # can always queue (see _ensure_fts_attached).
+        self._ensure_fts_attached()
+        with self.batch():
+            self._require_book(book_id)
+            src = self.conn.execute(
+                "SELECT id, name, uncompressed_size FROM data "
+                "WHERE book = ? AND upper(format) = ?",
+                (book_id, fmt),
+            ).fetchone()
+            if src is None:
+                return False
+            book_dir = self._book_dir_path(book_id)
+            if book_dir is None:
+                return False
+            src_path = os.path.join(book_dir, f"{src['name']}.{fmt.lower()}")
+            if not os.path.isfile(src_path):
+                return False
+            with open(src_path, "rb") as f:
+                data = f.read()
+            nfmt = "ORIGINAL_" + fmt
+            orig = self.conn.execute(
+                "SELECT id, name FROM data WHERE book = ? AND upper(format) = ?",
+                (book_id, nfmt),
+            ).fetchone()
+            if orig is None:
+                self.add_format(book_id, nfmt, src["name"], len(data))
+            else:
+                self.set_format(book_id, nfmt, src["name"], len(data))
+                old_stem = orig["name"]
+                old_name = src["name"]
+
+                def _sweep_old_stem(
+                    book_dir=book_dir, old_stem=old_stem, old_name=old_name, nfmt=nfmt
+                ):
+                    if old_stem != old_name:
+                        with contextlib.suppress(OSError):
+                            os.unlink(
+                                os.path.join(book_dir, f"{old_stem}.{nfmt.lower()}")
+                            )
+
+                self._pending_post_commit.append(("fs_op", _sweep_old_stem))
+            dest = os.path.join(book_dir, f"{src['name']}.{nfmt.lower()}")
+
+            def _place_copy(dest=dest, data=data):
+                _place_bytes(data, dest)
+
+            self._pending_post_commit.append(("fs_op", _place_copy))
+        return True
+
+    def restore_original_format(self, book_id: int, original_fmt: str) -> bool:
+        """Restore the format from a previously saved ``ORIGINAL_<FMT>``,
+        removing the original afterwards (upstream cache.py:1595).
+
+        The ORIGINAL file's bytes become the target format's file (its
+        ``data`` row keeps the target's filename stem), and the ORIGINAL
+        row and file are removed. Returns True on success, False when no
+        accessible ORIGINAL row/file exists. The restored format is queued
+        for FTS re-extraction and a pages rescan (the same machinery a
+        :meth:`set_format` repair uses)."""
+        nfmt = (original_fmt or "").strip().upper()
+        if not nfmt.startswith("ORIGINAL_") or len(nfmt) <= len("ORIGINAL_"):
+            raise ValueError(f"Expected an ORIGINAL_<FMT> format, got {original_fmt!r}")
+        fmt = nfmt[len("ORIGINAL_") :]
+        # Attach before the batch opens so the restored format can always
+        # be queued (see _ensure_fts_attached).
+        self._ensure_fts_attached()
+        with self.batch():
+            self._require_book(book_id)
+            orig = self.conn.execute(
+                "SELECT id, name FROM data WHERE book = ? AND upper(format) = ?",
+                (book_id, nfmt),
+            ).fetchone()
+            if orig is None:
+                return False
+            book_dir = self._book_dir_path(book_id)
+            if book_dir is None:
+                return False
+            orig_path = os.path.join(book_dir, f"{orig['name']}.{nfmt.lower()}")
+            if not os.path.isfile(orig_path):
+                return False
+            with open(orig_path, "rb") as f:
+                data = f.read()
+            target = self.conn.execute(
+                "SELECT id, name FROM data WHERE book = ? AND upper(format) = ?",
+                (book_id, fmt),
+            ).fetchone()
+            if target is None:
+                self.add_format(book_id, fmt, orig["name"], len(data))
+                dest_stem = orig["name"]
+            else:
+                self.set_format(book_id, fmt, target["name"], len(data))
+                dest_stem = target["name"]
+            # The bytes on disk changed even when the row was already
+            # correct (an honest set_format no-op): queue re-extraction
+            # unconditionally -- INSERT OR IGNORE dedupes when the row
+            # change already queued it.
+            self._mark_fts_dirty(book_id, fmt)
+            dest = os.path.join(book_dir, f"{dest_stem}.{fmt.lower()}")
+
+            def _swap(dest=dest, data=data, orig_path=orig_path):
+                _place_bytes(data, dest)
+                with contextlib.suppress(OSError):
+                    os.unlink(orig_path)
+
+            self._pending_post_commit.append(("fs_op", _swap))
+            # The ORIGINAL row and its FTS queue entry do not survive a
+            # restore (remove_format clears the queue entry).
+            self.remove_format(book_id, nfmt)
+        return True
+
+    def add_book(
+        self,
+        title: str,
+        authors: list[str],
+        *,
+        formats: list[str | os.PathLike] | None = None,
+        cover: str | os.PathLike | bytes | None = None,
+        identifiers: dict[str, str] | None = None,
+        language: str | None = None,
+        pubdate: str | date | datetime | None = None,
+        publisher: str | None = None,
+        apply_defaults: bool = True,
+        dry_run: bool = False,
+    ) -> int | dict[str, Any]:
+        """Create a book row with triggers intact and return the new id.
+
+        The creation path the automated phase-2 import stands on. Mirrors
+        Calibre's own add sequence: insert ``(title, series_index,
+        author_sort)`` FIRST and let ``books_insert_trg`` fill ``sort`` and
+        ``uuid``; id from ``lastrowid``; the ``Author/Title (id)`` directory
+        and format files (``Title - Author.ext``, truthful ``data`` sizes)
+        written after. Everything lands in ONE ``batch()``: a failure rolls
+        the SQL back and the tracked directory is removed, so a failed add
+        leaves zero rows, zero links, and no directory. ``_touch_book()``
+        queues the id so Calibre generates the sidecar ``.opf`` on next
+        startup; no ``metadata.opf`` is written here.
+
+        Seeds, all optional: format FILES copied into the book directory
+        (``data`` rows follow, one per file, type taken from the file
+        extension), a cover (path or bytes; JPEG/PNG only, sniff-or-raise:
+        an unparseable cover raises rather than being catalogued with
+        ``has_cover=1``; the file is ALWAYS ``cover.jpg`` -- upstream
+        reads only ``COVER_FILE_NAME``, so PNG source data is stored
+        verbatim inside it, never as ``cover.png``, issue #10),
+        ``identifiers`` (types normalized like
+        ``set_identifier``), one ``language`` (canonicalized through the
+        search engine's map, ``English`` -> ``eng``; unknown names pass
+        through verbatim, exactly like ``set_languages``), ``pubdate``, and
+        a ``publisher``.
+        No tags, series, ratings, comments, or custom columns at creation:
+        phase 2 clears/sets those itself and phase 3 curates. An empty or
+        blank title becomes ``Unknown`` (Calibre parity); an EMPTY author
+        list is legal and leaves the book with no author links, exactly
+        what ``find_authorless`` expects (the path component falls back to
+        ``Unknown``).
+
+        With ``dry_run=True`` nothing is written: the computed plan is
+        returned instead, with the id predicted from ``sqlite_sequence``
+        (labeled ``predicted_id``) and the row that would be inserted.
+
+        Copy only by design: sources are never moved or deleted; queue
+        hygiene is the runner's post-success policy.
+        """
+        title = (title or "").strip() or "Unknown"
+        cleaned_authors: list[str] = []
+        for name in authors or []:
+            # Display-normalized like set_authors (1.27, upstream's
+            # authors-only write adapter): pipes become commas before any
+            # resolution, dedupe, or path construction.
+            cleaned = name.strip().replace("|", ",")
+            if cleaned and not any(
+                cleaned.lower() == existing.lower() for existing in cleaned_authors
+            ):
+                cleaned_authors.append(cleaned)
+        first_author = cleaned_authors[0] if cleaned_authors else ""
+        author_sort = " & ".join(
+            sort for _name, sort, _new in self._author_sort_keys(cleaned_authors)
+        )
+
+        fmt_entries: list[tuple[str, str, str, int]] = []
+        seen_fmts: set[str] = set()
+        for raw in formats or []:
+            src = os.path.abspath(os.fspath(raw))
+            if not os.path.isfile(src):
+                raise FileNotFoundError(f"Format file not found: {src}")
+            ext = os.path.splitext(src)[1][1:]
+            fmt = ext.upper()
+            if not fmt:
+                raise ValueError(f"Format file has no extension: {src!r}")
+            if fmt in seen_fmts:
+                raise ValueError(f"Duplicate format seed: {fmt}")
+            seen_fmts.add(fmt)
+            fmt_entries.append((fmt, src, ext, os.path.getsize(src)))
+        # The 'never imported twice' invariant: a byte-identical re-import
+        # of a file the library already catalogues raises before anything
+        # is written (dry runs included).
+        self._reject_catalogued_duplicates(fmt_entries)
+
+        cover_data: bytes | None = None
+        cover_ext: str | None = None
+        if cover is not None:
+            if isinstance(cover, (bytes, bytearray)):
+                cover_data = bytes(cover)
+            else:
+                cover_path = os.fspath(cover)
+                if not os.path.isfile(cover_path):
+                    raise FileNotFoundError(f"Cover file not found: {cover_path}")
+                with open(cover_path, "rb") as f:
+                    cover_data = f.read()
+            cover_ext = sniff_image_format(cover_data)
+            if cover_ext is None:
+                raise ValueError(
+                    "Cover is neither JPEG nor PNG (sniff-or-raise: an "
+                    "unparseable cover must not be catalogued with has_cover=1)"
+                )
+
+        clean_identifiers: dict[str, str] = {}
+        for id_type, val in (identifiers or {}).items():
+            id_type = id_type.strip().lower()
+            if not id_type:
+                raise ValueError("Identifier type must not be empty")
+            if not str(val).strip():
+                raise ValueError(
+                    f"Identifier value for {id_type!r} must not be empty "
+                    "(set_identifier deletes; add_book has nothing to delete)"
+                )
+            clean_identifiers[id_type] = str(val).strip()
+
+        clean_language: str | None = None
+        if language is not None:
+            from .search import canonical_language
+
+            clean_language = canonical_language(str(language).strip())
+
+        clean_publisher = (publisher or "").strip() or None
+        pubdate_text = _normalize_pubdate(pubdate)
+
+        if dry_run:
+            return self._add_book_plan(
+                title,
+                cleaned_authors,
+                author_sort,
+                first_author,
+                fmt_entries,
+                cover_ext,
+                clean_identifiers,
+                clean_language,
+                clean_publisher,
+                pubdate_text,
+            )
+
+        book_dir: str | None = None
+        # Attach before the batch opens so the seeded formats can be queued
+        # for extraction (see _ensure_fts_attached).
+        self._ensure_fts_attached()
+        try:
+            with self.batch():
+                # Insert FIRST, id from lastrowid (books_insert_trg fills
+                # sort/uuid; the caller never passes either); path written
+                # after, now that the id exists.
+                cur = self.conn.execute(
+                    "INSERT INTO books (title, series_index, author_sort) "
+                    "VALUES (?, ?, ?)",
+                    (title, 1.0, author_sort),
+                )
+                book_id = cur.lastrowid
+                ts_order, ts_articles = self._title_sort_prefs()
+                computed_sort = title_sort(
+                    title,
+                    order=ts_order,
+                    lang=clean_language,
+                    articles=ts_articles,
+                )
+                if computed_sort != title_sort(title):
+                    self.conn.execute(
+                        "UPDATE books SET sort = ? WHERE id = ?",
+                        (computed_sort, book_id),
+                    )
+                rel_path = _construct_path_name(book_id, title, first_author)
+                self.conn.execute(
+                    "UPDATE books SET path = ? WHERE id = ?", (rel_path, book_id)
+                )
+                self.conn.execute(
+                    "UPDATE books SET pubdate = ? WHERE id = ?",
+                    (pubdate_text, book_id),
+                )
+                # The directory name carries the fresh id, so it cannot
+                # belong to any live book; a leftover orphan from a crashed
+                # prior attempt is absorbed (and removed wholesale if this
+                # attempt fails).
+                book_dir = os.path.join(os.path.dirname(self.db_path), rel_path)
+                os.makedirs(book_dir, exist_ok=True)
+                # Batch-scoped compensation: the outermost batch's failed
+                # exit removes every directory created inside the pass
+                # (always registered: add_book only ever runs inside its
+                # own batch()).
+                self._batch_dirs.append(book_dir)
+                for fmt, src, ext, _size in fmt_entries:
+                    stem = _construct_file_name(title, first_author, len(ext) + 1)
+                    placed = _place_stream(
+                        src, os.path.join(book_dir, f"{stem}.{ext.lower()}")
+                    )
+                    self.conn.execute(
+                        "INSERT INTO data (book, format, uncompressed_size, name) "
+                        "VALUES (?, ?, ?, ?)",
+                        (book_id, fmt, placed, stem),
+                    )
+                    # Issue #26: fold this row into the duplicate-check
+                    # snapshot so the NEXT add_book probe sees it without a
+                    # rebuild (the bulk path's whole point). A rolled-back
+                    # pass invalidates the map at the batch exit, so no
+                    # phantom entry survives a failure.
+                    if self._dup_map is not None:
+                        self._dup_map.setdefault((fmt.upper(), placed), []).append(
+                            (book_id, stem)
+                        )
+                    # Upstream's own add path queues every data INSERT for
+                    # extraction (the TEMP triggers); so does ours -- a new
+                    # book's formats are indexed and page-counted like any
+                    # repaired format. The queue write joins the batch, so
+                    # a rollback undoes it.
+                    self._mark_fts_dirty(book_id, fmt)
+                if cover_data is not None and cover_ext is not None:
+                    # Always cover.jpg (upstream's COVER_FILE_NAME); the
+                    # sniffed extension only validated the bytes (issue #10).
+                    _place_bytes(cover_data, os.path.join(book_dir, "cover.jpg"))
+                    self.conn.execute(
+                        "UPDATE books SET has_cover = 1 WHERE id = ?", (book_id,)
+                    )
+                # The setters reuse their tested link/sort/prune logic; inside
+                # this batch their per-call control is a savepoint release.
+                if cleaned_authors:
+                    self.set_authors(book_id, cleaned_authors)
+                if clean_publisher:
+                    self.set_publisher(book_id, clean_publisher)
+                if clean_language:
+                    self.set_languages(book_id, clean_language)
+                if clean_identifiers:
+                    self.set_identifiers(book_id, clean_identifiers)
+                if apply_defaults:
+                    self._apply_add_book_defaults(book_id)
+                self._touch_book(book_id)
+                # Issue #26: this verb's own writes are now accounted for;
+                # the drift net must not count them as unhooked mutations.
+                self._dup_map_sync()
+            return book_id
+        except BaseException:
+            # Failure compensation for the filesystem half: the SQL undoes
+            # itself via the batch above; the created directory goes too.
+            if book_dir is not None:
+                shutil.rmtree(book_dir, ignore_errors=True)
+            raise
+
+    def _apply_add_book_defaults(self, book_id: int) -> None:
+        """Apply library import defaults inside ``add_book``'s batch (issue #35):
+        ``preferences.new_book_tags`` and every editable custom column's
+        ``display.default_value``. Minimal fixtures lacking ``preferences`` or
+        ``custom_columns`` degrade cleanly."""
+        # 1. new_book_tags preference (upstream cache.py:_add_newbook_tag).
+        try:
+            pref_row = self.conn.execute(
+                "SELECT val FROM preferences WHERE key = 'new_book_tags'"
+            ).fetchone()
+        except sqlite3.OperationalError:
+            pref_row = None
+        if pref_row and pref_row["val"]:
+            try:
+                raw_tags = json.loads(pref_row["val"])
+            except ValueError, TypeError:
+                raw_tags = None
+            if isinstance(raw_tags, list):
+                for tag in raw_tags:
+                    if isinstance(tag, str) and tag.strip():
+                        with contextlib.suppress(sqlite3.OperationalError):
+                            self.add_tag(book_id, tag.strip())
+
+        # 2. Custom-column display.default_value (upstream
+        #    cache.py:_add_default_custom_column_values).
+        try:
+            cc_cols = {
+                r[1] for r in self.conn.execute("PRAGMA table_info(custom_columns)")
+            }
+            if "display" not in cc_cols:
+                return
+            extra_cols = []
+            if "editable" in cc_cols:
+                extra_cols.append("editable")
+            if "is_multiple" in cc_cols:
+                extra_cols.append("is_multiple")
+            suffix = (", " + ", ".join(extra_cols)) if extra_cols else ""
+            cc_rows = self.conn.execute(
+                f"SELECT label, datatype, display{suffix} FROM custom_columns"
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return
+
+        for cc in cc_rows:
+            dtype = str(cc["datatype"] or "").lower()
+            if dtype == "composite":
+                continue
+            if "editable" in cc_cols and not cc["editable"]:
+                continue
+            raw_disp = cc["display"]
+            if not raw_disp:
+                continue
+            try:
+                disp = json.loads(raw_disp)
+            except ValueError, TypeError:
+                continue
+            if not isinstance(disp, dict):
+                continue
+            dv = disp.get("default_value")
+            if dv is None or dv == "":
+                continue
+            if (
+                dtype == "datetime"
+                and isinstance(dv, str)
+                and dv.strip().lower() == "now"
+            ):
+                dv = datetime.now(UTC)
+            elif (
+                dtype == "text"
+                and "is_multiple" in cc_cols
+                and cc["is_multiple"]
+                and isinstance(dv, str)
+            ):
+                sep = "&" if disp.get("is_names") else ","
+                dv = [p.strip() for p in dv.split(sep) if p.strip()]
+                if not dv:
+                    continue
+            try:
+                self.set_custom_column(book_id, cc["label"], dv)
+            except ValueError, sqlite3.OperationalError:
+                # A bad default_value (e.g. enum default no longer listed, or
+                # missing storage table) rolls back only its own savepoint and
+                # never aborts add_book, mirroring upstream's try/except.
+                pass
+
+    def _dup_candidates(self, fmt: str, size: int) -> list[tuple[int, str]]:
+        """The ``(book_id, name)`` candidates for one (format-upper, size)
+        probe, from the issue-#26 snapshot map: built once, maintained by
+        the bulk path's own inserts, rebuilt whenever the drift net smells
+        an unhooked mutation (this connection's other writes via
+        ``total_changes``, another process's committed writes via
+        ``PRAGMA data_version``). The build is a stable-read loop (review
+        pass): the baseline records the data_version read BEFORE the
+        snapshot SELECT, and a commit racing between the two forces a
+        rebuild, so the snapshot can never adopt a baseline newer than
+        the rows it holds."""
+        while True:
+            dv = self.conn.execute("PRAGMA data_version").fetchone()[0]
+            if (
+                self._dup_map is not None
+                and self.conn.total_changes == self._dup_map_tc
+                and dv == self._dup_map_dv
+            ):
+                break
+            m: dict[tuple[str, int], list[tuple[int, str]]] = {}
+            for r in self.conn.execute(
+                "SELECT book, format, uncompressed_size, name FROM data "
+                "WHERE name IS NOT NULL AND name != '' AND format IS NOT NULL"
+            ):
+                if not r[1]:
+                    continue  # a NULL/empty format matches nothing, skip
+                m.setdefault((r[1].upper(), r[2]), []).append((r[0], r[3]))
+            dv_after = self.conn.execute("PRAGMA data_version").fetchone()[0]
+            if dv_after != dv:
+                # An external commit raced the snapshot: rebuild around it.
+                continue
+            self._dup_map = m
+            self._dup_map_tc = self.conn.total_changes
+            self._dup_map_dv = dv_after
+            break
+        return self._dup_map.get((fmt.upper(), size), [])
+
+    def _dup_map_sync(self) -> None:
+        """Re-baseline the drift net after this verb's OWN writes (the
+        add_book hook): everything the verb changed is accounted for, so
+        the next probe must not rebuild. No-op when no map is held."""
+        if self._dup_map is not None:
+            self._dup_map_tc = self.conn.total_changes
+            self._dup_map_dv = self.conn.execute("PRAGMA data_version").fetchone()[0]
+
+    def _reject_catalogued_duplicates(
+        self, fmt_entries: list[tuple[str, str, str, int]]
+    ) -> None:
+        """Refuse a byte-identical re-import (the CQ Phase 18 carve-out).
+
+        Any catalogued ``data`` row with the same format and byte size is a
+        candidate; identical CONTENT raises, so a file that already lives in
+        the library can never be added twice. Candidates come from the
+        issue-#26 snapshot map (one query per writer, not one scan per
+        input file -- Calibre's real schema carries no index on ``data``);
+        byte comparison stays conclusive. Content-agnostic duplicate
+        SCREENING (metadata-based, fuzzier) stays a frontend concern.
+        """
+        root = os.path.dirname(self.db_path)
+        for fmt, src, _ext, size in fmt_entries:
+            for book, name in self._dup_candidates(fmt, size):
+                path = self.conn.execute(
+                    "SELECT path FROM books WHERE id = ?", (book,)
+                ).fetchone()
+                if not path or not path[0] or not name:
+                    continue
+                existing = os.path.join(root, path[0], name + "." + fmt.lower())
+                if os.path.isfile(existing) and filecmp.cmp(
+                    src, existing, shallow=False
+                ):
+                    raise ValueError(
+                        f"Refusing to import a duplicate: this file is already "
+                        f"catalogued as book {book}'s {fmt} "
+                        "(byte-identical re-import)"
+                    )
+
+    def copy_book_from_library(
+        self,
+        src_db: CalibreDB,
+        book_id: int,
+        *,
+        preserve_timestamp: bool = True,
+    ) -> int:
+        """Copy one book from another library into this one (upstream
+        ``copy_one_book``, copy_to_library.py:77, the blessed composition of
+        sanctioned reads and writes).
+
+        Carried over: title (and its stored sort), authors (with each
+        author's stored per-author sort key, then the book-level
+        ``author_sort`` verbatim), the format FILES (verified source paths
+        copied through :meth:`add_book`'s seed path, so ``data`` rows and
+        the FTS/pages queues fill in), the cover bytes, tags, series +
+        index, publisher, rating, languages, identifiers, comments,
+        ``pubdate``, and -- ``preserve_timestamp`` (upstream
+        ``preserve_date``) -- the addition timestamp. The source cover is
+        read through :meth:`cquarry.db.CalibreDB.get_cover_bytes`, so since
+        1.28.3 it is ``cover.jpg`` only (issue #10; upstream's
+        ``copy_one_book`` reads ``COVER_FILE_NAME`` too): a legacy png-only
+        source book copies WITHOUT a cover and ``has_cover=0`` -- heal the
+        source first (one ``set_cover`` call) if the art should ride along.
+        NOT carried, each for
+        a recorded reason: annotations (the postprocess decline), ``data/``
+        extras (outside the copy's scope), plugin data and conversion
+        options (the conversion overrides DO ride along through
+        :meth:`set_conversion_options`; plugin data stays put, exactly like
+        upstream's copy), custom columns (the source OPF carries none of them;
+        ``move_book_from_trash``'s rule), and the uuid (always fresh, like
+        upstream's ``preserve_uuid=False`` default).
+
+        The whole copy is ONE ``batch()`` on this library: any failure --
+        including a missing source format file -- rolls everything back and
+        leaves zero rows and no directory. Duplicate policy stays with the
+        frontend (upstream's ``duplicate_action``): this is the plain add
+        path, and a byte-identical re-import raises through
+        :meth:`add_book`'s invariant. Returns the new book id; unknown
+        source books raise ValueError.
+        """
+        row = src_db.get_book(book_id, include_comments=True)
+        if row is None:
+            raise ValueError(f"Book {book_id} not found in the source library")
+        formats = [
+            src_db.get_format_path(book_id, fmt) for fmt in src_db.get_formats(book_id)
+        ]
+        cover = src_db.get_cover_bytes(book_id)
+        authors: list[str] = row["authors"] or []
+        author_sorts: list[str] = row.get("author_sorts") or []
+        with self.batch():
+            new_id = self.add_book(
+                row["title"],
+                authors,
+                formats=formats,
+                cover=cover,
+                identifiers=dict(row["identifiers"] or {}),
+                publisher=row["publisher"] or None,
+                pubdate=row["pubdate"] or None,
+                apply_defaults=False,
+            )
+            for tag in row["tags"] or []:
+                self.add_tag(new_id, tag)
+            if row["series"]:
+                # Verbatim index (upstream carries mi.series_index as-is):
+                # a legitimate 0.0 must not be coerced to 1.0.
+                index = row["series_index"] if row["series_index"] is not None else 1.0
+                self.set_series(new_id, row["series"], index)
+            if row["rating"]:
+                self.set_rating(new_id, row["rating"] / 2.0)
+            if row["languages"]:
+                self.set_languages(new_id, list(row["languages"]))
+            if row.get("comments"):
+                self.set_comments(new_id, row["comments"])
+            # Per-author sort keys first (they feed the recomputation), then
+            # the book-level sort verbatim, so a hand-tuned override
+            # survives the copy exactly as it reads in the source.
+            for name, stored in zip(authors, author_sorts):
+                if stored and stored != name:
+                    # update_books=False, upstream's postprocess_copy: the
+                    # sort ROW is set but existing destination books keep
+                    # their author_sort (only the new book reflects it).
+                    self.set_author_sort_name(name, stored, update_books=False)
+            if row["author_sort"]:
+                self.set_author_sort(new_id, row["author_sort"])
+            if row["title_sort"] and row["title_sort"] != row["title"]:
+                self.set_title_sort(new_id, row["title_sort"])
+            # Upstream stamps now() when not preserving; an empty source
+            # timestamp gets the same treatment either way.
+            if preserve_timestamp and row["timestamp"]:
+                self.set_timestamp(new_id, row["timestamp"])
+            else:
+                self.set_timestamp(new_id, datetime.now(UTC))
+            # The postprocess half of copy_one_book: conversion overrides
+            # ride the blob writer verbatim (upstream copies them the same
+            # way; plugin data it does not copy, and neither do we). The
+            # source blob arrives FRAMED (upstream's stored shape), so the
+            # inner payload is unwrapped before the writer re-frames it.
+            for profile in src_db.get_conversion_profiles(book_id):
+                blob = profile.get("data")
+                if isinstance(blob, (bytes, bytearray)) and blob:
+                    self.set_conversion_options(
+                        new_id,
+                        _unframe_conversion_blob(bytes(blob)),
+                        fmt=profile.get("format") or "PIPE",
+                    )
+        return new_id
+
+    def _author_sort_keys(self, names: list[str]) -> list[tuple[str, str, bool]]:
+        """Resolve author names to (name, sort, is_new) without writing.
+
+        Existing rows keep their hand-tuned ``sort``; new ones default it
+        to the display name, Calibre's starting point. Resolution matches
+        ``_resolve_or_create``, so an existing piped row is reported as
+        ``new: False`` with its stored sort instead of a phantom new
+        author (issue #5); the display-default sort for genuinely new
+        authors predates this and is the plan's documented shape.
+        """
+        resolved: list[tuple[str, str, bool]] = []
+        for name in names:
+            row = self._author_row_for_name(name)
+            if row is None:
+                resolved.append((name, name, True))
+            else:
+                resolved.append((name, row["sort"] or name, False))
+        return resolved
+
+    def _add_book_plan(
+        self,
+        title: str,
+        authors: list[str],
+        author_sort: str,
+        first_author: str,
+        fmt_entries: list[tuple[str, str, str, int]],
+        cover_ext: str | None,
+        identifiers: dict[str, str],
+        language: str | None,
+        publisher: str | None,
+        pubdate_text: str,
+    ) -> dict[str, Any]:
+        """The ``dry_run=True`` plan: predicted id/path, filenames, row diff."""
+        try:
+            seq = self.conn.execute(
+                "SELECT seq FROM sqlite_sequence WHERE name = ?", ("books",)
+            ).fetchone()
+            predicted_id = (seq["seq"] if seq else 0) + 1
+        except sqlite3.OperationalError:
+            # No sqlite_sequence (no AUTOINCREMENT): max-id fallback.
+            predicted_id = self.conn.execute(
+                "SELECT IFNULL(MAX(id), 0) + 1 AS nxt FROM books"
+            ).fetchone()["nxt"]
+        ts_order, ts_articles = self._title_sort_prefs()
+        return {
+            "dry_run": True,
+            "predicted_id": predicted_id,
+            "books_row": {
+                "title": title,
+                "sort": title_sort(
+                    title, order=ts_order, lang=language, articles=ts_articles
+                ),
+                "author_sort": author_sort,
+                "series_index": 1.0,
+                "pubdate": pubdate_text,
+                "path": _construct_path_name(predicted_id, title, first_author),
+            },
+            "authors": [
+                {"name": name, "sort": sort, "new": is_new}
+                for name, sort, is_new in self._author_sort_keys(authors)
+            ],
+            "publisher": publisher,
+            "language": language,
+            "identifiers": dict(identifiers),
+            "formats": [
+                {
+                    "format": fmt,
+                    "filename": f"{_construct_file_name(title, first_author, len(ext) + 1)}.{ext.lower()}",
+                    "size": size,
+                    "source": src,
+                }
+                for fmt, src, ext, size in fmt_entries
+            ],
+            "cover": "cover.jpg" if cover_ext else None,
+            "author_sort_computed": author_sort,
+        }
+
+    def remove_book(self, book_id: int, delete_files: str | None = None) -> None:
+        """Remove a book and all of its satellite rows.
+
+        ``books_delete_trg`` cascades the standard link tables, data,
+        annotations, comments, conversion options and plugin data when the
+        books row goes. What the trigger does NOT cover is cleaned here:
+        custom-column rows (both storage patterns, every column), the dirtied
+        queues (metadata, annotations, and the FTS sidecar's
+        ``dirtied_formats`` when the sidecar exists), and now-orphaned entity
+        rows (pruned AFTER the cascade so the fkc_delete_on_* guards pass).
+        Irreversible - callers own confirmation.
+
+        ``delete_files`` extends the removal to the book's on-disk directory
+        (``Author/Title (id)/``), matching upstream's remove flow:
+        ``"trash"`` moves it into the library-local ``.caltrash/b/<id>/``
+        (upstream's own trash layout, recoverable by hand), ``"permanent"``
+        deletes it outright, and ``None`` (default) leaves the files for the
+        caller to sweep. File removal happens only after the rows COMMIT:
+        inside a ``batch()`` it is deferred to the outermost commit, so a
+        rollback that resurrects the rows never leaves them fileless.
+        """
+        if delete_files not in (None, "permanent", "trash"):
+            raise ValueError(
+                f"delete_files must be None, 'permanent', or 'trash', "
+                f"got {delete_files!r}"
+            )
+        # ATTACH must precede the transaction (see _ensure_fts_attached):
+        # the dirtied_formats clears below join it.
+        self._ensure_fts_attached()
+        with self._write_tx():
+            self._require_book(book_id)
+            # Capture the directory before the cascade: the row (and its
+            # path) must exist to resolve it, and the fs step only runs
+            # after a commit anyway.
+            book_dir = self._book_dir_path(book_id) if delete_files else None
+            # The book's formats, captured before the cascade drops the data
+            # rows: each format's FTS queue entry must not outlive the book.
+            book_fmts: list[str] = []
+            with contextlib.suppress(sqlite3.OperationalError):
+                book_fmts = [
+                    r[0]
+                    for r in self.conn.execute(
+                        "SELECT DISTINCT format FROM data WHERE book = ?",
+                        (book_id,),
+                    ).fetchall()
+                    if r[0]
+                ]
+            # Custom columns: both patterns, for every defined column.
+            # int() before the f-string table names (corrupt-store defense).
+            col_ids = [
+                int(r[0])
+                for r in self.conn.execute("SELECT id FROM custom_columns").fetchall()
+            ]
+            for cid in col_ids:
+                link_table = f"books_custom_column_{cid}_link"
+                value_table = f"custom_column_{cid}"
+                if self._table_exists(link_table):
+                    self.conn.execute(
+                        f"DELETE FROM {link_table} WHERE book = ?", (book_id,)
+                    )
+                # Value tables only carry a `book` column on the direct
+                # (non-normalized) storage pattern; normalized ones are
+                # (id, value, link) and are cleaned via their links above,
+                # leaving shared values intact for other books.
+                cols = {
+                    r[1] for r in self.conn.execute(f"PRAGMA table_info({value_table})")
+                }
+                if "book" in cols:
+                    self.conn.execute(
+                        f"DELETE FROM {value_table} WHERE book = ?", (book_id,)
+                    )
+            # Dirtied queues must not outlive their book.
+            for queue in ("metadata_dirtied", "annotations_dirtied"):
+                with contextlib.suppress(sqlite3.OperationalError):
+                    # schema predating the queue skips the delete
+                    self.conn.execute(f"DELETE FROM {queue} WHERE book = ?", (book_id,))
+            # The FTS sidecar's queue too (the attach above preceded this
+            # transaction, so the clears run; a missing sidecar degrades
+            # to a no-op inside _clear_fts_dirty).
+            for fmt in book_fmts:
+                self._clear_fts_dirty(book_id, fmt)
+            # books_pages_link and book_storage have ON DELETE CASCADE FKs
+            # that upstream's connection (PRAGMA foreign_keys=ON) fires but
+            # this write connection deliberately does not engage -- and the
+            # books_delete_trg cascade covers neither table. Without these
+            # deletes a stranded pages row (the table's PRIMARY KEY) makes
+            # any later move_book_from_trash of the same id abort with
+            # IntegrityError. Schema-guarded like every optional table.
+            for table in ("books_pages_link", "book_storage"):
+                if self._table_exists(table):
+                    self.conn.execute(f"DELETE FROM {table} WHERE book = ?", (book_id,))
+            # The cascade trigger does the rest.
+            self.conn.execute("DELETE FROM books WHERE id = ?", (book_id,))
+            # Orphan pruning AFTER the cascade: links are gone, so the
+            # fkc_delete_on_* guards are satisfied.
+            for table in self._ENTITY_TABLES:
+                self._prune_orphans(table)
+            # File removal strictly after the rows commit: outside a batch
+            # this runs now; inside one it defers to the outermost commit.
+            if book_dir is not None:
+                if self._batch_depth:
+                    self._pending_post_commit.append(
+                        ("removal", (book_id, book_dir, delete_files))
+                    )
+                else:
+                    self._remove_book_dir(book_id, book_dir, delete_files)

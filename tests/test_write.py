@@ -2615,11 +2615,17 @@ class TestAddBook(_WriteSideFixture, unittest.TestCase):
         self.assertEqual(self._count("SELECT COUNT(*) FROM books"), 4)
         self.assertEqual(self._count("SELECT COUNT(*) FROM data"), 2)
 
-    def test_add_book_ascii_fold_is_the_documented_deviation(self):
+    def test_add_book_ascii_fold_transliterates_diacritics(self):
+        # Issue #35: NFKD decomposition strips combining diacritics before
+        # ASCII encoding ("Ünicode Tëst" -> "Unicode Test"); non-Latin
+        # characters with no ASCII base still fold to '_'.
         with self._wdb() as wdb:
-            book_id = wdb.add_book("Ünicode Tëst", ["Ann Leckie"])
+            book_id = wdb.add_book("Ünicode Tëst", ["John Le Carré"])
+            cjk_id = wdb.add_book("東京", ["Ann Leckie"])
         path = self._sql2("SELECT path FROM books WHERE id = ?", (book_id,))[0][0]
-        self.assertEqual(path, "Ann Leckie/_nicode T_st (3)")
+        self.assertEqual(path, "John Le Carre/Unicode Test (3)")
+        cjk_path = self._sql2("SELECT path FROM books WHERE id = ?", (cjk_id,))[0][0]
+        self.assertEqual(cjk_path, "Ann Leckie/__ (4)")
 
     def test_add_book_existing_author_recases_to_incoming_spelling(self):
         # 1.28 (upstream change_case): an author spelling differing only by
@@ -7780,3 +7786,160 @@ class TestVLScopedRename(unittest.TestCase):
         ]
         self.assertEqual(dirtied, [1])  # only the scoped book queued
         wdb.close()
+
+
+class TestAddBookDefaultsAndLanguageSort(unittest.TestCase):
+    """Issue #35 items 2, 4, and 5 (write side): new_book_tags & custom-column
+    display.default_value in add_book, language-aware title_sort with triggers,
+    and display.is_names ampersand splitting on write."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.db_path = os.path.join(self.temp_dir, "metadata.db")
+        conn = sqlite3.connect(self.db_path)
+        register_udfs(conn)
+        conn.executescript(
+            """
+            CREATE TABLE books (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL DEFAULT 'Unknown',
+                sort TEXT, timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                pubdate TIMESTAMP DEFAULT CURRENT_TIMESTAMP, series_index REAL NOT NULL DEFAULT 1.0,
+                author_sort TEXT, isbn TEXT DEFAULT '', lccn TEXT DEFAULT '',
+                path TEXT NOT NULL DEFAULT '', flags INTEGER NOT NULL DEFAULT 1,
+                uuid TEXT, has_cover BOOL DEFAULT 0, last_modified TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
+            CREATE TRIGGER books_insert_trg AFTER INSERT ON books BEGIN
+                UPDATE books SET sort = title_sort(NEW.title), uuid = uuid4() WHERE id = NEW.id;
+            END;
+            CREATE TRIGGER books_update_trg AFTER UPDATE ON books BEGIN
+                UPDATE books SET sort = title_sort(NEW.title) WHERE id = NEW.id AND OLD.title <> NEW.title;
+            END;
+            CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE, sort TEXT, link TEXT NOT NULL DEFAULT '', UNIQUE(name));
+            CREATE TABLE books_authors_link (id INTEGER PRIMARY KEY, book INTEGER NOT NULL, author INTEGER NOT NULL, UNIQUE(book, author));
+            CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE, UNIQUE(name));
+            CREATE TABLE books_tags_link (id INTEGER PRIMARY KEY, book INTEGER NOT NULL, tag INTEGER NOT NULL, UNIQUE(book, tag));
+            CREATE TABLE publishers (id INTEGER PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE, sort TEXT, UNIQUE(name));
+            CREATE TABLE books_publishers_link (id INTEGER PRIMARY KEY, book INTEGER NOT NULL, publisher INTEGER NOT NULL, UNIQUE(book));
+            CREATE TABLE series (id INTEGER PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE, sort TEXT, UNIQUE(name));
+            CREATE TABLE books_series_link (id INTEGER PRIMARY KEY, book INTEGER NOT NULL, series INTEGER NOT NULL, UNIQUE(book));
+            CREATE TABLE ratings (id INTEGER PRIMARY KEY, rating INTEGER CHECK(rating > -1 AND rating < 11), UNIQUE(rating));
+            CREATE TABLE books_ratings_link (id INTEGER PRIMARY KEY, book INTEGER NOT NULL, rating INTEGER NOT NULL, UNIQUE(book, rating));
+            CREATE TABLE languages (id INTEGER PRIMARY KEY, lang_code TEXT NOT NULL COLLATE NOCASE, UNIQUE(lang_code));
+            CREATE TABLE books_languages_link (id INTEGER PRIMARY KEY, book INTEGER NOT NULL, lang_code INTEGER NOT NULL, item_order INTEGER NOT NULL DEFAULT 0, UNIQUE(book, lang_code));
+            CREATE TABLE identifiers (id INTEGER PRIMARY KEY, book INTEGER NOT NULL, type TEXT NOT NULL DEFAULT 'isbn' COLLATE NOCASE, val TEXT NOT NULL COLLATE NOCASE, UNIQUE(book, type));
+            CREATE TABLE comments (id INTEGER PRIMARY KEY, book INTEGER NOT NULL, text TEXT NOT NULL COLLATE NOCASE, UNIQUE(book));
+            CREATE TABLE data (id INTEGER PRIMARY KEY, book INTEGER NOT NULL, format TEXT NOT NULL COLLATE NOCASE, uncompressed_size INTEGER NOT NULL, name TEXT NOT NULL, UNIQUE(book, format));
+            CREATE TABLE metadata_dirtied (id INTEGER PRIMARY KEY, book INTEGER NOT NULL, UNIQUE(book));
+            CREATE TABLE preferences (id INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE, val TEXT NOT NULL);
+            CREATE TABLE custom_columns (id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL, datatype TEXT NOT NULL, mark_for_delete BOOL DEFAULT 0 NOT NULL,
+                editable BOOL DEFAULT 1 NOT NULL, display TEXT DEFAULT '{}' NOT NULL,
+                is_multiple BOOL DEFAULT 0 NOT NULL, normalized BOOL NOT NULL);
+            """
+        )
+        conn.commit()
+        conn.close()
+
+    def tearDown(self):
+        shutil.rmtree(self.temp_dir)
+
+    def test_add_book_applies_new_book_tags_and_custom_defaults(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.conn.execute(
+                "INSERT INTO preferences (key, val) VALUES ('new_book_tags', ?)",
+                (json.dumps(["Inbox", "Fresh"]),),
+            )
+            wdb.conn.commit()
+            wdb.create_custom_column(
+                "status",
+                "Status",
+                "enumeration",
+                display={"enum_values": ["Unread", "Read"], "default_value": "Unread"},
+            )
+            wdb.create_custom_column(
+                "score", "Score", "int", display={"default_value": 0}
+            )
+            wdb.create_custom_column(
+                "reviewed", "Reviewed", "bool", display={"default_value": False}
+            )
+            wdb.create_custom_column(
+                "added_at", "Added At", "datetime", display={"default_value": "now"}
+            )
+            wdb.create_custom_column(
+                "bad_enum",
+                "Bad Enum",
+                "enumeration",
+                display={"enum_values": ["A"], "default_value": "NOT_LISTED"},
+            )
+            wdb.create_custom_column(
+                "narrators",
+                "Narrators",
+                "text",
+                is_multiple=True,
+                display={"is_names": True, "default_value": "Alice & Bob"},
+            )
+            wdb.create_custom_column(
+                "readonly",
+                "ReadOnly",
+                "text",
+                editable=False,
+                display={"default_value": "skip-me"},
+            )
+
+            bid = wdb.add_book("New Arrival", ["Ann Leckie"])
+            skipped_id = wdb.add_book(
+                "No Defaults", ["Ann Leckie"], apply_defaults=False
+            )
+
+        with CalibreDB(self.db_path) as db:
+            book = db.get_book(bid)
+            self.assertEqual(set(book["tags"]), {"Inbox", "Fresh"})
+            self.assertEqual(db.field(bid, "#status"), "Unread")
+            self.assertEqual(db.field(bid, "#score"), 0)
+            self.assertEqual(db.field(bid, "#reviewed"), 0)
+            self.assertIsNotNone(db.field(bid, "#added_at"))
+            self.assertIsNone(db.field(bid, "#bad_enum"))
+            self.assertEqual(db.field(bid, "#narrators"), ["Alice", "Bob"])
+            self.assertIsNone(db.field(bid, "#readonly"))
+
+            # apply_defaults=False skips both preferences and custom defaults.
+            book2 = db.get_book(skipped_id)
+            self.assertEqual(book2["tags"], [])
+            self.assertIsNone(db.field(skipped_id, "#status"))
+            self.assertIsNone(db.field(skipped_id, "#score"))
+
+    def test_language_aware_title_sort_survives_triggers_on_add_and_update(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            bid = wdb.add_book("Le Petit Prince", ["Antoine"], language="French")
+            plan = wdb.add_book(
+                "Der Prozess", ["Franz Kafka"], language="deu", dry_run=True
+            )
+            self.assertEqual(plan["books_row"]["sort"], "Prozess, Der")
+            wdb.update_title(bid, "L'Étranger")
+
+        with CalibreDB(self.db_path) as db:
+            row = db.get_book(bid)
+            self.assertEqual(row["title_sort"], "Étranger, L'")
+
+    def test_per_language_articles_preference_honored_in_write(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.conn.execute(
+                "INSERT INTO preferences (key, val) VALUES ('per_language_title_sort_articles', ?)",
+                (json.dumps({"eng": [r"Ye\s+"]}),),
+            )
+            wdb.conn.commit()
+            bid = wdb.add_book("Ye Olde Chronicle", ["Author"], language="eng")
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(db.get_book(bid)["title_sort"], "Olde Chronicle, Ye")
+
+    def test_is_names_bare_string_write_splits_on_ampersand_not_comma(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.create_custom_column(
+                "editors",
+                "Editors",
+                "text",
+                is_multiple=True,
+                display={"is_names": True},
+            )
+            bid = wdb.add_book("Anthology", ["Various"], apply_defaults=False)
+            wdb.set_custom_column(bid, "editors", "Leckie, Ann & Palmer, Ada")
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(db.field(bid, "#editors"), ["Leckie, Ann", "Palmer, Ada"])

@@ -1,0 +1,679 @@
+"""Facets, date buckets, series numbering, and restricted tag-browser categories mixin."""
+
+from __future__ import annotations
+
+import contextlib
+import math
+import re
+import sqlite3
+from collections import Counter
+from collections.abc import Callable, Sequence
+from datetime import datetime
+from typing import Any
+
+from cquarry._db_search_provider import _is_names_column
+from cquarry.helpers import (
+    author_to_author_sort,
+    calibre_rating_to_stars,
+    title_sort,
+    unpipe_author,
+)
+
+
+class _CategoriesMixin:
+    # The default facet set: the browse-bar fields a result set is narrowed
+    # by. Custom columns join by explicit "#label" location.
+    _FACET_LOCATIONS = (
+        "authors",
+        "tags",
+        "series",
+        "publisher",
+        "languages",
+        "formats",
+        "rating",
+    )
+
+    def facet_counts(
+        self, query: str, *, locations: Sequence[str] | None = None
+    ) -> dict[str, list[tuple[Any, int]]]:
+        """Browse facets over a restricted search result (1.24).
+
+        Per-value counts of every field the RESULT SET carries: search
+        first, then count, so the facets answer "what is in here" and not
+        "what is in the library" (the distinction
+        :meth:`get_tag_browser_counts` cannot make; its views are
+        whole-library). The default facet set is the browse-bar fields
+        (:data:`_FACET_LOCATIONS`); custom columns join by explicit
+        ``#label`` location, values exactly as :meth:`field` yields them
+        (ratings in stars). Returns ``{location: [(value, count), ...]}``
+        per location, count-descending then value-ascending; empty and
+        None values produce no facet entry. Unknown locations raise
+        ValueError. The restriction plumbing is
+        :meth:`facet_counts_for_ids`, which this composes with
+        :meth:`search`.
+        """
+        return self.facet_counts_for_ids(self.search(query), locations=locations)
+
+    def facet_counts_for_ids(
+        self, ids: set[int] | None, locations: Sequence[str] | None = None
+    ) -> dict[str, list[tuple[Any, int]]]:
+        """Per-value counts over a caller-restricted book-id set (1.24).
+
+        The Phase 18 seam: any id set works (a search result, a virtual
+        library, a hand-picked shelf); ``None`` means the whole library.
+        See :meth:`facet_counts` for the counting rules.
+        """
+        if locations is None:
+            locations = self._FACET_LOCATIONS
+        custom_labels = self._custom_by_label()
+        for location in locations:
+            if location in self._FACET_LOCATIONS:
+                continue
+            if location.startswith("#") and location[1:].lower() in custom_labels:
+                continue
+            raise ValueError(
+                f"Unknown facet location {location!r}. Builtins: "
+                + ", ".join(self._FACET_LOCATIONS)
+                + "; custom columns by #label"
+            )
+        wanted = ids
+        # One pass over the rows tallies every requested location at once
+        # (1.30.0, issue #36): the old shape walked the whole cache once
+        # PER location, L x N row visits on an L-facet shelf. Duplicate
+        # locations dedupe (review pass): sharing one counts dict would
+        # double-tally a repeated location.
+        locations = list(dict.fromkeys(locations))
+        out: dict[str, dict[Any, int]] = {location: {} for location in locations}
+        for b in self.get_all_books():
+            if wanted is not None and b["id"] not in wanted:
+                continue
+            for location in locations:
+                if location.startswith("#"):
+                    value: Any = self._custom_value(b["id"], location)
+                elif location == "rating":
+                    # Stars, exactly as the engine's field() yields them;
+                    # the hydrated row stores the internal 0-10 value.
+                    value = calibre_rating_to_stars(b.get("rating"))
+                else:
+                    value = b.get(location)
+                if value is None or value == "":
+                    continue
+                values = value if isinstance(value, (list, tuple)) else [value]
+                if location == "authors":
+                    # Display form, matching the search view and
+                    # get_categories (issue #23); the rows stay raw.
+                    values = [unpipe_author(v) for v in values]
+                counts = out[location]
+                for one in values:
+                    if one is None or (isinstance(one, str) and not one.strip()):
+                        continue
+                    counts[one] = counts.get(one, 0) + 1
+        return {
+            location: sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+            for location, counts in out.items()
+        }
+
+    def _date_field_values(
+        self, field: str, ids: Sequence[int] | None
+    ) -> dict[int, Any]:
+        """Per-book raw date values for ``books_by_year``/``books_by_month``.
+
+        ``field`` is a builtin date location (``pubdate``, ``timestamp``,
+        ``last_modified``) or a date-typed custom column by ``#label``, bare
+        label, or display name; anything else raises ValueError. Custom
+        columns read through :meth:`load_custom_column` (cached like every
+        read); builtin fields off the hydrated rows.
+        """
+        if field in ("pubdate", "timestamp", "last_modified"):
+            rows = self.get_all_books()
+            values = {b["id"]: b[field] for b in rows}
+        else:
+            col = self.find_custom_column(field)
+            if col is None:
+                raise ValueError(f"Unknown date field: {field!r}")
+            if col["datatype"] != "datetime":
+                raise ValueError(
+                    f"{field!r} is a {col['datatype']} column, not a date field"
+                )
+            values = self.load_custom_column(col["name"])
+        if ids is not None:
+            wanted = set(ids)
+            values = {k: v for k, v in values.items() if k in wanted}
+        return values
+
+    @staticmethod
+    def _date_bucket(value: Any, width: int) -> tuple[int, ...] | None:
+        """(year[, month]) integers from a stored date, None when undated.
+
+        Accepts the stored ISO text (``YYYY-MM-DD ...``, the schema's shape)
+        and real ``datetime`` objects. The 0101/0100 undefined-date sentinels
+        and blank values land here as None -- cquarry treats them as no-date
+        everywhere (the search engine's rule), and hunting them is
+        :func:`cquarry.integrity.find_sentinel_pubdates`' job, not a bucket's.
+        """
+        if isinstance(value, datetime):
+            return (value.year, value.month)[:width]
+        if not isinstance(value, str) or not value.strip():
+            return None
+        head = value.strip()[: width * 3 + 1]  # 'YYYY' or 'YYYY-MM'
+        parts = head.split("-")
+        if len(parts) < width:
+            return None
+        try:
+            bucket = tuple(int(p) for p in parts[:width])
+        except ValueError:
+            return None
+        if bucket[0] in (100, 101):  # the undefined-date sentinels
+            return None
+        return bucket
+
+    def books_by_year(
+        self, field: str = "pubdate", ids: Sequence[int] | None = None
+    ) -> dict[int, set[int]]:
+        """Books bucketed by year over any date field (upstream
+        ``Cache.books_by_year``): ``{year: {book_ids}}``.
+
+        ``field`` is a builtin date location or a date-typed custom column
+        (see :meth:`_date_field_values`); ``ids`` restricts the books
+        counted (the browse-over-a-search-result shape). Books with no
+        value -- including the 0101/0100 sentinel dates -- appear nowhere.
+        Years key as plain ints, ascending order not guaranteed (dict over
+        insertion; sort keys before display).
+        """
+        out: dict[int, set[int]] = {}
+        for book_id, value in self._date_field_values(field, ids).items():
+            bucket = self._date_bucket(value, 1)
+            if bucket is not None:
+                out.setdefault(bucket[0], set()).add(book_id)
+        return out
+
+    def books_by_month(
+        self, field: str = "pubdate", ids: Sequence[int] | None = None
+    ) -> dict[tuple[int, int], set[int]]:
+        """Books bucketed by (year, month) over any date field (upstream
+        ``Cache.books_by_month``): ``{(year, month): {book_ids}}``.
+
+        Same contract as :meth:`books_by_year`, one level finer; the key is
+        the ``(year, month)`` tuple.
+        """
+        out: dict[tuple[int, int], set[int]] = {}
+        for book_id, value in self._date_field_values(field, ids).items():
+            bucket = self._date_bucket(value, 2)
+            if bucket is not None:
+                out.setdefault(bucket, set()).add(book_id)
+        return out
+
+    def get_next_series_num_for(
+        self, series: str, field: str = "series", current_indices: bool = False
+    ) -> float | dict[int, float]:
+        """The preference-aware next series number (upstream
+        ``Cache.get_next_series_num_for``): what Calibre's own "next in
+        series" would assign to a new book in ``series``.
+
+        ``field`` is the builtin ``series`` location (default) or a
+        series-typed custom column by ``#label``, bare label, or display
+        name. The behavior follows the ``series_index_auto_increment``
+        setting: a number is returned verbatim (and also for a series with
+        no books), ``"next"`` is the highest index plus one,
+        ``"first_free"``/``"next_free"``/``"last_free"`` fill the
+        smallest/lowest-anchored/largest-anchored gap, and an unknown value
+        degrades to 1.0 (upstream's fallback). One boundary named: upstream
+        reads this from its tweaks files (``default_tweaks.py`` plus the
+        user's ``tweaks.py``), which are process-side state metadata.db
+        never carries -- this reads the library's ``preferences`` table
+        instead (a consumer can write the row there) and falls back to
+        upstream's shipped default ``"next"``; a local tweaks.py override is
+        invisible to any database-side reader. Indices are compared as
+        floats; ``current_indices=True`` returns the members'
+        ``{book_id: index}`` map instead of the next number.
+        """
+        pref = self.get_preference("series_index_auto_increment", "next")
+
+        def _next_from(indices: list[float]) -> float:
+            if isinstance(pref, (int, float)) and not isinstance(pref, bool):
+                return float(pref)
+            ordered = sorted(indices, key=lambda s: s or 0)
+            if not ordered:
+                return 1.0
+            if pref == "next":
+                return float(math.floor(ordered[-1])) + 1
+            if pref == "first_free":
+                return float(next(i for i in range(1, 10000) if i not in ordered))
+            if pref == "next_free":
+                return float(
+                    next(
+                        i
+                        for i in range(math.ceil(ordered[0]), 10000)
+                        if i not in ordered
+                    )
+                )
+            if pref == "last_free":
+                for i in range(math.ceil(ordered[-1]), 0, -1):
+                    if i not in ordered:
+                        return float(i)
+                return float(ordered[-1]) + 1
+            return 1.0
+
+        if field == "series":
+            index_map = {
+                b["id"]: b["series_index"]
+                for b in self.get_all_books()
+                if b["series"]
+                and b["series"].lower() == (series or "").lower()
+                and isinstance(b["series_index"], (int, float))
+            }
+        else:
+            col = self.find_custom_column(field)
+            if col is None:
+                raise ValueError(f"Unknown series field: {field!r}")
+            if col["datatype"] != "series":
+                raise ValueError(
+                    f"{field!r} is a {col['datatype']} column, not a series field"
+                )
+            name = col["name"]
+            values = self.load_custom_column(name)
+            token = "#" + col["label"]
+            if token not in self._custom_val_cache:
+                self._custom_val_cache[token] = values
+            index_map = {
+                book_id: extra
+                for book_id, extra in self._custom_val_cache.get(
+                    token + "_index", {}
+                ).items()
+                if values.get(book_id)
+                and values[book_id].lower() == (series or "").lower()
+                and isinstance(extra, (int, float))
+            }
+        if current_indices:
+            return index_map
+        return _next_from(list(index_map.values()))
+
+    def get_tag_browser_counts(self) -> dict[str, list[dict[str, Any]]]:
+        """Calibre's own tag-browser rollups from the ``tag_browser_*`` views.
+
+        Reads every pure-SQL ``tag_browser_*`` view and returns
+        ``{category: [{id, name, count, avg_rating, sort}]}`` — the exact
+        per-entity counts (and mean rating over the entity's rated books)
+        Calibre's browse sidebar shows. Custom-column categories are rekeyed
+        from ``custom_column_N`` to their ``#label`` search location; native
+        categories keep their entity names. Two view quirks are worked around
+        without touching the database: ``tag_browser_series`` sorts through
+        Calibre's ``title_sort()`` UDF, which this supplies from the stdlib
+        ``helpers`` implementation for the duration of the read (registered
+        on this connection only, then removed); and the ratings/custom views
+        name their value column ``rating``/``value`` rather than ``name``.
+        The ``tag_browser_filtered_*`` variants are deliberately skipped:
+        they call Calibre's GUI-state ``books_list_filter()`` SQL function,
+        which only exists inside a running Calibre (as does the
+        ``sortconcat()`` aggregate behind the ``meta`` view). Views that
+        still cannot be evaluated outside Calibre are silently skipped, so
+        the result degrades gracefully on such schemas.
+        """
+        try:
+            names = [
+                r[0]
+                for r in self.conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='view' "
+                    "AND name LIKE 'tag_browser_%'"
+                )
+            ]
+        except sqlite3.OperationalError:
+            return {}
+        label_by_id: dict[int, str] = {}
+        with contextlib.suppress(sqlite3.Error):
+            label_by_id = {
+                col["id"]: col["label"] for col in self.get_custom_columns().values()
+            }
+        out: dict[str, list[dict[str, Any]]] = {}
+        # tag_browser_series calls title_sort() — a UDF that only exists
+        # inside Calibre's process. Supply the stdlib equivalent on this
+        # connection for the duration of the read, then remove it again; no
+        # database state is touched (read-only connection, SELECTs only).
+        raw_articles = self.get_preference("per_language_title_sort_articles")
+        ts_articles = raw_articles if isinstance(raw_articles, dict) else None
+        raw_order = self.get_preference("title_series_sorting")
+        ts_order = raw_order if isinstance(raw_order, str) else None
+        self.conn.create_function(
+            "title_sort",
+            1,
+            lambda t: title_sort(t, order=ts_order, articles=ts_articles),
+        )
+        try:
+            for name in sorted(names):
+                if name.startswith("tag_browser_filtered_"):
+                    continue  # books_list_filter() is GUI state, not data
+                key = name[len("tag_browser_") :]
+                m = re.fullmatch(r"custom_column_(\d+)", key)
+                if m:
+                    key = "#" + label_by_id.get(int(m.group(1)), key)
+                rows = None
+                # Defense-in-depth: the name comes from sqlite_master, but
+                # it still enters SQL only as a quoted identifier.
+                quoted = '"' + name.replace('"', '""') + '"'
+                for select in (
+                    f"SELECT id, name, count, avg_rating, sort FROM {quoted} ",
+                    f"SELECT id, value AS name, count, avg_rating, sort FROM {quoted} ",
+                    f"SELECT id, CAST(rating AS TEXT) AS name, count, avg_rating, sort FROM {quoted} ",
+                ):
+                    try:
+                        # ORDER BY lives outside the attempted SQL so a
+                        # missing name column can fall through to the next
+                        # value-column form.
+                        rows = self.conn.execute(
+                            select + "ORDER BY 2 COLLATE NOCASE"
+                        ).fetchall()
+                        break
+                    except sqlite3.OperationalError:
+                        continue  # depends on a Calibre-process function
+                if rows is None:
+                    continue
+                out[key] = [dict(r) for r in rows]
+        finally:
+            self.conn.create_function("title_sort", 1, None)
+        return out
+
+    def get_categories(
+        self,
+        book_ids: Sequence[int] | None = None,
+        sort: str = "name",
+    ) -> dict[str, list[dict[str, Any]]]:
+        """The tag browser over a restricted result set (upstream
+        ``Cache.get_categories`` -> ``categories.get_categories``, the
+        portable subset the roadmap scoped): ``{category: [node, ...]}``
+        where every node carries its book-id set and a reproducing search
+        expression.
+
+        Node shape: ``{id, name, sort, count, avg_rating, id_set,
+        search_expression}`` -- ``count`` is ``len(id_set)`` (only books
+        from the restriction land in a node, so a value no restricted book
+        holds appears nowhere, upstream's zero-count rule),
+        ``avg_rating`` is the mean over the node's rated books in stars
+        (None with no rated books, the ``tag_browser_*`` views' AVG-over-
+        nonzero rule), and ``search_expression`` is the exact-match query
+        reproducing the node against the engine.
+
+        Categories: the builtin browse fields (authors, series, publisher,
+        tags, languages, formats, rating), the ``identifiers`` category
+        (one node per identifier key, upstream's own shape), and custom
+        columns keyed ``#label`` under upstream's rule -- only NORMALIZED
+        columns (text, enumeration, series, rating) are categories; the
+        direct-storage datatypes (int, float, bool, datetime, comments)
+        are not categories upstream and are not here either (1.25
+        over-included them; the 1.26 audit corrected the boundary).
+        Composite columns stay gated by the §7 GPM boundary; user
+        categories, ``search``, and ``news`` are upstream GUI
+        synthesizations outside the portable subset. Expression values are
+        escaped (backslash and quote), so nodes with quotes in their names
+        still round-trip. Where results overlap
+        :meth:`get_tag_browser_counts`, counts and average ratings agree
+        (same data, same rule); two documented naming differences remain:
+        rating nodes surface STARS -- ``"4.0"``, matching ``field()`` and
+        ``facet_counts`` -- where the views name the internal 0-10 text,
+        and unlinked entity rows (the views' zero-count entries) appear
+        here only when a book actually holds them, upstream's
+        ``get_categories`` behavior. ``book_ids=None`` means the whole
+        library; an empty restriction answers empty categories, like
+        upstream. ``sort`` accepts ``'name'`` (default; name-ascending
+        case-insensitive with hierarchical ``.`` -> ``\\t`` ordering for
+        categories listed in ``categories_using_hierarchy``, rating
+        descending), ``'popularity'`` (count descending, then sort), or
+        ``'rating'`` (average rating descending, then sort); unknown
+        values raise ValueError. Custom ``series`` columns compute
+        language-aware ``title_sort`` keys and ``display.is_names``
+        columns compute ``author_to_author_sort`` keys (issue #35).
+        """
+        if sort not in ("name", "popularity", "rating"):
+            raise ValueError(
+                f"sort {sort!r} is not a valid value (expected 'name', 'popularity', or 'rating')"
+            )
+        rows = self.get_all_books()
+        if book_ids is None:
+            restricted = rows
+        else:
+            wanted = set(book_ids)
+            restricted = [b for b in rows if b["id"] in wanted]
+        rating_map = {b["id"]: b["rating"] for b in restricted if b["rating"]}
+        book_lang_map = {
+            b["id"]: b["languages"][0] for b in restricted if b.get("languages")
+        }
+        raw_hier = self.get_preference("categories_using_hierarchy")
+        hierarchical_categories = (
+            frozenset(str(x) for x in raw_hier)
+            if isinstance(raw_hier, (list, tuple, set, frozenset))
+            else frozenset()
+        )
+        raw_articles = self.get_preference("per_language_title_sort_articles")
+        ts_articles = raw_articles if isinstance(raw_articles, dict) else None
+        raw_order = self.get_preference("title_series_sorting")
+        ts_order = raw_order if isinstance(raw_order, str) else None
+
+        def _majority_lang(ids: set[int]) -> str | None:
+            counts = Counter(book_lang_map[b] for b in ids if b in book_lang_map)
+            return counts.most_common(1)[0][0] if counts else None
+
+        def _avg(ids: set[int]) -> float | None:
+            vals = [rating_map[b] for b in ids if b in rating_map]
+            return (sum(vals) / len(vals)) / 2.0 if vals else None
+
+        def _escape(value: str) -> str:
+            # Backslash first, then the quote: the lexer's escape pairs.
+            return value.replace("\\", "\\\\").replace('"', '\\"')
+
+        def _node(
+            node_id: int | None,
+            name: str,
+            sort_val: str,
+            ids: set[int],
+            expression: str,
+        ) -> dict[str, Any]:
+            return {
+                "id": node_id,
+                "name": name,
+                "sort": sort_val,
+                "count": len(ids),
+                "avg_rating": _avg(ids),
+                "id_set": frozenset(ids),
+                "search_expression": expression,
+            }
+
+        def _sort_nodes(
+            category: str,
+            nodes: list[dict[str, Any]],
+            *,
+            is_rating: bool = False,
+        ) -> list[dict[str, Any]]:
+            if sort == "popularity":
+                nodes.sort(
+                    key=lambda n: (-n["count"], (n["sort"] or n["name"]).lower())
+                )
+            elif sort == "rating":
+                nodes.sort(
+                    key=lambda n: (
+                        -(n["avg_rating"] or 0.0),
+                        (n["sort"] or n["name"]).lower(),
+                    )
+                )
+            elif is_rating:
+                nodes.sort(key=lambda n: -float(n["name"]))
+            elif category in hierarchical_categories:
+                # Upstream categories.py:216-237: treat '.' as '\t' so
+                # 'foo.bar' sorts ahead of 'foo a.bar' ('\t' < ' ' < '.').
+                nodes.sort(
+                    key=lambda n: (n["sort"] or n["name"]).replace(".", "\t").lower()
+                )
+            else:
+                nodes.sort(key=lambda n: (n["sort"] or n["name"]).lower())
+            return nodes
+
+        def _from_rows(
+            field: str,
+            location: str,
+            entity_kind: str | None = None,
+            display: Callable[[str], str] | None = None,
+        ) -> list[dict[str, Any]]:
+            meta: dict[str, dict[str, Any]] = {}
+            if entity_kind is not None:
+                # Same display transform as the bucket keys, so the node
+                # metadata (entity id, sort) still resolves for authors.
+                meta = {
+                    (display(e["name"]) if display else e["name"]): e
+                    for e in self.get_entities(entity_kind)
+                }
+            buckets: dict[str, set[int]] = {}
+            for b in restricted:
+                value = b[field]
+                # List fields bucket per element; scalar fields (series,
+                # publisher) are one value, never iterated as a string.
+                for one in value if isinstance(value, (list, tuple)) else [value]:
+                    if one:
+                        buckets.setdefault(
+                            display(one) if display else str(one), set()
+                        ).add(b["id"])
+            nodes: list[dict[str, Any]] = []
+            for name, ids in buckets.items():
+                stored_sort = (meta.get(name, {}) or {}).get("sort")
+                if not stored_sort and field == "series":
+                    stored_sort = title_sort(
+                        name,
+                        order=ts_order,
+                        lang=_majority_lang(ids),
+                        articles=ts_articles,
+                    )
+                nodes.append(
+                    _node(
+                        meta.get(name, {}).get("id"),
+                        name,
+                        stored_sort or name,
+                        ids,
+                        f'{location}:="{_escape(name)}"',
+                    )
+                )
+            return _sort_nodes(location, nodes)
+
+        out: dict[str, list[dict[str, Any]]] = {
+            # Authors bucket in display form (issue #23): the search view is
+            # unpiped now, so a piped node expression would answer empty.
+            "authors": _from_rows(
+                "authors", "authors", "authors", display=unpipe_author
+            ),
+            "series": _from_rows("series", "series", "series"),
+            "publisher": _from_rows("publisher", "publisher", "publishers"),
+            "tags": _from_rows("tags", "tags", "tags"),
+            "languages": _from_rows("languages", "languages", "languages"),
+            "formats": _from_rows("formats", "formats"),
+        }
+
+        # Identifiers: one node per identifier KEY (upstream
+        # IdentifiersField.get_categories), id=None like formats; the
+        # expression is the keypair presence form, exact on the key.
+        ident_buckets: dict[str, set[int]] = {}
+        for b in restricted:
+            # The hydrated rows already carry identifiers; the per-book
+            # get_identifiers() probe was an N+1 over the whole restriction
+            # (issue #21).
+            for key in b.get("identifiers") or {}:
+                ident_buckets.setdefault(key, set()).add(b["id"])
+        ident_nodes = [
+            _node(
+                None,
+                key,
+                key,
+                ids,
+                # Exact-key presence form. The key cannot contain a colon
+                # (upstream's identifier cleaning strips them), so the
+                # unquoted keypair is unambiguous; the = prefix makes the
+                # key match exact, so isbn13 never answers for isbn.
+                f"identifiers:={key}:true",
+            )
+            for key, ids in ident_buckets.items()
+        ]
+        out["identifiers"] = _sort_nodes("identifiers", ident_nodes)
+
+        # Rating: star nodes merged across legacy duplicate rating rows
+        # (upstream merges same-star tags too), descending.
+        star_buckets: dict[float, set[int]] = {}
+        for b in restricted:
+            stars = calibre_rating_to_stars(b["rating"])
+            if stars is not None:
+                star_buckets.setdefault(stars, set()).add(b["id"])
+        rating_nodes = [
+            _node(None, f"{stars:g}", f"{stars:g}", ids, f"rating:={stars:g}")
+            for stars, ids in star_buckets.items()
+        ]
+        out["rating"] = _sort_nodes("rating", rating_nodes, is_rating=True)
+
+        # Custom columns, keyed #label, under upstream's is_category rule:
+        # NORMALIZED columns only (text, enumeration, series, rating).
+        # Direct-storage datatypes (int, float, bool, datetime, comments)
+        # are not categories upstream -- 1.25 over-included them, and their
+        # raw stored values made engine-unparseable node expressions.
+        for col in self.get_custom_columns().values():
+            datatype = col["datatype"]
+            if not col["normalized"]:
+                continue
+            location = "#" + col["label"]
+            try:
+                values = self.load_custom_column(col["name"])
+            except ValueError, sqlite3.OperationalError:
+                continue
+            value_ids: dict[Any, int] = {}
+            if col["normalized"]:
+                cid = int(col["id"])
+                try:
+                    value_ids = {
+                        r["value"]: r["id"]
+                        for r in self.conn.execute(
+                            f"SELECT id, value FROM custom_column_{cid}"
+                        )
+                    }
+                except sqlite3.OperationalError:
+                    value_ids = {}
+            is_names = _is_names_column(col)
+            buckets: dict[Any, set[int]] = {}
+            for b in restricted:
+                value = values.get(b["id"])
+                if value is None:
+                    continue
+                for one in value if isinstance(value, (list, tuple)) else [value]:
+                    if one is None or (isinstance(one, str) and not one.strip()):
+                        continue
+                    buckets.setdefault(one, set()).add(b["id"])
+            if datatype == "rating":
+                converted: dict[float, set[int]] = {}
+                for value, ids in buckets.items():
+                    stars = calibre_rating_to_stars(int(value))
+                    if stars is not None:
+                        converted.setdefault(stars, set()).update(ids)
+                nodes = [
+                    _node(
+                        None, f"{stars:g}", f"{stars:g}", ids, f"{location}:={stars:g}"
+                    )
+                    for stars, ids in converted.items()
+                ]
+                out[location] = _sort_nodes(location, nodes, is_rating=True)
+            else:
+                nodes = []
+                for value, ids in buckets.items():
+                    sval = str(value)
+                    if datatype == "series":
+                        sort_val = title_sort(
+                            sval,
+                            order=ts_order,
+                            lang=_majority_lang(ids),
+                            articles=ts_articles,
+                        )
+                    elif is_names:
+                        sort_val = author_to_author_sort(sval)
+                    else:
+                        sort_val = sval
+                    nodes.append(
+                        _node(
+                            value_ids.get(value),
+                            sval,
+                            sort_val,
+                            ids,
+                            f'{location}:="{_escape(sval)}"',
+                        )
+                    )
+                out[location] = _sort_nodes(location, nodes)
+        return out

@@ -1,0 +1,1035 @@
+"""Custom columns, preferences, virtual libraries, and MetadataProvider mixin."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sqlite3
+import sys
+from collections.abc import Sequence
+from datetime import datetime
+from typing import Any
+
+from cquarry.helpers import calibre_rating_to_stars, unpipe_author
+from cquarry.search import (
+    DT_BOOL,
+    DT_DATE,
+    DT_FLOAT,
+    DT_INT,
+    DT_RATING,
+    DT_TEXT,
+    DT_TEXT_MULTI,
+    ParseException,
+    SearchEngine,
+)
+
+# Sentinel distinguishing "cache not populated" from a cached None result.
+_UNSET = object()
+
+
+_COMPOSITE_CUSTOM_REF_RE = re.compile(r"#[A-Za-z0-9_]+")
+
+
+def _is_names_column(col: dict[str, Any]) -> bool:
+    """True for Calibre's author-like multi-valued text custom columns
+    (``datatype == 'text' and is_multiple and display.get('is_names')``)."""
+    return (
+        col.get("datatype") == "text"
+        and bool(col.get("is_multiple"))
+        and bool((col.get("display") or {}).get("is_names"))
+    )
+
+
+def _split_names(values: Any) -> list[str]:
+    """Split author-like custom-column values on ``&`` (upstream
+    ``ui_to_list = '&'``), preserving commas inside individual names."""
+    items = values if isinstance(values, (list, tuple)) else [values]
+    out: list[str] = []
+    for item in items:
+        if item is None:
+            continue
+        for part in str(item).split("&"):
+            cleaned = part.strip()
+            if cleaned:
+                out.append(cleaned)
+    return out
+
+
+def _decode_calibre_json(obj: dict) -> Any:
+    """json.load's object_hook reviving Calibre's ``__class__``-tagged
+    pref values (issue #35): ``set``, ``datetime.datetime`` (its ISO form,
+    assumed UTC), and ``bytearray`` (base64) -- upstream ``from_json``
+    (config_base.py:84). Anything else falls through unchanged, like
+    upstream's hook."""
+    custom = obj.get("__class__") if isinstance(obj, dict) else None
+    if custom == "set":
+        return set(obj["__value__"])
+    if custom == "datetime.datetime":
+        try:
+            return datetime.fromisoformat(obj["__value__"].replace("Z", "+00:00"))
+        except ValueError:
+            return obj
+    if custom == "bytearray":
+        import base64
+
+        return bytearray(base64.standard_b64decode(obj["__value__"]))
+    return obj
+
+
+def _canonical_pref_name(name: str, names) -> str | None:
+    """Match a preference name (VL or saved search) to its stored spelling.
+
+    Case-, padding-, and surrounding-quote-insensitive: the same
+    normalization :meth:`vl_expression` and :meth:`saved_search` apply, so
+    ``" My VL "`` and ``'"My VL"'`` resolve to a KNOWN ``My VL`` instead of
+    raising as unknown after the guard already blessed them.
+    """
+    low = name.lower().strip().strip('"')
+    for n in names:
+        if n.lower().strip().strip('"') == low:
+            return n
+    return None
+
+
+class _SearchProviderMixin:
+    def _custom_columns_schema(self) -> dict[str, bool]:
+        """Which optional columns the custom_columns table has (cached).
+
+        ``editable``/``display``/``normalized`` arrived after the earliest
+        schemas; consumers on ancient databases get documented defaults
+        instead of an OperationalError.
+        """
+        if self._cc_schema_cache is None:
+            cols = {
+                row[1] for row in self.conn.execute("PRAGMA table_info(custom_columns)")
+            }
+            self._cc_schema_cache = {
+                "editable": "editable" in cols,
+                "display": "display" in cols,
+                "normalized": "normalized" in cols,
+            }
+        return self._cc_schema_cache
+
+    def get_custom_columns(self) -> dict[str, dict[str, Any]]:
+        """Return metadata for all custom columns, keyed by display name.
+
+        Each value carries ``id``, ``label``, ``name``, ``datatype`` and
+        ``is_multiple``, plus the display-config fields (cquarry >= 1.4):
+        ``editable`` (bool), ``normalized`` (bool) and ``display`` — the
+        decoded JSON blob holding ``enum_values``/``enum_colors``/
+        ``composite_template`` etc. Schemas predating a column get the
+        documented defaults (editable=True, normalized=False, display={}).
+
+        The mapping stays keyed by display name (the historical key); column
+        lookup that accepts ``#label`` or a bare label goes through
+        :meth:`find_custom_column` / :meth:`load_custom_column`. The schema
+        read is cached (one query per connection lifetime): every custom
+        read path funnels through this mapping, and the old uncached probe
+        inside per-book loops was an N+1 (issue #21). :meth:`refresh`
+        clears the cache like every other.
+        """
+        if self._custom_cols_cache is None:
+            self._custom_cols_cache = self._load_custom_columns()
+        return self._custom_cols_cache
+
+    def _load_custom_columns(self) -> dict[str, dict[str, Any]]:
+        """The uncached schema probe behind :meth:`get_custom_columns`."""
+        cur = self.conn.cursor()
+        schema = self._custom_columns_schema()
+        extra = []
+        if schema["editable"]:
+            extra.append("editable")
+        if schema["normalized"]:
+            extra.append("normalized")
+        if schema["display"]:
+            extra.append("display")
+        select = "SELECT id, label, name, datatype, is_multiple"
+        if extra:
+            select += ", " + ", ".join(extra)
+        try:
+            cur.execute(select + " FROM custom_columns")
+        except sqlite3.OperationalError:
+            return {}
+        out: dict[str, dict[str, Any]] = {}
+        for row in cur.fetchall():
+            rec = dict(row)
+            rec.setdefault("editable", True)
+            rec.setdefault("normalized", False)
+            raw_display = rec.pop("display", None) if schema["display"] else None
+            decoded: Any = None
+            if isinstance(raw_display, str) and raw_display.strip():
+                try:
+                    decoded = json.loads(raw_display)
+                except json.JSONDecodeError:
+                    decoded = None
+            rec["display"] = decoded if isinstance(decoded, dict) else {}
+            out[rec["name"]] = rec
+        return out
+
+    def find_custom_column(self, key: str) -> dict[str, Any] | None:
+        """One custom-columns record by ``#label``, bare label, or display name.
+
+        A leading ``#`` matches the ``label`` only (labels are unique, so that
+        is never ambiguous). Otherwise an exact display-name match wins — the
+        historical key, so existing callers keep working — and a bare label is
+        the graceful fallback. Label matching is case-insensitive, mirroring
+        the write module's ``_custom_column_meta``. Returns None when nothing
+        matches.
+        """
+        cols = self.get_custom_columns()
+        key = key.strip()
+        if key.startswith("#"):
+            want = key[1:].lower()
+            return next((c for c in cols.values() if c["label"].lower() == want), None)
+        if key in cols:
+            return cols[key]
+        return next(
+            (c for c in cols.values() if c["label"].lower() == key.lower()), None
+        )
+
+    def load_custom_column(self, col_name: str) -> dict[int, Any]:
+        """Load values for one custom column, addressed by ``#label``, bare
+        label, or display name (see :meth:`find_custom_column`). Returns
+        {book_id: value(s)}."""
+        col = self.find_custom_column(col_name)
+        if col is None:
+            cols = self.get_custom_columns()
+            raise ValueError(
+                f"Custom column '{col_name}' not found. Available (name → #label): "
+                + ", ".join(f"{c['name']} (#{c['label']})" for c in cols.values())
+            )
+        if col["datatype"] == "composite":
+            # The documented answer instead of a stderr warning from a
+            # failed value-table probe: composite columns are computed by
+            # Calibre's template engine and have no storage to read.
+            return {}
+
+        # int() before any f-string SQL: a corrupt store's TEXT id must hit
+        # the table names as a number, never as raw SQL text.
+        cid = int(col["id"])
+        cur = self.conn.cursor()
+
+        # Calibre normalizes text/enumeration/series columns into a value table
+        # plus a books_custom_column_N_link table (regardless of is_multiple);
+        # int/float/bool/datetime/comments are stored directly with a `book`
+        # column. Detect which by whether the link table exists, rather than
+        # keying off is_multiple (a single-valued enumeration is still
+        # normalized, and SELECT book FROM its value table would error).
+        link_table = f"books_custom_column_{cid}_link"
+        has_link = bool(
+            cur.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                (link_table,),
+            ).fetchone()
+        )
+
+        results: dict[int, Any] = {}
+        try:
+            if has_link:
+                # Series custom columns carry the book's index in the link
+                # table's `extra` float, and normalized value tables may
+                # carry a `link` URL column (both optional on old schemas;
+                # PRAGMA-probed so ancient layouts degrade to NULLs instead
+                # of erroring). The index feeds the `#label_index` search
+                # location; the links are exposed via custom_column_links().
+                link_cols = {
+                    r[1] for r in self.conn.execute(f"PRAGMA table_info({link_table})")
+                }
+                value_cols = {
+                    r[1]
+                    for r in self.conn.execute(
+                        f"PRAGMA table_info(custom_column_{cid})"
+                    )
+                }
+                extra_expr = "l.extra" if "extra" in link_cols else "NULL"
+                link_expr = "c.link" if "link" in value_cols else "NULL"
+                cur.execute(f"""
+                    SELECT l.book, c.value, {extra_expr} AS extra, {link_expr} AS clink
+                    FROM {link_table} l
+                    JOIN custom_column_{cid} c ON c.id = l.value
+                """)
+                grouped: dict[int, list] = {}
+                index_map: dict[int, Any] = {}
+                link_map: dict[int, str] = {}
+                for row in cur.fetchall():
+                    grouped.setdefault(row["book"], []).append(row["value"])
+                    if row["extra"] is not None:
+                        index_map[row["book"]] = row["extra"]
+                    if row["clink"]:
+                        link_map[row["book"]] = row["clink"]
+                # Every normalized column's link map is stashed, not just
+                # series: custom_column_links() promises text/enumeration/
+                # series/rating, and the value-table `link` column exists on
+                # all of them (the stash used to be series-only, answering
+                # empty for the other three).
+                self._custom_link_cache["#" + col["label"]] = link_map
+                if col["datatype"] == "series":
+                    # Serve the registered-but-previously-unresolvable
+                    # `#label_index` float location. An exact label that
+                    # literally ends in `_index` keeps the token (exact
+                    # label wins, mirroring find_custom_column), so the
+                    # stash only happens for the derived spelling. The
+                    # probe is the derived BARE label against
+                    # _custom_by_label()'s bare-label keys: probing with
+                    # the `#`-prefixed token always missed, so the stash
+                    # clobbered a real `#<label>_index` column's cache
+                    # (issue #20).
+                    derived = col["label"] + "_index"
+                    if derived not in self._custom_by_label():
+                        self._custom_val_cache["#" + derived] = index_map
+                if col["is_multiple"]:
+                    # Native lists, never a comma-joined string: a stored
+                    # value like "Doe, John" is ONE value, and re-splitting
+                    # on commas used to turn it into phantom values.
+                    # Author-like columns (`display.is_names`) use `&` as
+                    # their separator (upstream ui_to_list='&'), so split
+                    # any `&`-joined entry while keeping commas intact.
+                    if _is_names_column(col):
+                        return {k: _split_names(vals) for k, vals in grouped.items()}
+                    return {k: list(vals) for k, vals in grouped.items()}
+                # Single-valued normalized column (text, enumeration): one value.
+                return {k: vals[0] for k, vals in grouped.items()}
+            # Stored directly (int, float, bool, datetime, comments).
+            cur.execute(f"SELECT book, value FROM custom_column_{cid}")
+            for row in cur.fetchall():
+                results[row["book"]] = row["value"]
+            return results
+        except sqlite3.OperationalError as e:
+            print(
+                f"Warning: could not read custom column '{col_name}': {e}",
+                file=sys.stderr,
+            )
+            return {}
+
+    def get_virtual_libraries(self) -> dict[str, str]:
+        """Return {name: search_expression} from Calibre preferences.
+
+        A corrupt or non-dict stored payload degrades to ``{}`` (the same
+        treatment ``_preferences`` and ``get_vl_ui_state`` apply); it used
+        to crash every read that touched virtual libraries.
+        """
+        if self._vl_cache is not None:
+            return self._vl_cache
+        cur = self.conn.cursor()
+        try:
+            cur.execute("SELECT val FROM preferences WHERE key = 'virtual_libraries'")
+            row = cur.fetchone()
+        except sqlite3.OperationalError:
+            row = None  # schema predates the table
+        decoded: Any = None
+        if row and isinstance(row["val"], str) and row["val"].strip():
+            try:
+                decoded = json.loads(row["val"])
+            except json.JSONDecodeError:
+                decoded = None
+        self._vl_cache = decoded if isinstance(decoded, dict) else {}
+        return self._vl_cache
+
+    def get_saved_searches(self) -> dict[str, str]:
+        """Return {name: search_expression} from Calibre preferences.
+
+        Saved searches can reference other saved searches via ``search:"name"``
+        and are interpolated by the search engine with cycle detection.
+        """
+        cur = self.conn.cursor()
+        try:
+            cur.execute("SELECT val FROM preferences WHERE key = 'saved_searches'")
+            row = cur.fetchone()
+        except sqlite3.OperationalError:
+            return {}  # schema predates the table
+        decoded: Any = None
+        if row and isinstance(row["val"], str) and row["val"].strip():
+            try:
+                decoded = json.loads(row["val"])
+            except json.JSONDecodeError:
+                decoded = None
+        return decoded if isinstance(decoded, dict) else {}
+
+    def get_vl_ui_state(self) -> dict[str, Any]:
+        """Return Calibre's virtual-library sidebar layout state.
+
+        Mirrors what the Calibre GUI stores so consumers can reproduce its tab
+        layout exactly:
+
+        - ``hidden``: list of virtual library names hidden in the browser.
+        - ``order``: raw decoded ``virt_libs_order`` payload (Calibre's stored
+          ordering/sort metadata for the VL tabs).
+        """
+        out: dict[str, Any] = {"hidden": [], "order": {}}
+        cur = self.conn.cursor()
+
+        def _pref(key: str) -> Any:
+            try:
+                cur.execute("SELECT val FROM preferences WHERE key = ?", (key,))
+                row = cur.fetchone()
+            except sqlite3.OperationalError:
+                return None
+            if not row:
+                return None
+            try:
+                return json.loads(row["val"])
+            except json.JSONDecodeError, TypeError:
+                return None
+
+        hidden = _pref("virt_libs_hidden")
+        if isinstance(hidden, list):
+            out["hidden"] = [str(h) for h in hidden]
+        order = _pref("virt_libs_order")
+        if isinstance(order, dict):
+            out["order"] = order
+        elif isinstance(order, list):
+            # Older Calibre builds stored a plain ordered list of names.
+            out["order"] = {str(name): i for i, name in enumerate(order)}
+        return out
+
+    def ordered_virtual_library_names(
+        self, *, include_hidden: bool = False
+    ) -> list[str]:
+        """Virtual library names in Calibre's own sidebar order.
+
+        The promoted helper (1.25; near-identical copies lived in Carrel's
+        wings resolver and Hermitage's sidebar): the stored tab position
+        from :meth:`get_vl_ui_state` orders first, unknown names follow
+        alphabetically, and a position that will not parse as a float ranks
+        with the unknowns rather than crashing the sort (both consumers'
+        defensive branch, now in one place). Libraries hidden in the GUI
+        are dropped unless ``include_hidden`` is set.
+        """
+        ui = self.get_vl_ui_state()
+        hidden = {str(h).lower() for h in ui.get("hidden", [])}
+        order = ui.get("order") or {}
+
+        def _sort_key(name: str) -> tuple[int, float, str]:
+            for key, pos in order.items():
+                if str(key).lower() == name.lower():
+                    try:
+                        return (0, float(pos), name.lower())
+                    except TypeError, ValueError:
+                        break
+            return (1, 0.0, name.lower())
+
+        names = self.get_virtual_libraries()
+        return sorted(
+            (n for n in names if include_hidden or n.lower() not in hidden),
+            key=_sort_key,
+        )
+
+    def _composite_row(self, book_id: int) -> dict[str, Any] | None:
+        if self._composite_rows_cache is None:
+            self._composite_rows_cache = {b["id"]: b for b in self.get_all_books()}
+        return self._composite_rows_cache.get(book_id)
+
+    def _resolve_template_custom(self, book_id: int, template: str) -> dict[str, Any]:
+        custom: dict[str, Any] = {}
+        by_label = self._custom_by_label()
+        for ref in dict.fromkeys(_COMPOSITE_CUSTOM_REF_RE.findall(template)):
+            low = ref.lower()
+            bare = low[1:]
+            if bare in by_label or (
+                bare.endswith("_index") and bare[: -len("_index")] in by_label
+            ):
+                val = self.field(book_id, low)
+                custom[ref] = val
+                if low != ref:
+                    custom[low] = val
+        return custom
+
+    def composite_value(
+        self, book_id: int, template: str, *, custom: dict[str, Any] | None = None
+    ) -> str:
+        """Evaluate one composite/template expression against a book
+        (issue #35; Brandon's recorded 2026-12-01 reversal of §7's
+        blanket GPM decline -- the boundary moves to the SCOPED evaluator
+        in :mod:`cquarry.template`, whose docstring lists the supported
+        grammar; no Python expressions, no nested functions). ``custom``
+        is ``{#label: value}``; when omitted, any ``#label`` references
+        in ``template`` are resolved automatically through :meth:`field`.
+        Raises :class:`cquarry.template.TemplateError` for unbalanced
+        braces; unknown fields render empty like upstream.
+        """
+        from cquarry.template import evaluate_template
+
+        row = self._composite_row(book_id)
+        if row is None:
+            return ""
+        resolved = (
+            custom
+            if custom is not None
+            else self._resolve_template_custom(book_id, template)
+        )
+        return evaluate_template(template, row, resolved)
+
+    def metadata_db_prefs_backup(self) -> dict[str, Any] | None:
+        """Read the library's ``metadata_db_prefs_backup.json`` (Calibre's
+        own backup, written on every GUI close; issue #35). Returns the
+        decoded dict or None when the file is absent/unreadable. The
+        same ``__class__`` decode as :meth:`_preferences` applies
+        (``set``/``datetime.datetime``/``bytearray`` revived).
+        """
+        path = os.path.join(
+            os.path.dirname(self.db_path), "metadata_db_prefs_backup.json"
+        )
+        if not os.path.exists(path):
+            return None
+        try:
+            with open(path, "rb") as f:
+                return json.load(f, object_hook=_decode_calibre_json)
+        except json.JSONDecodeError, OSError:
+            return None
+
+    def _preferences(self) -> dict[str, Any]:
+        """Every row of the ``preferences`` table, JSON-decoded where it parses.
+
+        Calibre stores nearly everything as JSON; a handful of keys are plain
+        strings and survive as strings. Cached — preferences are GUI state,
+        not something a short-lived read connection should poll.
+        """
+        if self._prefs_cache is None:
+            prefs: dict[str, Any] = {}
+            try:
+                cur = self.conn.cursor()
+                cur.execute("SELECT key, val FROM preferences")
+                for row in cur.fetchall():
+                    raw = row["val"]
+                    if isinstance(raw, str) and raw.strip():
+                        try:
+                            prefs[row["key"]] = json.loads(
+                                raw, object_hook=_decode_calibre_json
+                            )
+                            continue
+                        except json.JSONDecodeError:
+                            pass
+                    prefs[row["key"]] = raw
+            except sqlite3.OperationalError:
+                pass  # schema predates the table
+            self._prefs_cache = prefs
+        return self._prefs_cache
+
+    def get_preference(self, key: str, default: Any = None) -> Any:
+        """Typed read of one Calibre preference (JSON decoded when possible).
+
+        Returns ``default`` when the key is absent or the schema predates the
+        ``preferences`` table. See also :meth:`get_field_metadata`,
+        :meth:`get_grouped_search_terms`, :meth:`get_user_categories` and
+        :meth:`get_tag_browser_state` for the high-traffic keys.
+        """
+        return self._preferences().get(key, default)
+
+    def get_field_metadata(self) -> dict[str, Any]:
+        """Calibre's rich ``field_metadata`` preference, decoded.
+
+        Maps custom-column label -> {column, datatype, display, category_sort,
+        ...}. The ``custom_columns`` table stays authoritative for existence;
+        this carries the GUI-side richness (e.g. ``display`` even on schemas
+        whose table column is missing).
+        """
+        fm = self.get_preference("field_metadata", {})
+        return fm if isinstance(fm, dict) else {}
+
+    def get_grouped_search_terms(self) -> dict[str, list[str]]:
+        """Grouped search terms: group name -> member search locations.
+
+        Mirrors Calibre's preferences key of the same name; drives
+        ``GroupName:query`` expansion in the search engine (see spec §3.2).
+        """
+        gst = self.get_preference("grouped_search_terms", {})
+        return gst if isinstance(gst, dict) else {}
+
+    def get_user_categories(self) -> dict[str, list[dict[str, Any]]]:
+        """User-defined tag-browser categories: name -> [{name, label, ...}]."""
+        uc = self.get_preference("user_categories", {})
+        return uc if isinstance(uc, dict) else {}
+
+    def get_tag_browser_state(self) -> dict[str, Any]:
+        """Tag-browser layout state: {"order": [...], "hidden": [...]}.
+
+        Reads ``tag_browser_category_order`` and
+        ``tag_browser_hidden_categories`` so frontends can mirror Calibre's
+        own browse-sidebar layout, the same way :meth:`get_vl_ui_state` does
+        for virtual libraries.
+        """
+        order = self.get_preference("tag_browser_category_order", [])
+        hidden = self.get_preference("tag_browser_hidden_categories", [])
+        return {
+            "order": order if isinstance(order, list) else [],
+            "hidden": hidden if isinstance(hidden, list) else [],
+        }
+
+    def grouped_search_terms(self) -> dict[str, list[str]]:
+        """MetadataProvider hook: grouped search terms for the engine."""
+        return self.get_grouped_search_terms()
+
+    def user_categories(self) -> dict[str, list]:
+        """MetadataProvider hook: user-defined tag-browser categories.
+
+        Feeds the ``@Name`` search location (see spec §4); each category maps
+        to its raw member list of ``[value, location, ...]`` entries.
+        """
+        return self.get_user_categories()
+
+    def _engine(self) -> SearchEngine:
+        if self._search_engine is None:
+            self._search_engine = SearchEngine(self)
+        return self._search_engine
+
+    def search(self, query: str) -> set[int]:
+        """Resolve an arbitrary Calibre search expression to a set of book IDs."""
+        return self._engine().search(query)
+
+    def resolve_vl(self, vl_name: str) -> set[int]:
+        """Resolve a virtual library name to a set of book IDs.
+
+        Parses Calibre's VL search expressions (tags, vl cross-references,
+        boolean operators, and all other field locations the engine supports).
+        Name matching is case-insensitive, with surrounding padding and
+        quotes stripped (cquarry >= 1.16, matching the lookup
+        :meth:`vl_expression` already did); unknown names raise ValueError.
+        """
+        vls = self.get_virtual_libraries()
+        canonical = _canonical_pref_name(vl_name, vls)
+        if canonical is None:
+            raise ValueError(
+                f"Unknown virtual library: '{vl_name}'. "
+                f"Available: {', '.join(sorted(vls.keys()))}"
+            )
+        return self._engine()._match_vl(canonical, self.all_ids(), set())
+
+    def resolve_saved_search(self, name: str) -> set[int]:
+        """Resolve a saved search name to a set of book IDs.
+
+        Name matching is case-insensitive, with surrounding padding and
+        quotes stripped (cquarry >= 1.16, matching the lookup
+        :meth:`saved_search` already did); unknown names raise ValueError.
+        """
+        sss = self.get_saved_searches()
+        canonical = _canonical_pref_name(name, sss)
+        if canonical is None:
+            raise ValueError(
+                f"Unknown saved search: '{name}'. "
+                f"Available: {', '.join(sorted(sss.keys()))}"
+            )
+        return self._engine()._match_saved_search(canonical, self.all_ids(), set())
+
+    def virtual_libraries_for_books(
+        self, book_ids: Sequence[int] | None = None
+    ) -> dict[int, tuple[str, ...]]:
+        """The inverse virtual-library map (upstream ``Cache.
+        virtual_libraries_for_books``): every requested book id -> the sorted
+        names of the virtual libraries containing it.
+
+        Each library resolves through the same engine path
+        :meth:`resolve_vl` uses, so the answers agree by construction. A
+        library whose expression fails to evaluate (a ``vl:`` target renamed
+        or deleted in Calibre, a corrupt preference) is skipped with a
+        warning rather than failing the map -- upstream splices an error
+        string into the name tuple there, which would pollute every set
+        algebra a consumer does with the values. ``book_ids=None`` means
+        every book; ids absent from the library come back as empty tuples
+        exactly like members of no library.
+        """
+        if self._vl_for_books_cache is None:
+            owners: dict[int, list[str]] = {}
+            for name in self.get_virtual_libraries():
+                try:
+                    members = self.resolve_vl(name)
+                except ParseException as e:
+                    print(
+                        f"Warning: virtual library {name!r} failed to evaluate, "
+                        f"skipped in the inverse map: {e}",
+                        file=sys.stderr,
+                    )
+                    continue
+                for book_id in members:
+                    owners.setdefault(book_id, []).append(name)
+            self._vl_for_books_cache = {
+                book: tuple(sorted(names)) for book, names in owners.items()
+            }
+        cache = self._vl_for_books_cache
+        ids = self._get_all_book_ids() if book_ids is None else book_ids
+        return {book_id: cache.get(book_id, ()) for book_id in ids}
+
+    def user_categories_for_books(
+        self, book_ids: Sequence[int] | None = None
+    ) -> dict[int, dict[str, list[list[str]]]]:
+        """The inverse user-category map (upstream
+        ``Cache.user_categories_for_books``): every requested book id ->
+        ``{category: [[value, location], ...]}`` naming only the members the
+        book actually holds.
+
+        Members are probed exactly like the ``@Name`` search location
+        (upstream's rule): an exact match of the stored member value on the
+        member's own location, via the same :meth:`field` path the engine
+        uses, so the answers agree with ``@Name:Category`` by construction.
+        Members whose location cannot be evaluated match nothing rather than
+        erroring: composite columns (the §7 GPM boundary -- upstream
+        evaluates them through its template engine) and unknown locations
+        both fall out of ``field()`` as no match, the same way unknown
+        ``@Names`` match nothing in search. Scalar members compare with
+        ``==`` and list members with membership, mirroring upstream; a
+        rating member written as the string ``"4"`` therefore does not match
+        the 4.0-star float ``field()`` yields, which is upstream's own
+        string-vs-number behavior. ``book_ids=None`` means every book.
+        """
+        user_cats = self.get_user_categories()
+        ids = self._get_all_book_ids() if book_ids is None else book_ids
+        # One field() sweep per distinct member location (1.30.0, issue
+        # #36): the old triple loop called field() per book x category x
+        # member, re-reading the same location for every category sharing
+        # it. Same answers; the per-location maps are read-only here.
+        member_locations = sorted(
+            {
+                member[1]
+                for members in user_cats.values()
+                for member in members
+                if isinstance(member, (list, tuple)) and len(member) >= 2
+            }
+        )
+        ids_list = list(ids)
+        values_by_loc: dict[str, dict[int, Any]] = {}
+        for location in member_locations:
+            location_values: dict[int, Any] = {}
+            for book_id in ids_list:
+                try:
+                    location_values[book_id] = self.field(book_id, location)
+                except sqlite3.OperationalError, ValueError:
+                    location_values[book_id] = None
+            values_by_loc[location] = location_values
+        out: dict[int, dict[str, list[list[str]]]] = {}
+        for book_id in ids_list:
+            per_book: dict[str, list[list[str]]] = {}
+            for ucat, members in user_cats.items():
+                held: list[list[str]] = []
+                for member in members:
+                    if not isinstance(member, (list, tuple)) or len(member) < 2:
+                        continue  # corrupt member entry: degrade like the prefs do
+                    name, location = member[0], member[1]
+                    value = values_by_loc[location].get(book_id)
+                    if isinstance(value, (list, tuple)):
+                        if name in value:
+                            held.append([name, location])
+                    elif name == value:
+                        held.append([name, location])
+                per_book[ucat] = held
+            out[book_id] = per_book
+        return out
+
+    def all_ids(self) -> set[int]:
+        """MetadataProvider hook: every book id in the library."""
+        return set(self._get_all_book_ids())
+
+    def vl_expression(self, name: str) -> str | None:
+        """Case-insensitive lookup of a virtual library's search expression."""
+        low = name.lower().strip().strip('"')
+        for n, expr in self.get_virtual_libraries().items():
+            if n.lower() == low:
+                return expr
+        return None
+
+    def saved_search(self, name: str) -> str | None:
+        """Case-insensitive lookup of a saved search expression."""
+        low = name.lower().strip().strip('"')
+        for n, expr in self.get_saved_searches().items():
+            if n.lower() == low:
+                return expr
+        return None
+
+    def custom_locations(self) -> dict[str, str]:
+        """MetadataProvider hook: ``{#label: engine datatype}`` per custom column."""
+        cache = self._custom_loc_cache
+        if cache is None:
+            cache = self._custom_loc_cache = self._build_custom_locations()
+        return cache
+
+    def field(self, book_id: int, location: str) -> Any:
+        """One book's value for a canonical location (MetadataProvider hook).
+
+        Custom columns are addressed by ``#label``; comments, pages, and
+        annotations have dedicated lazy paths; everything else reads the
+        search view."""
+        if location.startswith("#"):
+            return self._custom_value(book_id, location)
+
+        if location == "comments":
+            # The whole table in ONE query (the _annotations_text shape):
+            # a bare search term sweeps this location for every candidate
+            # book, and the old per-book probe was an N+1 (issue #21).
+            # Single-book fetches keep the lazy path via get_comments().
+            if self._comments_cache is None:
+                try:
+                    self._comments_cache = {
+                        row["book"]: row["text"] or ""
+                        for row in self.conn.execute("SELECT book, text FROM comments")
+                    }
+                except sqlite3.OperationalError:
+                    self._comments_cache = {}  # schema predates the table
+            return self._comments_cache.get(book_id, "")
+
+        if location == "pages":
+            # Native books_pages_link first (upstream-managed); an int custom
+            # column labelled 'pages' remains the fallback on older schemas.
+            val = self._page_counts().get(book_id)
+            return int(val) if isinstance(val, (int, float)) else None
+
+        if location == "annotations":
+            # Annotation highlights/bookmarks text (cquarry >= 1.4). Grammar-
+            # consistent substring/exact/regex matching over the concatenated
+            # searchable_text; `true`/`false` test presence naturally.
+            return self._annotations_text(book_id)
+
+        rec = self._build_search_view().get(book_id)
+        return rec.get(location) if rec else None
+
+    def _pages_column(self) -> dict[str, Any] | None:
+        """Find an int/float custom column labelled 'pages', cached.
+
+        Uses a module-level sentinel so a negative lookup (no such column) is
+        also cached and never re-scanned.
+        """
+        if self._pages_col_cache is _UNSET:
+            self._pages_col_cache = next(
+                (
+                    c
+                    for c in self.get_custom_columns().values()
+                    if c["label"].lower() == "pages"
+                    and c["datatype"] in ("int", "float")
+                ),
+                None,
+            )
+        return self._pages_col_cache
+
+    def _get_all_book_ids(self) -> set[int]:
+        """Return all book IDs, cached."""
+        if self._all_ids_cache is None:
+            self._all_ids_cache = {
+                row["id"]
+                for row in self.conn.execute("SELECT id FROM books").fetchall()
+            }
+        return self._all_ids_cache
+
+    def _build_search_view(self) -> dict[int, dict[str, Any]]:
+        """Build a per-book, normalized field view for the search engine."""
+        if self._search_view is not None:
+            return self._search_view
+
+        view: dict[int, dict[str, Any]] = {}
+        for b in self.get_all_books():
+            series = b["series"]
+            index = b["series_index"]
+            view[b["id"]] = {
+                "title": b["title"] or "",
+                "title_sort": b["title_sort"] or "",
+                # Display form: upstream's AuthorsTable unserializes the
+                # stored pipe separator on load, so `authors:="Leckie, Ann"`
+                # matches a comma-bearing author (issue #23). The hydrated
+                # rows keep the raw piped storage (compat); the search view
+                # is the grammar's boundary and shows what Calibre's bar sees.
+                "authors": [unpipe_author(a) for a in b["authors"]],
+                "author_sort": b["author_sort"] or "",
+                "series": series or "",
+                "series_sort": (
+                    f"{series} [{index:g}]" if series and index is not None else ""
+                ),
+                "publisher": b["publisher"] or "",
+                "tags": b["tags"],
+                "formats": b["formats"],
+                "languages": b["languages"],
+                "rating": calibre_rating_to_stars(b["rating"]),
+                "series_index": index,
+                "size": b.get("size"),
+                "id": b["id"],
+                "pubdate": b["pubdate"],
+                "timestamp": b["timestamp"],
+                "last_modified": b["last_modified"],
+                "cover": bool(b["has_cover"]),
+                "identifiers": {},
+                "comments": "",
+                "uuid": "",
+            }
+
+        cur = self.conn.cursor()
+        try:
+            for row in cur.execute("SELECT book, type, val FROM identifiers"):
+                rec = view.get(row["book"])
+                if rec is not None:
+                    rec["identifiers"][row["type"]] = row["val"]
+        except sqlite3.OperationalError:
+            pass  # schema predates the identifiers table
+        try:
+            for row in cur.execute("SELECT id, uuid FROM books"):
+                rec = view.get(row["id"])
+                if rec is not None:
+                    rec["uuid"] = row["uuid"] or ""
+        except sqlite3.OperationalError:
+            pass
+
+        self._search_view = view
+        return view
+
+    # Calibre custom-column datatype -> search-engine datatype.
+    _CUSTOM_DT_MAP = {
+        "text": DT_TEXT,  # promoted to DT_TEXT_MULTI when is_multiple
+        "comments": DT_TEXT,
+        "enumeration": DT_TEXT,
+        "series": DT_TEXT,
+        "composite": DT_TEXT,  # promoted to DT_TEXT_MULTI when is_multiple
+        "int": DT_INT,
+        "float": DT_FLOAT,
+        "rating": DT_RATING,
+        "bool": DT_BOOL,
+        "datetime": DT_DATE,
+    }
+
+    def _build_custom_locations(self) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for col in self.get_custom_columns().values():
+            engine_dt = self._CUSTOM_DT_MAP.get(col["datatype"])
+            if engine_dt is None:
+                continue
+            if col["datatype"] in ("text", "composite") and col["is_multiple"]:
+                engine_dt = DT_TEXT_MULTI
+            out["#" + col["label"]] = engine_dt
+            if col["datatype"] == "series":
+                out["#" + col["label"] + "_index"] = DT_FLOAT
+        return out
+
+    def _custom_by_label(self) -> dict[str, dict[str, Any]]:
+        if self._custom_label_cache is None:
+            self._custom_label_cache = {
+                c["label"]: c for c in self.get_custom_columns().values()
+            }
+        return self._custom_label_cache
+
+    def custom_column_links(self, col_name: str) -> dict[int, str]:
+        """The normalized value table's `link` column: ``{book_id: url}``.
+
+        Upstream added a per-value `link` (schema_upgrades.py:836) but no
+        Calibre UI populates it, so this is a faithful, rarely-populated
+        read. Normalized columns only (text/enumeration/series/rating); the
+        map fills as a side effect of :meth:`load_custom_column` and is
+        empty until that runs (or when the schema predates the column, or
+        nothing carries a link). Column addressed as in
+        :meth:`find_custom_column`.
+        """
+        col = self.find_custom_column(col_name)
+        if col is None:
+            return {}
+        token = "#" + col["label"]
+        if token not in self._custom_link_cache:
+            self.load_custom_column(col["name"])
+        return self._custom_link_cache.get(token, {})
+
+    def _custom_comments_value_one(self, book_id: int, col: dict[str, Any]) -> Any:
+        """One book's comments-column value WITHOUT the sweep-shape bulk
+        load: the dossier's single-book path (``field()`` bulk-loads the
+        column's whole table for the search sweeps). ``None`` when the
+        book has no value or the storage predates the column."""
+        cid = int(col["id"])  # f-string SQL below; never interpolate raw ids
+        try:
+            row = self.conn.execute(
+                f"SELECT value FROM custom_column_{cid} WHERE book = ?", (book_id,)
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return None
+        return row["value"] if row else None
+
+    def _custom_value(self, book_id: int, location: str) -> Any:
+        label = location[1:]
+        # The derived series-index location (`#myseries_index`): a float the
+        # link table's `extra` column feeds (load_custom_column stashes it
+        # alongside the base values). A real column literally labeled
+        # `<x>_index` keeps the token; exact labels always win.
+        if label.endswith("_index") and label not in self._custom_by_label():
+            base = self._custom_by_label().get(label[: -len("_index")])
+            if base is not None and base["datatype"] == "series":
+                base_token = "#" + base["label"]
+                # Cache the load: load_custom_column RETURNS the value map,
+                # it never stores it, so an unchecked call here re-ran the
+                # full-table JOIN once per candidate book (issue #20).
+                if base_token not in self._custom_val_cache:
+                    try:
+                        self._custom_val_cache[base_token] = self.load_custom_column(
+                            base["name"]
+                        )
+                    except ValueError, sqlite3.OperationalError:
+                        self._custom_val_cache[base_token] = {}
+                return self._custom_val_cache.get(base_token + "_index", {}).get(
+                    book_id
+                )
+        col = self._custom_by_label().get(label)
+        if not col:
+            return None
+
+        if col["datatype"] == "composite":
+            # Scoped minimal GPM evaluator wired into search/field() (issue #35;
+            # spec §7 scoped commitment). Cached per book under
+            # _custom_val_cache[location] and cleared by refresh().
+            cache = self._custom_val_cache.setdefault(location, {})
+            if book_id in cache:
+                return cache[book_id]
+            is_multi = bool(col["is_multiple"])
+            empty: Any = [] if is_multi else ""
+            tpl = (col.get("display") or {}).get("composite_template") or ""
+            if not isinstance(tpl, str) or not tpl.strip():
+                cache[book_id] = empty
+                return empty
+            if tpl.lstrip().lower().startswith(("program:", "python:")):
+                cache[book_id] = empty
+                return empty
+            guard_key = (book_id, location)
+            if guard_key in self._composite_eval_stack:
+                return empty
+            self._composite_eval_stack.add(guard_key)
+            try:
+                from cquarry.template import TemplateError, evaluate_template
+
+                row = self._composite_row(book_id)
+                if row is None:
+                    rendered = ""
+                else:
+                    custom = self._resolve_template_custom(book_id, tpl)
+                    try:
+                        rendered = evaluate_template(tpl, row, custom).strip()
+                    except TemplateError:
+                        rendered = ""
+            finally:
+                self._composite_eval_stack.discard(guard_key)
+            if is_multi:
+                sep = "&" if (col.get("display") or {}).get("is_names") else ","
+                val: Any = [p.strip() for p in rendered.split(sep) if p.strip()]
+            else:
+                val = rendered
+            cache[book_id] = val
+            return val
+
+        if col["datatype"] == "comments":
+            # The whole column in ONE query (the _annotations_text shape):
+            # bare search terms sweep comments-typed columns per book, and
+            # the old per-book probe was an N+1 (issue #21).
+            if location not in self._custom_val_cache:
+                cid = int(col["id"])  # f-string SQL below; never interpolate raw ids
+                try:
+                    self._custom_val_cache[location] = {
+                        row["book"]: row["value"]
+                        for row in self.conn.execute(
+                            f"SELECT book, value FROM custom_column_{cid}"
+                        )
+                    }
+                except sqlite3.OperationalError:
+                    self._custom_val_cache[location] = {}  # storage predates it
+            return self._custom_val_cache[location].get(book_id)
+
+        if location not in self._custom_val_cache:
+            try:
+                self._custom_val_cache[location] = self.load_custom_column(col["name"])
+            except ValueError, sqlite3.OperationalError:
+                self._custom_val_cache[location] = {}
+        val = self._custom_val_cache[location].get(book_id)
+        if val is None:
+            return None
+        if col["datatype"] == "rating":
+            # Calibre stores custom ratings on the same 0-10 internal scale
+            # as the builtin rating; surface stars so both compare alike in
+            # the engine (the writer's star input mirrors set_rating).
+            return calibre_rating_to_stars(int(val))
+        return val

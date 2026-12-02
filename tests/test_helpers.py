@@ -460,3 +460,40 @@ class TestDetectSeriesGapsBounds(unittest.TestCase):
         self.assertEqual(detect_series_gaps("1,2,4", 5.0), [3, 5])
         self.assertEqual(detect_series_gaps("1,2,3", 3.0), [])
         self.assertEqual(detect_series_gaps("2,3", 3.0), [1])
+
+
+class TestLanguageAwareTitleSort(unittest.TestCase):
+    """Issue #35: language-aware title_sort honoring per_language_title_sort_articles
+    and title_series_sorting (upstream ebooks/metadata/__init__.py:155-236)."""
+
+    def test_french_german_spanish_articles(self):
+        self.assertEqual(title_sort("Le Petit Prince", lang="fra"), "Petit Prince, Le")
+        self.assertEqual(title_sort("L'Étranger", lang="fra"), "Étranger, L'")
+        self.assertEqual(title_sort("Der Prozess", lang="deu"), "Prozess, Der")
+        self.assertEqual(title_sort("Der Prozess", lang="de"), "Prozess, Der")
+        self.assertEqual(title_sort("Der Prozess", lang="German"), "Prozess, Der")
+        self.assertEqual(title_sort("El Quijote", lang="spa"), "Quijote, El")
+
+    def test_polish_explicit_empty_does_not_fall_back_to_english(self):
+        self.assertEqual(title_sort("A Polish Title", lang="pol"), "A Polish Title")
+        self.assertEqual(title_sort("The Polish Book", lang="pol"), "The Polish Book")
+
+    def test_strictly_alphabetic_skips_article_move(self):
+        self.assertEqual(
+            title_sort("The Hobbit", order="strictly_alphabetic"), "The Hobbit"
+        )
+
+    def test_custom_articles_override_and_invalid_regex_fallback(self):
+        self.assertEqual(
+            title_sort("Ye Olde Book", lang="eng", articles={"eng": (r"Ye\s+",)}),
+            "Olde Book, Ye",
+        )
+        # Explicit empty override disables stripping for English too.
+        self.assertEqual(
+            title_sort("The Book", lang="eng", articles={"eng": ()}), "The Book"
+        )
+        # Invalid regex falls back safely to English defaults.
+        self.assertEqual(
+            title_sort("The Book", lang="eng", articles={"eng": ("[unclosed",)}),
+            "Book, The",
+        )

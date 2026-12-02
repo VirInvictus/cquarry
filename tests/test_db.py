@@ -4802,3 +4802,298 @@ class TestCompositeTemplate(unittest.TestCase):
 
         with self.assertRaises(TemplateError):
             self.db.composite_value(1, "{unclosed")
+
+    def test_quoted_comma_arguments_in_functions(self):
+        self.assertEqual(
+            self.db.composite_value(1, "{list_union(tags, authors, ', ')}"),
+            "Fic, Sci, Alice",
+        )
+        self.assertEqual(
+            self.db.composite_value(1, "{strcat(title, ', ', authors)}"),
+            "Old Book, Alice",
+        )
+
+
+class TestCompositeSearchWiring(unittest.TestCase):
+    """Issue #35 item 1: composite columns wired into #label search,
+    bare-term sweep, count operator, custom-column refs, and cycle/GPM guards."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.db_path = os.path.join(self.temp_dir, "metadata.db")
+        conn = sqlite3.connect(self.db_path)
+        conn.executescript(
+            """
+            CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, sort TEXT,
+                author_sort TEXT, timestamp TEXT, pubdate TEXT, series_index REAL,
+                has_cover INTEGER DEFAULT 0, last_modified TEXT, path TEXT);
+            CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT);
+            CREATE TABLE books_authors_link (id INTEGER PRIMARY KEY, book INTEGER, author INTEGER);
+            CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT);
+            CREATE TABLE books_tags_link (id INTEGER PRIMARY KEY, book INTEGER, tag INTEGER);
+            CREATE TABLE ratings (id INTEGER PRIMARY KEY, rating INTEGER);
+            CREATE TABLE books_ratings_link (id INTEGER PRIMARY KEY, book INTEGER, rating INTEGER);
+            CREATE TABLE series (id INTEGER PRIMARY KEY, name TEXT, sort TEXT);
+            CREATE TABLE books_series_link (id INTEGER PRIMARY KEY, book INTEGER, series INTEGER);
+            CREATE TABLE publishers (id INTEGER PRIMARY KEY, name TEXT, sort TEXT);
+            CREATE TABLE books_publishers_link (id INTEGER PRIMARY KEY, book INTEGER, publisher INTEGER);
+            CREATE TABLE languages (id INTEGER PRIMARY KEY, lang_code TEXT);
+            CREATE TABLE books_languages_link (id INTEGER PRIMARY KEY, book INTEGER, lang_code INTEGER, item_order INTEGER DEFAULT 0);
+            CREATE TABLE data (id INTEGER PRIMARY KEY, book INTEGER, format TEXT,
+                uncompressed_size INTEGER, name TEXT);
+            CREATE TABLE custom_columns (id INTEGER PRIMARY KEY, label TEXT, name TEXT,
+                datatype TEXT, is_multiple INTEGER, editable INTEGER DEFAULT 1,
+                display TEXT DEFAULT '{}', normalized INTEGER DEFAULT 0);
+            CREATE TABLE custom_column_1 (id INTEGER PRIMARY KEY, value TEXT);
+            CREATE TABLE books_custom_column_1_link (id INTEGER PRIMARY KEY, book INTEGER, value INTEGER);
+
+            INSERT INTO books (id, title, sort, series_index, path) VALUES
+                (1, 'Dune', 'Dune', 1.0, 'A/Dune (1)'),
+                (2, 'Ancillary Justice', 'Ancillary Justice', 1.0, 'B/Ancillary (2)');
+            INSERT INTO authors (id, name) VALUES (1, 'Frank Herbert'), (2, 'Ann Leckie');
+            INSERT INTO books_authors_link (book, author) VALUES (1, 1), (2, 2);
+            INSERT INTO publishers (id, name, sort) VALUES (1, 'Chilton', 'Chilton');
+            INSERT INTO books_publishers_link (book, publisher) VALUES (1, 1);
+            INSERT INTO tags (id, name) VALUES (1, 'Space'), (2, 'Classic');
+            INSERT INTO books_tags_link (book, tag) VALUES (1, 1), (1, 2), (2, 1);
+            INSERT INTO custom_column_1 (id, value) VALUES (1, 'Desert'), (2, 'Empire');
+            INSERT INTO books_custom_column_1_link (book, value) VALUES (1, 1), (2, 2);
+
+            INSERT INTO custom_columns (id, label, name, datatype, is_multiple, display, normalized) VALUES
+                (1, 'theme', 'Theme', 'text', 0, '{}', 1),
+                (2, 'summary', 'Summary', 'composite', 0,
+                 '{"composite_template": "{title} - {ifempty(publisher, ''Indie'')} [{#theme}]"}', 0),
+                (3, 'labels', 'Labels', 'composite', 1,
+                 '{"composite_template": "{list_union(tags, #theme, '', '')}"}', 0),
+                (4, 'gpm', 'GPM', 'composite', 0,
+                 '{"composite_template": "program: $title"}', 0),
+                (5, 'broken', 'Broken', 'composite', 0,
+                 '{"composite_template": "{unclosed"}', 0),
+                (6, 'loop', 'Loop', 'composite', 0,
+                 '{"composite_template": "{#loop}"}', 0);
+            """
+        )
+        conn.commit()
+        conn.close()
+        self.db = CalibreDB(self.db_path)
+
+    def tearDown(self):
+        self.db.close()
+        shutil.rmtree(self.temp_dir)
+
+    def test_composite_field_search_and_custom_column_ref(self):
+        self.assertEqual(self.db.field(1, "#summary"), "Dune - Chilton [Desert]")
+        self.assertEqual(
+            self.db.field(2, "#summary"), "Ancillary Justice - Indie [Empire]"
+        )
+        self.assertEqual(self.db.search("#summary:Desert"), {1})
+        self.assertEqual(self.db.search('#summary:="Dune - Chilton [Desert]"'), {1})
+        self.assertEqual(self.db.search("#summary:Indie"), {2})
+        self.assertEqual(self.db.search("#summary:true"), {1, 2})
+        self.assertEqual(self.db.search("#summary:false"), set())
+        # Bare-term sweep reaches composite values (Chilton/Indie literal from ifempty).
+        self.assertEqual(self.db.search("Indie"), {2})
+
+    def test_composite_is_multiple_splits_and_counts(self):
+        self.assertEqual(self.db.field(1, "#labels"), ["Classic", "Space", "Desert"])
+        self.assertEqual(self.db.search("#labels:=Desert"), {1})
+        self.assertEqual(self.db.search("#labels:#=3"), {1})
+        self.assertEqual(self.db.search("#labels:#=2"), {2})
+
+    def test_gpm_program_malformed_and_cycle_degrade_safely(self):
+        # program: template must NOT match the literal word "program".
+        self.assertEqual(self.db.field(1, "#gpm"), "")
+        self.assertEqual(self.db.search("#gpm:program"), set())
+        self.assertEqual(self.db.search("program"), set())
+        # Unbalanced braces degrade cleanly in search instead of raising.
+        self.assertEqual(self.db.field(1, "#broken"), "")
+        self.assertEqual(self.db.search("#broken:unclosed"), set())
+        # Self-referencing composite template terminates cleanly.
+        self.assertEqual(self.db.field(1, "#loop"), "")
+        self.assertEqual(self.db.search("#loop:true"), set())
+
+    def test_composite_value_auto_resolves_custom_refs(self):
+        self.assertEqual(
+            self.db.composite_value(1, "{title} ({#theme})"), "Dune (Desert)"
+        )
+        # Explicit custom dict overrides automatic resolution.
+        self.assertEqual(
+            self.db.composite_value(1, "{#theme}", custom={"#theme": "Custom"}),
+            "Custom",
+        )
+
+
+class TestIsNamesAndCategoriesParity(unittest.TestCase):
+    """Issue #35 items 5 & 6: display.is_names custom columns (& splitting +
+    author_to_author_sort) and get_categories parity (sort modes, custom
+    series title_sort, categories_using_hierarchy)."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.db_path = os.path.join(self.temp_dir, "metadata.db")
+        conn = sqlite3.connect(self.db_path)
+        conn.executescript(
+            """
+            CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, sort TEXT,
+                author_sort TEXT, timestamp TEXT, pubdate TEXT, series_index REAL,
+                has_cover INTEGER DEFAULT 0, last_modified TEXT, path TEXT);
+            CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT, sort TEXT);
+            CREATE TABLE books_authors_link (id INTEGER PRIMARY KEY, book INTEGER, author INTEGER);
+            CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT);
+            CREATE TABLE books_tags_link (id INTEGER PRIMARY KEY, book INTEGER, tag INTEGER);
+            CREATE TABLE ratings (id INTEGER PRIMARY KEY, rating INTEGER);
+            CREATE TABLE books_ratings_link (id INTEGER PRIMARY KEY, book INTEGER, rating INTEGER);
+            CREATE TABLE series (id INTEGER PRIMARY KEY, name TEXT, sort TEXT);
+            CREATE TABLE books_series_link (id INTEGER PRIMARY KEY, book INTEGER, series INTEGER);
+            CREATE TABLE publishers (id INTEGER PRIMARY KEY, name TEXT, sort TEXT);
+            CREATE TABLE books_publishers_link (id INTEGER PRIMARY KEY, book INTEGER, publisher INTEGER);
+            CREATE TABLE languages (id INTEGER PRIMARY KEY, lang_code TEXT);
+            CREATE TABLE books_languages_link (id INTEGER PRIMARY KEY, book INTEGER, lang_code INTEGER, item_order INTEGER DEFAULT 0);
+            CREATE TABLE data (id INTEGER PRIMARY KEY, book INTEGER, format TEXT,
+                uncompressed_size INTEGER, name TEXT);
+            CREATE TABLE preferences (id INTEGER PRIMARY KEY, key TEXT UNIQUE, val TEXT);
+            CREATE TABLE custom_columns (id INTEGER PRIMARY KEY, label TEXT, name TEXT,
+                datatype TEXT, is_multiple INTEGER, editable INTEGER DEFAULT 1,
+                display TEXT DEFAULT '{}', normalized INTEGER DEFAULT 1);
+            CREATE TABLE custom_column_1 (id INTEGER PRIMARY KEY, value TEXT);
+            CREATE TABLE books_custom_column_1_link (id INTEGER PRIMARY KEY, book INTEGER, value INTEGER);
+            CREATE TABLE custom_column_2 (id INTEGER PRIMARY KEY, value TEXT);
+            CREATE TABLE books_custom_column_2_link (id INTEGER PRIMARY KEY, book INTEGER, value INTEGER, extra REAL DEFAULT 1.0);
+
+            INSERT INTO books (id, title, sort, series_index, path) VALUES
+                (1, 'Book One', 'Book One', 1.0, 'A/1'),
+                (2, 'Book Two', 'Book Two', 2.0, 'A/2'),
+                (3, 'Livre Trois', 'Livre Trois', 1.0, 'A/3');
+            INSERT INTO ratings (id, rating) VALUES (1, 10), (2, 4);
+            INSERT INTO books_ratings_link (book, rating) VALUES (1, 2), (2, 2), (3, 1);
+            INSERT INTO languages (id, lang_code) VALUES (1, 'eng'), (2, 'fra');
+            INSERT INTO books_languages_link (book, lang_code) VALUES (1, 1), (2, 1), (3, 2);
+
+            -- Hierarchical tags to test '.' vs ' ' ordering under categories_using_hierarchy
+            INSERT INTO tags (id, name) VALUES
+                (1, 'Foo.Bar'),
+                (2, 'Foo A.Bar'),
+                (3, 'Zeta');
+            INSERT INTO books_tags_link (book, tag) VALUES
+                (1, 1), (2, 1), (3, 2), (3, 3);
+
+            INSERT INTO custom_columns (id, label, name, datatype, is_multiple, display, normalized) VALUES
+                (1, 'narrators', 'Narrators', 'text', 1, '{"is_names": true}', 1),
+                (2, 'subseries', 'Subseries', 'series', 0, '{}', 1);
+
+            -- Row 1 carries an &-joined raw entry; row 2 has comma-bearing author name.
+            INSERT INTO custom_column_1 (id, value) VALUES
+                (1, 'Zed Alpha & Ann Beta'),
+                (2, 'Leckie, Ann');
+            INSERT INTO books_custom_column_1_link (book, value) VALUES
+                (1, 1), (2, 2);
+
+            INSERT INTO custom_column_2 (id, value) VALUES
+                (1, 'The Expanse'),
+                (2, 'Alpha Saga'),
+                (3, 'Le Cycle');
+            INSERT INTO books_custom_column_2_link (book, value, extra) VALUES
+                (1, 1, 1.0), (2, 2, 1.0), (3, 3, 1.0);
+            """
+        )
+        conn.commit()
+        conn.close()
+        self.db = CalibreDB(self.db_path)
+
+    def tearDown(self):
+        self.db.close()
+        shutil.rmtree(self.temp_dir)
+
+    def test_is_names_splits_on_ampersand_and_preserves_commas(self):
+        self.assertEqual(self.db.field(1, "#narrators"), ["Zed Alpha", "Ann Beta"])
+        self.assertEqual(self.db.field(2, "#narrators"), ["Leckie, Ann"])
+        self.assertEqual(self.db.search('#narrators:="Ann Beta"'), {1})
+        self.assertEqual(self.db.search('#narrators:="Leckie, Ann"'), {2})
+        self.assertEqual(self.db.search("#narrators:#=2"), {1})
+        self.assertEqual(self.db.search("Beta"), {1})
+
+    def test_is_names_categories_use_author_to_author_sort_and_roundtrip(self):
+        cats = self.db.get_categories()
+        narrators = cats["#narrators"]
+        # Sort keys: "Alpha, Zed", "Beta, Ann", "Leckie, Ann"
+        self.assertEqual(
+            [(n["name"], n["sort"]) for n in narrators],
+            [
+                ("Zed Alpha", "Alpha, Zed"),
+                ("Ann Beta", "Beta, Ann"),
+                ("Leckie, Ann", "Leckie, Ann"),
+            ],
+        )
+        for node in narrators:
+            self.assertEqual(
+                self.db.search(node["search_expression"]), set(node["id_set"])
+            )
+
+    def test_custom_series_uses_language_aware_title_sort(self):
+        cats = self.db.get_categories()
+        subseries = cats["#subseries"]
+        # Alpha Saga -> "Alpha Saga", Le Cycle (French book 3) -> "Cycle, Le",
+        # The Expanse (English book 1) -> "Expanse, The".
+        self.assertEqual(
+            [(n["name"], n["sort"]) for n in subseries],
+            [
+                ("Alpha Saga", "Alpha Saga"),
+                ("Le Cycle", "Cycle, Le"),
+                ("The Expanse", "Expanse, The"),
+            ],
+        )
+
+    def test_get_categories_sort_modes_and_validation(self):
+        pop = self.db.get_categories(sort="popularity")
+        # Foo.Bar has count 2; Foo A.Bar and Zeta have count 1.
+        self.assertEqual(
+            [n["name"] for n in pop["tags"]], ["Foo.Bar", "Foo A.Bar", "Zeta"]
+        )
+        by_rating = self.db.get_categories(sort="rating")
+        # Book 3 has rating 10 (5.0 stars, tags Foo A.Bar & Zeta); books 1 & 2 have rating 4 (2.0 stars, tag Foo.Bar).
+        self.assertEqual(by_rating["tags"][-1]["name"], "Foo.Bar")
+        self.assertEqual(by_rating["tags"][0]["avg_rating"], 5.0)
+        with self.assertRaises(ValueError):
+            self.db.get_categories(sort="bogus")
+
+    def test_hierarchical_dot_sorting_honors_preference(self):
+        # Without categories_using_hierarchy: ' ' (32) < '.' (46), so "Foo A.Bar" < "Foo.Bar".
+        plain = self.db.get_categories()["tags"]
+        self.assertEqual([n["name"] for n in plain], ["Foo A.Bar", "Foo.Bar", "Zeta"])
+        # With tags listed in categories_using_hierarchy: '.' maps to '\t' (9) < ' ',
+        # so "Foo.Bar" sorts ahead of "Foo A.Bar".
+        con = sqlite3.connect(self.db_path)
+        con.execute(
+            "INSERT INTO preferences (key, val) VALUES ('categories_using_hierarchy', ?)",
+            (json.dumps(["tags"]),),
+        )
+        con.commit()
+        con.close()
+        self.db.refresh()
+        hier = self.db.get_categories()["tags"]
+        self.assertEqual([n["name"] for n in hier], ["Foo.Bar", "Foo A.Bar", "Zeta"])
+
+
+class TestDecompositionIsolation(unittest.TestCase):
+    """Issue #36: read-only imports never pull in cquarry.write or _write_*."""
+
+    def test_importing_db_loads_no_write_modules(self):
+        import subprocess
+        import sys
+        from pathlib import Path
+
+        src_dir = str(Path(__file__).resolve().parent.parent / "src")
+        env = dict(os.environ, PYTHONPATH=src_dir)
+        code = (
+            "import sys, cquarry.db, cquarry.annotations, cquarry.template; "
+            "bad = [m for m in sys.modules if m.startswith('cquarry') and 'write' in m]; "
+            "assert not bad, bad"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)

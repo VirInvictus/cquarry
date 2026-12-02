@@ -1,0 +1,751 @@
+"""Read-only annotations, FTS sidecar, notes.db, and metadata portability mixin."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+from typing import Any
+
+from cquarry._db_snapshot import _snapshot_copy
+from cquarry.annotations import annotation_sort_key, annotations_to_markdown
+from cquarry.helpers import db_uri_ro
+from cquarry.search import _fold
+
+
+class _AnnotationsMixin:
+    def _notes_connect(self) -> sqlite3.Connection | None:
+        """Open the library's ``.calnotes/notes.db`` read-only (cached),
+        the sidecar Calibre attaches as ``notes_db`` (issue #35; Brandon's
+        recorded 2026-12-01 reversal of the 2026-09-05 no-data decline --
+        the build goes in against synthetic fixtures, live-data risk
+        noted). A missing sidecar, or one without the ``notes``
+        table, caches as absent so every read degrades to empty. Same
+        lock-escape as metadata.db: a locked sidecar snapshots through
+        the backup API and reads from the copy.
+        """
+        if self._notes_conn is not None:
+            return self._notes_conn
+        path = os.path.join(os.path.dirname(self.db_path), ".calnotes", "notes.db")
+        if not os.path.exists(path):
+            return None
+        conn = sqlite3.connect(db_uri_ro(path), uri=True)
+        try:
+            conn.execute("SELECT 1 FROM main.notes LIMIT 1")
+        except sqlite3.OperationalError as e:
+            conn.close()
+            if "locked" in str(e).lower():
+                fd, tmp = tempfile.mkstemp(suffix=".db", prefix="cquarry_notes_")
+                os.close(fd)
+                _snapshot_copy(path, tmp, self.SNAPSHOT_LEASH)
+                self._notes_tmp_path = tmp
+                conn = sqlite3.connect(db_uri_ro(tmp), uri=True)
+            else:
+                return None
+        conn.row_factory = sqlite3.Row
+        self._notes_conn = conn
+        return conn
+
+    def get_entity_notes(
+        self, item: int | None = None, colname: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Read-only entity notes from ``.calnotes/notes.db`` (issue #35;
+        Brandon's recorded 2026-12-01 reversal of the 2026-09-05 decline):
+        one dict per note -- ``item`` (the entity's id in its own table),
+        ``colname`` (which field the note documents, ``"authors"``,
+        ``"publisher"``, ...), ``doc`` (the Markdown source), ``ctime``,
+        ``mtime`` -- ordered by item then colname. Scopes to one entity
+        with ``item``/``colname``. Empty list when the sidecar is absent
+        or predates the notes tables; the Markdown renders through
+        :func:`helpers.strip_html` if a caller wants plain text (it is
+        CommonMark upstream).
+        """
+        conn = self._notes_connect()
+        if conn is None:
+            return []
+        sql = "SELECT item, colname, doc, ctime, mtime FROM main.notes"
+        params: list[Any] = []
+        if item is not None:
+            sql += " WHERE item = ?"
+            params.append(int(item))
+        if colname is not None:
+            sql += " AND colname = ?"
+            params.append(str(colname))
+        sql += " ORDER BY item, colname"
+        return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+    def get_annotations(
+        self, book_id: int | None = None, *, sort_by_cfi: bool = False
+    ) -> list[dict[str, Any]]:
+        """Extract e-reader highlights, bookmarks and notes.
+
+        Reads the ``annotations`` table (populated by Calibre's wireless
+        reader driver and the viewer). Returns a list of dicts with keys
+        ``id``, ``book``, ``format``, ``user_type``, ``user``, ``timestamp``,
+        ``annot_id``, ``annot_type`` and ``annot_data`` (decoded JSON when the
+        payload parses, else the raw string). Pass ``sort_by_cfi=True`` to
+        order each book's annotations in EPUB CFI reading order instead of
+        timestamp order (issue #35). Older databases without the table return
+        an empty list.
+        """
+        cur = self.conn.cursor()
+        sql = (
+            "SELECT id, book, format, user_type, user, timestamp, annot_id, "
+            "annot_type, annot_data FROM annotations"
+        )
+        params: tuple = ()
+        if book_id is not None:
+            sql += " WHERE book = ?"
+            params = (book_id,)
+        sql += " ORDER BY book, timestamp, id"
+        try:
+            cur.execute(sql, params)
+        except sqlite3.OperationalError:
+            return []
+        out: list[dict[str, Any]] = []
+        for row in cur.fetchall():
+            rec = dict(row)
+            data = rec.get("annot_data")
+            if isinstance(data, str):
+                with contextlib.suppress(json.JSONDecodeError, TypeError):
+                    rec["annot_data"] = json.loads(data)
+            out.append(rec)
+        if sort_by_cfi:
+            out.sort(
+                key=lambda r: (
+                    r.get("book") or 0,
+                    annotation_sort_key(r),
+                    r.get("id") or 0,
+                )
+            )
+        return out
+
+    def export_annotations_markdown(
+        self,
+        book_id: int,
+        *,
+        as_markdown: bool = True,
+        link_prefix: str | None = None,
+        include_removed: bool = False,
+        user_type: str | None = None,
+        user: str | None = None,
+    ) -> str:
+        """Render a book's highlights and bookmarks as chapter-grouped
+        Markdown or plain text in EPUB CFI reading order (issue #35;
+        upstream ``calibre.db.annotations.ChapterGroup``).
+        """
+        rows = self.get_annotations(book_id, sort_by_cfi=True)
+        filtered = [
+            r
+            for r in rows
+            if (user_type is None or r.get("user_type") == user_type)
+            and (user is None or r.get("user") == user)
+        ]
+        return annotations_to_markdown(
+            filtered,
+            as_markdown=as_markdown,
+            link_prefix=link_prefix,
+            sort_by_cfi=False,
+            include_removed=include_removed,
+        )
+
+    def get_last_read_positions(
+        self,
+        book_id: int | None = None,
+        *,
+        fmt: str | None = None,
+        user: str | None = None,
+        order_by: str | None = None,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Map reading progress per device from ``last_read_positions``.
+
+        Each row carries ``book``, ``format``, ``user``, ``device``, ``cfi``,
+        ``epoch`` (unix seconds — sort key for "most recent") and
+        ``pos_frac`` (0.0-1.0 progress fraction). Columns follow Calibre's
+        real schema exactly (there is no ``user_type`` and the time column is
+        ``epoch``, not ``epoch_time``). The 1.25 filters mirror upstream's:
+        ``fmt``/``user`` narrow the rows (format case-insensitive),
+        ``order_by`` accepts ``"pos_frac"`` or ``"epoch"`` (descending, the
+        most-progressed / most-recent first) and ``limit`` caps the count
+        -- the "where was I in THIS book" read. Rows default to
+        ``ORDER BY book, device``.
+        """
+        cur = self.conn.cursor()
+        sql = (
+            "SELECT id, book, format, user, device, cfi, epoch, pos_frac "
+            "FROM last_read_positions"
+        )
+        conds: list[str] = []
+        params: list[Any] = []
+        if book_id is not None:
+            conds.append("book = ?")
+            params.append(book_id)
+        if fmt:
+            conds.append("format = ?")
+            params.append(fmt.upper())
+        if user:
+            conds.append("user = ?")
+            params.append(user)
+        if conds:
+            sql += " WHERE " + " AND ".join(conds)
+        if order_by in ("pos_frac", "epoch"):
+            sql += f" ORDER BY {order_by} DESC"
+        else:
+            sql += " ORDER BY book, device"
+        if limit:
+            sql += f" LIMIT {int(limit)}"
+        try:
+            cur.execute(sql, tuple(params))
+        except sqlite3.OperationalError:
+            return []
+        return [dict(row) for row in cur.fetchall()]
+
+    def get_plugin_data(
+        self, book_id: int | None = None, name: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Read third-party plugin payloads from ``books_plugin_data``.
+
+        Plugins such as Goodreads sync or WordCount store their values here
+        keyed by ``name`` (e.g. ``goodreads_id``, ``wordcount``, ``pages``).
+        Filter by ``name`` to pull one metric across the library.
+        """
+        cur = self.conn.cursor()
+        sql = "SELECT book, name, val FROM books_plugin_data"
+        conds, params = [], []
+        if book_id is not None:
+            conds.append("book = ?")
+            params.append(book_id)
+        if name is not None:
+            conds.append("name = ?")
+            params.append(name)
+        if conds:
+            sql += " WHERE " + " AND ".join(conds)
+        sql += " ORDER BY book, name"
+        try:
+            cur.execute(sql, tuple(params))
+        except sqlite3.OperationalError:
+            return []
+        return [dict(row) for row in cur.fetchall()]
+
+    def get_book_storage(
+        self,
+        book_id: int,
+        fmt: str,
+        *,
+        user_type: str = "local",
+        user: str = "viewer",
+    ) -> dict[str, Any] | None:
+        """One book's viewer localStorage entry (upstream
+        ``Cache.book_storage_for_book``; the read half of
+        :meth:`cquarry.write.WritableCalibreDB.set_book_storage`'s table).
+
+        Returns ``{'timestamp': float, 'data': {key: value}}`` -- the
+        timestamp from the row's REAL column reassembled with the JSON-
+        decoded ``data`` column, exactly upstream's reassembly -- or None
+        when no row exists, the schema predates the (newer-Calibre) table,
+        or the stored payload fails upstream's validation (a str->str map;
+        invalid rows are what upstream's viewer also answers None to).
+        ``fmt`` is case-insensitive.
+        """
+        fmt = (fmt or "").strip().upper()
+        if not fmt:
+            raise ValueError("Book-storage format must not be empty")
+        cur = self.conn.cursor()
+        try:
+            row = cur.execute(
+                "SELECT timestamp, data FROM book_storage WHERE book = ? "
+                "AND format = ? AND user_type = ? AND user = ?",
+                (book_id, fmt, user_type, user),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return None  # schema predates the table
+        if row is None:
+            return None
+        try:
+            data = json.loads(row["data"])
+        except json.JSONDecodeError, TypeError:
+            return None
+        if not isinstance(data, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in data.items()
+        ):
+            return None  # upstream validate_book_storage's rule
+        return {"timestamp": float(row["timestamp"]), "data": data}
+
+    def get_conversion_profiles(
+        self, book_id: int | None = None
+    ) -> list[dict[str, Any]]:
+        """List books with manual conversion overrides.
+
+        Reads the ``conversion_options`` table. The ``data`` column is
+        Calibre's pickled recipe blob; it is surfaced as raw bytes under
+        ``data`` (and its length under ``data_size``) so consumers can detect
+        overrides without unpickling untrusted payloads.
+        """
+        cur = self.conn.cursor()
+        sql = "SELECT book, format, data FROM conversion_options"
+        params: tuple = ()
+        if book_id is not None:
+            sql += " WHERE book = ?"
+            params = (book_id,)
+        sql += " ORDER BY book, format"
+        try:
+            cur.execute(sql, params)
+        except sqlite3.OperationalError:
+            return []
+        out: list[dict[str, Any]] = []
+        for row in cur.fetchall():
+            rec = dict(row)
+            blob = rec.get("data")
+            rec["data_size"] = len(blob) if isinstance(blob, (bytes, bytearray)) else 0
+            out.append(rec)
+        return out
+
+    def _fts_connect(self) -> sqlite3.Connection | None:
+        """Open the library's full-text-search.db read-only (cached).
+
+        Same lock-escape as metadata.db: a locked sidecar is snapshot-copied
+        (with ``-wal``/``-shm``) and read from the copy. A missing sidecar,
+        or one without the plain ``books_text`` table, is cached as absent so
+        every sidecar read degrades to empty instead of erroring. Only the
+        plain table is readable here: the FTS5 index tables tokenize through
+        Calibre's custom ``calibre`` tokenizer, which does not exist in the
+        stdlib sqlite build.
+        """
+        if self._fts_missing:
+            return None
+        if self._fts_conn is not None:
+            return self._fts_conn
+        path = os.path.join(
+            os.path.dirname(os.path.abspath(self.db_path)), "full-text-search.db"
+        )
+        if not os.path.exists(path):
+            self._fts_missing = True
+            return None
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = sqlite3.connect(db_uri_ro(path), uri=True)
+            conn.row_factory = sqlite3.Row
+            conn.execute("SELECT 1 FROM books_text LIMIT 1")
+            self._fts_conn = conn
+            return conn
+        except sqlite3.OperationalError as e:
+            if conn is not None:
+                conn.close()
+            if "locked" not in str(e).lower():
+                # Created but never initialized (no books_text): absent.
+                self._fts_missing = True
+                return None
+        print(
+            "NOTE: full-text-search.db is locked (Calibre is running). "
+            "Reading from a snapshot copy.",
+            file=sys.stderr,
+        )
+        fd, tmp = tempfile.mkstemp(suffix=".db", prefix="cquarry_fts_")
+        os.close(fd)
+        _snapshot_copy(path, tmp, self.SNAPSHOT_LEASH)
+        self._fts_tmp_path = tmp
+        self._fts_conn = sqlite3.connect(db_uri_ro(tmp), uri=True)
+        self._fts_conn.row_factory = sqlite3.Row
+        return self._fts_conn
+
+    def get_book_text(self, book_id: int, fmt: str) -> dict[str, Any] | None:
+        """One format's extracted plain text from ``full-text-search.db``.
+
+        Returns the sidecar's plain ``books_text`` row (``book``, ``format``,
+        ``format_size``, ``format_hash``, ``searchable_text``, ``text_size``,
+        ``text_hash``, ``err_msg``, ``timestamp``) or None when the sidecar
+        is absent or the (book, format) pair has no row. ``fmt`` is
+        case-insensitive. The text is what Calibre extracted for its reader
+        search; ``err_msg`` is non-empty when extraction failed (see
+        :func:`cquarry.integrity.find_failed_text_extraction`). No FTS5
+        machinery is involved: the index tables are unqueryable outside
+        Calibre, the plain table is all there is here.
+        """
+        conn = self._fts_connect()
+        if conn is None:
+            return None
+        try:
+            row = conn.execute(
+                "SELECT book, format, format_size, format_hash, searchable_text, "
+                "text_size, text_hash, err_msg, timestamp "
+                "FROM books_text WHERE book = ? AND upper(format) = upper(?)",
+                (book_id, fmt),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return None  # sidecar lost its table mid-session: degrade
+        return dict(row) if row is not None else None
+
+    def get_text_extractions(self, book_id: int | None = None) -> list[dict[str, Any]]:
+        """Bulk extraction-status rows from the FTS sidecar, WITHOUT the text.
+
+        One dict per ``books_text`` row carrying ``book``, ``format``,
+        ``format_size``, ``format_hash``, ``text_size``, ``text_hash``,
+        ``err_msg`` and ``timestamp`` -- everything except
+        ``searchable_text``, which can be megabytes per format (read one
+        row's text via :meth:`get_book_text`). Feeds integrity predicates
+        (``err_msg``) and format-hash change detection. Empty list when the
+        sidecar is absent or the schema predates the table.
+        """
+        conn = self._fts_connect()
+        if conn is None:
+            return []
+        sql = (
+            "SELECT book, format, format_size, format_hash, text_size, "
+            "text_hash, err_msg, timestamp FROM books_text"
+        )
+        params: tuple = ()
+        if book_id is not None:
+            sql += " WHERE book = ?"
+            params = (book_id,)
+        sql += " ORDER BY book, format"
+        try:
+            rows = conn.execute(sql, params).fetchall()
+        except sqlite3.OperationalError:
+            return []
+        return [dict(r) for r in rows]
+
+    def search_book_text(
+        self,
+        query: str,
+        *,
+        fmt: str | None = None,
+        ids: set[int] | None = None,
+    ) -> dict[int, set[str]]:
+        """Python-side content search over the sidecar's extracted text.
+
+        Case- and accent-folded substring match (the search engine's default
+        text semantics) of ``query`` against each format's
+        ``searchable_text``; returns ``{book_id: {FORMAT, ...}}`` naming the
+        formats that matched. ``fmt`` restricts to one format; ``ids``
+        restricts the book set (the usual ``search()``-then-look-inside
+        composition). An empty query raises ValueError. The scan is linear
+        over the sidecar's rows -- the FTS5 index is unqueryable outside
+        Calibre (custom tokenizer), so this read IS the content index here.
+        Empty dict when the sidecar is absent.
+        """
+        if not query:
+            raise ValueError("query must not be empty")
+        conn = self._fts_connect()
+        if conn is None:
+            return {}
+        sql = "SELECT book, format, searchable_text FROM books_text"
+        params: tuple = ()
+        if fmt is not None:
+            sql += " WHERE upper(format) = upper(?)"
+            params = (fmt,)
+        sql += " ORDER BY book, format"
+        try:
+            rows = conn.execute(sql, params).fetchall()
+        except sqlite3.OperationalError:
+            return {}
+        q = _fold(query)
+        out: dict[int, set[str]] = {}
+        for row in rows:
+            if ids is not None and row["book"] not in ids:
+                continue
+            text = row["searchable_text"]
+            if text and q in _fold(text):
+                out.setdefault(row["book"], set()).add(row["format"].upper())
+        return out
+
+    def _annotations_text(self, book_id: int) -> str:
+        """Concatenated annotation searchable text for one book (cached).
+
+        Feeds the ``annotations:`` search location. Empty string when the
+        book has no annotations or the schema predates the table. Within a
+        stored ``searchable_text``, an annotation's notes follow its
+        highlighted text joined by ``\n\x1f\n`` (LF, ASCII unit separator,
+        LF; upstream ``annot_db_data``). The map loads in ONE query for the
+        whole library (the per-book query was an N+1: one annotations:
+        token swept the library one probe per book).
+        """
+        if self._annotations_text_cache is None:
+            rows: dict[int, list[str]] = {}
+            try:
+                cur = self.conn.cursor()
+                cur.execute(
+                    "SELECT book, searchable_text FROM annotations "
+                    "WHERE searchable_text IS NOT NULL ORDER BY id"
+                )
+                for r in cur.fetchall():
+                    if r[1]:
+                        rows.setdefault(r[0], []).append(r[1])
+            except sqlite3.OperationalError:
+                pass  # schema predates the table
+            self._annotations_text_cache = {
+                book: "\n".join(parts) for book, parts in rows.items()
+            }
+        return self._annotations_text_cache.get(book_id, "")
+
+    def search_annotations(
+        self,
+        query: str,
+        *,
+        book_id: int | None = None,
+        stemmed: bool = True,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """FTS5 annotation search over ``annotations_fts`` /
+        ``annotations_fts_stemmed`` (issue #35; Brandon's recorded
+        2026-12-01 reversal: these two tables use SQLite's BUILT-IN
+        ``unicode61`` / ``porter unicode61`` tokenizers -- no custom C
+        tokenizer -- so they are fully queryable outside Calibre, unlike
+        the full-text-search.db side whose ``calibre`` tokenizer keeps
+        that sidecar opaque).
+
+        ``query`` is raw FTS5 MATCH syntax (the caller's responsibility;
+        an FTS5 syntax error surfaces as ``sqlite3.OperationalError``).
+        Rows carry the annotation columns joined back from ``annotations``
+        (the same shape :meth:`get_annotations` yields, plus ``rank`` --
+        FTS5's bm25 ordering, best first). ``book_id`` scopes to one book,
+        ``stemmed=False`` searches the unstemmed table, ``limit`` caps the
+        rows. Empty list on schemas without the FTS tables (they arrived
+        with Calibre 6) or on an empty query.
+        """
+        if not (query or "").strip():
+            return []
+        table = "annotations_fts_stemmed" if stemmed else "annotations_fts"
+        sql = (
+            f"SELECT a.id, a.book, a.format, a.user_type, a.user,"
+            f" a.timestamp, a.annot_id, a.annot_type, a.annot_data, rank"
+            f" FROM {table} f JOIN annotations a ON a.id = f.rowid"
+        )
+        params: list[Any] = [query]
+        sql += f" WHERE {table} MATCH ?"
+        if book_id is not None:
+            sql += " AND a.book = ?"
+            params.append(int(book_id))
+        sql += " ORDER BY rank"
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(int(limit))
+        try:
+            rows = self.conn.execute(sql, params).fetchall()
+        except sqlite3.OperationalError as e:
+            if "no such table" in str(e).lower():
+                return []  # schema predates the FTS tables
+            raise
+        return [dict(r) for r in rows]
+
+    def annotation_search_count(
+        self, query: str, *, book_id: int | None = None, stemmed: bool = True
+    ) -> int:
+        """How many annotations match the FTS5 ``query`` (issue #35) --
+        the COUNT half of :meth:`search_annotations` without fetching
+        rows. 0 on schemas without the FTS tables or on an empty query.
+        """
+        if not (query or "").strip():
+            return 0
+        table = "annotations_fts_stemmed" if stemmed else "annotations_fts"
+        sql = f"SELECT COUNT(*) FROM {table} f JOIN annotations a ON a.id = f.rowid"
+        params: list[Any] = []
+        params: list[Any] = [query]
+        sql += f" WHERE {table} MATCH ?"
+        if book_id is not None:
+            sql += " AND a.book = ?"
+            params.append(int(book_id))
+        try:
+            return self.conn.execute(sql, params).fetchone()[0]
+        except sqlite3.OperationalError as e:
+            if "no such table" in str(e).lower():
+                return 0
+            raise
+
+    def get_annotations_decoded(
+        self, book_id: int | None = None
+    ) -> list[dict[str, Any]]:
+        """The renderer-facing annotation view (1.23): Calibre's raw
+        annotations rows projected onto the fields a detail pane shows.
+
+        One dict per annotation carrying ``book``, ``format``, ``kind``
+        (the raw ``annot_type``), ``annot_id``, ``timestamp``, and the
+        decoded payload's ``text`` (the highlighted passage), ``notes``,
+        and ``title`` (bookmarks), each None when the payload lacks it.
+        Renders the same content :meth:`get_annotations` returns without
+        every consumer re-learning ``annot_data``'s shape. Empty list on
+        schemas predating the table.
+        """
+        out: list[dict[str, Any]] = []
+        for row in self.get_annotations(book_id):
+            data = row.get("annot_data")
+            if not isinstance(data, dict):
+                data = {}
+
+            def _str(value: Any) -> str | None:
+                return value if isinstance(value, str) else None
+
+            out.append(
+                {
+                    "book": row.get("book"),
+                    "format": row.get("format"),
+                    "kind": row.get("annot_type"),
+                    "annot_id": row.get("annot_id"),
+                    "timestamp": row.get("timestamp"),
+                    # Upstream stores a highlight's passage under
+                    # `highlighted_text` (annotations.py/backend.py); the old
+                    # bare `text` probe read None on every real highlight
+                    # (issue #34.1).
+                    "text": _str(data.get("highlighted_text")),
+                    "notes": _str(data.get("notes")),
+                    "title": _str(data.get("title")),
+                }
+            )
+        return out
+
+    def get_annotations_filtered(
+        self,
+        *,
+        book_id: int | None = None,
+        user_type: str | None = None,
+        user: str | None = None,
+        kind: str | None = None,
+        style: dict[str, str] | None = None,
+        include_removed: bool = False,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """The annotation conveniences in one read (upstream
+        ``Cache.all_annotations``): :meth:`get_annotations_decoded`'s rows
+        plus ``user_type``/``user``/``removed``, filtered.
+
+        ``user_type``/``user`` scope to one device account (both must match
+        when given), ``kind`` filters the annotation type (``highlight``,
+        ``bookmark``, ...), and ``style`` keeps only highlights whose stored
+        style carries every given key/value (upstream's exact-dict-match
+        rule, e.g. ``{"kind": "color", "which": "yellow"}``). Removed
+        annotations are tombstones -- Calibre's own deletes rewrite the
+        payload to a ``removed: True`` skeleton and blank the searchable
+        text -- and are hidden unless ``include_removed`` is set (upstream's
+        ``ignore_removed`` default keeps them; the renderer-facing read
+        hides them and opts in). Rows order by book, then timestamp, then
+        id -- :meth:`get_annotations`' order -- and ``limit`` takes the
+        first N of that ordering. Empty list on schemas predating the
+        table, like every annotations read.
+        """
+        rows = self.get_annotations(book_id)
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            if user_type is not None and row.get("user_type") != user_type:
+                continue
+            if user is not None and row.get("user") != user:
+                continue
+            if kind is not None and row.get("annot_type") != kind:
+                continue
+            data = row.get("annot_data")
+            if not isinstance(data, dict):
+                data = {}
+
+            def _str(value: Any) -> str | None:
+                return value if isinstance(value, str) else None
+
+            removed = bool(data.get("removed"))
+            if removed and not include_removed:
+                continue
+            if style is not None:
+                stored = data.get("style")
+                if not isinstance(stored, dict) or not all(
+                    stored.get(k) == v for k, v in style.items()
+                ):
+                    continue
+            out.append(
+                {
+                    "book": row.get("book"),
+                    "format": row.get("format"),
+                    "kind": row.get("annot_type"),
+                    "annot_id": row.get("annot_id"),
+                    "timestamp": row.get("timestamp"),
+                    # Upstream stores a highlight's passage under
+                    # `highlighted_text` (issue #34.1, see the decoded read).
+                    "text": _str(data.get("highlighted_text")),
+                    "notes": _str(data.get("notes")),
+                    "title": _str(data.get("title")),
+                    "user_type": row.get("user_type"),
+                    "user": row.get("user"),
+                    "removed": removed,
+                }
+            )
+            if limit is not None and len(out) >= limit:
+                break
+        return out
+
+    def get_annotation_users(self) -> list[tuple[str, str]]:
+        """Every ``(user_type, user)`` account holding annotations, sorted.
+
+        The discovery half of the filtered read (upstream
+        ``all_annotation_users``): what a frontend offers as the
+        "whose highlights" picker. Empty list on schemas predating the
+        table.
+        """
+        try:
+            rows = self.conn.execute(
+                "SELECT DISTINCT user_type, user FROM annotations "
+                "ORDER BY user_type, user"
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return []
+        return [(r["user_type"], r["user"]) for r in rows]
+
+    def get_annotation_types(self) -> list[str]:
+        """Every annotation type present (upstream
+        ``all_annotation_types``): ``highlight``, ``bookmark``, ... sorted.
+        Empty list on schemas predating the table.
+        """
+        try:
+            rows = self.conn.execute(
+                "SELECT DISTINCT annot_type FROM annotations "
+                "WHERE annot_type IS NOT NULL ORDER BY annot_type"
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return []
+        return [r["annot_type"] for r in rows]
+
+    def get_annotation_styles(self) -> list[dict[str, Any]]:
+        """The highlight styles this library actually holds (the DB half of
+        upstream ``all_annotation_styles``).
+
+        Each highlight payload can carry a ``style`` dict (``kind`` =
+        color/decoration, ``which`` = the viewer's name); since 1.29.9
+        (issue #34.3) custom highlight styles (``type`` = ``custom``,
+        keyed by ``friendly_name`` or ``which``, upstream's keying) are
+        folded in keyed ``kind: "custom"`` with their arbitrary fields
+        (``light``/``dark``/``background-color``) preserved, instead of
+        being dropped by the old bare kind/which probe; removed
+        tombstones are excluded like upstream's ``$.removed IS NULL``
+        discovery filter (review pass). The distinct
+        values come back sorted, so a frontend can build a legend from
+        what is really in the library. Upstream also folds in its
+        viewer's builtin style catalog, which is GUI constants, not
+        data -- the styles nobody used appear in Calibre's picker and
+        not here.
+        """
+        styles: dict[tuple[str, str], dict[str, Any]] = {}
+        for row in self.get_annotations():
+            data = row.get("annot_data")
+            if isinstance(data, dict):
+                if data.get("removed"):
+                    # Upstream's discovery filters tombstones
+                    # (`$.removed IS NULL`); a deleted highlight's skeleton
+                    # contributes no style.
+                    continue
+                style = data.get("style")
+                if isinstance(style, dict):
+                    if style.get("type") == "custom":
+                        kind = "custom"
+                        which = style.get("friendly_name") or style.get("which")
+                    else:
+                        kind = style.get("kind")
+                        which = style.get("which")
+                    if isinstance(kind, str) and isinstance(which, str):
+                        key = (kind, which)
+                        if key not in styles:
+                            entry: dict[str, Any] = {"kind": kind, "which": which}
+                            for field, value in style.items():
+                                if field in ("kind", "type", "which", "friendly_name"):
+                                    continue
+                                if isinstance(value, (str, int, float, bool)):
+                                    entry[field] = value
+                            styles[key] = entry
+        return sorted(styles.values(), key=lambda e: (e["kind"], e["which"]))

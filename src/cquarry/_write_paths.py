@@ -1,0 +1,454 @@
+"""On-disk path building, path relayout, cover placement, and post-commit FS queue mixin."""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import re
+import shutil
+import sqlite3
+import unicodedata
+
+from cquarry.helpers import sniff_image_format
+
+_PATH_LIMIT = 100
+
+
+_BOOK_ID_PATH_TEMPLATE = " ({})"  # backend.py BOOK_ID_PATH_TEMPLATE
+
+
+_WINDOWS_RESERVED_NAMES = frozenset(
+    [
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        "COM1",
+        "COM2",
+        "COM3",
+        "COM4",
+        "COM5",
+        "COM6",
+        "COM7",
+        "COM8",
+        "COM9",
+        "LPT1",
+        "LPT2",
+        "LPT3",
+        "LPT4",
+        "LPT5",
+        "LPT6",
+        "LPT7",
+        "LPT8",
+        "LPT9",
+    ]
+)
+
+
+# backend.py: upstream's union of Windows/macOS/Linux-illegal characters
+# plus control characters (calibre/__init__.py _filename_sanitize_unicode).
+_FILENAME_ILLEGAL = frozenset('\\|?*<>":+/') | {chr(i) for i in range(32)}
+
+
+def _ascii_filename(text: str, substitute: str = "_") -> str:
+    """Sanitize one path component the way upstream's ``ascii_filename`` +
+    ``sanitize_file_name`` chain does, with NFKD diacritic decomposition
+    before ASCII encoding (issue #35: ``Le Carré`` -> ``Le Carre`` rather
+    than ``Le Carr_``)."""
+    decomposed = unicodedata.normalize("NFKD", text)
+    stripped = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    one = stripped.encode("ascii", "replace").decode("ascii").replace("?", substitute)
+    one = "".join(substitute if ch in _FILENAME_ILLEGAL else ch for ch in one)
+    one = re.sub(r"\s", " ", one).strip()
+    bname, ext = os.path.splitext(one)
+    one = re.sub(r"^\.+$", "_", bname)
+    one = one.replace("..", substitute)
+    one += ext
+    # Windows dislikes components ending in a period or space, and Unix
+    # hides leading periods; upstream applies both guards unconditionally.
+    if one and one[-1] in (".", " "):
+        one = one[:-1] + substitute
+    if one.startswith("."):
+        one = substitute + one[1:]
+    return one
+
+
+def _construct_path_name(book_id: int, title: str, author: str) -> str:
+    """The relative ``Author/Title (id)`` directory (backend.py parity)."""
+    id_part = _BOOK_ID_PATH_TEMPLATE.format(book_id)
+    limit = _PATH_LIMIT - (len(id_part) // 2) - 2
+    author = _ascii_filename(author)[:limit]
+    title = _ascii_filename(title.lstrip())[:limit].rstrip()
+    if not title:
+        title = "Unknown"[:limit]
+    while author and author[-1] in (" ", "."):
+        author = author[:-1]
+    if not author:
+        author = _ascii_filename("Unknown")
+    if author.upper() in _WINDOWS_RESERVED_NAMES:
+        author += "w"
+    return f"{author}/{title}{id_part}"
+
+
+def _construct_file_name(title: str, author: str, extlen: int) -> str:
+    """The ``Title - Author`` format-file stem (backend.py parity).
+
+    ``extlen`` counts the dot plus the extension, floored like upstream so
+    ``ORIGINAL_EPUB``-sized names always fit.
+    """
+    extlen = max(extlen, 14)  # 14 accounts for ORIGINAL_EPUB
+    limit = (_PATH_LIMIT - extlen - 2) // 2
+    author = _ascii_filename(author)[:limit]
+    title = _ascii_filename(title.lstrip())[:limit].rstrip()
+    if not title:
+        title = "Unknown"[:limit]
+    name = title + " - " + author
+    while name.endswith("."):
+        name = name[:-1]
+    if not name:
+        name = _ascii_filename("Unknown")
+    return name
+
+
+def _reject_extension_name(fmt: str, name: str) -> None:
+    """Refuse a format-row ``name`` that carries the format's own extension.
+
+    ``data.name`` is the filename stem: every consumer resolves the format
+    file as ``<name>.<fmt.lower()>`` (``db.get_format_path``, Calibre's own
+    ``format_abspath``), so a name passed whole ("Title.epub") stored a
+    double-extended row and the book then read as missing on disk (issue
+    #9, live case 11305). Legitimate dotted stems ("Anon.2023") pass; only
+    the format's own extension is refused."""
+    if name.lower().endswith("." + fmt.lower()):
+        stem = name[: -len(fmt) - 1]
+        raise ValueError(
+            f"name must be the filename stem, not the filename: {name!r} "
+            f"carries the .{fmt.lower()} extension; pass {stem!r} (the row "
+            f"resolves its file as <name>.{fmt.lower()})"
+        )
+
+
+def _place_stream(src: str, dest: str) -> int:
+    """Copy a file into place atomically; returns the bytes on disk.
+
+    The bindery ``install_format`` precedent: temp name, fsync the file,
+    ``os.replace``, then fsync the directory so the rename survives a crash.
+    """
+    tmp = dest + ".cquarry-tmp"
+    with open(src, "rb") as fin, open(tmp, "wb") as fout:
+        shutil.copyfileobj(fin, fout, length=1024 * 1024)
+        fout.flush()
+        os.fsync(fout.fileno())
+    os.replace(tmp, dest)
+    dfd = os.open(os.path.dirname(dest) or ".", os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+    return os.path.getsize(dest)
+
+
+def _place_bytes(data: bytes, dest: str) -> None:
+    """Write bytes into place atomically (the cover path)."""
+    tmp = dest + ".cquarry-tmp"
+    with open(tmp, "wb") as fout:
+        fout.write(data)
+        fout.flush()
+        os.fsync(fout.fileno())
+    os.replace(tmp, dest)
+    dfd = os.open(os.path.dirname(dest) or ".", os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
+class _PathsMixin:
+    def set_has_cover(self, book_id: int, has_cover: bool) -> bool:
+        """Toggle the catalogued ``has_cover`` flag (the cover FILE itself is
+        the caller's responsibility). Returns True when the flag flipped."""
+        with self._write_tx():
+            self._require_book(book_id)
+            current = self.conn.execute(
+                "SELECT has_cover FROM books WHERE id = ?", (book_id,)
+            ).fetchone()["has_cover"]
+            new = 1 if has_cover else 0
+            if int(current or 0) == new:
+                return False
+            self.conn.execute(
+                "UPDATE books SET has_cover = ?, last_modified = ? WHERE id = ?",
+                (new, self._now(), book_id),
+            )
+            self._mark_dirty(book_id)
+            self._commit()
+            return True
+
+    def set_cover(self, book_id: int, data: bytes | str | os.PathLike) -> bool:
+        """Write the book's cover file and set ``has_cover``.
+
+        ``data`` is the image bytes, or a path to read them from. The
+        sniff-or-raise rule is ``add_book``'s: JPEG or PNG data is
+        accepted, anything unparseable raises rather than being
+        catalogued with ``has_cover=1``. The file is ALWAYS
+        ``cover.jpg`` -- upstream Calibre only ever reads
+        ``COVER_FILE_NAME`` (issue #10: a ``cover.png`` was invisible in
+        the GUI, on devices, and in every cover query), so the validated
+        bytes land there verbatim, PNG included (upstream's
+        ``no_processing`` shape; its default path re-encodes PNG to JPEG
+        through PIL, which no stdlib encoder can mirror -- the recorded
+        §5 deviation). Readers sniff content over extension, so the GUI
+        displays the stored bytes unchanged. A stale ``cover.png`` is
+        removed so legacy pre-1.28.3 rows heal on their next write. The
+        file lands only after the commit (deferred inside a
+        :meth:`batch`), so a failed pass never catalogues a cover it did
+        not keep. Returns True; use :meth:`remove_cover` to clear.
+        """
+        if data is None:
+            raise TypeError(
+                "set_cover(book_id, None) is not supported; use remove_cover()"
+            )
+        if isinstance(data, (str, os.PathLike)):
+            with open(os.fspath(data), "rb") as f:
+                data = f.read()
+        data = bytes(data)
+        if sniff_image_format(data) is None:
+            raise ValueError(
+                "Cover is neither JPEG nor PNG (sniff-or-raise: an "
+                "unparseable cover must not be catalogued with has_cover=1)"
+            )
+        with self.batch():
+            self._require_book(book_id)
+            book_dir = self._book_dir_path(book_id)
+            if book_dir is None:
+                raise ValueError(f"Book {book_id} has no path to place a cover in")
+            self.conn.execute(
+                "UPDATE books SET has_cover = 1, last_modified = ? WHERE id = ?",
+                (self._now(), book_id),
+            )
+            self._mark_dirty(book_id)
+
+            def _place(book_dir=book_dir, data=data):
+                os.makedirs(book_dir, exist_ok=True)
+                _place_bytes(data, os.path.join(book_dir, "cover.jpg"))
+                with contextlib.suppress(OSError):
+                    os.unlink(os.path.join(book_dir, "cover.png"))
+
+            self._pending_post_commit.append(("fs_op", _place))
+        return True
+
+    def remove_cover(self, book_id: int) -> bool:
+        """Clear the cover: ``has_cover`` goes to 0 and both cover files
+        (``cover.jpg``/``cover.png``) are removed after the commit.
+        Returns True when the catalogued flag actually changed."""
+        with self.batch():
+            self._require_book(book_id)
+            current = self.conn.execute(
+                "SELECT has_cover FROM books WHERE id = ?", (book_id,)
+            ).fetchone()["has_cover"]
+            changed = bool(current)
+            book_dir = self._book_dir_path(book_id)
+            if changed:
+                self.conn.execute(
+                    "UPDATE books SET has_cover = 0, last_modified = ? WHERE id = ?",
+                    (self._now(), book_id),
+                )
+                self._mark_dirty(book_id)
+
+            def _remove(book_dir=book_dir):
+                if book_dir is None:
+                    return
+                for name in ("cover.jpg", "cover.png"):
+                    with contextlib.suppress(OSError):
+                        os.unlink(os.path.join(book_dir, name))
+
+            self._pending_post_commit.append(("fs_op", _remove))
+        return changed
+
+    def _book_dir_path(self, book_id: int) -> str | None:
+        """The absolute directory of a book, or None when it has no path."""
+        row = self.conn.execute(
+            "SELECT path FROM books WHERE id = ?", (book_id,)
+        ).fetchone()
+        if row is None or not row["path"]:
+            return None
+        return os.path.join(os.path.dirname(self.db_path), row["path"])
+
+    def _relayout_book_path(self, book_id: int, title: str, first_author: str) -> None:
+        """Re-lay a book's directory and format filenames after a rename.
+
+        The completion of the curation-rename story: ``update_title`` and
+        ``set_authors`` used to move the rows while the on-disk layout kept
+        the old ``Author/Title (id)`` directory and ``Title - Author.ext``
+        stems, silently corrupting the human-navigable library. Computes the
+        new layout (upstream ``construct_path_name``/``construct_file_name``
+        via the same helpers ``add_book`` uses), writes ``books.path`` and
+        ``data.name`` in the transaction, and defers the filesystem half
+        (dir rename, per-format file renames, emptied-parent removal) to
+        after the outermost COMMIT -- a rollback drops it, so rows and files
+        never disagree inside a failed pass. Books with no stored path get
+        the db-only correction, exactly like upstream.
+        """
+        new_rel = _construct_path_name(book_id, title, first_author)
+        try:
+            formats = [
+                r["format"]
+                for r in self.conn.execute(
+                    "SELECT format FROM data WHERE book = ?", (book_id,)
+                )
+                if r["format"]
+            ]
+        except sqlite3.OperationalError:
+            formats = []  # schema predates the data table
+        # No formats means no renames, but keep the ORIGINAL_ prefix budget
+        # (len("ORIGINAL_") = 9, +1 for the dot) so the stem width matches a
+        # book that has formats; _construct_file_name's own floor (14) rules
+        # either way today.
+        extlen = max((len(f) for f in formats), default=9) + 1
+        new_stem = _construct_file_name(title, first_author, extlen)
+        try:
+            renames = [
+                (r["format"], r["name"])
+                for r in self.conn.execute(
+                    "SELECT format, name FROM data WHERE book = ?", (book_id,)
+                )
+                if r["format"] and r["name"] and r["name"] != new_stem
+            ]
+        except sqlite3.OperationalError:
+            renames = []  # schema predates the data table
+        old_row = self.conn.execute(
+            "SELECT path FROM books WHERE id = ?", (book_id,)
+        ).fetchone()
+        old_rel = old_row["path"] or ""
+        if old_rel == new_rel and not renames:
+            return
+        # SQL first: in-transaction, so a failed pass rolls the rows back.
+        self.conn.execute("UPDATE books SET path = ? WHERE id = ?", (new_rel, book_id))
+        if renames and self._dup_map is not None:
+            # Issue #26 (review pass): this UPDATE rewrites other books'
+            # `data.name` when a case-different author re-case re-lays
+            # them; add_book's closing sync would swallow the drift and
+            # leave stale pre-rename stems in the snapshot, letting a
+            # byte-identical re-import of a re-laid format slip through.
+            # Invalidate outright: relayouts never ride the bulk path.
+            self._dup_map = None
+        for fmt, _old_name in renames:
+            self.conn.execute(
+                "UPDATE data SET name = ? WHERE book = ? AND format = ?",
+                (new_stem, book_id, fmt),
+            )
+        op = (book_id, old_rel, new_rel, renames, new_stem)
+        # Always queued: the fs half lands only after the rows COMMIT.
+        # Inside a batch that is the outermost exit's flush; a bare setter
+        # flushes right after its own commit (a failed commit then leaves
+        # rows and files in agreement: both old).
+        self._pending_post_commit.append(("relayout", op))
+
+    def _flush_pending_post_commit(self) -> None:
+        """Run the deferred filesystem work in CAUSAL order (issue #16):
+        one FIFO queue holds the removals, path re-lays, and file
+        placements/removals in exactly the order their SQL operations
+        ran, so a cover queued before a rename rides the rename's move
+        and a removal queued after it trashes the renamed directory.
+        Called only after the outermost COMMIT: a rollback that
+        resurrected rows drops the queue instead. An op that raises
+        leaves the queue populated for a retried flush (every verb is
+        idempotent: removals and re-lays skip missing sources, and the
+        trash-restore move skips an already-moved source so a retry can
+        never rmtree the restored book); the clear runs only after the
+        whole pass."""
+        pending = self._pending_post_commit
+        for kind, op in pending:
+            if kind == "removal":
+                self._remove_book_dir(*op)
+            elif kind == "relayout":
+                self._apply_relayout(op)
+            else:  # "fs_op": the deferred closure itself
+                op()
+        pending.clear()
+
+    def _apply_relayout(self, op: tuple) -> None:
+        """The filesystem half of one re-lay: dir rename, file renames,
+        emptied-parent removal. Best-effort like upstream (a missing source
+        directory is a db-only correction; the target of a move is removed
+        only when it is a stale leftover -- ids are unique in paths, so it
+        cannot be a live book's directory)."""
+        _book_id, old_rel, new_rel, renames, new_stem = op
+        root = os.path.dirname(self.db_path)
+        old_dir = os.path.join(root, *old_rel.split("/")) if old_rel else None
+        new_dir = os.path.join(root, *new_rel.split("/"))
+        if old_dir and os.path.exists(old_dir):
+            if os.path.exists(new_dir) and os.path.samefile(old_dir, new_dir):
+                # Same directory under a case-differing spelling
+                # (case-insensitive filesystems): fix the spelling segment
+                # by segment, exactly like upstream.
+                segs_old, segs_new = old_rel.split("/"), new_rel.split("/")
+                if len(segs_old) == len(segs_new):
+                    cur = root
+                    for o_seg, n_seg in zip(segs_old, segs_new):
+                        if o_seg.lower() == n_seg.lower() and o_seg != n_seg:
+                            with contextlib.suppress(OSError):
+                                os.replace(
+                                    os.path.join(cur, o_seg), os.path.join(cur, n_seg)
+                                )
+                        cur = os.path.join(cur, n_seg)
+            else:
+                if os.path.exists(new_dir):
+                    shutil.rmtree(new_dir)
+                os.makedirs(os.path.dirname(new_dir), exist_ok=True)
+                try:
+                    os.rename(old_dir, new_dir)
+                except OSError:
+                    shutil.move(old_dir, new_dir)
+                parent = os.path.dirname(old_dir)
+                if parent != root:
+                    with contextlib.suppress(OSError):
+                        os.rmdir(parent)  # only succeeds when empty
+        # Format files ride the dir rename; rename them to the new stem.
+        if renames and os.path.isdir(new_dir):
+            for fmt, old_name in renames:
+                src = os.path.join(new_dir, old_name + "." + fmt.lower())
+                dest = os.path.join(new_dir, new_stem + "." + fmt.lower())
+                if src == dest or not os.path.exists(src):
+                    continue
+                if os.path.isfile(dest) and not os.path.samefile(src, dest):
+                    # A DISTINCT file already occupies the destination stem
+                    # (issue #27: a side-by-side export, a manually placed
+                    # edition, a leftover format file). os.replace would
+                    # delete its bytes silently -- the old catalogued layout
+                    # became unreadable the moment the rows committed.
+                    # Preserve the occupant beside the book under a marked
+                    # collision name instead: nothing is overwritten and
+                    # both files survive the rename (case-only renames hit
+                    # samefile and skip this branch entirely).
+                    n = 1
+                    while os.path.lexists(
+                        spared := os.path.join(
+                            new_dir, f"{new_stem}.collision-{n}.{fmt.lower()}"
+                        )
+                    ):
+                        n += 1
+                    os.replace(dest, spared)
+                os.replace(src, dest)
+
+    def _remove_book_dir(self, book_id: int, book_dir: str, mode: str) -> None:
+        if not os.path.isdir(book_dir):
+            # Idempotent: a retried flush (an earlier pass's flush failure
+            # leaves its queue populated) must not move or rmtree a
+            # directory that is already gone.
+            return
+        if mode == "trash":
+            trash_b = os.path.join(
+                os.path.dirname(self.db_path), self._TRASH_DIR_NAME, "b"
+            )
+            os.makedirs(trash_b, exist_ok=True)
+            dest = os.path.join(trash_b, str(book_id))
+            if os.path.exists(dest):
+                shutil.rmtree(dest, ignore_errors=True)
+            shutil.move(book_dir, dest)
+        else:  # permanent
+            shutil.rmtree(book_dir, ignore_errors=True)
+        # Upstream removes an emptied parent (the author directory) too.
+        parent = os.path.dirname(book_dir)
+        if parent != os.path.dirname(self.db_path):
+            with contextlib.suppress(OSError):
+                os.rmdir(parent)  # only succeeds when empty

@@ -1,0 +1,265 @@
+"""Tests for cquarry.annotations: EPUB CFI sort keys and ChapterGroup export (issue #35)."""
+
+import json
+import os
+import shutil
+import sqlite3
+import tempfile
+import unittest
+
+from cquarry.annotations import (
+    NO_CFI_SORT_KEY,
+    ChapterGroup,
+    annotation_sort_key,
+    annotations_to_markdown,
+    bookmark_sort_key,
+    cfi_sort_key,
+    format_annotation_timestamp,
+    highlight_sort_key,
+    render_bookmark_as_text,
+    render_highlight_as_text,
+    sort_annotations,
+)
+from cquarry.db import CalibreDB
+
+
+class TestCFISortKey(unittest.TestCase):
+    def test_basic_path_ordering(self):
+        k1 = cfi_sort_key("/2/4/1:5")
+        k2 = cfi_sort_key("/2/4/1:12")
+        k3 = cfi_sort_key("/2/10/1:0")
+        k4 = cfi_sort_key("/4/2/1:0")
+        self.assertLess(k1, k2)
+        self.assertLess(k2, k3)
+        self.assertLess(k3, k4)
+
+    def test_epubcfi_wrapper_and_indirection(self):
+        a = cfi_sort_key("epubcfi(/6/4!/4/2/1:0)", only_path=False)
+        b = cfi_sort_key("epubcfi(/6/4!/4/2/1:42)", only_path=False)
+        c = cfi_sort_key("epubcfi(/6/6!/4/2/1:0)", only_path=False)
+        self.assertEqual(a, ((6, 4, 4, 2, 1), (0.0, (0.0, 0.0), 0)))
+        self.assertLess(a, b)
+        self.assertLess(b, c)
+
+    def test_id_assertions_and_escapes(self):
+        k = cfi_sort_key("/4[chap^-1]/2[sec^,2]/1:9[before,after;s=a]")
+        self.assertEqual(k, ((4, 2, 1), (0.0, (0.0, 0.0), 9)))
+
+    def test_spatial_offset_reverses_y_before_x(self):
+        # Upstream reverses (x, y) to (y, x) so vertical reading position wins.
+        top_right = cfi_sort_key("/4/2@90:10")
+        bottom_left = cfi_sort_key("/4/2@10:80")
+        self.assertEqual(top_right[1][1], (10.0, 90.0))
+        self.assertLess(top_right, bottom_left)
+
+    def test_temporal_and_spatiotemporal_offsets(self):
+        t1 = cfi_sort_key("/4/2~1.5")
+        t2 = cfi_sort_key("/4/2~2.5@10:20")
+        self.assertEqual(t1[1][0], 1.5)
+        self.assertEqual(t2[1], (2.5, (20.0, 10.0), 0))
+        self.assertLess(t1, t2)
+
+    def test_malformed_cfi_degrades_quietly(self):
+        self.assertEqual(cfi_sort_key(""), ((), (0.0, (0.0, 0.0), 0)))
+        self.assertEqual(cfi_sort_key("not-a-cfi"), ((), (0.0, (0.0, 0.0), 0)))
+        self.assertEqual(
+            cfi_sort_key("epubcfi(/6/4", only_path=False),
+            ((), (0.0, (0.0, 0.0), 0)),
+        )
+
+    def test_highlight_and_bookmark_sort_keys(self):
+        hl_late = {"type": "highlight", "spine_index": 5, "start_cfi": "/4/2/1:0"}
+        hl_early = {"type": "highlight", "spine_index": 2, "start_cfi": "/4/8/1:10"}
+        hl_no_cfi = {"type": "highlight"}
+        self.assertLess(highlight_sort_key(hl_early), highlight_sort_key(hl_late))
+        self.assertLess(highlight_sort_key(hl_late), highlight_sort_key(hl_no_cfi))
+        self.assertEqual(highlight_sort_key(hl_no_cfi), NO_CFI_SORT_KEY)
+
+        bm1 = {
+            "type": "bookmark",
+            "pos_type": "epubcfi",
+            "pos": "epubcfi(/6/2!/4/2/1:0)",
+        }
+        bm2 = {
+            "type": "bookmark",
+            "pos_type": "epubcfi",
+            "pos": "epubcfi(/6/8!/4/2/1:0)",
+        }
+        bm_other = {"type": "bookmark", "pos_type": "frac", "pos": 0.5}
+        self.assertLess(bookmark_sort_key(bm1), bookmark_sort_key(bm2))
+        self.assertEqual(bookmark_sort_key(bm_other), NO_CFI_SORT_KEY)
+
+        ordered = sort_annotations([hl_no_cfi, hl_late, hl_early])
+        self.assertEqual(ordered, [hl_early, hl_late, hl_no_cfi])
+
+    def test_annotation_sort_key_accepts_db_row_shape(self):
+        row = {
+            "annot_type": "highlight",
+            "annot_data": {"spine_index": 3, "start_cfi": "/4/2/1:7"},
+        }
+        self.assertEqual(annotation_sort_key(row), ((3, 4, 2, 1), (0.0, (0.0, 0.0), 7)))
+
+
+class TestChapterGroupAndExport(unittest.TestCase):
+    def test_timestamp_formatting_utc_and_invalid_passthrough(self):
+        self.assertEqual(
+            format_annotation_timestamp("2026-05-01T14:30:00+00:00"),
+            "2026-05-01 14:30",
+        )
+        self.assertEqual(
+            format_annotation_timestamp("2026-05-01T16:30:00+02:00"),
+            "2026-05-01 14:30",
+        )
+        self.assertEqual(format_annotation_timestamp("not-a-date"), "not-a-date")
+
+    def test_render_highlight_markdown_and_plain(self):
+        hl = {
+            "type": "highlight",
+            "highlighted_text": "Fear is the mind-killer.",
+            "timestamp": "2026-05-01T14:30:00Z",
+            "notes": "Key quote",
+            "spine_index": 2,
+            "start_cfi": "/4/2/1:0",
+        }
+        md_lines: list[str] = []
+        render_highlight_as_text(
+            hl,
+            md_lines,
+            as_markdown=True,
+            link_prefix="calibre://view-book/lib/1/EPUB?open_at=",
+        )
+        md = "\n".join(md_lines)
+        self.assertIn("Fear is the mind-killer.", md)
+        self.assertIn("*[2026-05-01 14:30](calibre://view-book/lib/1/EPUB?open_at=", md)
+        self.assertIn("epubcfi%28/6/4/2/1%3A0%29", md)
+        self.assertIn("Key quote", md)
+        self.assertIn("-" * 20, md)
+
+        plain_lines: list[str] = []
+        render_highlight_as_text(hl, plain_lines, as_markdown=False)
+        self.assertIn("───", "\n".join(plain_lines))
+
+    def test_render_bookmark_markdown_with_link(self):
+        bm = {
+            "type": "bookmark",
+            "title": "Chapter 2 start",
+            "timestamp": "2026-05-02T09:15:00Z",
+            "pos_type": "epubcfi",
+            "pos": "epubcfi(/6/4!/4/2/1:0)",
+        }
+        lines: list[str] = []
+        render_bookmark_as_text(
+            bm, lines, as_markdown=True, link_prefix="calibre://view?at="
+        )
+        text = "\n".join(lines)
+        self.assertIn("Chapter 2 start", text)
+        self.assertIn("[2026-05-02 09:15](calibre://view?at=", text)
+        self.assertIn("%29)", text)
+
+    def test_chapter_group_hierarchy_and_db_export(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            db_path = os.path.join(tmp, "metadata.db")
+            conn = sqlite3.connect(db_path)
+            conn.executescript(
+                """
+                CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, sort TEXT,
+                    author_sort TEXT, timestamp TEXT, pubdate TEXT, series_index REAL,
+                    has_cover INTEGER DEFAULT 0, last_modified TEXT, path TEXT);
+                CREATE TABLE annotations (id INTEGER PRIMARY KEY, book INTEGER,
+                    format TEXT, user_type TEXT, user TEXT, timestamp REAL,
+                    annot_id TEXT, annot_type TEXT, annot_data TEXT, searchable_text TEXT);
+                INSERT INTO books (id, title) VALUES (1, 'Dune');
+                """
+            )
+            annots = [
+                (
+                    1,
+                    "EPUB",
+                    "local",
+                    "viewer",
+                    100.0,
+                    "h-late",
+                    "highlight",
+                    json.dumps(
+                        {
+                            "type": "highlight",
+                            "highlighted_text": "Second passage",
+                            "timestamp": "2026-05-01T10:00:00Z",
+                            "spine_index": 3,
+                            "start_cfi": "/4/2/1:0",
+                            "toc_family_titles": ["Part I", "Chapter 2"],
+                        }
+                    ),
+                ),
+                (
+                    1,
+                    "EPUB",
+                    "local",
+                    "viewer",
+                    200.0,
+                    "h-early",
+                    "highlight",
+                    json.dumps(
+                        {
+                            "type": "highlight",
+                            "highlighted_text": "First passage",
+                            "notes": "Opening note",
+                            "timestamp": "2026-05-02T10:00:00Z",
+                            "spine_index": 1,
+                            "start_cfi": "/4/2/1:0",
+                            "toc_family_titles": ["Part I", "Chapter 1"],
+                        }
+                    ),
+                ),
+                (
+                    1,
+                    "EPUB",
+                    "local",
+                    "viewer",
+                    300.0,
+                    "h-removed",
+                    "highlight",
+                    json.dumps({"removed": True, "highlighted_text": "Ghost"}),
+                ),
+            ]
+            conn.executemany(
+                "INSERT INTO annotations (book, format, user_type, user, timestamp, "
+                "annot_id, annot_type, annot_data) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                annots,
+            )
+            conn.commit()
+            conn.close()
+
+            with CalibreDB(db_path) as db:
+                # Default order is timestamp: h-late (100.0) before h-early (200.0).
+                ts_rows = db.get_annotations(1)
+                self.assertEqual(
+                    [r["annot_id"] for r in ts_rows[:2]], ["h-late", "h-early"]
+                )
+                # Reading order (sort_by_cfi=True): spine 1 precedes spine 3.
+                cfi_rows = db.get_annotations(1, sort_by_cfi=True)
+                self.assertEqual(
+                    [r["annot_id"] for r in cfi_rows[:2]], ["h-early", "h-late"]
+                )
+                md = db.export_annotations_markdown(1)
+                self.assertIn("# Part I", md)
+                self.assertIn("## Chapter 1", md)
+                self.assertIn("## Chapter 2", md)
+                self.assertLess(md.index("First passage"), md.index("Second passage"))
+                self.assertIn("Opening note", md)
+                self.assertNotIn("Ghost", md)
+                # ChapterGroup direct usage + plain text export
+                cg = ChapterGroup()
+                cg.add_annot({"highlighted_text": "No chapter", "timestamp": ""})
+                out_lines: list[str] = []
+                cg.render_as_text(out_lines, as_markdown=False)
+                self.assertIn("# Unknown chapter", out_lines)
+                plain = annotations_to_markdown(cfi_rows, as_markdown=False)
+                self.assertIn("───", plain)
+        finally:
+            shutil.rmtree(tmp)
+
+
+if __name__ == "__main__":
+    unittest.main()

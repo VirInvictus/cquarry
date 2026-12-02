@@ -124,9 +124,29 @@ def evaluate_template(
         "switch": _fn_switch,
     }
 
+    def _split_args(arg_text: str) -> list[str]:
+        parts: list[str] = []
+        buf: list[str] = []
+        quote_ch: str | None = None
+        for ch in arg_text:
+            if quote_ch is not None:
+                buf.append(ch)
+                if ch == quote_ch:
+                    quote_ch = None
+            elif ch in ("'", '"'):
+                quote_ch = ch
+                buf.append(ch)
+            elif ch == ",":
+                parts.append("".join(buf))
+                buf = []
+            else:
+                buf.append(ch)
+        parts.append("".join(buf))
+        return parts
+
     def _substitute_function(m: re.Match) -> str:
         name, arg_text = m.group(1), m.group(2)
-        args = [a for a in arg_text.split(",")]
+        args = _split_args(arg_text)
         return functions[name](args)
 
     result = _FUNC_RE.sub(_substitute_function, result)

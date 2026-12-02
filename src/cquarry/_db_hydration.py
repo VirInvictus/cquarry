@@ -1,0 +1,1585 @@
+"""Book hydration, entity/format/cover/data-file reads, and composed queries mixin."""
+
+from __future__ import annotations
+
+import contextlib
+import functools
+import hashlib
+import json
+import os
+import re
+import sqlite3
+from collections.abc import Sequence
+from datetime import UTC, datetime
+from typing import Any
+
+from cquarry.helpers import (
+    SENTINEL_DATE_PREFIXES,
+    isbn_normalize,
+    safe_data_relpath,
+    strip_html,
+    title_sort,
+    unpipe_author,
+)
+from cquarry.search import _fold
+
+_DUPLICATE_ARTICLE_RE = re.compile(r"^(the|a|an)\s+", re.IGNORECASE)
+
+
+def _duplicate_title_key(title: str) -> str:
+    """Folded title key for duplicate screening: subtitle scrubbed (the
+    segment before a colon), leading article dropped, whitespace collapsed."""
+    text = _fold(title or "")
+    text = text.split(":", 1)[0].strip()
+    text = _DUPLICATE_ARTICLE_RE.sub("", text).strip()
+    return re.sub(r"\s+", " ", text)
+
+
+# The hydrated book-row contract (spec §3.1): get_all_books() and get_book()
+# MUST select the identical column set so row shapes stay identical. They
+# drifted once — get_book() silently lacked `size` — hence the shared
+# constant; append new fields here, never to one call site.
+_BOOK_SELECT = """
+    SELECT
+        b.id, b.title, b.sort as title_sort, b.author_sort,
+        b.timestamp, b.pubdate, b.has_cover, b.last_modified,
+        b.series_index, b.path,
+        s.name as series,
+        r.rating,
+        p.name as publisher
+    FROM books b
+    LEFT JOIN books_series_link bsl ON bsl.book = b.id
+    LEFT JOIN series s ON s.id = bsl.series
+    LEFT JOIN books_ratings_link brl ON brl.book = b.id
+    LEFT JOIN ratings r ON r.id = brl.rating
+    LEFT JOIN books_publishers_link bpl ON bpl.book = b.id
+    LEFT JOIN publishers p ON p.id = bpl.publisher
+"""
+
+
+class _HydrationMixin:
+    def get_all_books(self) -> list[dict[str, Any]]:
+        """Fetch all books with full metadata via joins. Results are cached.
+
+        Rows deliberately omit comment text (it can be huge); the sanctioned
+        reads are :meth:`get_comments` and ``get_book(include_comments=True)``.
+        """
+        if self._books_cache is not None:
+            # A shallow COPY (1.31.0, issue #36): the cached list itself
+            # never escapes, so a caller mutating the returned list (append,
+            # sort, remove) cannot corrupt the cache for every other reader.
+            # The row DICTS are still shared -- mutating a row's fields was
+            # always caller-owned data loss, documented; the list is what
+            # the issue names.
+            return list(self._books_cache)
+        cur = self.conn.cursor()
+        cur.execute(_BOOK_SELECT + " ORDER BY b.author_sort, b.sort")
+        # First row wins per book: odd schemas carry duplicate
+        # books_ratings_link rows, and the LEFT JOIN would fan a book out
+        # into one row per duplicate link.
+        books: list[dict[str, Any]] = []
+        seen_ids: set[int] = set()
+        for row in cur.fetchall():
+            if row["id"] in seen_ids:
+                continue
+            seen_ids.add(row["id"])
+            books.append(dict(row))
+
+        # Book UUIDs (per-book; the library-level UUID lives in library_id).
+        # Ancient schemas without the column degrade to empty strings.
+        uuidmap: dict[int, str] = {}
+        try:
+            for row in self.conn.execute("SELECT id, uuid FROM books"):
+                uuidmap[row["id"]] = row["uuid"] or ""
+        except sqlite3.OperationalError:
+            pass  # schema predates the uuid column
+        # Identifiers (EAV store: one value per type per book).
+        imap: dict[int, dict[str, str]] = {}
+        try:
+            for row in self.conn.execute("SELECT book, type, val FROM identifiers"):
+                imap.setdefault(row["book"], {})[row["type"]] = row["val"]
+        except sqlite3.OperationalError:
+            pass  # schema predates the identifiers table
+
+        # Authors with their secondary columns (true sort key, link URL) as
+        # arrays parallel to `authors` — link-table order throughout. Ancient
+        # schemas without authors.sort/link degrade to empty strings.
+        amap: dict[int, list[str]] = {}
+        asortmap: dict[int, list[str]] = {}
+        alinkmap: dict[int, list[str]] = {}
+        try:
+            rows = self.conn.execute(
+                "SELECT bal.book, a.name, a.sort, a.link "
+                "FROM books_authors_link bal JOIN authors a ON a.id = bal.author "
+                "ORDER BY bal.id"
+            )
+            for row in rows:
+                bid = row["book"]
+                amap.setdefault(bid, []).append(row["name"])
+                asortmap.setdefault(bid, []).append(row["sort"] or "")
+                alinkmap.setdefault(bid, []).append(row["link"] or "")
+        except sqlite3.OperationalError:
+            for row in self.conn.execute(
+                "SELECT bal.book, a.name FROM books_authors_link bal "
+                "JOIN authors a ON a.id = bal.author ORDER BY bal.id"
+            ):
+                bid = row["book"]
+                amap.setdefault(bid, []).append(row["name"])
+                asortmap.setdefault(bid, []).append("")
+                alinkmap.setdefault(bid, []).append("")
+        # Tags
+        tmap = {}
+        for row in self.conn.execute(
+            "SELECT btl.book, t.name FROM books_tags_link btl JOIN tags t ON t.id = btl.tag ORDER BY t.name"
+        ):
+            tmap.setdefault(row["book"], []).append(row["name"])
+        # Languages: Calibre orders a book's languages by the link table's
+        # item_order column (link id as tiebreaker); schemas predating
+        # item_order keep plain insertion order.
+        lmap: dict[int, list[str]] = {}
+        try:
+            lang_rows = list(
+                self.conn.execute(
+                    "SELECT bll.book, l.lang_code FROM books_languages_link bll "
+                    "JOIN languages l ON l.id = bll.lang_code "
+                    "ORDER BY bll.book, bll.item_order, bll.id"
+                )
+            )
+        except sqlite3.OperationalError:
+            lang_rows = self.conn.execute(
+                "SELECT bll.book, l.lang_code FROM books_languages_link bll "
+                "JOIN languages l ON l.id = bll.lang_code ORDER BY bll.book, bll.id"
+            )
+        for row in lang_rows:
+            lmap.setdefault(row["book"], []).append(row["lang_code"])
+        # Formats
+        fmap = {}
+        for row in self.conn.execute("SELECT book, format FROM data"):
+            fmap.setdefault(row["book"], []).append(row["format"])
+        # Total on-disk size across all formats (for the size: search location)
+        smap = {}
+        try:
+            for row in self.conn.execute(
+                "SELECT book, SUM(uncompressed_size) as total FROM data GROUP BY book"
+            ):
+                smap[row["book"]] = row["total"]
+        except sqlite3.OperationalError:
+            pass  # very old schemas may lack uncompressed_size
+
+        # Page counts: Calibre now manages them natively in books_pages_link;
+        # older conventions put them in an int custom column labelled 'pages'.
+        pmap = self._page_counts()
+
+        for b in books:
+            b["authors"] = amap.get(b["id"], [])
+            b["author_sorts"] = asortmap.get(b["id"], [])
+            b["author_links"] = alinkmap.get(b["id"], [])
+            b["tags"] = tmap.get(b["id"], [])
+            b["languages"] = lmap.get(b["id"], [])
+            b["formats"] = fmap.get(b["id"], [])
+            b["size"] = smap.get(b["id"])
+            b["pages"] = pmap.get(b["id"])
+            b["uuid"] = uuidmap.get(b["id"], "")
+            b["identifiers"] = imap.get(b["id"], {})
+
+        self._books_cache = books
+        # Same shallow-copy contract as the cached return above (issue #36).
+        return list(self._books_cache)
+
+    def _page_counts(self) -> dict[int, int]:
+        """Book-id -> page-count map, native table first, custom column second.
+
+        ``books_pages_link`` is upstream-managed (cache.py maintains it and
+        ships the CountPages plugin results there); when absent, fall back to
+        an int/float custom column labelled 'pages'. Both lookups are cached.
+        """
+        if self._pages_cache is not None:
+            return self._pages_cache
+        pages: dict[int, int] = {}
+        cur = self.conn.cursor()
+        try:
+            for row in cur.execute(
+                "SELECT book, pages FROM books_pages_link WHERE pages IS NOT NULL"
+            ):
+                pages[row["book"]] = int(row["pages"])
+        except sqlite3.OperationalError:
+            pass  # schema predates the native table
+        if not pages:
+            col = self._pages_column()
+            if col is not None:
+                for bid, val in self.load_custom_column(col["name"]).items():
+                    if isinstance(val, (int, float)):
+                        pages[bid] = int(val)
+        self._pages_cache = pages
+        return self._pages_cache
+
+    def get_page_metadata(
+        self, book_id: int | None = None
+    ) -> dict[int, dict[str, Any]]:
+        """The full ``books_pages_link`` row per book: provenance for the
+        displayed page count.
+
+        ``pages`` alone comes through :meth:`get_all_books` /
+        :meth:`get_book` / ``field()``; this surfaces the auxiliary columns
+        Calibre maintains beside the count: ``algorithm`` (the CountPages
+        profile that produced it), ``format`` (the format it was computed
+        from), ``format_size``, ``timestamp``, and ``needs_scan`` (True =
+        Calibre has queued a recount, so the stored count is stale until
+        that runs). ``needs_scan`` is surfaced as a bool. Returns
+        ``{book_id: {...}}`` in ascending id order, or an empty dict on
+        schemas predating the native table (the ``#pages`` custom-column
+        fallback is invisible here, exactly as it is to the native rows).
+        """
+        sql = (
+            "SELECT book, pages, algorithm, format, format_size, "
+            "timestamp, needs_scan FROM books_pages_link"
+        )
+        params: tuple = ()
+        if book_id is not None:
+            sql += " WHERE book = ?"
+            params = (book_id,)
+        sql += " ORDER BY book"
+        try:
+            rows = self.conn.execute(sql, params).fetchall()
+        except sqlite3.OperationalError:
+            return {}  # schema predates the native table
+        out: dict[int, dict[str, Any]] = {}
+        for row in rows:
+            rec = dict(row)
+            rec["needs_scan"] = bool(rec["needs_scan"])
+            out[row["book"]] = rec
+        return out
+
+    def get_identifiers(self, book_id: int) -> dict[str, str]:
+        cur = self.conn.cursor()
+        try:
+            cur.execute("SELECT type, val FROM identifiers WHERE book = ?", (book_id,))
+        except sqlite3.OperationalError:
+            return {}  # schema predates the identifiers table
+        return {row["type"]: row["val"] for row in cur.fetchall()}
+
+    def get_book(
+        self, book_id: int, include_comments: bool = False
+    ) -> dict[str, Any] | None:
+        """Fetch a single hydrated book record without scanning the library.
+
+        Returns the same shape as one ``get_all_books()`` row — including
+        ``size``, ``uuid``, and ``identifiers`` — or None when the id does
+        not exist. Rows deliberately omit comment text (it can be huge);
+        pass ``include_comments=True`` to add a ``comments`` key with the
+        raw stored HTML, or use :meth:`get_comments` for bulk reads.
+        """
+        cur = self.conn.cursor()
+        cur.execute(_BOOK_SELECT + " WHERE b.id = ?", (book_id,))
+        row = cur.fetchone()
+        if row is None:
+            return None
+        b = dict(row)
+        try:
+            cur.execute(
+                "SELECT a.name, a.sort, a.link FROM books_authors_link bal "
+                "JOIN authors a ON a.id = bal.author WHERE bal.book = ? "
+                "ORDER BY bal.id",
+                (book_id,),
+            )
+            rows = cur.fetchall()
+            b["authors"] = [r["name"] for r in rows]
+            b["author_sorts"] = [r["sort"] or "" for r in rows]
+            b["author_links"] = [r["link"] or "" for r in rows]
+        except sqlite3.OperationalError:
+            cur.execute(
+                "SELECT a.name FROM books_authors_link bal "
+                "JOIN authors a ON a.id = bal.author WHERE bal.book = ? "
+                "ORDER BY bal.id",
+                (book_id,),
+            )
+            rows = cur.fetchall()
+            b["authors"] = [r["name"] for r in rows]
+            b["author_sorts"] = [""] * len(rows)
+            b["author_links"] = [""] * len(rows)
+        cur.execute(
+            "SELECT t.name FROM books_tags_link btl "
+            "JOIN tags t ON t.id = btl.tag WHERE btl.book = ? ORDER BY t.name",
+            (book_id,),
+        )
+        b["tags"] = [r["name"] for r in cur.fetchall()]
+        # Languages follow the link table's item_order (see get_all_books).
+        try:
+            lang_rows = list(
+                cur.execute(
+                    "SELECT l.lang_code FROM books_languages_link bll "
+                    "JOIN languages l ON l.id = bll.lang_code WHERE bll.book = ? "
+                    "ORDER BY bll.item_order, bll.id",
+                    (book_id,),
+                )
+            )
+        except sqlite3.OperationalError:
+            lang_rows = cur.execute(
+                "SELECT l.lang_code FROM books_languages_link bll "
+                "JOIN languages l ON l.id = bll.lang_code WHERE bll.book = ? "
+                "ORDER BY bll.id",
+                (book_id,),
+            ).fetchall()
+        b["languages"] = [r["lang_code"] for r in lang_rows]
+        cur.execute("SELECT format FROM data WHERE book = ?", (book_id,))
+        b["formats"] = [r["format"] for r in cur.fetchall()]
+        try:
+            srow = cur.execute(
+                "SELECT SUM(uncompressed_size) AS total FROM data WHERE book = ?",
+                (book_id,),
+            ).fetchone()
+            b["size"] = srow["total"] if srow is not None else None
+        except sqlite3.OperationalError:
+            b["size"] = None  # very old schemas lack uncompressed_size
+        try:
+            urow = cur.execute(
+                "SELECT uuid FROM books WHERE id = ?", (book_id,)
+            ).fetchone()
+            b["uuid"] = (urow["uuid"] or "") if urow is not None else ""
+        except sqlite3.OperationalError:
+            b["uuid"] = ""  # schema predates the uuid column
+        b["identifiers"] = self.get_identifiers(book_id)
+        b["pages"] = self._page_counts().get(book_id)
+        if include_comments:
+            # The lazy single-book read, not field(): field() bulk-loads
+            # the whole comments table for the search sweeps, and a
+            # one-book fetch must not pay that (issue #21).
+            b["comments"] = self.get_comments(book_id).get(book_id, "")
+        return b
+
+    def get_book_by_uuid(self, uuid: str) -> dict[str, Any] | None:
+        """Fetch one hydrated book by its per-book ``uuid`` (1.24).
+
+        The Calibre-Companion endpoint dependency (upstream
+        ``lookup_by_uuid``): mobile clients cache libraries by book uuid and
+        come back asking for the row. Matching is case-insensitive (uuids
+        are stored lowercase, but hand-built rows may not be); an unknown
+        uuid is None, never an error. The row is the standard
+        :meth:`get_book` shape. Since 1.30.0 (issue #36) the lookup rides a
+        lazy ``{uuid.lower(): id}`` map off the cached rows -- Calibre's
+        schema carries no uuid index, so the old per-call
+        ``WHERE uuid = ? COLLATE NOCASE`` scanned ``books`` linearly.
+        """
+        if not uuid or not str(uuid).strip():
+            return None
+        if self._uuid_map is None:
+            # First-wins (review pass): deterministic on duplicate-uuid
+            # rows (corrupt/hand-built tables only). The old SQL fetchone
+            # returned the first row in table order; this map's first is
+            # the first in get_all_books' sort order, which can differ in
+            # that corner -- unreachable for spec'd behavior.
+            self._uuid_map = {}
+            for b in self.get_all_books():
+                if b["uuid"]:
+                    self._uuid_map.setdefault(b["uuid"].lower(), b["id"])
+        book_id = self._uuid_map.get(str(uuid).strip().lower())
+        if book_id is None:
+            return None
+        return self.get_book(book_id)
+
+    def get_comments(self, book_id: int | None = None) -> dict[int, str]:
+        """Raw comments HTML keyed by book id.
+
+        Only books that actually have a comments row appear; pass
+        ``book_id`` to scope the read. Rows from ``get_book()`` /
+        ``get_all_books()`` deliberately omit comment text (it can be
+        huge) — this and ``get_book(include_comments=True)`` are the
+        sanctioned reads. Pass results through
+        :func:`cquarry.helpers.strip_html` before rendering.
+        """
+        try:
+            if book_id is not None:
+                row = self.conn.execute(
+                    "SELECT text FROM comments WHERE book = ?", (book_id,)
+                ).fetchone()
+                return {book_id: row["text"] or ""} if row else {}
+            return {
+                row["book"]: row["text"] or ""
+                for row in self.conn.execute("SELECT book, text FROM comments")
+            }
+        except sqlite3.OperationalError:
+            return {}  # schema predates the comments table
+
+    def search_books(self, query: str) -> list[dict[str, Any]]:
+        """Search with Calibre grammar and return the hydrated matching books."""
+        ids = self.search(query)
+        return [b for b in self.get_all_books() if b["id"] in ids]
+
+    def get_format_path(self, book_id: int, fmt: str, verify: bool = True) -> str:
+        """Resolve the absolute filesystem path of a book's format file.
+
+        Builds ``<library root>/<books.path>/<data.name>.<lower(fmt)>`` per
+        Calibre's storage layout. The library root is derived from the original
+        database location (not a lock-escape snapshot). Raises ValueError when
+        the book or format is unknown and FileNotFoundError when ``verify`` is
+        set and the file is missing on disk.
+        """
+        cur = self.conn.cursor()
+        cur.execute("SELECT path FROM books WHERE id = ?", (book_id,))
+        brow = cur.fetchone()
+        if brow is None:
+            raise ValueError(f"Book {book_id} not found")
+        cur.execute(
+            "SELECT name FROM data WHERE book = ? AND upper(format) = upper(?)",
+            (book_id, fmt),
+        )
+        drow = cur.fetchone()
+        if drow is None:
+            avail = [
+                r["format"]
+                for r in cur.execute(
+                    "SELECT format FROM data WHERE book = ?", (book_id,)
+                )
+            ]
+            raise ValueError(
+                f"Book {book_id} has no {fmt.upper()} format. Available: "
+                f"{', '.join(avail) or 'none'}"
+            )
+        root = os.path.dirname(os.path.abspath(self.db_path))
+        path = os.path.join(root, brow["path"], drow["name"] + "." + fmt.lower())
+        if verify and not os.path.exists(path):
+            raise FileNotFoundError(f"Format file missing on disk: {path}")
+        return path
+
+    def has_format(self, book_id: int, fmt: str) -> bool:
+        """Whether the book carries one format, case-insensitively
+        (issue #35): a cheap existence answer over :meth:`get_formats`'
+        map without building its per-format dicts. The size-syncing twin
+        is the write module's :meth:`refresh_format_sizes` (this class
+        never writes)."""
+        fmt = (fmt or "").strip().upper()
+        return bool(fmt) and fmt in self.get_formats(book_id)
+
+    def get_formats(self, book_id: int) -> dict[str, dict[str, Any]]:
+        """Per-format detail for a book: ``{fmt: {path, size_bytes, name}}``.
+
+        ``path`` follows Calibre's storage layout from the original DB location
+        (not verified against disk — pair with ``os.path.exists`` or use
+        :meth:`get_format_path` for verification). ``size_bytes`` is the
+        catalogued uncompressed size (None on schemas lacking the column);
+        ``name`` is the filename stem Calibre stores in ``data.name``.
+        Returns ``{}`` for unknown books.
+        """
+        cur = self.conn.cursor()
+        brow = cur.execute("SELECT path FROM books WHERE id = ?", (book_id,)).fetchone()
+        if brow is None:
+            return {}
+        root = os.path.dirname(os.path.abspath(self.db_path))
+        out: dict[str, dict[str, Any]] = {}
+        try:
+            rows = cur.execute(
+                "SELECT format, name, uncompressed_size FROM data WHERE book = ?",
+                (book_id,),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            rows = cur.execute(
+                "SELECT format, name, NULL as uncompressed_size FROM data WHERE book = ?",
+                (book_id,),
+            ).fetchall()
+        for row in rows:
+            fmt = row["format"]
+            if not fmt:
+                continue
+            out[fmt.upper()] = {
+                "path": os.path.join(
+                    root, brow["path"], row["name"] + "." + fmt.lower()
+                ),
+                "size_bytes": row["uncompressed_size"],
+                "name": row["name"],
+            }
+        return out
+
+    def get_cover_path(self, book_id: int, verify: bool = True) -> str | None:
+        """Resolve a book's cover image path (``cover.jpg`` only).
+
+        Builds ``<library root>/<books.path>/cover.jpg`` per Calibre's storage
+        layout from the original DB location (snapshot-safe). Upstream reads
+        ONLY ``COVER_FILE_NAME`` -- a ``cover.png`` is invisible to Calibre's
+        GUI, devices, and cover queries (issue #10) -- so the pre-1.28.3
+        ``cover.png`` fallback is gone: a legacy png-only book resolves None,
+        the GUI's own answer (heal it with one ``set_cover`` call, which
+        rewrites the bytes at ``cover.jpg``). With ``verify`` set (default),
+        returns None instead of a path when no cover file exists on disk;
+        without it, returns the .jpg path unconditionally so callers can
+        distinguish 'catalogued' from 'present'. Raises ValueError when the
+        book is unknown.
+        """
+        cur = self.conn.cursor()
+        brow = cur.execute(
+            "SELECT path, has_cover FROM books WHERE id = ?", (book_id,)
+        ).fetchone()
+        if brow is None:
+            raise ValueError(f"Book {book_id} not found")
+        root = os.path.dirname(os.path.abspath(self.db_path))
+        jpg = os.path.join(root, brow["path"], "cover.jpg")
+        if not verify:
+            return jpg
+        if os.path.exists(jpg):
+            return jpg
+        return None
+
+    def get_cover_bytes(self, book_id: int) -> bytes | None:
+        """A book's raw cover image bytes (``cover.jpg`` only), or None when
+        no cover file exists on disk.
+
+        The bytes half of :meth:`get_cover_path` (upstream ``Cache.cover()``,
+        the bytestring mode web frontends serve and thumbnailers consume);
+        resolution and the unknown-book ValueError are exactly
+        :meth:`get_cover_path`'s -- ``cover.jpg`` only, so a legacy
+        png-only book (pre-1.28.3 ``set_cover``) reads as None, the
+        GUI's own answer. The catalogued ``has_cover`` flag is not
+        consulted: the file's presence is the answer, so a catalogued-but-
+        missing cover reads as None the same way the verified path read does.
+        """
+        path = self.get_cover_path(book_id)
+        if path is None:
+            return None
+        with open(path, "rb") as f:
+            return f.read()
+
+    def get_cover_last_modified(self, book_id: int) -> datetime | None:
+        """The cover file's mtime as a UTC datetime, or None without a file.
+
+        The conditional-GET half (upstream ``cover_last_modified``): a web
+        frontend compares this against its cached copy's timestamp instead of
+        re-serving bytes that have not changed. Resolution follows
+        :meth:`get_cover_path`; the datetime is timezone-aware UTC (upstream
+        surfaces a naive UTC stamp).
+        """
+        path = self.get_cover_path(book_id)
+        if path is None:
+            return None
+        return datetime.fromtimestamp(os.stat(path).st_mtime, tz=UTC)
+
+    def format_hash(self, book_id: int, fmt: str) -> str:
+        """A format file's SHA-256 hex digest (upstream ``Cache.format_hash``).
+
+        This is the file-changed detector: the FTS sidecar's
+        ``format_hash``/``text_hash`` columns are compared against it to
+        decide whether Calibre's extracted text is stale, and frontends use
+        it the same way to detect on-disk edits. Resolution rides
+        :meth:`get_format_path` (verified against disk), so its errors are
+        this API's: ``ValueError`` for an unknown book or format,
+        ``FileNotFoundError`` when the catalogued file is absent.
+        """
+        path = self.get_format_path(book_id, fmt)
+        sha = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                sha.update(chunk)
+        return sha.hexdigest()
+
+    def format_metadata(self, book_id: int, fmt: str) -> dict[str, Any]:
+        """A format file's on-disk facts (upstream ``Cache.format_metadata``):
+        ``{"path", "size", "mtime"}``.
+
+        ``path`` is the verified resolution (:meth:`get_format_path`'s
+        errors apply), ``size`` the file's real byte count -- which can
+        drift from the catalogued ``uncompressed_size`` until Calibre
+        rescans -- and ``mtime`` a timezone-aware UTC ``datetime``. Empty
+        dict is never returned: an unresolvable pair raises.
+        """
+        path = self.get_format_path(book_id, fmt)
+        st = os.stat(path)
+        return {
+            "path": path,
+            "size": st.st_size,
+            "mtime": datetime.fromtimestamp(st.st_mtime, tz=UTC),
+        }
+
+    def read_backup(self, book_id: int) -> bytes | None:
+        """Calibre's stored sidecar ``metadata.opf`` for a book, as bytes.
+
+        Upstream ``Cache.read_backup``: the backup Calibre's own thread
+        writes after every metadata change, readable so a caller can diff
+        Calibre's last write against the rows (a sync auditor's ground
+        truth). This READS what Calibre wrote and never generates an OPF;
+        the generation family stays declined. None when the book has no
+        directory or no backup file yet (upstream's missing-file answer);
+        ``ValueError`` for an unknown book, like every path-riding read.
+        """
+        cur = self.conn.cursor()
+        brow = cur.execute("SELECT path FROM books WHERE id = ?", (book_id,)).fetchone()
+        if brow is None:
+            raise ValueError(f"Book {book_id} not found")
+        if not brow["path"]:
+            return None  # nowhere to look, the empty-path rule
+        path = os.path.join(
+            os.path.dirname(os.path.abspath(self.db_path)),
+            brow["path"],
+            "metadata.opf",
+        )
+        try:
+            with open(path, "rb") as f:
+                return f.read()
+        except OSError:
+            return None
+
+    def get_size_stats(self) -> dict[str, int]:
+        """The library's file sizes in bytes (upstream ``Cache.size_stats``):
+        ``{"main", "fts", "notes"}``.
+
+        ``main`` is metadata.db itself, ``fts`` the full-text-search.db
+        sidecar (0 when absent), ``notes`` always 0 here -- the notes DB is
+        a recorded decline (``.calnotes/`` is never read), kept in the shape
+        so consumers can render the same three columns.
+        """
+        main_size = 0
+        with contextlib.suppress(OSError):
+            main_size = os.path.getsize(self.db_path)
+        fts_size = 0
+        fts_path = os.path.join(
+            os.path.dirname(os.path.abspath(self.db_path)), "full-text-search.db"
+        )
+        with contextlib.suppress(OSError):
+            fts_size = os.path.getsize(fts_path)
+        return {"main": main_size, "fts": fts_size, "notes": 0}
+
+    def is_fts_enabled(self) -> bool:
+        """Whether Calibre's FTS indexing is switched on for this library
+        (upstream ``Cache.is_fts_enabled``, database-side).
+
+        Reads the ``fts_enabled`` preference (upstream's default False);
+        the in-process extraction-pool state the property form answers is
+        GUI/process state metadata.db cannot carry. The sidecar's presence
+        is a separate question: the sidecar reads degrade to empty when
+        ``full-text-search.db`` is missing regardless of this flag.
+        """
+        return bool(self.get_preference("fts_enabled", False))
+
+    def get_all_link_maps_for_book(self, book_id: int) -> dict[str, dict[str, str]]:
+        """All of one book's entity links in one map (upstream
+        ``Cache.get_all_link_maps_for_book``):
+        ``{field: {value: link_url}}``.
+
+        Builtin fields first -- authors, publisher, series, tags, the four
+        upstream maps -- then every normalized custom column whose values
+        carry a link for this book, keyed by ``#label``. Links are
+        per-value (issue #22): each value maps to its own stored URL, and
+        a value whose row carries no link is omitted. Empty fields are
+        omitted, so an unlinked book answers ``{}``; unknown books answer
+        ``{}`` too (upstream's ``_has_id`` rule). Schemas whose entity
+        tables predate the ``link`` column degrade field by field. The
+        collapsed ``{book_id: url}`` view stays on
+        :meth:`custom_column_links`, whose shape is contract-frozen.
+        """
+        out: dict[str, dict[str, str]] = {}
+        for field, etable, ltable, fk in (
+            ("authors", "authors", "books_authors_link", "author"),
+            ("publisher", "publishers", "books_publishers_link", "publisher"),
+            ("series", "series", "books_series_link", "series"),
+            ("tags", "tags", "books_tags_link", "tag"),
+        ):
+            try:
+                rows = self.conn.execute(
+                    f"SELECT e.name AS name, e.link AS link FROM {ltable} l "
+                    f"JOIN {etable} e ON e.id = l.{fk} WHERE l.book = ?",
+                    (book_id,),
+                ).fetchall()
+            except sqlite3.OperationalError:
+                continue  # table or link column predates this schema
+            if field == "authors":
+                # Display-form keys, matching the custom-column values and
+                # the search view (issue #23); the other entities have no
+                # piped storage.
+                links = {unpipe_author(r["name"]): r["link"] for r in rows if r["link"]}
+            else:
+                links = {r["name"]: r["link"] for r in rows if r["link"]}
+            if links:
+                out[field] = links
+        for col in self.get_custom_columns().values():
+            if (col.get("datatype") or "").lower() == "composite":
+                continue  # computed, not stored
+            # Per-value links straight from the storage tables, mirroring
+            # the builtin loop above: the old path read load_custom_column's
+            # collapsed {book: url} map and stamped one URL on EVERY value
+            # the book holds, so a multi-valued column's links all landed on
+            # the last-seen URL and unlinked values sprouted phantom links
+            # (issue #22).
+            cid = int(col["id"])  # f-string SQL below; never interpolate raw ids
+            try:
+                rows = self.conn.execute(
+                    f"SELECT c.value AS value, c.link AS link "
+                    f"FROM books_custom_column_{cid}_link l "
+                    f"JOIN custom_column_{cid} c ON c.id = l.value "
+                    f"WHERE l.book = ? AND c.link != ''",
+                    (book_id,),
+                ).fetchall()
+            except sqlite3.OperationalError:
+                # Direct-storage column (no link table), or the value
+                # table predates the link column.
+                continue
+            links = {str(r["value"]): r["link"] for r in rows if r["link"]}
+            if links:
+                out["#" + col["label"]] = links
+        return out
+
+    def list_data_files(self, book_id: int) -> list[dict[str, Any]]:
+        """Every file under the book's ``data/`` directory (upstream's
+        extra-files family, the ``DATA_FILE_PATTERN`` half the content
+        server serves): ``[{relpath, path, size, mtime}]``.
+
+        ``relpath`` is the forward-slash path under ``data/`` (the portable
+        spelling every other verb takes); ``path`` the absolute location;
+        ``size``/``mtime`` from ``os.stat``. Calibre's own book-directory
+        residents (formats, covers, ``metadata.opf``) live outside ``data/``
+        and never appear here. Sorted by ``relpath``; empty list when the
+        book has no ``data/`` directory; ``ValueError`` for unknown books.
+        """
+        data_dir = self._book_data_dir(book_id)
+        if data_dir is None:
+            return []
+        out: list[dict[str, Any]] = []
+        for dirpath, _dirnames, filenames in os.walk(data_dir):
+            for name in filenames:
+                path = os.path.join(dirpath, name)
+                relpath = os.path.relpath(path, data_dir).replace(os.sep, "/")
+                try:
+                    st = os.stat(path)
+                except OSError:
+                    continue
+                out.append(
+                    {
+                        "relpath": relpath,
+                        "path": path,
+                        "size": st.st_size,
+                        "mtime": st.st_mtime,
+                    }
+                )
+        out.sort(key=lambda entry: entry["relpath"])
+        return out
+
+    def get_data_file(self, book_id: int, relpath: str) -> bytes | None:
+        """One extra file's bytes from the book's ``data/`` directory, or
+        None when absent.
+
+        ``relpath`` is the forward-slash path under ``data/``; traversal
+        guards reject absolute spellings and any ``..`` component (a
+        ``ValueError``, not a read outside the book). The bytes sibling of
+        :meth:`read_backup`, for the files upstream's content server
+        serves under ``data/``.
+        """
+        path = self._resolve_data_file(book_id, relpath)
+        if path is None:
+            return None
+        try:
+            with open(path, "rb") as f:
+                return f.read()
+        except OSError:
+            return None
+
+    def _book_data_dir(self, book_id: int) -> str | None:
+        """The book's ``data/`` directory, or None when the book/dir is absent."""
+        cur = self.conn.cursor()
+        brow = cur.execute("SELECT path FROM books WHERE id = ?", (book_id,)).fetchone()
+        if brow is None:
+            raise ValueError(f"Book {book_id} not found")
+        if not brow["path"]:
+            return None
+        book_dir = os.path.join(
+            os.path.dirname(os.path.abspath(self.db_path)), brow["path"]
+        )
+        data_dir = os.path.join(book_dir, "data")
+        return data_dir if os.path.isdir(data_dir) else None
+
+    @staticmethod
+    def _safe_data_relpath(relpath: str) -> list[str] | None:
+        """Split a ``data/`` relpath into components, None when unsafe.
+
+        Absolute spellings, empty components, ``.``, and ``..`` all refuse:
+        the guard both the read and the write side share.
+        """
+        return safe_data_relpath(relpath)
+
+    def _resolve_data_file(self, book_id: int, relpath: str) -> str | None:
+        """Resolve one data-file relpath to an absolute path, safely.
+
+        None when the book has no data dir or the file does not exist;
+        ``ValueError`` for an unsafe relpath (the guard both sides share).
+        """
+        parts = self._safe_data_relpath(relpath)
+        if parts is None:
+            raise ValueError(f"Unsafe data-file path: {relpath!r}")
+        data_dir = self._book_data_dir(book_id)
+        if data_dir is None:
+            return None
+        path = os.path.join(data_dir, *parts)
+        if not os.path.isfile(path):
+            return None
+        return path
+
+    def format_path_index(self) -> dict[str, int]:
+        """Map every catalogued format file path to its book id.
+
+        One ``data ⋈ books`` query; each path is built exactly as
+        :meth:`get_format_path` builds it (library root from the original DB
+        location), keyed ``normcase(normpath())``: redundant separators and
+        dot segments collapse, but ``normcase`` is the identity on POSIX, so
+        differently-CASED spellings do NOT resolve (callers needing caseless
+        lookup re-normalize, as bindery does with ``resolve().lower()``).
+        Cached like the row cache: the database is read-only and the
+        connection short-lived. Bindery's id resolver was the seed consumer;
+        anything reverse-looking-up a file belongs here.
+        """
+        if self._format_path_index is not None:
+            return self._format_path_index
+        root = os.path.dirname(os.path.abspath(self.db_path))
+        idx: dict[str, int] = {}
+        try:
+            rows = self.conn.execute(
+                "SELECT d.book AS book, d.format AS format, d.name AS name, "
+                "b.path AS path FROM data d JOIN books b ON b.id = d.book"
+            ).fetchall()
+        except sqlite3.OperationalError:
+            rows = []
+        for row in rows:
+            fmt = row["format"]
+            if not fmt:
+                continue
+            p = os.path.join(root, row["path"], row["name"] + "." + fmt.lower())
+            idx[os.path.normcase(os.path.normpath(p))] = row["book"]
+        self._format_path_index = idx
+        return idx
+
+    def find_book_by_path(self, path: str) -> int | None:
+        """Reverse :meth:`format_path_index`: the book id owning this file.
+
+        Accepts relative spellings and redundant separators/dot segments
+        (``normcase``/``normpath`` on the lookup side); on POSIX ``normcase``
+        is the identity, so differently-cased spellings do not resolve.
+        Returns None when no catalogued format resolves there.
+        """
+        key = os.path.normcase(os.path.normpath(os.path.abspath(path)))
+        return self.format_path_index().get(key)
+
+    def find_candidate_duplicates(
+        self, title: str, authors: list[str] | str, isbn: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Library-side duplicate screening for the creation path: the
+        search-parity complement of ``add_book``'s byte-identity floor.
+
+        Rules, highest confidence first (mirroring the frontend screener
+        that prompted this API): ISBN -- the book carries an ``isbn``
+        identifier equal to the given one, separator- and case-insensitive;
+        then title+author -- the normalized title (folded, subtitle and
+        leading article scrubbed) AND the first author (folded) match
+        exactly. Returns one ``{"id": ..., "matched_by": "isbn" |
+        "title_author"}`` per matching book, sorted by id; a book matching
+        both rules reports ``"isbn"``. Reads over the cached rows, so a
+        caller screening a whole import batch should hold one connection.
+        """
+        if isinstance(authors, str):
+            authors = [a.strip() for a in authors.split(",") if a.strip()]
+        want_isbn = isbn_normalize(isbn) if isbn else ""
+        # Display form on both sides (issue #23): stored rows keep the
+        # piped create shape, so a comma-spelling probe missed them and
+        # duplicate imports slipped past screening.
+        want_author = _fold(unpipe_author(authors[0])) if authors else ""
+        want_title = _duplicate_title_key(title)
+        out: list[dict[str, Any]] = []
+        for b in self.get_all_books():
+            rule = None
+            if (
+                want_isbn
+                and b["identifiers"].get("isbn")
+                and (isbn_normalize(b["identifiers"]["isbn"]) == want_isbn)
+            ):
+                rule = "isbn"
+            elif (
+                want_title
+                and want_author
+                and b["authors"]
+                and _duplicate_title_key(b["title"]) == want_title
+                and _fold(unpipe_author(b["authors"][0])) == want_author
+            ):
+                rule = "title_author"
+            if rule is not None:
+                out.append({"id": b["id"], "matched_by": rule})
+        return out
+
+    def export_rows(
+        self, *, ids: set[int] | None = None, include_custom: bool = True
+    ) -> list[dict[str, Any]]:
+        """Flat one-dict-per-book rows for exporters and CSV writers.
+
+        Composes the hydrated rows with every custom column flattened in as
+        a ``#label`` key (values exactly as :meth:`field` yields; ``None``
+        when the book has no value, so the key set is uniform across rows;
+        composite columns omitted -- computed, not stored), so a frontend
+        needs no SQL of its own. ``rating`` stays the raw internal 0-10 row value and
+        ``pubdate`` the raw TEXT (sentinel included): conversion and
+        formatting are the renderer's job. ``ids`` restricts the result;
+        rows are ordered as ``get_all_books()`` orders them.
+        """
+        # Resolve the column set once, over the cached schema mapping: the
+        # uncached per-book calls inside the loop were an N+1 (issue #21).
+        custom_cols = (
+            [
+                meta
+                for meta in self.get_custom_columns().values()
+                if (meta.get("datatype") or "").lower() != "composite"
+            ]
+            if include_custom
+            else []
+        )
+        out: list[dict[str, Any]] = []
+        for b in self.get_all_books():
+            if ids is not None and b["id"] not in ids:
+                continue
+            row = dict(b)
+            if include_custom:
+                for meta in custom_cols:
+                    row["#" + (meta.get("label") or "")] = self.field(
+                        b["id"], "#" + (meta.get("label") or "")
+                    )
+            out.append(row)
+        return out
+
+    def get_book_dossier(
+        self, book_id: int, *, include_comments: bool = False
+    ) -> dict[str, Any] | None:
+        """The composed deep fetch frontends hand-assemble today.
+
+        One call returns everything a detail view renders: ``book`` (the
+        standard :meth:`get_book` row), ``cover_path`` (:meth:`get_cover_path`
+        with defaults — the row's ``has_cover`` distinguishes catalogued-but-
+        missing from present), ``formats`` (:meth:`get_formats`),
+        ``custom_columns`` keyed by ``#label`` with ``{name, datatype, value}``
+        (values exactly as the search engine's ``field()`` yields;
+        comments-typed columns stay raw HTML), ``annotations``,
+        ``reading_positions``, ``plugin_data``, and ``conversion_overrides``.
+        ``comments`` (``{html, plain}``, plain via :func:`strip_html`) is added
+        only when ``include_comments`` is set. Returns None for unknown books.
+        """
+        book = self.get_book(book_id)
+        if book is None:
+            return None
+        dossier: dict[str, Any] = {
+            "book": book,
+            "cover_path": self.get_cover_path(book_id),
+            "formats": self.get_formats(book_id),
+            "custom_columns": {},
+            "annotations": self.get_annotations(book_id),
+            "reading_positions": self.get_last_read_positions(book_id),
+            "plugin_data": self.get_plugin_data(book_id),
+            "conversion_overrides": self.get_conversion_profiles(book_id),
+        }
+        for meta in self.get_custom_columns().values():
+            label = "#" + (meta.get("label") or "")
+            if (meta.get("datatype") or "").lower() == "comments":
+                # Huge text: the lazy single-book read, not field()'s
+                # sweep-shape bulk load -- a one-book dossier must not
+                # pull the column's whole table (1.29.3 review; the
+                # values stay identical either way).
+                value = self._custom_comments_value_one(book_id, meta)
+            else:
+                value = self.field(book_id, label)
+            dossier["custom_columns"][label] = {
+                "name": meta.get("name", ""),
+                "datatype": meta.get("datatype", ""),
+                "value": value,
+            }
+        if include_comments:
+            html = self.get_comments(book_id).get(book_id, "")
+            dossier["comments"] = {"html": html, "plain": strip_html(html)}
+        return dossier
+
+    def get_library_uuid(self) -> str | None:
+        """The library's identity UUID from the ``library_id`` table.
+
+        Book uuids are per-copy; this one identifies the library itself and
+        survives moves/restores, making it the right key for consumers that
+        cache state per library (a bundled copy of the same library yields a
+        different UUID than the original). Returns None when the table or row
+        is missing (very old schemas).
+        """
+        try:
+            row = self.conn.execute("SELECT uuid FROM library_id LIMIT 1").fetchone()
+        except sqlite3.OperationalError:
+            return None
+        return row["uuid"] if row else None
+
+    def schema_version(self) -> int | None:
+        """The library's schema version: ``PRAGMA user_version`` (1..28 on
+        any schema Calibre has ever written) plus the ``PRAGMA
+        application_id`` sanity check (issue #35, the roadmap's gated XS
+        item -- its gate condition, a consumer ask, is satisfied by the
+        issue itself; recorded 2026-12-01).
+
+        Calibre's capability detection lives on this: a schema predating a
+        table is the user_version staying below the version that added it.
+        The ``application_id`` magic (``0x63616c69`` = "cali") distinguishes
+        a real Calibre database from an arbitrary SQLite file. Returns None
+        on a file with no user_version set (never initialized by Calibre).
+        """
+        try:
+            version = self.conn.execute("PRAGMA user_version").fetchone()[0]
+            app_id = self.conn.execute("PRAGMA application_id").fetchone()[0]
+        except sqlite3.OperationalError:
+            return None
+        if not version:
+            return None
+        # Calibre's magic is informational only -- a mismatch on a file
+        # WITH a user_version still answers the version (older Calibres
+        # predate the application_id convention).
+        self._last_application_id: int | None = app_id or None
+        return int(version)
+
+    def get_format_stats(self) -> dict[str, dict[str, int]]:
+        """Per-format aggregates across the library: ``{fmt: {count, bytes}}``.
+
+        ``count`` is how many books carry the format and ``bytes`` the total
+        catalogued uncompressed size — one query for disk-usage reports
+        instead of N x :meth:`get_formats`. Formats lacking size data report
+        ``bytes`` as 0. Returns ``{}`` on schemas without a ``data`` table.
+        """
+        try:
+            rows = self.conn.execute(
+                "SELECT upper(format) AS fmt, COUNT(*) AS count, "
+                "COALESCE(SUM(uncompressed_size), 0) AS bytes "
+                "FROM data GROUP BY upper(format) ORDER BY fmt"
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return {}
+        return {
+            row["fmt"]: {"count": row["count"], "bytes": row["bytes"]}
+            for row in rows
+            if row["fmt"]
+        }
+
+    def get_all_tags(self) -> list[str]:
+        """Every distinct tag name, sorted alphabetically."""
+        cur = self.conn.cursor()
+        cur.execute("SELECT DISTINCT name FROM tags ORDER BY name")
+        return [row["name"] for row in cur.fetchall()]
+
+    def get_tag_counts(self) -> list[tuple[str, int]]:
+        """Return [(tag_name, book_count), ...] sorted by tag name."""
+        cur = self.conn.cursor()
+        cur.execute("""
+            SELECT t.name as name, COUNT(btl.book) as count
+            FROM tags t
+            LEFT JOIN books_tags_link btl ON btl.tag = t.id
+            GROUP BY t.id, t.name
+            ORDER BY t.name
+        """)
+        return [(row["name"], row["count"]) for row in cur.fetchall()]
+
+    def tag_rollup_ids(
+        self, ids: Sequence[int] | None = None
+    ) -> dict[str, frozenset[int]]:
+        """The id-set sibling of :func:`cquarry.helpers.tag_rollup` (1.25):
+        ``{tag_path: frozenset(book_ids)}`` for every node including implied
+        ones.
+
+        Only leaf tags may be assigned in a library; intermediate dot-path
+        levels are implied by the name, so every prefix of every tag becomes
+        a browsable node and accumulates its descendants' books -- the same
+        rule the engine applies for ``tags:Fic.Fantasy``, so a browser built
+        on these sets agrees with search by construction. Counts come from
+        ``len()`` of each set, which is where the counts-only
+        :func:`helpers.tag_rollup` lands when fed ``get_tag_counts()``.
+        ``ids`` restricts the books counted (the browse-over-a-subset shape;
+        None means the whole library). Promoted from Carrel's private
+        ``_rollup`` with that waiver: the private copy stays until a
+        consumer wave.
+        """
+        out: dict[str, set[int]] = {}
+        for b in self.get_all_books():
+            if ids is not None and b["id"] not in ids:
+                continue
+            for tag in b["tags"] or []:
+                parts = [p for p in str(tag).split(".") if p]
+                for i in range(1, len(parts) + 1):
+                    out.setdefault(".".join(parts[:i]), set()).add(b["id"])
+        return {k: frozenset(v) for k, v in out.items()}
+
+    def precedent_tags(self, authors: list[str], limit: int = 12) -> list[str]:
+        """Tag-by-precedent: distinct tags across the named authors' books.
+
+        The curation prompt's suggestion source (a fresh import carries no
+        tags; the same author's catalogued books do). Authors match
+        case-insensitively in either storage spelling (the display comma
+        form or the piped create shape, issue #23); the result is capped
+        at ``limit`` names, alphabetically ordered for stability. Promoted from
+        CalibreQuarry's run.py (1.22): a four-table JOIN is an engine
+        read, not frontend logic.
+        """
+        if not authors:
+            return []
+        # Stored author rows keep the piped create shape, so the display
+        # (comma) spelling alone missed every piped row (issue #23); both
+        # spellings go into the probe.
+        needles: set[str] = set()
+        for a in authors:
+            a = (a or "").strip()
+            if a:
+                needles.update((a, a.replace(",", "|"), a.replace("|", ",")))
+        if not needles:
+            return []
+        marks = ",".join("?" * len(needles))
+        rows = self.conn.execute(
+            f"SELECT DISTINCT t.name FROM books_tags_link l "
+            f"JOIN tags t ON t.id = l.tag "
+            f"JOIN books_authors_link al ON al.book = l.book "
+            f"JOIN authors a ON a.id = al.author "
+            f"WHERE a.name COLLATE NOCASE IN ({marks}) "
+            f"ORDER BY t.name LIMIT ?",
+            (*needles, limit),
+        ).fetchall()
+        return [row[0] for row in rows]
+
+    _LIST_BOOKS_SORT_KEYS = (
+        "sort",
+        "title",
+        "timestamp",
+        "pubdate",
+        "rating",
+        "series_index",
+        "author_sort",
+        "series",
+        "id",
+        "ids",
+    )
+
+    # Public API key -> hydrated-row field, where the two differ.
+    _ROW_KEY_ALIASES = {"sort": "title_sort"}
+
+    def list_books(
+        self,
+        *,
+        ids: list[int] | None = None,
+        sort: str | Sequence[str] = "sort",
+        descending: bool = False,
+        offset: int = 0,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Paginated, sorted book listing over the cached rows (cquarry 1.10).
+
+        The read-side answer to "page me this slice of the library": web
+        frontends resolve a book-id set through the search engine, then page
+        it. Pure over get_all_books()'s cache — no SQL of its own.
+
+        ``ids`` restricts the listing (None = whole library; the listing's
+        order comes from ``sort``). ``sort`` is one key or a sequence of
+        keys (primary first, one direction for all — author sort tie-breaks
+        on series name then series index); each is one of ``sort``
+        (Calibre's title-sort), ``title``, ``timestamp``, ``pubdate``,
+        ``rating``, ``series_index``, ``author_sort``, ``series``, ``id``;
+        None values sort last regardless of direction. The special key
+        ``ids`` (since 1.21.0, requires ``ids``) replaces the sort instead
+        of naming one: the rows come back in the caller's id sequence, so
+        a frontend that carries its own ordering (relevance rank, shelf
+        order, download counts) keeps it; a duplicated id keeps its first
+        slot, ids absent from the library are skipped, ``descending``
+        reverses the sequence, and ``offset``/``limit`` slice after the
+        ordering (``limit=None`` runs to the end). Unknown keys raise
+        ValueError.
+        """
+        keys = (sort,) if isinstance(sort, str) else tuple(sort)
+        if not keys:
+            raise ValueError("sort must name at least one key")
+        for key in keys:
+            if key not in self._LIST_BOOKS_SORT_KEYS:
+                raise ValueError(
+                    f"Unknown sort key {key!r}. Available: "
+                    + ", ".join(self._LIST_BOOKS_SORT_KEYS)
+                )
+        if offset < 0:
+            raise ValueError("offset must be >= 0")
+        if limit is not None and limit < 0:
+            raise ValueError("limit must be >= 0")
+
+        end = offset + limit if limit is not None else None
+        if "ids" in keys:
+            if len(keys) > 1:
+                raise ValueError("sort='ids' must stand alone")
+            if ids is None:
+                raise ValueError("sort='ids' requires ids (the caller's id order)")
+            rank: dict[int, int] = {}
+            for n, bid in enumerate(ids):
+                if bid not in rank:  # a duplicated id keeps its first slot
+                    rank[bid] = n
+            rows = [r for r in self.get_all_books() if r["id"] in rank]
+            rows.sort(key=lambda r: rank[r["id"]], reverse=descending)
+            return rows[offset:end]
+
+        wanted = set(ids) if ids is not None else None
+        rows = [r for r in self.get_all_books() if wanted is None or r["id"] in wanted]
+
+        # Multi-key with one direction flag, None-valued keys last regardless
+        # of direction; numbers (rating, series_index) and ISO-ish strings
+        # both compare naturally within their type. The public ``sort`` key
+        # names Calibre's title-sort, stored on the row as ``title_sort``
+        # (v1.11.1: an absent row key used to make the sort a silent no-op
+        # that only looked right because the cache arrives title-sorted).
+        specs = []
+        for key in keys:
+            specs.append((self._ROW_KEY_ALIASES.get(key, key), descending))
+
+        def _sort_value(row: dict[str, Any], row_key: str) -> Any:
+            val = row.get(row_key)
+            # The undefined-date sentinel sorts as dateless (the search
+            # engine already treats it that way), not as a real early date.
+            if (
+                row_key == "pubdate"
+                and isinstance(val, str)
+                and val.startswith(SENTINEL_DATE_PREFIXES)
+            ):
+                return None
+            return val
+
+        def _cmp(ra: dict[str, Any], rb: dict[str, Any]) -> int:
+            for row_key, desc in specs:
+                a, b = _sort_value(ra, row_key), _sort_value(rb, row_key)
+                if a is None and b is None:
+                    continue
+                if a is None:
+                    return 1
+                if b is None:
+                    return -1
+                if a < b:
+                    return 1 if desc else -1
+                if a > b:
+                    return -1 if desc else 1
+            return 0
+
+        rows.sort(key=functools.cmp_to_key(_cmp))
+
+        return rows[offset:end]
+
+    def get_all_series(self) -> list[dict[str, Any]]:
+        """Return per-series rollups, computed in Python from get_all_books().
+
+        Computing this here (rather than via SQL GROUP_CONCAT(... ORDER BY ...))
+        keeps cquarry working on SQLite older than 3.44, where the in-aggregate
+        ORDER BY is a syntax error.
+        """
+        groups: dict[str, dict[str, Any]] = {}
+        for b in self.get_all_books():
+            name = b["series"]
+            if not name:
+                continue
+            g = groups.setdefault(name, {"indices": [], "titles": []})
+            g["indices"].append(b["series_index"])
+            g["titles"].append((b["series_index"], b["title"]))
+
+        out: list[dict[str, Any]] = []
+        for name in sorted(groups):
+            g = groups[name]
+            present = [i for i in g["indices"] if i is not None]
+            present.sort()
+            titles_sorted = [
+                t
+                for _, t in sorted(g["titles"], key=lambda x: (x[0] is None, x[0] or 0))
+                if t
+            ]
+            out.append(
+                {
+                    "name": name,
+                    "book_count": len(g["indices"]),
+                    "indices": ",".join(str(i) for i in present),
+                    "max_index": max(present) if present else None,
+                    "titles": ",".join(titles_sorted),
+                }
+            )
+        return out
+
+    def get_all_formats(self) -> dict[int, list[str]]:
+        """Every book's format list in one map: ``{book_id: [FMT, ...]}`` (1.24).
+
+        The bulk shape of :meth:`get_formats`'s keys (Carrel's residue trio):
+        a web frontend rendering a whole shelf of format badges takes one
+        cache pass instead of one call per book. Values are the same native
+        uppercase lists the hydrated rows carry; the map is cached like
+        them (a long-lived holder's ``refresh()`` covers it)."""
+        if self._all_formats_cache is None:
+            self._all_formats_cache = {
+                b["id"]: list(b["formats"]) for b in self.get_all_books()
+            }
+        return self._all_formats_cache
+
+    def get_entities(self, kind: str) -> list[dict[str, Any]]:
+        """Entity rows with secondary columns and book counts.
+
+        ``kind`` is one of ``authors``, ``series``, ``publishers``,
+        ``tags``, ``languages``, ``ratings``. Returns
+        ``[{id, name, sort, link, count}]`` sorted by name — the data behind
+        author cards and browse facets. ``sort``/``link`` are ``""`` when the
+        entity has none or the schema predates the column; languages key
+        their name under ``lang_code`` but still surface it as ``name``;
+        ratings have no name column, so ``name`` carries the half-star
+        integer as text. Unknown kinds raise ValueError.
+        """
+        table_map = {
+            "authors": ("authors", "books_authors_link", "author"),
+            "series": ("series", "books_series_link", "series"),
+            "publishers": ("publishers", "books_publishers_link", "publisher"),
+            "tags": ("tags", "books_tags_link", "tag"),
+            "languages": ("languages", "books_languages_link", "lang_code"),
+            "ratings": ("ratings", "books_ratings_link", "rating"),
+        }
+        if kind not in table_map:
+            raise ValueError(
+                f"Unknown entity kind {kind!r}. Available: {', '.join(sorted(table_map))}"
+            )
+        table, link_table, fk = table_map[kind]
+        if kind == "ratings":
+            # ratings has no `name` column; surface the rating value itself.
+            name_expr, order_expr = "CAST(e.rating AS TEXT)", "e.rating"
+        else:
+            name_col = "lang_code" if kind == "languages" else "name"
+            name_expr, order_expr = f"e.{name_col}", f"e.{name_col}"
+
+        # Which secondary columns does this entity table have?
+        cols = {row[1] for row in self.conn.execute(f"PRAGMA table_info({table})")}
+        sort_expr = "COALESCE(sort, '')" if "sort" in cols else "''"
+        link_expr = "COALESCE(link, '')" if "link" in cols else "''"
+        pk = "id"
+        try:
+            rows = self.conn.execute(
+                f"SELECT e.{pk} AS id, {name_expr} AS name, "
+                f"{sort_expr} AS sort, {link_expr} AS link, "
+                f"COUNT(l.book) AS count "
+                f"FROM {table} e LEFT JOIN {link_table} l ON l.{fk} = e.{pk} "
+                f"GROUP BY e.{pk} ORDER BY {order_expr} COLLATE NOCASE"
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return []
+        return [dict(row) for row in rows]
+
+    def get_entity_book_ids(self, kind: str, name: str) -> set[int]:
+        """The book ids carrying one entity value: the id-set half of
+        :meth:`get_entities` (1.24, Carrel's residue trio).
+
+        ``kind`` is one of ``authors``, ``series``, ``publishers``,
+        ``tags``, ``languages`` (the named entities; ratings have no name
+        to resolve, a rating slice is ``search("rating:...")`'s job).
+        Names match case-insensitively and exactly. Tags are the engine's
+        anchored rule (see spec §3.2): ``Foo`` resolves Foo AND its
+        ``Foo.*`` subtree, so a browse tree node's id set covers its
+        children -- the shape Carrel's category pages build privately
+        today. Pure over the cached rows; unknown names are an empty set,
+        like the search engine's unknown-location rule."""
+        named = {"authors", "series", "publishers", "tags", "languages"}
+        kind = (kind or "").strip().lower()
+        if kind not in named:
+            raise ValueError(
+                f"Unknown entity kind {kind!r}. Available: {', '.join(sorted(named))}"
+            )
+        name = (name or "").strip()
+        if not name:
+            return set()
+        # authors/tags/languages are native lists; series/publisher are
+        # scalar strings on the hydrated rows -- and the publisher row key
+        # is singular where the kind is plural (_BOOK_SELECT projects
+        # ``p.name as publisher``), so the kind never indexes the row.
+        row_key = "publisher" if kind == "publishers" else kind
+        if kind == "authors":
+            # Stored rows keep the piped create shape; both the display
+            # (comma) and piped spellings resolve (issue #23).
+            name = unpipe_author(name)
+        low = name.lower()
+        out: set[int] = set()
+        for b in self.get_all_books():
+            values = b.get(row_key) or []
+            if isinstance(values, str):
+                values = [values]
+            if kind == "authors":
+                values = [unpipe_author(v) for v in values]
+            if kind == "tags":
+                if any(
+                    v.lower() == low or v.lower().startswith(low + ".") for v in values
+                ):
+                    out.add(b["id"])
+            elif any(v.lower() == low for v in values):
+                out.add(b["id"])
+        return out
+
+    def count_books(self) -> int:
+        """Total book count; the caches when populated, else a COUNT(*)."""
+        if self._all_ids_cache is not None:
+            return len(self._all_ids_cache)
+        if self._books_cache is not None:
+            return len(self._books_cache)
+        cur = self.conn.cursor()
+        cur.execute("SELECT COUNT(*) as c FROM books")
+        return cur.fetchone()["c"]
+
+    def tags_older_than(
+        self, tag: str, days: float, now: float | None = None
+    ) -> set[int]:
+        """Books carrying ``tag`` whose timestamp is older than ``days``
+        days (issue #35, upstream ``tags_older_than`` cache.py:3717+):
+        the caller's housekeeping hook -- e.g. auto-clean a temporary tag
+        whose members have held it longer than a grace period. ``now``
+        overrides the comparison instant (epoch seconds; default the
+        current time). Timestamps parse via ``datetime.fromisoformat``
+        (Calibre's storage form); unparseable rows skip. Empty set when
+        the tag names no books.
+        """
+        import time as _time
+
+        cutoff = (now if now is not None else _time.time()) - days * 86400.0
+        tag = tag.strip()
+        out: set[int] = set()
+        for b in self.get_all_books():
+            if tag not in (b.get("tags") or []):
+                continue
+            ts = b.get("timestamp")
+            if not ts:
+                continue
+            try:
+                parsed = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            if parsed.timestamp() < cutoff:
+                out.add(b["id"])
+        return out
+
+    def find_identical_books(
+        self,
+        title: str,
+        authors: list[str],
+        *,
+        language: str | None = None,
+        fuzzy_title: bool = True,
+    ) -> set[int]:
+        """Books that look like the same work as (``title``, ``authors``,
+        ``language``) (issue #35, upstream ``find_identical_books``
+        cache.py:3764+): the title compared fuzzy (everything except
+        letters/digits stripped, case-folded; when ``fuzzy_title`` the
+        FIRST word -- a leading article or series label -- may differ),
+        every query author present among the book's authors, and the
+        book's language matching when ``language`` is given. Books with
+        no authors never match. The duplicate *screening* tier above
+        this is :meth:`find_candidate_duplicates` (ISBN rule first);
+        this is the stricter identity test.
+        """
+
+        def _norm(s: str) -> str:
+            return re.sub(r"[^\w]", "", s, flags=re.UNICODE).lower()
+
+        q_authors = {_norm(a) for a in authors if a and a.strip()}
+        q_lang = (language or "").strip().lower() or None
+        # Upstream compares the TITLE SORT key (fuzzy) or the raw title
+        # (exact): title_sort strips the leading article, which is exactly
+        # why 'The Old Book' identifies as 'Old Book'.
+        # fuzzy: the FROZEN title_sort with its article suffix normalized
+        # away ('Old Book, The' -> 'old book'), which is upstream's
+        # fuzzy_title shape: leading articles may differ.
+        q_title = _norm(title_sort(title)) if fuzzy_title else _norm(title)
+        out: set[int] = set()
+        for b in self.get_all_books():
+            b_raw = (
+                title_sort(b.get("title") or "")
+                if fuzzy_title
+                else (b.get("title") or "")
+            )
+            b_title = (
+                _norm(re.sub(r",\s*the$", "", b_raw, flags=re.IGNORECASE))
+                if fuzzy_title
+                else _norm(b_raw)
+            )
+            if not b_title or b_title != q_title:
+                continue
+            b_authors = {_norm(a) for a in (b.get("authors") or [])}
+            if not b_authors or not q_authors <= b_authors:
+                continue
+            if q_lang is not None:
+                langs = {str(x).strip().lower() for x in (b.get("languages") or [])}
+                if q_lang not in langs:
+                    continue
+            out.add(b["id"])
+        return out
+
+    def get_plugin_data_for_book(self, book_id: int) -> dict[str, Any]:
+        """All of one book's ``books_plugin_data`` rows as
+        ``{name: decoded payload}`` (issue #35's bulk helper; the single
+        read is :meth:`get_plugin_data`). Payloads JSON-decode like the
+        writer's dumps; rows whose payload does not decode are skipped.
+        Empty dict on schemas predating the table."""
+        try:
+            rows = self.conn.execute(
+                "SELECT name, val FROM books_plugin_data WHERE book = ?",
+                (book_id,),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return {}
+        out: dict[str, Any] = {}
+        for r in rows:
+            try:
+                out[r["name"]] = json.loads(r["val"])
+            except json.JSONDecodeError, TypeError:
+                continue
+        return out
+
+    def get_dirtied_books(self) -> list[int]:
+        """List book ids queued for OPF resync in ``metadata_dirtied``.
+
+        Calibre regenerates a book's sidecar .opf (and re-pushes metadata to
+        wireless readers) only for ids in this table, consuming it at startup.
+        Consumers can use the returned ids to show what Calibre will resync —
+        e.g. a "pending OPF sync" section in audit/doctor output. Returns an
+        empty list on schemas predating the table. Read-only: clearing the
+        queue remains Calibre's job (``mark_book_as_clean()``).
+        """
+        cur = self.conn.cursor()
+        try:
+            cur.execute("SELECT DISTINCT book FROM metadata_dirtied ORDER BY book")
+        except sqlite3.OperationalError:
+            return []
+        return [row["book"] for row in cur.fetchall()]
+
+    def get_annotations_dirtied_books(self) -> list[int]:
+        """List book ids queued for annotation sync in ``annotations_dirtied``.
+
+        The annotations sibling of :meth:`get_dirtied_books`: Calibre consumes
+        this queue to push highlights/bookmarks to connected devices.
+        Read-only observation — clearing entries is Calibre's job. Returns an
+        empty list on schemas predating the table.
+        """
+        cur = self.conn.cursor()
+        try:
+            cur.execute("SELECT DISTINCT book FROM annotations_dirtied ORDER BY book")
+        except sqlite3.OperationalError:
+            return []
+        return [row["book"] for row in cur.fetchall()]
+
+    def get_dirtied_formats(self) -> list[tuple[int, str]]:
+        """The FTS sidecar's extraction queue: ``(book_id, format)`` pairs.
+
+        The formats sibling of :meth:`get_dirtied_books` (1.24): every pair
+        the sidecar's ``dirtied_formats`` table holds for (re-)extraction and
+        a pages rescan -- Calibre's extraction pool consumes it at startup
+        and while running. Formats come back uppercase as stored; the list
+        is sorted by book then format. Read-only observation: Calibre clears
+        an entry when its extraction commits, and cquarry's own format verbs
+        manage the pairs they are responsible for. Empty list when the
+        sidecar is absent, unreadable, or predates the table.
+        """
+        conn = self._fts_connect()
+        if conn is None:
+            return []
+        try:
+            rows = conn.execute(
+                "SELECT book, format FROM dirtied_formats ORDER BY book, format"
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return []  # sidecar lost its table mid-session: degrade
+        return [(row["book"], (row["format"] or "").upper()) for row in rows]
+
+    def get_feeds(self) -> list[dict[str, Any]]:
+        """Registered news feeds: ``[{id, title, script}]``.
+
+        The ``feeds`` table stores the recipe scripts behind Calibre's news
+        download feature. Empty list when the schema predates the table or it
+        is absent.
+        """
+        try:
+            cur = self.conn.execute(
+                "SELECT id, title, script FROM feeds ORDER BY title COLLATE NOCASE"
+            )
+            return [dict(row) for row in cur.fetchall()]
+        except sqlite3.OperationalError:
+            return []
