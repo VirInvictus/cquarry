@@ -38,7 +38,7 @@ import os
 import sqlite3
 from typing import Any, Self
 
-from cquarry._write_books import _BooksMixin
+from cquarry._write_books import _BooksMixin, _FormatSwap
 from cquarry._write_custom_columns import _CustomColumnsMixin
 from cquarry._write_entities import _EntitiesMixin
 from cquarry._write_extras import _ExtrasMixin
@@ -120,6 +120,7 @@ class WritableCalibreDB(
         # flushed in a fixed removals->relayouts->fs_ops order that broke
         # causal chains mixing renames with covers/removals.
         self._pending_post_commit: list[tuple[str, Any]] = []
+        self._pending_format_swaps: list[_FormatSwap] = []
         # full-text-search.db attach state: None = not tried yet, True =
         # attached as fts_db, False = absent or unusable for this
         # connection. Tried lazily before the first format write (SQLite
@@ -135,7 +136,7 @@ class WritableCalibreDB(
         # the SQL it rolls back -- without the watermark a caught setter
         # failure left its relayout/cover op queued and the batch's commit
         # executed it against resurrected rows.
-        self._savepoint_stack: list[tuple[str, int]] = []
+        self._savepoint_stack: list[tuple[str, int, int]] = []
         # The duplicate-check candidate map (1.29.8, issue #26): one
         # snapshot of every data row keyed (format-upper, size) ->
         # [(book, name)], built on the first add_book probe and then

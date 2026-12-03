@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 1.32.0
+**Version:** 1.33.0
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -108,6 +108,13 @@ SQLite's `file:` URI mode parses `?` as query-string and `#` as fragment. A libr
 A JSON file at `~/.config/cquarry/config.json` persists the database path across sessions. `get_db_path()` and `set_db_path()` are the read/write interface; `load_config()` and `save_config()` are the underlying I/O. The config is user-facing (the TUI and `find_db()` interactive prompt write to it), not an internal cache.
 
 ### 3.6 Write access (`write.py`); opt-in
+
+A caller with a verified replacement can use `replace_format_file` to retain
+the catalogued filename, update its stored size and matching page metadata,
+and optionally preserve the first `ORIGINAL_<FMT>`. The writer stages swaps
+under the existing write transaction and restores already swapped files if
+an install or the SQLite commit fails. An optional expected SHA-256 refuses
+stale plans. The caller retains the input file through the end of the batch.
 
 `WritableCalibreDB` is the only sanctioned mutation path. It is a distinct class precisely so no read-only code path can reach it.
 

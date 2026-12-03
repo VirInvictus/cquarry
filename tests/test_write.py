@@ -4111,6 +4111,52 @@ class TestOriginalFormat(unittest.TestCase):
         finally:
             fts.close()
 
+    def test_replace_format_keeps_the_name_and_saves_an_original(self):
+        from pathlib import Path
+
+        replacement = Path(self.temp_dir) / "replacement.epub"
+        replacement.write_bytes(b"new EPUB")
+        with WritableCalibreDB(self.db_path) as wdb, wdb.batch():
+            wdb.replace_format_file(1, "EPUB", replacement, preserve_original=True)
+            self.assertEqual(
+                self.read_file("One - Zed A. Writer.epub"), b"ORIGINAL-BYTES"
+            )
+        self.assertEqual(self.read_file("One - Zed A. Writer.epub"), b"new EPUB")
+        self.assertEqual(
+            self.read_file("One - Zed A. Writer.original_epub"), b"ORIGINAL-BYTES"
+        )
+        self.assertEqual(
+            self._data(),
+            [
+                ("EPUB", 8, "One - Zed A. Writer"),
+                ("ORIGINAL_EPUB", 14, "One - Zed A. Writer"),
+            ],
+        )
+
+    def test_replace_format_rolls_back_files_and_rows_if_a_second_swap_fails(self):
+        from pathlib import Path
+
+        replacement = Path(self.temp_dir) / "replacement.epub"
+        replacement.write_bytes(b"new EPUB")
+        second = Path(self.temp_dir) / "second.pdf"
+        second.write_bytes(b"new PDF")
+        self.write_file("One - Zed A. Writer.pdf", b"old PDF")
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.add_format(1, "PDF", "One - Zed A. Writer", 7)
+            with self.assertRaises(OSError), wdb.batch():
+                wdb.replace_format_file(1, "EPUB", replacement, preserve_original=True)
+                wdb.replace_format_file(1, "PDF", second)
+                second.unlink()
+        self.assertEqual(self.read_file("One - Zed A. Writer.epub"), b"ORIGINAL-BYTES")
+        self.assertEqual(self.read_file("One - Zed A. Writer.pdf"), b"old PDF")
+        self.assertFalse(
+            (Path(self.book_dir) / "One - Zed A. Writer.original_epub").exists()
+        )
+        self.assertEqual(
+            self._data(),
+            [("EPUB", 11, "One - Zed A. Writer"), ("PDF", 7, "One - Zed A. Writer")],
+        )
+
     def test_save_copies_bytes_to_an_original_row_and_file(self):
         with WritableCalibreDB(self.db_path) as wdb:
             self.assertTrue(wdb.save_original_format(1, "epub"))

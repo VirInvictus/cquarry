@@ -1,3 +1,14 @@
+## v1.33.0 (2026-12-03)
+
+- Add `WritableCalibreDB.replace_format_file` for the CalibreQuarry plugin
+  migration. Replace a verified file at its catalogued path, synchronize its
+  format and page-cache sizes, and queue FTS and page refresh. Callers can
+  refuse a stale plan with the input SHA-256 and preserve the first original
+  format. A failed pre-commit swap or rejected SQLite commit restores the
+  affected files alongside the database rollback.
+- Cover saved originals and rollback after a later replacement fails with
+  real scratch database and file fixtures.
+
 ## v1.32.0 (2026-12-01)
 
 ### Issue #35 completion and #36 module decomposition

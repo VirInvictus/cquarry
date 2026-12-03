@@ -138,7 +138,9 @@ class _TxMixin:
                 self.conn.execute("BEGIN IMMEDIATE")
             name = f"cq_sp_{len(self._savepoint_stack) + 1}"
             self.conn.execute(f"SAVEPOINT {name}")
-            self._savepoint_stack.append((name, len(self._pending_post_commit)))
+            self._savepoint_stack.append(
+                (name, len(self._pending_post_commit), len(self._pending_format_swaps))
+            )
             return
         self.conn.execute("BEGIN IMMEDIATE")
 
@@ -179,7 +181,10 @@ class _TxMixin:
                 try:
                     if ok and not self._batch_poisoned:
                         try:
-                            self.conn.commit()
+                            if self._pending_format_swaps:
+                                self._commit_format_swaps()
+                            else:
+                                self.conn.commit()
                         except BaseException:
                             # A REJECTED commit (issue #24): SQLite commit is
                             # atomic, so a busy/IO rejection leaves the
@@ -248,6 +253,7 @@ class _TxMixin:
                     # outermost exit, or the next batch's watermarks and
                     # savepoint releases stack onto stale names.
                     self._batch_dirs.clear()
+                    self._pending_format_swaps.clear()
                     self._batch_poisoned = False
                     self._savepoint_stack.clear()
             elif not ok:
@@ -256,6 +262,18 @@ class _TxMixin:
                 # pending in the shared transaction, so letting the outer
                 # block commit would land a half-finished pass.
                 self._batch_poisoned = True
+
+    def _commit_format_swaps(self) -> None:
+        # The write lock stays held while installing the replacements. Keep
+        # reversible copies until SQLite confirms the rows are committed.
+        with contextlib.ExitStack() as cleanup, contextlib.ExitStack() as undo:
+            try:
+                for swap in self._pending_format_swaps:
+                    swap.install(cleanup, undo)
+                self.conn.commit()
+            finally:
+                if not self.conn.in_transaction:
+                    undo.pop_all()
 
     def transaction(self) -> contextlib.AbstractContextManager[Self]:
         """Pre-1.7.0 name for :meth:`batch`, kept as an exact alias.
@@ -341,7 +359,7 @@ class _TxMixin:
         and the savepoint slot is freed."""
         if self._batch_depth:
             if self._savepoint_stack:
-                name, _mark = self._savepoint_stack.pop()
+                name, _, _ = self._savepoint_stack.pop()
                 self.conn.execute(f"RELEASE SAVEPOINT {name}")
             return
         self.conn.commit()
@@ -360,8 +378,9 @@ class _TxMixin:
         stay."""
         if self._batch_depth:
             if self._savepoint_stack:
-                name, queue_mark = self._savepoint_stack.pop()
+                name, queue_mark, swap_mark = self._savepoint_stack.pop()
                 del self._pending_post_commit[queue_mark:]
+                del self._pending_format_swaps[swap_mark:]
                 self.conn.execute(f"ROLLBACK TO SAVEPOINT {name}")
                 self.conn.execute(f"RELEASE SAVEPOINT {name}")
             return

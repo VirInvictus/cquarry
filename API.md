@@ -3,7 +3,7 @@
 The full per-method reference. The [README](README.md) keeps the hero, the
 quick-starts, and the search grammar; everything callable lives here.
 
-**Version:** 1.32.0
+**Version:** 1.33.0
 
 ## Public API
 
@@ -337,6 +337,7 @@ print(cquarry.__version__)  # the release version, e.g. "1.25.0"
 | `remove_cover(book_id)` | `bool` | Clear the cover (since 1.19.0): both cover files swept, `has_cover` cleared, OPF resync queued. True when the flag actually changed. |
 | `set_author_sort(book_id, value)` / `set_title_sort(book_id, value)` | `bool` | Verbatim sort corrections (since 1.19.0); empty raises; a later `set_authors`/`update_title` recomputes over them. |
 | `set_timestamp(book_id, value)` | `bool` | Set the addition timestamp (since 1.19.0), normalized like `set_pubdate`; `None` writes the sentinel. |
+| `replace_format_file(book_id, fmt, source, *, expected_digest=None, preserve_original=False)` | `bool` | Replace a catalogued format from a verified file, retain its path, sync stored and page-cache sizes, and queue re-extraction. Optional SHA-256 refuses stale source formats. Preserves the first `ORIGINAL_<FMT>` when requested. Source input must remain available until its enclosing batch exits (since 1.33.0). |
 | `save_original_format(book_id, fmt)` | `bool` | Copy the format as an `ORIGINAL_<FMT>` row + file (since 1.19.0) for undo-able repair; False when the format/file is missing; saving an original of an original raises. Since 1.20.1 the sidecar is attached before the save's transaction opens, so the ORIGINAL row's queue entry lands even when the save is the connection's first format verb. |
 | `restore_original_format(book_id, original_fmt)` | `bool` | Swap the ORIGINAL bytes back into the format (since 1.19.0), remove the original row/file/queue entry, and queue the restored format for FTS re-extraction. |
 | `fts_reindex_book(book_id, fmts=None)` | `int` | Queue a book's formats for FTS re-extraction and a pages rescan (since 1.24.0, upstream `reindex_fts_book`): `fmts=None` queues every catalogued format, explicit formats queue verbatim, already-queued pairs do not duplicate. Returns the inserted count; 0 when the sidecar is absent (nothing to write to). |

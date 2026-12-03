@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import contextlib
 import filecmp
+import hashlib
 import json
 import os
 import shutil
 import sqlite3
+import tempfile
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from cquarry._write_paths import (
@@ -24,6 +28,56 @@ from cquarry.helpers import sniff_image_format, title_sort
 
 if TYPE_CHECKING:
     from cquarry.db import CalibreDB
+
+
+@dataclass(frozen=True)
+class _FormatSwap:
+    target: Path
+    source: Path
+    size: int
+    expected_digest: str | None
+    original: Path | None
+
+    def install(self, cleanup: contextlib.ExitStack, undo: contextlib.ExitStack):
+        if self.target.is_symlink() or not self.target.is_file():
+            raise ValueError(
+                f"the catalogued format is no longer a regular file: {self.target}"
+            )
+        if self.expected_digest is not None:
+            with self.target.open("rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            if digest != self.expected_digest:
+                raise ValueError(
+                    f"the catalogued format changed after planning: {self.target}"
+                )
+
+        directory = Path(
+            cleanup.enter_context(
+                tempfile.TemporaryDirectory(
+                    prefix=".cquarry-format-", dir=self.target.parent
+                )
+            )
+        )
+        staged = directory / "replacement"
+        shutil.copyfile(self.source, staged)
+        if staged.stat().st_size != self.size:
+            raise ValueError(
+                f"the replacement changed size after planning: {self.source}"
+            )
+        shutil.copymode(self.target, staged)
+        with staged.open("rb") as stream:
+            os.fsync(stream.fileno())
+
+        backup = directory / "original"
+        try:
+            os.link(self.target, backup)
+        except OSError:
+            shutil.copy2(self.target, backup)
+        if self.original is not None:
+            os.link(backup, self.original)
+            undo.callback(self.original.unlink)
+        os.replace(staged, self.target)
+        undo.callback(os.replace, backup, self.target)
 
 
 class _BooksMixin:
@@ -320,6 +374,93 @@ class _BooksMixin:
             self._mark_fts_dirty(book_id, fmt)
             self._touch_book(book_id)
             return True
+
+    def replace_format_file(
+        self,
+        book_id: int,
+        fmt: str,
+        source: str | os.PathLike[str],
+        *,
+        expected_digest: str | None = None,
+        preserve_original: bool = False,
+    ) -> bool:
+        """Replace an existing format's bytes and sync its metadata in one batch.
+
+        Keep the catalogued name. When requested, save the previous bytes as
+        ORIGINAL_<FMT> if the book has no such registered format. After planning
+        from a file, pass its SHA-256 as expected_digest to refuse a stale swap.
+        The caller keeps the replacement source available until the batch exits.
+        """
+        self._ensure_fts_attached()
+        if not self._batch_depth:
+            with self.batch():
+                return self.replace_format_file(
+                    book_id,
+                    fmt,
+                    source,
+                    expected_digest=expected_digest,
+                    preserve_original=preserve_original,
+                )
+
+        fmt = fmt.strip().upper()
+        if not fmt or not fmt.replace("_", "").isalnum() or fmt.startswith("ORIGINAL_"):
+            raise ValueError(f"cannot replace format {fmt!r}")
+        replacement = Path(source).resolve(strict=True)
+        if not replacement.is_file() or not (size := replacement.stat().st_size):
+            raise ValueError(f"replacement must be a nonempty regular file: {source}")
+
+        with self._write_tx():
+            row = self.conn.execute(
+                "SELECT name FROM data WHERE book = ? AND UPPER(format) = ?",
+                (book_id, fmt),
+            ).fetchone()
+            directory = self._book_dir_path(book_id)
+            if row is None or directory is None:
+                raise ValueError(f"book {book_id} has no catalogued {fmt} file")
+            name = row["name"]
+            if not name or Path(name).name != name:
+                raise ValueError(f"invalid catalogued format name: {name!r}")
+            library = Path(self.db_path).parent.resolve()
+            target = Path(directory).resolve() / f"{name}.{fmt.lower()}"
+            if (
+                not target.is_relative_to(library)
+                or target.is_symlink()
+                or not target.is_file()
+            ):
+                raise ValueError(f"invalid catalogued format path: {target}")
+            if replacement.samefile(target):
+                raise ValueError(f"replacement is the catalogued file: {target}")
+            if any(swap.target == target for swap in self._pending_format_swaps):
+                raise ValueError(f"the batch already replaces {target}")
+
+            original = None
+            original_fmt = f"ORIGINAL_{fmt}"
+            if (
+                preserve_original
+                and self.conn.execute(
+                    "SELECT 1 FROM data WHERE book = ? AND UPPER(format) = ?",
+                    (book_id, original_fmt),
+                ).fetchone()
+                is None
+            ):
+                original = target.with_suffix(f".{original_fmt.lower()}")
+                self.add_format(book_id, original_fmt, name, target.stat().st_size)
+            self.set_format(book_id, fmt, name, size)
+            # Older libraries have no pages table or predate these columns.
+            page_columns = {
+                row["name"]
+                for row in self.conn.execute("PRAGMA table_info(books_pages_link)")
+            }
+            if {"format", "format_size", "needs_scan"} <= page_columns:
+                self.conn.execute(
+                    "UPDATE books_pages_link SET format_size = ?, needs_scan = 1 "
+                    "WHERE book = ? AND UPPER(format) = ?",
+                    (size, book_id, fmt),
+                )
+            self._pending_format_swaps.append(
+                _FormatSwap(target, replacement, size, expected_digest, original)
+            )
+        return True
 
     def refresh_format_sizes(self) -> int:
         """Sync every ``data.uncompressed_size`` against the file on disk
