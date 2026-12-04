@@ -1181,6 +1181,10 @@ a different survivor).
 - [x] **v1.33.0 (2026-12-03)**: Replace verified files at existing format paths with transactional size synchronization, optional originals, and rollback on failure.
 - [x] **v1.32.0 (2026-12-01)**: Closes the remaining six items of issue #35 (composite column search wiring in `#label:query` and bare-term sweep, `add_book` defaults via `new_book_tags` and custom-column `display.default_value`, pure-stdlib `cquarry.annotations` CFI sort + `ChapterGroup` Markdown export, language-aware `title_sort` + NFKD ASCII path transliteration, `display.is_names` author-like custom columns, and `get_categories` sort modes / custom-series `title_sort` / `categories_using_hierarchy`) and the final item of issue #36 (decomposition of `db.py` into `_db_*.py` mixins and `write.py` into `_write_*.py` mixins, preserving public API and strict read-only isolation). Suite 880 -> 911 tests. `merge_books` stays gated.
 
+## Database discovery with unwritable settings
+
+- [x] **v1.33.1 (2026-12-03)**. Continue with the resolved database path when saving it fails (#37).
+
 ## Logged hardening candidates (unchanged; trigger-gated, not program phases)
 
 - [x] **Snapshot-retry hardening** (logged 2026-09-18; shipped in v1.31.0, issue #36.6): `_snapshot_copy` and `backup_to` now share the unified `_backup_into` core with transient `SQLITE_IOERR` retries.

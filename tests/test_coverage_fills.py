@@ -5,6 +5,7 @@ color(), normalize_author_display(), author_sort_key(), and a direct
 canonical_language() test."""
 
 import contextlib
+import errno
 import io
 import json
 import os
@@ -52,6 +53,17 @@ class ConfigPathTrioTests(unittest.TestCase):
         config.set_db_path("/x/metadata.db")
         self.assertEqual(config.load_config()["other"], 1)
 
+    def test_set_db_path_reports_save_failure_to_caller(self):
+        with (
+            mock.patch.object(
+                config,
+                "save_config",
+                side_effect=PermissionError(errno.EACCES, "Denied"),
+            ),
+            self.assertRaises(PermissionError),
+        ):
+            config.set_db_path("/x/metadata.db")
+
 
 class FindDbChainTests(unittest.TestCase):
     """The four-step resolution order, and the aborted-prompt translation."""
@@ -98,6 +110,25 @@ class FindDbChainTests(unittest.TestCase):
         # the discovery saved itself for the next run
         self.assertEqual(config.get_db_path(), os.path.abspath(p))
 
+    def test_default_path_works_with_read_only_config(self):
+        p = self._db()
+        helpers.DEFAULT_DB_PATHS = (p,)
+        out = io.StringIO()
+        err = io.StringIO()
+        with (
+            mock.patch.object(
+                config,
+                "save_config",
+                side_effect=OSError(errno.EROFS, "Read-only file system"),
+            ),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
+            self.assertEqual(helpers.find_db(), p)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("could not save database path", err.getvalue())
+        self.assertIn("Read-only file system", err.getvalue())
+
     def test_non_tty_falls_through_to_not_found(self):
         with (
             mock.patch.object(helpers, "get_db_path", return_value=None),
@@ -109,15 +140,38 @@ class FindDbChainTests(unittest.TestCase):
 
     def test_interactive_prompt_resolves_and_saves(self):
         p = self._db()
+        out = io.StringIO()
         with (
             mock.patch.object(helpers, "get_db_path", return_value=None),
             mock.patch.object(sys, "stdin") as stdin,
             mock.patch("builtins.input", return_value=p),
+            contextlib.redirect_stdout(out),
         ):
             stdin.isatty.return_value = True
             found = helpers.find_db()
         self.assertEqual(found, os.path.abspath(p))
         self.assertEqual(config.get_db_path(), os.path.abspath(p))
+        self.assertIn(f"Saved: {p}", out.getvalue())
+
+    def test_interactive_prompt_works_when_config_save_is_denied(self):
+        p = self._db()
+        out = io.StringIO()
+        err = io.StringIO()
+        with (
+            mock.patch.object(sys, "stdin") as stdin,
+            mock.patch("builtins.input", return_value=p),
+            mock.patch.object(
+                config,
+                "save_config",
+                side_effect=PermissionError(errno.EACCES, "Denied"),
+            ),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
+            stdin.isatty.return_value = True
+            self.assertEqual(helpers.find_db(), p)
+        self.assertNotIn("Saved:", out.getvalue())
+        self.assertIn("could not save database path", err.getvalue())
 
     def test_aborted_prompt_translates_to_not_found(self):
         # The translation at the prompt: an aborted interactive prompt

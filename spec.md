@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 1.33.0
+**Version:** 1.33.1
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -90,7 +90,7 @@ For `token` nodes, the evaluator dispatches to a type-specific matcher based on 
 
 Domain-specific utilities shared across the ecosystem. These are public API; downstream consumers import them.
 
-- **Database discovery** (`find_db`): a four-stage resolution chain (explicit arg, saved config, default paths, interactive prompt). A default-path hit and an interactive-prompt answer are persisted to the config as a side effect; an explicit argument is never persisted.
+- **Database discovery** (`find_db`) follows four stages in order (explicit argument, saved config, default paths, interactive prompt). An explicit argument applies only to the current invocation. Discovery from a default path or the interactive prompt attempts to save the path for future invocations. If saving raises `OSError`, discovery reports the failure on stderr and returns the resolved path. The prompt confirms the save only when it succeeds.
 - **Rating conversion** (`normalize_rating`, alias `calibre_rating_to_stars`, `format_stars`): Calibre stores ratings on a 0-10 scale; the portfolio displays them on 0.0-5.0 with Unicode star glyphs.
 - **Author formatting** (`normalize_author_display`, `author_sort_key`): comma-separated to ampersand-joined display, with a `primary_only` mode.
 - **Series analysis** (`detect_series_gaps`): given a series' known indices, return the missing integers.
@@ -105,7 +105,7 @@ SQLite's `file:` URI mode parses `?` as query-string and `#` as fragment. A libr
 
 ### 3.5 Config (`config.py`)
 
-A JSON file at `~/.config/cquarry/config.json` persists the database path across sessions. `get_db_path()` and `set_db_path()` are the read/write interface; `load_config()` and `save_config()` are the underlying I/O. The config is user-facing (the TUI and `find_db()` interactive prompt write to it), not an internal cache.
+A JSON file at `~/.config/cquarry/config.json` persists the database path across sessions. `get_db_path()` and `set_db_path()` are the read/write interface. `load_config()` and `save_config()` are the underlying I/O. The TUI and `find_db()` write to the same user-facing config. Direct calls to `set_db_path()` propagate save errors to the caller.
 
 ### 3.6 Write access (`write.py`); opt-in
 

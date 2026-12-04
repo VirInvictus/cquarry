@@ -820,6 +820,15 @@ def _resolve_path(path: str) -> str | None:
     return None
 
 
+def _try_save_db_path(path: str) -> bool:
+    try:
+        set_db_path(path)
+    except OSError as e:
+        print(f"NOTE: could not save database path {path!r}: {e}", file=sys.stderr)
+        return False
+    return True
+
+
 def find_db(explicit: str | None = None) -> str:
     """Locate metadata.db.
 
@@ -828,6 +837,9 @@ def find_db(explicit: str | None = None) -> str:
       2. Saved config (~/.config/cquarry/config.json)
       3. Default paths (./metadata.db, ~/Calibre Library/metadata.db, etc.)
       4. Interactive prompt (if stdin is a TTY)
+
+    If saving a discovered or prompted path fails with an OSError, report it
+    on stderr and use the path for the current invocation.
     """
     # 1. Explicit argument
     if explicit:
@@ -845,7 +857,7 @@ def find_db(explicit: str | None = None) -> str:
     for p in DEFAULT_DB_PATHS:
         if os.path.exists(p):
             path = os.path.abspath(p)
-            set_db_path(path)
+            _try_save_db_path(path)
             return path
 
     # 4. Interactive prompt (TTY only)
@@ -862,8 +874,8 @@ def find_db(explicit: str | None = None) -> str:
         if raw:
             resolved = _resolve_path(raw)
             if resolved:
-                set_db_path(resolved)
-                print(f"  Saved: {resolved}")
+                if _try_save_db_path(resolved):
+                    print(f"  Saved: {resolved}")
                 return resolved
             raise FileNotFoundError(f"Database not found: {raw}")
 

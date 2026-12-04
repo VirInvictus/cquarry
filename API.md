@@ -3,7 +3,7 @@
 The full per-method reference. The [README](README.md) keeps the hero, the
 quick-starts, and the search grammar; everything callable lives here.
 
-**Version:** 1.33.0
+**Version:** 1.33.1
 
 ## Public API
 
@@ -230,7 +230,7 @@ Utility functions used across the ecosystem. All are importable from `cquarry.he
 
 | Function | Returns | Description |
 |----------|-----------|-------------|
-| `find_db(explicit=None)` | `str` | Locate `metadata.db` through a resolution chain: explicit argument, saved config (`~/.config/cquarry/config.json`), default paths (`./metadata.db`, `~/Calibre Library/metadata.db`, `~/calibre/metadata.db`), then an interactive TTY prompt. Raises `FileNotFoundError` if nothing is found. Side effect (since 1.8): a default-path hit is persisted to the config automatically, as are interactive-prompt answers; an explicit argument is never persisted. |
+| `find_db(explicit=None)` | `str` | Locate `metadata.db` in order from the explicit argument, saved config (`~/.config/cquarry/config.json`), default paths (`./metadata.db`, `~/Calibre Library/metadata.db`, `~/calibre/metadata.db`), or an interactive TTY prompt. Raises `FileNotFoundError` if nothing is found. An explicit argument applies only to the current invocation. Default and prompted paths are saved when possible. Since 1.33.1, a save that raises `OSError` produces a note on stderr and discovery still returns the resolved path. |
 | `title_sort(title, order=None, lang=None, *, articles=None)` | `str` | Generate Calibre's title sort key by moving leading articles to the end (language-aware since 1.32.0, issue #35, using `PER_LANGUAGE_TITLE_SORT_ARTICLES` or an explicit `per_language_title_sort_articles` mapping; `order="strictly_alphabetic"` skips article movement). Companion exports: `PER_LANGUAGE_TITLE_SORT_ARTICLES`, `get_title_sort_pat(lang=None, articles=None)`. |
 | `db_uri_ro(path)` | `str` | Build a percent-encoded read-only SQLite `file:` URI. Handles paths containing `?` or `#` that would otherwise be parsed as URI syntax. |
 
@@ -295,7 +295,7 @@ Persistent configuration for database path discovery.
 | `load_config()` | `dict` | Load the config file. Returns `{}` on missing or corrupt files. |
 | `save_config(config)` | `None` | Write the config dict to disk, creating parent directories as needed. |
 | `get_db_path()` | `str \| None` | Read the saved `db_path` from config. |
-| `set_db_path(path)` | `None` | Save an absolute, expanded `db_path` to config. |
+| `set_db_path(path)` | `None` | Save an absolute, expanded `db_path` to config. Propagates save errors to the caller. |
 
 ### Package metadata
 

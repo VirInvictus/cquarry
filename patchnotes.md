@@ -1,3 +1,11 @@
+## v1.33.1 (2026-12-03)
+
+- Fix database discovery when the settings file cannot be written (#37).
+  `find_db()` uses the path it found or accepted at the prompt and reports
+  the save error on stderr. The prompt confirms the save only if it
+  succeeds. Direct calls to `set_db_path()` still report save errors by
+  raising them.
+
 ## v1.33.0 (2026-12-03)
 
 - Add `WritableCalibreDB.replace_format_file` for the CalibreQuarry plugin
