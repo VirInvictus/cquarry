@@ -139,7 +139,7 @@ class _TxMixin:
             name = f"cq_sp_{len(self._savepoint_stack) + 1}"
             self.conn.execute(f"SAVEPOINT {name}")
             self._savepoint_stack.append(
-                (name, len(self._pending_post_commit), len(self._pending_format_swaps))
+                (name, len(self._pending_post_commit), len(self._pending_file_changes))
             )
             return
         self.conn.execute("BEGIN IMMEDIATE")
@@ -181,8 +181,8 @@ class _TxMixin:
                 try:
                     if ok and not self._batch_poisoned:
                         try:
-                            if self._pending_format_swaps:
-                                self._commit_format_swaps()
+                            if self._pending_file_changes:
+                                self._commit_file_changes()
                             else:
                                 self.conn.commit()
                         except BaseException:
@@ -253,7 +253,7 @@ class _TxMixin:
                     # outermost exit, or the next batch's watermarks and
                     # savepoint releases stack onto stale names.
                     self._batch_dirs.clear()
-                    self._pending_format_swaps.clear()
+                    self._pending_file_changes.clear()
                     self._batch_poisoned = False
                     self._savepoint_stack.clear()
             elif not ok:
@@ -263,13 +263,13 @@ class _TxMixin:
                 # block commit would land a half-finished pass.
                 self._batch_poisoned = True
 
-    def _commit_format_swaps(self) -> None:
-        # The write lock stays held while installing the replacements. Keep
-        # reversible copies until SQLite confirms the rows are committed.
+    def _commit_file_changes(self) -> None:
+        # The write lock stays held while installing file changes. Keep
+        # the changes reversible until SQLite confirms the rows are committed.
         with contextlib.ExitStack() as cleanup, contextlib.ExitStack() as undo:
             try:
-                for swap in self._pending_format_swaps:
-                    swap.install(cleanup, undo)
+                for change in self._pending_file_changes:
+                    change.install(cleanup, undo)
                 self.conn.commit()
             finally:
                 if not self.conn.in_transaction:
@@ -380,7 +380,7 @@ class _TxMixin:
             if self._savepoint_stack:
                 name, queue_mark, swap_mark = self._savepoint_stack.pop()
                 del self._pending_post_commit[queue_mark:]
-                del self._pending_format_swaps[swap_mark:]
+                del self._pending_file_changes[swap_mark:]
                 self.conn.execute(f"ROLLBACK TO SAVEPOINT {name}")
                 self.conn.execute(f"RELEASE SAVEPOINT {name}")
             return

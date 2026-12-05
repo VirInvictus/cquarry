@@ -3,7 +3,7 @@
 The full per-method reference. The [README](README.md) keeps the hero, the
 quick-starts, and the search grammar; everything callable lives here.
 
-**Version:** 1.33.1
+**Version:** 1.34.0
 
 ## Public API
 
@@ -322,6 +322,7 @@ print(cquarry.__version__)  # the release version, e.g. "1.25.0"
 | `register_udfs(conn)` | `None` | Register the trigger-required SQL functions/collations on any read-write connection. |
 | `uuid4([_arg])` | `str` | SQL-callable UUID generator matching Calibre's `uuid4()` UDF. |
 | `title_sort(title)` | `str` | Re-exported from `cquarry.helpers`. |
+| `update_path(book_id)` | `bool` | Repair the catalogued directory and format names from current metadata. Returns False for an unchanged layout. Refuses occupied destinations and restores moved files on batch failure (since 1.34.0). |
 | `update_title(book_id, new_title)` | `None` | Rename with refreshed sort key and `last_modified`; re-lays the on-disk layout (directory + format files move to the new stems; since 1.18.0). Since 1.29.8 (issue #27) a distinct file already occupying the new format stem is preserved beside the book as `<stem>.collision-<n>.<ext>` instead of being silently overwritten (case-only renames rename in place). The fs half lands only after the rows commit -- after the outermost batch commit inside a `batch()`, right after the setter's own commit otherwise (since 1.20.1 a failed commit leaves rows and files in agreement). |
 | `add_tag(book_id, tag)` / `remove_tag(book_id, tag)` | `bool` | Idempotent tag mutation following Calibre's link-table sequence; returns whether state changed. Since 1.28.0 (issue #6) `add_tag` resolves the row NOCASE when the exact spelling is missing and re-cases a case-different hit to the requested spelling (upstream `change_case`), touching every linked book -- the old shape INSERTed a duplicate case-variant row; True therefore also covers a re-case with the link already present. `remove_tag` resolves the exact spelling first with the NOCASE lowest-id match as fallback, so removing `"roc"` reaches a `ROC` row. |
 | `clear_tags(book_id)` | `int` | Detach every tag from the book (since 1.13.0): links deleted, orphaned tag rows pruned after (the `fkc_delete_on_tags` order), OPF resync queued only on change. Returns the count of links removed; an already-untagged book is an honest 0. |

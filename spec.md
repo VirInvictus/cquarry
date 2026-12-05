@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 1.33.1
+**Version:** 1.34.0
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -115,6 +115,12 @@ and optionally preserve the first `ORIGINAL_<FMT>`. The writer stages swaps
 under the existing write transaction and restores already swapped files if
 an install or the SQLite commit fails. An optional expected SHA-256 refuses
 stale plans. The caller retains the input file through the end of the batch.
+
+`update_path(book_id)` repairs the directory and format names from the
+current title and first author, returning whether the catalogued layout
+changed. It refuses occupied destinations and joins the same reversible
+filesystem commit boundary as format replacement. A changed layout queues
+the book for OPF regeneration.
 
 `WritableCalibreDB` is the only sanctioned mutation path. It is a distinct class precisely so no read-only code path can reach it.
 

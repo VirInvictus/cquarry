@@ -1,3 +1,10 @@
+## v1.34.0 (2026-12-04)
+
+- Add `WritableCalibreDB.update_path(book_id)` for repairing a book's
+  catalogued directory and format names from its current metadata
+  (CalibreQuarry #113). The repair refuses occupied destinations and
+  restores moved files if the batch fails.
+
 ## v1.33.1 (2026-12-03)
 
 - Fix database discovery when the settings file cannot be written (#37).

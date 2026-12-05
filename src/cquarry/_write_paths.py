@@ -8,6 +8,8 @@ import re
 import shutil
 import sqlite3
 import unicodedata
+from dataclasses import dataclass
+from pathlib import Path
 
 from cquarry.helpers import sniff_image_format
 
@@ -163,6 +165,59 @@ def _place_bytes(data: bytes, dest: str) -> None:
         os.close(dfd)
 
 
+@dataclass(frozen=True)
+class _PathRepair:
+    root: Path
+    old_rel: str
+    new_rel: str
+    renames: list[tuple[str, str]]
+    new_stem: str
+    has_formats: bool
+
+    def install(
+        self, cleanup: contextlib.ExitStack, undo: contextlib.ExitStack
+    ) -> None:
+        old = self.root / self.old_rel if self.old_rel else None
+        new = self.root / self.new_rel
+        for directory in (old, new):
+            if directory is not None and (
+                not directory.resolve().is_relative_to(self.root)
+                or directory.is_symlink()
+                or directory.parent.is_symlink()
+            ):
+                raise ValueError(f"Invalid library book directory: {directory}")
+
+        if (
+            old != new
+            and os.path.lexists(new)
+            and (old is None or not old.exists() or not old.samefile(new))
+        ):
+            raise ValueError(f"Book directory is already occupied: {new}")
+        if old is None or not old.is_dir():
+            if self.has_formats or (old is not None and os.path.lexists(old)):
+                raise ValueError(f"Book directory is missing or invalid: {old}")
+            return
+
+        if old != new:
+            if not new.parent.exists():
+                new.parent.mkdir()
+                undo.callback(new.parent.rmdir)
+            os.rename(old, new)
+            undo.callback(os.rename, new, old)
+
+        for fmt, name in self.renames:
+            if any(not part or Path(part).name != part for part in (name, fmt)):
+                raise ValueError(f"Invalid catalogued format path: {name}.{fmt}")
+            source = new / f"{name}.{fmt.lower()}"
+            target = new / f"{self.new_stem}.{fmt.lower()}"
+            if source.is_symlink() or not source.is_file():
+                raise ValueError(f"Catalogued format is missing or invalid: {source}")
+            if target.is_symlink() or (target.exists() and not target.samefile(source)):
+                raise ValueError(f"Format destination is already occupied: {target}")
+            os.rename(source, target)
+            undo.callback(os.rename, target, source)
+
+
 class _PathsMixin:
     def set_has_cover(self, book_id: int, has_cover: bool) -> bool:
         """Toggle the catalogued ``has_cover`` flag (the cover FILE itself is
@@ -273,7 +328,36 @@ class _PathsMixin:
             return None
         return os.path.join(os.path.dirname(self.db_path), row["path"])
 
-    def _relayout_book_path(self, book_id: int, title: str, first_author: str) -> None:
+    def update_path(self, book_id: int) -> bool:
+        """Repair a book's directory and format names using its stored metadata.
+
+        Return False if the layout rows already agree. Refuse an occupied
+        destination or missing source files needed for the move. Files moved
+        by this action are restored if the enclosing batch fails.
+        """
+        if not self._batch_depth:
+            with self.batch():
+                return self.update_path(book_id)
+
+        with self._write_tx():
+            row = self.conn.execute(
+                "SELECT title FROM books WHERE id = ?", (book_id,)
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"Book {book_id} not found")
+            changed = self._relayout_book_path(
+                book_id,
+                row["title"] or "",
+                self._first_author_name(book_id),
+                repair=True,
+            )
+            if changed:
+                self._touch_book(book_id)
+            return changed
+
+    def _relayout_book_path(
+        self, book_id: int, title: str, first_author: str, *, repair: bool = False
+    ) -> bool:
         """Re-lay a book's directory and format filenames after a rename.
 
         The completion of the curation-rename story: ``update_title`` and
@@ -320,7 +404,16 @@ class _PathsMixin:
         ).fetchone()
         old_rel = old_row["path"] or ""
         if old_rel == new_rel and not renames:
-            return
+            return False
+        if repair and old_rel:
+            parts = old_rel.split("/")
+            if len(parts) != 2 or any(part in ("", ".", "..") for part in parts):
+                raise ValueError(f"Invalid catalogued book path: {old_rel!r}")
+            if self.conn.execute(
+                "SELECT 1 FROM books WHERE path IN (?, ?) AND id != ?",
+                (old_rel, new_rel, book_id),
+            ).fetchone():
+                raise ValueError(f"Book directory is already occupied: {new_rel}")
         # SQL first: in-transaction, so a failed pass rolls the rows back.
         self.conn.execute("UPDATE books SET path = ? WHERE id = ?", (new_rel, book_id))
         if renames and self._dup_map is not None:
@@ -336,12 +429,25 @@ class _PathsMixin:
                 "UPDATE data SET name = ? WHERE book = ? AND format = ?",
                 (new_stem, book_id, fmt),
             )
+        if repair:
+            self._pending_file_changes.append(
+                _PathRepair(
+                    Path(self.db_path).parent.resolve(),
+                    old_rel,
+                    new_rel,
+                    renames,
+                    new_stem,
+                    bool(formats),
+                )
+            )
+            return True
         op = (book_id, old_rel, new_rel, renames, new_stem)
         # Always queued: the fs half lands only after the rows COMMIT.
         # Inside a batch that is the outermost exit's flush; a bare setter
         # flushes right after its own commit (a failed commit then leaves
         # rows and files in agreement: both old).
         self._pending_post_commit.append(("relayout", op))
+        return True
 
     def _flush_pending_post_commit(self) -> None:
         """Run the deferred filesystem work in CAUSAL order (issue #16):

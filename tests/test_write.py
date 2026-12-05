@@ -2874,6 +2874,70 @@ class TestPathRelaying(_WriteSideFixture, unittest.TestCase):
     def _dir(self, rel):
         return os.path.join(self.temp_dir, *rel.split("/"))
 
+    def test_update_path_repairs_layout_without_changing_title_and_is_idempotent(self):
+        old = "Legacy Author/Legacy Title (1)"
+        new = "Zed A. Writer/Old Title (1)"
+        self._seed_layout(1, old, [("Legacy.epub", b"EPUB")])
+        with open(self._dir(f"{old}/cover.jpg"), "wb") as stream:
+            stream.write(b"COVER")
+
+        with self._wdb() as wdb:
+            self.assertTrue(wdb.update_path(1))
+            self.assertFalse(wdb.update_path(1))
+
+        self.assertEqual(
+            self._sql2("SELECT title, path FROM books WHERE id = 1"),
+            [("Old Title", new)],
+        )
+        self.assertEqual(
+            self._sql2("SELECT name FROM data WHERE book = 1"),
+            [("Old Title - Zed A. Writer",)],
+        )
+        self.assertFalse(os.path.exists(self._dir(old)))
+        with open(self._dir(f"{new}/Old Title - Zed A. Writer.epub"), "rb") as stream:
+            self.assertEqual(stream.read(), b"EPUB")
+        with open(self._dir(f"{new}/cover.jpg"), "rb") as stream:
+            self.assertEqual(stream.read(), b"COVER")
+        self.assertEqual(self._sql2("SELECT book FROM metadata_dirtied"), [(1,)])
+
+    def test_update_path_refuses_an_occupied_directory_without_losing_files(self):
+        old = "Legacy Author/Legacy Title (1)"
+        new = "Zed A. Writer/Old Title (1)"
+        self._seed_layout(1, old, [("Legacy.epub", b"EPUB")])
+        os.makedirs(self._dir(new))
+        with open(self._dir(f"{new}/keep.txt"), "wb") as stream:
+            stream.write(b"KEEP")
+
+        with self._wdb() as wdb, self.assertRaisesRegex(ValueError, "occupied"):
+            wdb.update_path(1)
+
+        self.assertEqual(self._sql2("SELECT path FROM books WHERE id = 1"), [(old,)])
+        self.assertTrue(os.path.isfile(self._dir(f"{old}/Legacy.epub")))
+        with open(self._dir(f"{new}/keep.txt"), "rb") as stream:
+            self.assertEqual(stream.read(), b"KEEP")
+
+    def test_update_path_rolls_back_file_moves_when_a_batch_repair_fails(self):
+        old = "Legacy Author/Legacy Title (1)"
+        new = "Zed A. Writer/Old Title (1)"
+        self._seed_layout(1, old, [("Legacy.epub", b"EPUB")])
+        self._seed_layout(
+            2, "Legacy Author/Legacy Title (2)", [("Missing.epub", b"EPUB")]
+        )
+        os.unlink(self._dir("Legacy Author/Legacy Title (2)/Missing.epub"))
+
+        with (
+            self._wdb() as wdb,
+            self.assertRaisesRegex(ValueError, "Missing.epub"),
+            wdb.batch(),
+        ):
+            wdb.update_path(1)
+            wdb.update_path(2)
+            self.assertTrue(os.path.isfile(self._dir(f"{old}/Legacy.epub")))
+
+        self.assertEqual(self._sql2("SELECT path FROM books WHERE id = 1"), [(old,)])
+        self.assertTrue(os.path.isfile(self._dir(f"{old}/Legacy.epub")))
+        self.assertFalse(os.path.exists(self._dir(new)))
+
     def test_update_title_moves_dir_and_format_files(self):
         self._seed_layout(
             1,

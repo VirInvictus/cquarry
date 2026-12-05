@@ -430,7 +430,10 @@ class _BooksMixin:
                 raise ValueError(f"invalid catalogued format path: {target}")
             if replacement.samefile(target):
                 raise ValueError(f"replacement is the catalogued file: {target}")
-            if any(swap.target == target for swap in self._pending_format_swaps):
+            if any(
+                isinstance(change, _FormatSwap) and change.target == target
+                for change in self._pending_file_changes
+            ):
                 raise ValueError(f"the batch already replaces {target}")
 
             original = None
@@ -457,7 +460,7 @@ class _BooksMixin:
                     "WHERE book = ? AND UPPER(format) = ?",
                     (size, book_id, fmt),
                 )
-            self._pending_format_swaps.append(
+            self._pending_file_changes.append(
                 _FormatSwap(target, replacement, size, expected_digest, original)
             )
         return True

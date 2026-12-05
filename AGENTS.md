@@ -13,6 +13,8 @@ The canonical SQLite database layer and search grammar engine for Calibre; every
 - **Error surfaces follow the workspace CLI machine-surface contract** (`~/.gitrepos/CLAUDE.md`, Throughlines): strict typed errors (`ParseException` for search-grammar failures, `ValueError` with available-names messages for unknown VL/saved-searches) instead of silent wrong answers, and never a traceback for a contract violation. The CLI front ends over this library (CalibreQuarry) carry the exit-contract half of the contract.
 
 ## Programmer-facing contract notes
+- **Book path repair (1.34.0).** `update_path` shares Calibre layout calculation with metadata setters. It refuses occupied destinations and applies reversible filesystem moves under the existing batch commit boundary.
+
 - **List-typed fields.** `get_all_books()` / `get_book()` expose `authors`, `tags`, `languages`, `formats` as native `list[str]` (never comma-joined strings). Downstream code must NOT `.split(",")` them. Multi-valued custom columns are native lists end to end too (1.16): `field()` and `load_custom_column()` return `list[str]`, and `set_custom_column` treats a bare string as ONE value rather than comma-splitting it, so `Doe, John` survives as a single value.
 - **Rows include `size`, `uuid`, `identifiers`.** `get_book()` and `get_all_books()` rows are shape-identical: both carry `size` = SUM(data.uncompressed_size) (may be None on odd schemas), per-book `uuid` ("" on schemas predating the column), and the `identifiers` EAV dict. Never add a field to one and not the other.
 - **Languages follow `item_order`.** A book's `languages` are ordered by `books_languages_link.item_order` (link-id tiebreaker); pre-`item_order` schemas degrade to link-id order; Calibre's ordering contract.

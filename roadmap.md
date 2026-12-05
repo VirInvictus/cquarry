@@ -1183,6 +1183,7 @@ a different survivor).
 
 ## Database discovery with unwritable settings
 
+- [x] **v1.34.0 (2026-12-04)**. Add transactional book-path repair for Quality Check (CalibreQuarry #113).
 - [x] **v1.33.1 (2026-12-03)**. Continue with the resolved database path when saving it fails (#37).
 
 ## Logged hardening candidates (unchanged; trigger-gated, not program phases)
