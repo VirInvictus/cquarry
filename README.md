@@ -11,6 +11,14 @@
 
 This library powers [CalibreQuarry](https://github.com/VirInvictus/CalibreQuarry) (CLI/TUI), [Hermitage](https://github.com/VirInvictus/Hermitage) (GTK4 gallery), [Carrel-calibre-web](https://github.com/VirInvictus/Carrel-calibre-web) (web reader), and [bindery-cli](https://github.com/VirInvictus/bindery-cli) (EPUB repair & audit). By centralizing the search grammar parser and metadata access, cquarry evaluates virtual library definitions and search queries consistently across frontends.
 
+## Installation
+
+Requires Python 3.14 or newer. In a virtual environment:
+
+```sh
+python -m pip install cquarry
+```
+
 ## Features
 
 - **Direct SQLite access.** No `calibredb` binary required, no Calibre Python initialization overhead.
@@ -72,7 +80,7 @@ print(dossier["formats"], dossier["custom_columns"])
 print(dossier["comments"]["plain"])  # comments HTML, already stripped
 ```
 
-Writes live behind an explicit opt-in import:
+Writes live behind an explicit opt-in import. Close Calibre and back up the library (including book files, not just `metadata.db`) before using writable APIs:
 
 ```python
 from cquarry.write import WritableCalibreDB
@@ -120,12 +128,6 @@ unanchored (`~Thriller` also matches a `Crime Thriller` tag), and regex
 values compare raw: accent-insensitive matching (é matching e) belongs to
 the default contains form and to `=` only, so spell accented names the way
 the library stores them.
-
-## Installation
-
-```sh
-pip install cquarry
-```
 
 ## API at a glance
 
