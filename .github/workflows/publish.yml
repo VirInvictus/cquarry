@@ -18,11 +18,16 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.14"
+
+      - name: Verify tag matches package version
+        run: |
+          python -c 'import os, tomllib; from pathlib import Path; version = tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"]; assert os.environ["GITHUB_REF_NAME"] == "v" + version'
 
       - name: Lint (the same gates CI runs on main)
         run: |
@@ -38,6 +43,7 @@ jobs:
     name: Build distribution and publish to PyPI
     needs: test
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     environment:
       name: pypi
       url: https://pypi.org/p/cquarry
@@ -72,6 +78,7 @@ jobs:
     name: Create the GitHub Release from the tag
     needs: build-and-publish
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: write
     steps:
