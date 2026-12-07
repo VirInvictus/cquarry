@@ -75,9 +75,10 @@ with CalibreDB("~/Calibre Library/metadata.db") as db:
 The composed deep fetch combines metadata, formats, custom columns, and annotations:
 
 ```python
-dossier = db.get_book_dossier(42, include_comments=True)
-print(dossier["formats"], dossier["custom_columns"])
-print(dossier["comments"]["plain"])  # comments HTML, already stripped
+with CalibreDB("~/Calibre Library/metadata.db") as db:
+    dossier = db.get_book_dossier(42, include_comments=True)
+    print(dossier["formats"], dossier["custom_columns"])
+    print(dossier["comments"]["plain"])  # comments HTML, already stripped
 ```
 
 Writes live behind an explicit opt-in import. Close Calibre and back up the library (including book files, not just `metadata.db`) before using writable APIs:
@@ -107,9 +108,10 @@ with CalibreDB("~/Calibre Library/metadata.db") as db:
 The grammar is Calibre's, quoting rules included: only double quotes
 (`"..."`) and super-quotes (`"""..."""`) quote a value. Single quotes are
 ordinary characters, and unquoted `(` / `)` are boolean grouping operators,
-so wrapping a pattern in the shell's `'...'` shreds the query into bare
-terms that match nothing. Keep the shell quoting outermost and the grammar
-quoting innermost:
+so single quotes inside the search expression cannot protect regex grouping
+characters. Shell single quotes around the entire expression are fine: the
+shell removes them before passing the expression to the parser. Keep the
+shell quoting outermost and the grammar quoting innermost:
 
 ```sh
 cquarry --search 'tags:"~(Fantasy|SciFi)" or authors:"~(Le Carré)"'
