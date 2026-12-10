@@ -1065,6 +1065,55 @@ class TestRemoveBook(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.temp_dir)
 
+    def test_standalone_file_removal_waits_for_commit(self):
+        from contextlib import closing
+        from pathlib import Path
+        from unittest.mock import patch
+
+        book_dir = Path(self.temp_dir) / "Author/Book (1)"
+        book_dir.mkdir(parents=True)
+        book_file = book_dir / "book.epub"
+        book_file.write_bytes(b"keep me")
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute("UPDATE books SET path = 'Author/Book (1)' WHERE id = 1")
+        with WritableCalibreDB(self.db_path) as wdb:
+            for mode in ("permanent", "trash"):
+                with (
+                    self.subTest(mode=mode),
+                    patch.object(
+                        wdb, "_commit", side_effect=sqlite3.OperationalError("busy")
+                    ),
+                ):
+                    with self.assertRaisesRegex(sqlite3.OperationalError, "busy"):
+                        wdb.remove_book(1, delete_files=mode)
+                    self.assertEqual(book_file.read_bytes(), b"keep me")
+                    self.assertTrue(
+                        wdb.conn.execute("SELECT 1 FROM books WHERE id = 1").fetchone()
+                    )
+                    self.assertEqual(wdb._pending_post_commit, [])
+
+    def test_standalone_removal_retains_retry_after_commit(self):
+        from contextlib import closing
+        from pathlib import Path
+        from unittest.mock import patch
+
+        book_dir = Path(self.temp_dir) / "Author/Book (1)"
+        book_dir.mkdir(parents=True)
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute("UPDATE books SET path = 'Author/Book (1)' WHERE id = 1")
+        with WritableCalibreDB(self.db_path) as wdb:
+            with (
+                patch.object(wdb, "_remove_book_dir", side_effect=OSError("busy")),
+                self.assertRaisesRegex(OSError, "busy"),
+            ):
+                wdb.remove_book(1, delete_files="permanent")
+            self.assertIsNone(
+                wdb.conn.execute("SELECT 1 FROM books WHERE id = 1").fetchone()
+            )
+            self.assertTrue(book_dir.is_dir())
+            wdb._flush_pending_post_commit()
+            self.assertFalse(book_dir.exists())
+
     def _sql(self, query):
         conn = sqlite3.connect(self.db_path)
         try:
@@ -4197,6 +4246,23 @@ class TestOriginalFormat(unittest.TestCase):
             ],
         )
 
+    def test_caught_replacement_failure_rolls_back_its_original_row(self):
+        from pathlib import Path
+        from unittest.mock import patch
+
+        replacement = Path(self.temp_dir) / "replacement.epub"
+        replacement.write_bytes(b"new EPUB")
+        before = self._data()
+        with WritableCalibreDB(self.db_path) as wdb, wdb.batch():
+            with (
+                patch.object(wdb, "set_format", side_effect=RuntimeError("failed")),
+                self.assertRaisesRegex(RuntimeError, "failed"),
+            ):
+                wdb.replace_format_file(1, "EPUB", replacement, preserve_original=True)
+            self.assertEqual(wdb._savepoint_stack, [])
+        self.assertEqual(self._data(), before)
+        self.assertEqual(self.read_file("One - Zed A. Writer.epub"), b"ORIGINAL-BYTES")
+
     def test_replace_format_rolls_back_files_and_rows_if_a_second_swap_fails(self):
         from pathlib import Path
 
@@ -7135,6 +7201,29 @@ class TestBatchSavepointSemantics(_Batch3Fixture):
             [("After",), ("Keep",)],
         )
         self.assertNotIn(("Ghost Author",), self._sql("SELECT name FROM authors"))
+
+    def test_failed_release_keeps_the_savepoint_available_for_rollback(self):
+        with self._wdb() as wdb, wdb.batch():
+            reject_release = True
+
+            def authorize(action, operation, *_args):
+                nonlocal reject_release
+                if (
+                    reject_release
+                    and action == sqlite3.SQLITE_SAVEPOINT
+                    and operation == "RELEASE"
+                ):
+                    reject_release = False
+                    return sqlite3.SQLITE_DENY
+                return sqlite3.SQLITE_OK
+
+            wdb.conn.set_authorizer(authorize)
+            try:
+                with self.assertRaises(sqlite3.DatabaseError), wdb._write_tx():
+                    wdb.conn.execute("INSERT INTO tags (name) VALUES ('Discard')")
+            finally:
+                wdb.conn.set_authorizer(None)
+        self.assertEqual(self._sql("SELECT name FROM tags"), [])
 
     def test_recase_partial_touch_rolls_back(self):
         # The re-case variant: iteration 1 re-cases the shared row

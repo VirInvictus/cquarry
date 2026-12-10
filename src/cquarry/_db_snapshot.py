@@ -3,6 +3,7 @@
 import contextlib
 import os
 import sqlite3
+import tempfile
 import time
 
 from cquarry.helpers import db_uri_ro
@@ -15,35 +16,30 @@ def _backup_into(
     leash: float | None = None,
     retries: int = 10,
 ) -> None:
-    """One consistent backup-API copy (issue #36.6, executing the logged
-    snapshot-retry hardening candidate from the 2026-09-18 watch): step
-    128 pages at a time, optionally leashed (raising TimeoutError past
-    the deadline -- Python's backup retries a busy source forever, so the
-    leash is what bounds a held write lock), and restarting the whole
-    backup on transient SQLITE_IOERR / SQLITE_IOERR_SHORT_READ (upstream
-    ``_backup_database``'s shape: once a step fails with those the backup
-    object is dead, so it restarts; any other error is genuine). The
-    destination is removed between retries."""
+    """Copy via SQLite, sharing one optional deadline across I/O retries."""
+    deadline = time.monotonic() + leash if leash is not None else None
+
+    def check_deadline(*_progress: int) -> None:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("snapshot backup leash tripped")
+
     for attempt in range(retries):
-        deadline = time.monotonic() + leash if leash is not None else None
-
-        def _leash(
-            _status: int,
-            _remaining: int,
-            _total: int,
-            _deadline: float | None = deadline,
-        ) -> None:
-            if _deadline is not None and time.monotonic() > _deadline:
-                raise TimeoutError("snapshot backup leash tripped")
-
+        check_deadline()
         try:
-            src_conn.backup(dst, pages=128, progress=_leash)
+            src_conn.backup(dst, pages=128, progress=check_deadline)
             return
-        except sqlite3.Error as e:
-            transient = "IOERR" in str(e) or "disk I/O error" in str(e).lower()
+        except sqlite3.Error as exc:
+            transient = (
+                getattr(exc, "sqlite_errorname", "")
+                in ("SQLITE_IOERR", "SQLITE_IOERR_SHORT_READ")
+                or "IOERR" in str(exc)
+                or "disk i/o error" in str(exc).lower()
+            )
             if attempt >= retries - 1 or not transient:
                 raise
-            time.sleep(0.2)
+            check_deadline()
+            delay = 0.2 if deadline is None else min(0.2, deadline - time.monotonic())
+            time.sleep(max(0.0, delay))
 
 
 def _snapshot_copy(src_path: str, tmp: str, leash: float = 10.0) -> None:
@@ -62,45 +58,46 @@ def _snapshot_copy(src_path: str, tmp: str, leash: float = 10.0) -> None:
     ``CalibreDB.SNAPSHOT_LEASH`` when Calibre legitimately holds long
     transactions.
     """
-    deadline = time.monotonic() + leash
-
-    def _leash(_status: int, _remaining: int, _total: int) -> None:
-        # Invoked per backup step, busy steps included; raising is how a
-        # caller aborts Python's internal busy-retry loop.
-        if time.monotonic() > deadline:
-            raise TimeoutError("snapshot backup leash tripped")
-
-    src = sqlite3.connect(db_uri_ro(src_path), uri=True)
-    dst = sqlite3.connect(tmp)
-    failure: Exception | None = None
     try:
-        try:
+        with (
+            contextlib.closing(sqlite3.connect(db_uri_ro(src_path), uri=True)) as src,
+            contextlib.closing(sqlite3.connect(tmp)) as dst,
+        ):
             _backup_into(src, dst, leash=leash)
-        except (TimeoutError, sqlite3.Error) as e:
-            failure = e
-    finally:
-        # Close BEFORE discarding: an open handle defeats the unlink on
-        # Windows (review pass).
-        dst.close()
-        src.close()
-    if failure is not None:
+    except BaseException as exc:
         _discard_snapshot(tmp)
-        if isinstance(failure, TimeoutError):
+        if isinstance(exc, TimeoutError):
             raise sqlite3.OperationalError(
                 f"Database is locked (Calibre is running) and no consistent "
                 f"snapshot could be taken within {leash} seconds; release "
                 f"the lock or raise CalibreDB.SNAPSHOT_LEASH"
-            ) from failure
-        raise sqlite3.OperationalError(
-            f"Snapshot backup of {src_path!r} failed ({failure}); the live "
-            f"database is untouched -- retry when the writer settles"
-        ) from failure
+            ) from exc
+        if isinstance(exc, sqlite3.Error):
+            raise sqlite3.OperationalError(
+                f"Snapshot backup of {src_path!r} failed ({exc}); the live "
+                f"database is untouched. Retry when the writer settles."
+            ) from exc
+        raise
+
+
+def _open_snapshot(
+    src_path: str, leash: float, *, prefix: str
+) -> tuple[sqlite3.Connection, str]:
+    """Return an open read-only snapshot and its path, or clean up on failure."""
+    fd, tmp = tempfile.mkstemp(suffix=".db", prefix=prefix)
+    try:
+        os.close(fd)
+        _snapshot_copy(src_path, tmp, leash)
+        return sqlite3.connect(db_uri_ro(tmp), uri=True), tmp
+    except BaseException:
+        _discard_snapshot(tmp)
+        raise
 
 
 def _discard_snapshot(tmp: str) -> None:
     # The failed snapshot's temp artifacts never leak: no CalibreDB holds
     # them yet (callers set their cleanup paths only after a successful
     # copy), so cleanup happens here.
-    for suffix in ("", "-wal", "-shm"):
+    for suffix in ("", "-wal", "-shm", "-journal"):
         with contextlib.suppress(OSError):
             os.unlink(tmp + suffix)

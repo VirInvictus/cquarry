@@ -2581,6 +2581,117 @@ class TestExternalChangesAndBackup(unittest.TestCase):
                 self.assertEqual(copy.count_books(), 1)
                 self.assertEqual(copy.get_book(1)["title"], "One")
 
+    def test_interrupted_backup_preserves_previous_file(self):
+        from pathlib import Path
+        from unittest.mock import patch
+
+        dest = Path(self.temp_dir) / "backup.db"
+        with contextlib.closing(sqlite3.connect(dest)) as previous:
+            previous.execute("CREATE TABLE prior_data (value TEXT)")
+        prior_bytes = dest.read_bytes()
+        paths_before = set(dest.parent.iterdir())
+
+        def interrupt_copy(_src, target):
+            target.execute("CREATE TABLE partial (value TEXT)")
+            raise KeyboardInterrupt
+
+        with (
+            CalibreDB(self.db_path) as db,
+            patch("cquarry.db._backup_into", side_effect=interrupt_copy),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            db.backup_to(dest)
+        self.assertEqual(dest.read_bytes(), prior_bytes)
+        self.assertEqual(set(dest.parent.iterdir()), paths_before)
+
+    def test_backup_cannot_replace_its_source(self):
+        from unittest.mock import patch
+
+        with (
+            CalibreDB(self.db_path) as db,
+            patch("cquarry.db._backup_into") as copy,
+            self.assertRaisesRegex(ValueError, "source"),
+        ):
+            db.backup_to(self.db_path)
+        copy.assert_not_called()
+
+    def test_relative_backup_source_is_bound_when_opened(self):
+        from pathlib import Path
+        from unittest.mock import patch
+
+        other_cwd = Path(self.temp_dir) / "other"
+        other_cwd.mkdir()
+        with contextlib.chdir(self.temp_dir), CalibreDB("metadata.db") as db:
+            with (
+                contextlib.chdir(other_cwd),
+                patch("cquarry.db._backup_into") as copy,
+                self.assertRaisesRegex(ValueError, "source"),
+            ):
+                db.backup_to(self.db_path)
+            copy.assert_not_called()
+
+    def test_snapshot_leash_is_shared_by_io_retries(self):
+        from unittest.mock import patch
+
+        from cquarry._db_snapshot import _backup_into
+
+        elapsed = 0.0
+
+        class RetryingSource:
+            def backup(self, _dst, *, pages, progress):
+                nonlocal elapsed
+                elapsed += 0.5
+                progress(sqlite3.SQLITE_OK, pages, pages)
+                raise sqlite3.OperationalError("disk I/O error")
+
+        def sleep(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        with (
+            patch("cquarry._db_snapshot.time.monotonic", lambda: elapsed),
+            patch("cquarry._db_snapshot.time.sleep", sleep),
+            self.assertRaises(TimeoutError),
+        ):
+            _backup_into(RetryingSource(), None, leash=1)
+        self.assertLess(elapsed, 2)
+
+    def test_failed_snapshot_open_discards_metadata_and_sidecar_temps(self):
+        from pathlib import Path
+        from unittest.mock import Mock, patch
+
+        root = Path(self.temp_dir)
+        notes = root / ".calnotes/notes.db"
+        notes.parent.mkdir()
+        notes.touch()
+        (root / "full-text-search.db").touch()
+        with CalibreDB(self.db_path) as db:
+            for method, args in (
+                (db._open, (self.db_path,)),
+                (db._fts_connect, ()),
+                (db._notes_connect, ()),
+            ):
+                paths_before = set(root.iterdir())
+                locked = Mock()
+                locked.execute.side_effect = sqlite3.OperationalError("database locked")
+
+                def fail_on_snapshot(database, _locked=locked, **_kwargs):
+                    if "cquarry_" in database:
+                        raise sqlite3.OperationalError("open failed")
+                    return _locked
+
+                with (
+                    self.subTest(method=method.__name__),
+                    patch("tempfile.tempdir", self.temp_dir),
+                    patch("cquarry._db_snapshot._snapshot_copy"),
+                    patch("sqlite3.connect", side_effect=fail_on_snapshot),
+                ):
+                    with self.assertRaisesRegex(
+                        sqlite3.OperationalError, "open failed"
+                    ):
+                        method(*args)
+                    self.assertEqual(set(root.iterdir()), paths_before)
+
 
 class TestAnnotationsDecoded(unittest.TestCase):
     """1.23: the decoded renderer-facing annotation view; the
