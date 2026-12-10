@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 from cquarry._write_paths import (
     _construct_file_name,
     _construct_path_name,
+    _PathRepair,
     _place_bytes,
     _place_stream,
     _reject_extension_name,
@@ -32,6 +33,7 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class _FormatSwap:
+    book_id: int
     target: Path
     source: Path
     size: int
@@ -74,10 +76,33 @@ class _FormatSwap:
         except OSError:
             shutil.copy2(self.target, backup)
         if self.original is not None:
-            os.link(backup, self.original)
-            undo.callback(self.original.unlink)
+            self._save_original(backup, self.original, undo)
         os.replace(staged, self.target)
         undo.callback(os.replace, backup, self.target)
+
+    @staticmethod
+    def _save_original(
+        source: Path, original: Path, undo: contextlib.ExitStack
+    ) -> None:
+        try:
+            try:
+                os.link(source, original)
+            except FileExistsError:
+                raise
+            except OSError:
+                with original.open("xb") as output:
+                    undo.callback(original.unlink)
+                    with source.open("rb") as stream:
+                        shutil.copyfileobj(stream, output)
+                    output.flush()
+                    os.fsync(output.fileno())
+                shutil.copystat(source, original)
+            else:
+                undo.callback(original.unlink)
+        except FileExistsError as exc:
+            raise ValueError(
+                f"An untracked original already exists: {original}"
+            ) from exc
 
 
 class _BooksMixin:
@@ -384,7 +409,8 @@ class _BooksMixin:
         Keep the catalogued name. When requested, save the previous bytes as
         ORIGINAL_<FMT> if the book has no such registered format. After planning
         from a file, pass its SHA-256 as expected_digest to refuse a stale swap.
-        The caller keeps the replacement source available until the batch exits.
+        Keep the source available until the batch exits. Commit a pending
+        path change for the same book before replacing its format.
         """
         self._ensure_fts_attached()
         if not self._batch_depth:
@@ -405,6 +431,16 @@ class _BooksMixin:
             raise ValueError(f"replacement must be a nonempty regular file: {source}")
 
         with self._write_tx():
+            if self._has_deferred_layout_work(book_id, fmt) or any(
+                isinstance(change, _PathRepair)
+                and change.book_id == book_id
+                and change.affects_format(fmt)
+                for change in self._pending_file_changes
+            ):
+                raise ValueError(
+                    f"Replace the format for book {book_id} in a separate batch "
+                    "after the queued file work has committed"
+                )
             row = self.conn.execute(
                 "SELECT name FROM data WHERE book = ? AND UPPER(format) = ?",
                 (book_id, fmt),
@@ -456,7 +492,9 @@ class _BooksMixin:
                     (size, book_id, fmt),
                 )
             self._pending_file_changes.append(
-                _FormatSwap(target, replacement, size, expected_digest, original)
+                _FormatSwap(
+                    book_id, target, replacement, size, expected_digest, original
+                )
             )
         return True
 
@@ -660,13 +698,17 @@ class _BooksMixin:
                                 os.path.join(book_dir, f"{old_stem}.{nfmt.lower()}")
                             )
 
-                self._pending_post_commit.append(("fs_op", _sweep_old_stem))
+                self._pending_post_commit.append(
+                    ("book_fs_op", (book_id, fmt, _sweep_old_stem))
+                )
             dest = os.path.join(book_dir, f"{src['name']}.{nfmt.lower()}")
 
             def _place_copy(dest=dest, data=data):
                 _place_bytes(data, dest)
 
-            self._pending_post_commit.append(("fs_op", _place_copy))
+            self._pending_post_commit.append(
+                ("book_fs_op", (book_id, fmt, _place_copy))
+            )
         return True
 
     def restore_original_format(self, book_id: int, original_fmt: str) -> bool:
@@ -724,7 +766,7 @@ class _BooksMixin:
                 with contextlib.suppress(OSError):
                     os.unlink(orig_path)
 
-            self._pending_post_commit.append(("fs_op", _swap))
+            self._pending_post_commit.append(("book_fs_op", (book_id, fmt, _swap)))
             # The ORIGINAL row and its FTS queue entry do not survive a
             # restore (remove_format clears the queue entry).
             self.remove_format(book_id, nfmt)

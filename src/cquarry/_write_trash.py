@@ -386,7 +386,7 @@ class _TrashMixin:
                 os.makedirs(os.path.dirname(dest), exist_ok=True)
                 _place_bytes(data, dest)
 
-            self._pending_post_commit.append(("fs_op", _place))
+            self._pending_post_commit.append(("book_fs_op", (book_id, fmt, _place)))
 
             def _clean_entry(trash_dir=trash_dir, consumed=src):
                 # The trashed file was copied, not moved (the placement is
@@ -573,7 +573,9 @@ class _TrashMixin:
                     shutil.rmtree(book_dir)
                 shutil.move(trash_dir, book_dir)
 
-            self._pending_post_commit.append(("fs_op", _move_back))
+            self._pending_post_commit.append(
+                ("book_fs_op", (book_id, None, _move_back))
+            )
 
     # Upstream's library-local trash directory (constants.py TRASH_DIR_NAME);
     # a plain shutil.move target, so stdlib-only trash is exact parity.

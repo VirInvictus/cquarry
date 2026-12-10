@@ -113,8 +113,9 @@ class WritableCalibreDB(
         # The ONE post-commit filesystem queue (1.29.5, issue #16): every
         # deferred disk mutation lands here in CAUSAL order -- ("removal",
         # (book_id, path, mode)) from remove_book, ("relayout", op_tuple)
-        # from update_title/set_authors's path re-lays, ("fs_op", callable)
-        # from set_cover/remove_cover and the original-format/trash verbs.
+        # from update_title/set_authors's path re-lays, ("cover", (dir, callable))
+        # from set_cover/remove_cover, and ("book_fs_op", (book_id, fmt, callable))
+        # for path-sensitive file placement. Other work uses ("fs_op", callable).
         # Flushed in list order after the outermost COMMIT (a rollback
         # drops everything queued); the old three type-grouped queues
         # flushed in a fixed removals->relayouts->fs_ops order that broke

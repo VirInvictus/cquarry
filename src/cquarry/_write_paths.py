@@ -165,14 +165,25 @@ def _place_bytes(data: bytes, dest: str) -> None:
         os.close(dfd)
 
 
+def _remove_empty_directory(path: Path) -> None:
+    with contextlib.suppress(OSError):
+        path.rmdir()
+
+
 @dataclass(frozen=True)
 class _PathRepair:
+    book_id: int
     root: Path
     old_rel: str
     new_rel: str
     renames: list[tuple[str, str]]
     new_stem: str
     has_formats: bool
+
+    def affects_format(self, fmt: str) -> bool:
+        return self.old_rel != self.new_rel or any(
+            renamed.upper() == fmt for renamed, _ in self.renames
+        )
 
     def install(
         self, cleanup: contextlib.ExitStack, undo: contextlib.ExitStack
@@ -204,6 +215,10 @@ class _PathRepair:
                 undo.callback(new.parent.rmdir)
             os.rename(old, new)
             undo.callback(os.rename, new, old)
+            if old.parent not in (new.parent, self.root):
+                # Undo runs before cleanup. On rollback the old parent again
+                # contains the book, so the attempted rmdir leaves it intact.
+                cleanup.callback(_remove_empty_directory, old.parent)
 
         for fmt, name in self.renames:
             if any(not part or Path(part).name != part for part in (name, fmt)):
@@ -281,13 +296,13 @@ class _PathsMixin:
             )
             self._mark_dirty(book_id)
 
-            def _place(book_dir=book_dir, data=data):
+            def _place(book_dir, data=data):
                 os.makedirs(book_dir, exist_ok=True)
                 _place_bytes(data, os.path.join(book_dir, "cover.jpg"))
                 with contextlib.suppress(OSError):
                     os.unlink(os.path.join(book_dir, "cover.png"))
 
-            self._pending_post_commit.append(("fs_op", _place))
+            self._pending_post_commit.append(("cover", (book_dir, _place)))
         return True
 
     def remove_cover(self, book_id: int) -> bool:
@@ -308,14 +323,14 @@ class _PathsMixin:
                 )
                 self._mark_dirty(book_id)
 
-            def _remove(book_dir=book_dir):
-                if book_dir is None:
-                    return
-                for name in ("cover.jpg", "cover.png"):
-                    with contextlib.suppress(OSError):
-                        os.unlink(os.path.join(book_dir, name))
+            if book_dir is not None:
 
-            self._pending_post_commit.append(("fs_op", _remove))
+                def _remove(book_dir):
+                    for name in ("cover.jpg", "cover.png"):
+                        with contextlib.suppress(OSError):
+                            os.unlink(os.path.join(book_dir, name))
+
+                self._pending_post_commit.append(("cover", (book_dir, _remove)))
         return changed
 
     def _book_dir_path(self, book_id: int) -> str | None:
@@ -404,6 +419,16 @@ class _PathsMixin:
         old_rel = old_row["path"] or ""
         if old_rel == new_rel and not renames:
             return False
+        if repair and (
+            self._has_deferred_layout_work(book_id)
+            or (
+                old_rel != new_rel
+                and any(
+                    change.book_id == book_id for change in self._pending_file_changes
+                )
+            )
+        ):
+            raise ValueError(f"Repair the path for book {book_id} in a separate batch")
         if repair and old_rel:
             parts = old_rel.split("/")
             if len(parts) != 2 or any(part in ("", ".", "..") for part in parts):
@@ -431,6 +456,7 @@ class _PathsMixin:
         if repair:
             self._pending_file_changes.append(
                 _PathRepair(
+                    book_id,
                     Path(self.db_path).parent.resolve(),
                     old_rel,
                     new_rel,
@@ -448,28 +474,67 @@ class _PathsMixin:
         self._pending_post_commit.append(("relayout", op))
         return True
 
+    def _has_deferred_layout_work(self, book_id: int, fmt: str | None = None) -> bool:
+        for kind, op in self._pending_post_commit:
+            if kind == "relayout" and op[0] == book_id:
+                _, old, new, renames, _ = op
+                if (
+                    fmt is None
+                    or old != new
+                    or any(f.upper() == fmt for f, _ in renames)
+                ):
+                    return True
+            elif kind == "book_fs_op" and op[0] == book_id:
+                if fmt is None or op[1] is None or op[1] == fmt:
+                    return True
+        return False
+
+    def _retarget_repaired_covers(self) -> None:
+        """Point queued cover changes at directories moved before commit."""
+        library = os.path.dirname(self.db_path)
+        moves = {
+            os.path.normcase(
+                os.path.normpath(os.path.join(library, change.old_rel))
+            ): os.path.join(library, change.new_rel)
+            for change in self._pending_file_changes
+            if isinstance(change, _PathRepair)
+            and change.old_rel
+            and change.old_rel != change.new_rel
+        }
+        if not moves:
+            return
+        for index, (kind, op) in enumerate(self._pending_post_commit):
+            if kind == "cover":
+                book_dir, apply = op
+                new = moves.get(os.path.normcase(os.path.normpath(book_dir)))
+                if new is not None:
+                    self._pending_post_commit[index] = (kind, (new, apply))
+
     def _flush_pending_post_commit(self) -> None:
-        """Run the deferred filesystem work in CAUSAL order (issue #16):
-        one FIFO queue holds the removals, path re-lays, and file
-        placements/removals in exactly the order their SQL operations
-        ran, so a cover queued before a rename rides the rename's move
-        and a removal queued after it trashes the renamed directory.
-        Called only after the outermost COMMIT: a rollback that
-        resurrected rows drops the queue instead. An op that raises
-        leaves the queue populated for a retried flush (every verb is
-        idempotent: removals and re-lays skip missing sources, and the
-        trash-restore move skips an already-moved source so a retry can
-        never rmtree the restored book); the clear runs only after the
-        whole pass."""
+        """Run deferred file work in call order after the outermost commit.
+
+        If an operation fails, retry it and the remaining entries. Replaying
+        a cover write after a successful move could recreate the old directory.
+        """
         pending = self._pending_post_commit
-        for kind, op in pending:
-            if kind == "removal":
-                self._remove_book_dir(*op)
-            elif kind == "relayout":
-                self._apply_relayout(op)
-            else:  # "fs_op": the deferred closure itself
-                op()
-        pending.clear()
+        completed = 0
+        try:
+            for kind, op in pending:
+                if kind == "removal":
+                    self._remove_book_dir(*op)
+                elif kind == "relayout":
+                    self._apply_relayout(op)
+                elif kind == "cover":
+                    book_dir, apply = op
+                    apply(book_dir)
+                elif kind == "book_fs_op":
+                    _book_id, _fmt, apply = op
+                    apply()
+                else:  # "fs_op": the deferred closure itself
+                    op()
+                completed += 1
+        finally:
+            del pending[:completed]
 
     def _apply_relayout(self, op: tuple) -> None:
         """The filesystem half of one re-lay: dir rename, file renames,
