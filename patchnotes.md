@@ -1,3 +1,13 @@
+## v1.34.2 (2026-12-10)
+
+- Validate trash entry IDs and format codes before resolving paths. Restore
+  a single catalogue row per format, preserve duplicate files, ignore
+  bookkeeping files, and handle missing timestamps and legacy covers.
+  Restoring one format keeps other formats in the trash (#56).
+- Confine extra-file reads and writes to the book's data directory. Keep
+  existing directories intact during rename and use unique staging files
+  for extra-file writes (#57).
+
 ## v1.34.1 (2026-12-10)
 
 - Keep book files in place if a standalone removal fails to commit (#42).

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import shutil
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -15,7 +16,16 @@ from cquarry._write_paths import (
     _place_bytes,
 )
 from cquarry._write_tx import _normalize_pubdate
-from cquarry.helpers import title_sort
+from cquarry.helpers import _contained_path, title_sort
+
+_COLLISION_SUFFIX = re.compile(r"\.collision-[1-9]\d*$")
+
+
+def _trash_format_code(fmt: str) -> str:
+    code = fmt.strip().upper() if isinstance(fmt, str) else ""
+    if not code.replace("_", "").isalnum():
+        raise ValueError(f"Invalid trash format code: {fmt!r}")
+    return code
 
 
 def _opf_localname(tag: str) -> str:
@@ -246,14 +256,20 @@ class _TrashMixin:
     # Upstream's reserved names inside a trashed book directory: every other
     # extension-bearing file is a format to re-register (backend.py
     # get_metadata_for_trash_book).
-    _TRASH_RESERVED_NAMES = frozenset({"cover.jpg", "cover.png", "metadata.opf"})
+    _TRASH_RESERVED_NAMES = frozenset(
+        {"cover.jpg", "cover.png", "metadata.json", "metadata.opf"}
+    )
 
     def _trash_entry_path(self, category: str, book_id: int) -> str:
         if category not in self._TRASH_CATEGORIES:
             raise ValueError(
                 f"category must be 'b' (books) or 'f' (formats), got {category!r}"
             )
-        return os.path.join(self._trash_root(), category, str(book_id))
+        if isinstance(book_id, bool) or not isinstance(book_id, int) or book_id < 0:
+            raise ValueError(f"Invalid trash book ID: {book_id!r}")
+        return _contained_path(
+            os.path.dirname(self.db_path), self._TRASH_DIR_NAME, category, str(book_id)
+        )
 
     def copy_format_from_trash(self, book_id: int, fmt: str, dest: str) -> str:
         """Copy a trashed format file out of the trash to ``dest``.
@@ -265,10 +281,8 @@ class _TrashMixin:
         bare extension (``.caltrash/f/<book_id>/<fmt>``), so ``fmt`` is
         case-insensitive. Raises ValueError when the entry or the format
         file is missing."""
-        fmt = (fmt or "").strip().upper()
-        if not fmt:
-            raise ValueError("Format must not be empty")
-        src = os.path.join(self._trash_entry_path("f", book_id), fmt.lower())
+        fmt = _trash_format_code(fmt)
+        src = _contained_path(self._trash_entry_path("f", book_id), fmt.lower())
         if not os.path.isfile(src):
             raise ValueError(f"No {fmt} format in the trash for book {book_id}")
         dest = os.path.abspath(os.path.expanduser(dest))
@@ -291,7 +305,17 @@ class _TrashMixin:
             raise ValueError(f"Book {book_id} is not in the trash")
         dest = os.path.abspath(os.path.expanduser(dest))
         os.makedirs(dest, exist_ok=True)
-        shutil.copytree(src, dest, dirs_exist_ok=True)
+
+        def ignore_junctions(directory, names):
+            return [
+                name
+                for name in names
+                if os.path.isjunction(os.path.join(directory, name))
+            ]
+
+        shutil.copytree(
+            src, dest, symlinks=True, ignore=ignore_junctions, dirs_exist_ok=True
+        )
         return dest
 
     def delete_trash_entry(self, book_id: int, category: str) -> bool:
@@ -322,16 +346,14 @@ class _TrashMixin:
         machinery), and the trash entry directory is removed once only its
         ``metadata.json`` bookkeeping file remains. Raises ValueError when
         the book, its path, or the trashed file is missing."""
-        fmt = (fmt or "").strip().upper()
-        if not fmt:
-            raise ValueError("Format must not be empty")
+        fmt = _trash_format_code(fmt)
+        trash_dir = self._trash_entry_path("f", book_id)
         # ATTACH must precede the transaction (see _ensure_fts_attached):
         # set_format's queue write joins it.
         self._ensure_fts_attached()
         with self.batch():
             self._require_book(book_id)
-            trash_dir = self._trash_entry_path("f", book_id)
-            src = os.path.join(trash_dir, fmt.lower())
+            src = _contained_path(trash_dir, fmt.lower())
             if not os.path.isfile(src):
                 raise ValueError(f"No {fmt} format in the trash for book {book_id}")
             with open(src, "rb") as f:
@@ -374,8 +396,11 @@ class _TrashMixin:
                 with contextlib.suppress(OSError):
                     os.unlink(consumed)
                 with contextlib.suppress(OSError):
-                    if len(os.listdir(trash_dir)) <= 1:
-                        shutil.rmtree(trash_dir)
+                    remaining = os.listdir(trash_dir)
+                    if remaining == ["metadata.json"]:
+                        os.unlink(os.path.join(trash_dir, "metadata.json"))
+                    if not remaining or remaining == ["metadata.json"]:
+                        os.rmdir(trash_dir)
 
             self._pending_post_commit.append(("fs_op", _clean_entry))
         return True
@@ -391,9 +416,9 @@ class _TrashMixin:
         verbatim over the recomputed one), tags, identifiers (the uuid
         scheme becomes the preserved per-book ``uuid``), comments,
         publisher, languages, pubdate, timestamp, series + index, and
-        rating. Every other extension-bearing file in the entry is
-        re-registered in ``data`` under its stored stem and queued for FTS
-        re-extraction; a cover file sets ``has_cover``. The directory moves
+        rating. The restore registers one regular file per format and
+        preserves duplicate files on disk. Only ``cover.jpg`` sets
+        ``has_cover``. The directory moves
         back to its ``Author/Title (id)`` place only after the rows COMMIT
         (deferred inside a :meth:`batch`), and the OPF-resync queue entry
         has Calibre regenerate a fresh sidecar on next start.
@@ -403,6 +428,7 @@ class _TrashMixin:
         are a recorded decline). Raises ValueError when the id is live, the
         trash entry is missing, or the entry carries no ``metadata.opf``.
         """
+        trash_dir = self._trash_entry_path("b", book_id)
         # ATTACH must precede the transaction (see _ensure_fts_attached).
         self._ensure_fts_attached()
         with self.batch():
@@ -413,10 +439,9 @@ class _TrashMixin:
                 is not None
             ):
                 raise ValueError(f"A book with the id {book_id} already exists")
-            trash_dir = self._trash_entry_path("b", book_id)
             if not os.path.isdir(trash_dir):
                 raise ValueError(f"Book {book_id} is not in the trash")
-            opf_path = os.path.join(trash_dir, "metadata.opf")
+            opf_path = _contained_path(trash_dir, "metadata.opf")
             if not os.path.isfile(opf_path):
                 raise ValueError(
                     f"Book {book_id}'s trash entry has no metadata.opf; the row "
@@ -441,7 +466,9 @@ class _TrashMixin:
                     meta["author_sort"] or "",
                     meta["series_index"] if meta["series_index"] is not None else 1.0,
                     _normalize_pubdate(meta["pubdate"]),
-                    _normalize_pubdate(meta["timestamp"]),
+                    _normalize_pubdate(meta["timestamp"])
+                    if meta["timestamp"]
+                    else self._now(),
                     rel_path,
                     self._now(),
                 ),
@@ -482,24 +509,35 @@ class _TrashMixin:
                 # The OPF carries the internal 0-10 value; set_rating takes
                 # stars and stores it back verbatim.
                 self.set_rating(book_id, meta["rating"] / 2)
-            for name in sorted(os.listdir(trash_dir)):
+            names = sorted(
+                os.listdir(trash_dir),
+                key=lambda name: (
+                    bool(_COLLISION_SUFFIX.search(os.path.splitext(name)[0])),
+                    name,
+                ),
+            )
+            seen_formats: set[str] = set()
+            for name in names:
                 path = os.path.join(trash_dir, name)
-                if name in self._TRASH_RESERVED_NAMES or not os.path.isfile(path):
+                if (
+                    name.lower() in self._TRASH_RESERVED_NAMES
+                    or os.path.islink(path)
+                    or not os.path.isfile(path)
+                ):
                     continue
                 stem, dot_ext = os.path.splitext(name)
-                ext = dot_ext[1:]
-                if not ext:
+                fmt = dot_ext[1:].upper()
+                if not fmt or fmt in seen_formats:
                     continue
+                seen_formats.add(fmt)
                 self.conn.execute(
                     "INSERT INTO data (book, format, uncompressed_size, name) "
                     "VALUES (?, ?, ?, ?)",
-                    (book_id, ext.upper(), os.path.getsize(path), stem),
+                    (book_id, fmt, os.path.getsize(path), stem),
                 )
-                self._mark_fts_dirty(book_id, ext.upper())
-            if any(
-                os.path.isfile(os.path.join(trash_dir, cover))
-                for cover in ("cover.jpg", "cover.png")
-            ):
+                self._mark_fts_dirty(book_id, fmt)
+            cover = os.path.join(trash_dir, "cover.jpg")
+            if not os.path.islink(cover) and os.path.isfile(cover):
                 self.conn.execute(
                     "UPDATE books SET has_cover = 1 WHERE id = ?", (book_id,)
                 )

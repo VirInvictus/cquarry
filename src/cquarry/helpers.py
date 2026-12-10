@@ -10,6 +10,7 @@ import re
 import struct
 import sys
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
@@ -284,12 +285,32 @@ def safe_data_relpath(relpath: str) -> list[str] | None:
     if not isinstance(relpath, str) or not relpath.strip():
         return None
     normalized = relpath.replace("\\", "/")
-    if normalized.startswith("/"):
+    if normalized.startswith("/") or os.path.splitdrive(normalized)[0]:
         return None
     parts = list(normalized.split("/"))
     if any(p in ("", ".", "..") for p in parts):
         return None
     return parts
+
+
+def _contained_path(base: str, *parts: str) -> str:
+    """Join validated components without following links beneath the base."""
+    root = Path(base).absolute()
+    child = root
+    for part in parts:
+        child /= part
+        if child.is_symlink() or child.is_junction():
+            raise ValueError(f"Linked path is not allowed: {child}")
+    if not child.resolve().is_relative_to(root.resolve()):
+        raise ValueError(f"Path is outside its directory: {child}")
+    return os.fspath(child)
+
+
+def _data_directory(library: str, book_path: str) -> str:
+    parts = safe_data_relpath(book_path)
+    if parts is None:
+        raise ValueError(f"Unsafe book directory: {book_path!r}")
+    return _contained_path(library, *parts, "data")
 
 
 def color(text: str, code: str) -> str:

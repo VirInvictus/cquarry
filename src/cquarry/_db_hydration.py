@@ -9,12 +9,15 @@ import json
 import os
 import re
 import sqlite3
+import stat
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
 
 from cquarry.helpers import (
     SENTINEL_DATE_PREFIXES,
+    _contained_path,
+    _data_directory,
     isbn_normalize,
     safe_data_relpath,
     strip_html,
@@ -715,7 +718,7 @@ class _HydrationMixin:
         return out
 
     def list_data_files(self, book_id: int) -> list[dict[str, Any]]:
-        """Every file under the book's ``data/`` directory (upstream's
+        """Every regular file under the book's ``data/`` directory (upstream's
         extra-files family, the ``DATA_FILE_PATTERN`` half the content
         server serves): ``[{relpath, path, size, mtime}]``.
 
@@ -730,13 +733,21 @@ class _HydrationMixin:
         if data_dir is None:
             return []
         out: list[dict[str, Any]] = []
-        for dirpath, _dirnames, filenames in os.walk(data_dir):
+        for dirpath, dirnames, filenames in os.walk(data_dir):
+            dirnames[:] = [
+                name
+                for name in dirnames
+                if not os.path.islink(os.path.join(dirpath, name))
+                and not os.path.isjunction(os.path.join(dirpath, name))
+            ]
             for name in filenames:
                 path = os.path.join(dirpath, name)
                 relpath = os.path.relpath(path, data_dir).replace(os.sep, "/")
                 try:
-                    st = os.stat(path)
+                    st = os.stat(path, follow_symlinks=False)
                 except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode):
                     continue
                 out.append(
                     {
@@ -754,8 +765,7 @@ class _HydrationMixin:
         None when absent.
 
         ``relpath`` is the forward-slash path under ``data/``; traversal
-        guards reject absolute spellings and any ``..`` component (a
-        ``ValueError``, not a read outside the book). The bytes sibling of
+        guards raise ``ValueError`` for unsafe paths or linked components. The bytes sibling of
         :meth:`read_backup`, for the files upstream's content server
         serves under ``data/``.
         """
@@ -769,27 +779,15 @@ class _HydrationMixin:
             return None
 
     def _book_data_dir(self, book_id: int) -> str | None:
-        """The book's ``data/`` directory, or None when the book/dir is absent."""
+        """The book's ``data/`` path, even before the directory exists."""
         cur = self.conn.cursor()
         brow = cur.execute("SELECT path FROM books WHERE id = ?", (book_id,)).fetchone()
         if brow is None:
             raise ValueError(f"Book {book_id} not found")
         if not brow["path"]:
             return None
-        book_dir = os.path.join(
-            os.path.dirname(os.path.abspath(self.db_path)), brow["path"]
-        )
-        data_dir = os.path.join(book_dir, "data")
-        return data_dir if os.path.isdir(data_dir) else None
-
-    @staticmethod
-    def _safe_data_relpath(relpath: str) -> list[str] | None:
-        """Split a ``data/`` relpath into components, None when unsafe.
-
-        Absolute spellings, empty components, ``.``, and ``..`` all refuse:
-        the guard both the read and the write side share.
-        """
-        return safe_data_relpath(relpath)
+        library = os.path.dirname(os.path.abspath(self.db_path))
+        return _data_directory(library, brow["path"])
 
     def _resolve_data_file(self, book_id: int, relpath: str) -> str | None:
         """Resolve one data-file relpath to an absolute path, safely.
@@ -797,13 +795,13 @@ class _HydrationMixin:
         None when the book has no data dir or the file does not exist;
         ``ValueError`` for an unsafe relpath (the guard both sides share).
         """
-        parts = self._safe_data_relpath(relpath)
+        parts = safe_data_relpath(relpath)
         if parts is None:
             raise ValueError(f"Unsafe data-file path: {relpath!r}")
         data_dir = self._book_data_dir(book_id)
         if data_dir is None:
             return None
-        path = os.path.join(data_dir, *parts)
+        path = _contained_path(data_dir, *parts)
         if not os.path.isfile(path):
             return None
         return path
