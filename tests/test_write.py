@@ -2949,6 +2949,121 @@ class TestPathRelaying(_WriteSideFixture, unittest.TestCase):
             self.assertEqual(stream.read(), b"COVER")
         self.assertEqual(self._sql2("SELECT book FROM metadata_dirtied"), [(1,)])
 
+    def test_update_path_removes_emptied_author_directory(self):
+        self._seed_layout(
+            1, "Legacy Author/Legacy Title (1)", [("Legacy.epub", b"EPUB")]
+        )
+        with self._wdb() as wdb:
+            self.assertTrue(wdb.update_path(1))
+        self.assertFalse(os.path.exists(self._dir("Legacy Author")))
+
+    def test_cover_queued_before_path_repair_follows_the_book(self):
+        from pathlib import Path
+
+        old = "Legacy Author/Legacy Title (1)"
+        new = "Zed A. Writer/Old Title (1)"
+        self._seed_layout(1, old, [("Legacy.epub", b"EPUB")])
+        with self._wdb() as wdb, wdb.batch():
+            wdb.set_cover(1, _JPEG_1295)
+            self.assertTrue(wdb.update_path(1))
+        self.assertEqual(Path(self._dir(f"{new}/cover.jpg")).read_bytes(), _JPEG_1295)
+        self.assertFalse(os.path.exists(self._dir(old)))
+
+    def test_retry_keeps_files_after_cover_repair_and_title_move(self):
+        from pathlib import Path
+
+        old = "Legacy Author/Legacy Title (1)"
+        final = "Zed A. Writer/New Title (1)"
+        self._seed_layout(1, old, [("Legacy.epub", b"EPUB")])
+        with self._wdb() as wdb:
+            with self.assertRaisesRegex(OSError, "retry"), wdb.batch():
+                wdb.set_cover(1, _JPEG_1295)
+                wdb.update_path(1)
+                wdb.update_title(1, "New Title")
+
+                def fail_flush():
+                    raise OSError("retry")
+
+                wdb._pending_post_commit.append(("fs_op", fail_flush))
+            with self.assertRaisesRegex(OSError, "retry"):
+                wdb._flush_pending_post_commit()
+        book_dir = Path(self._dir(final))
+        self.assertEqual((book_dir / "cover.jpg").read_bytes(), _JPEG_1295)
+        self.assertEqual(
+            (book_dir / "New Title - Zed A. Writer.epub").read_bytes(), b"EPUB"
+        )
+        self.assertFalse(os.path.exists(self._dir(old)))
+
+    def test_cover_removal_queued_before_path_repair_follows_the_book(self):
+        from pathlib import Path
+
+        old = "Legacy Author/Legacy Title (1)"
+        new = "Zed A. Writer/Old Title (1)"
+        self._seed_layout(1, old, [("Legacy.epub", b"EPUB")])
+        Path(self._dir(f"{old}/cover.jpg")).write_bytes(_JPEG_1295)
+        with self._wdb() as wdb:
+            wdb.set_has_cover(1, True)
+            with wdb.batch():
+                self.assertTrue(wdb.remove_cover(1))
+                self.assertTrue(wdb.update_path(1))
+        self.assertFalse(os.path.exists(self._dir(f"{new}/cover.jpg")))
+
+    def test_replacement_after_a_queued_relayout_requires_separate_batch(self):
+        from pathlib import Path
+
+        old = "Zed A. Writer/Old Title (1)"
+        new = "Zed A. Writer/New Title (1)"
+        self._seed_layout(1, old, [("Old Title - Zed A. Writer.epub", b"EPUB")])
+        replacement = Path(self.temp_dir) / "replacement.epub"
+        replacement.write_bytes(b"updated")
+        with self._wdb() as wdb:
+            with wdb.batch():
+                wdb.update_title(1, "New Title")
+                with self.assertRaisesRegex(ValueError, "separate batch"):
+                    wdb.replace_format_file(1, "EPUB", replacement)
+            path = Path(self._dir(f"{new}/New Title - Zed A. Writer.epub"))
+            self.assertEqual(path.read_bytes(), b"EPUB")
+            self.assertTrue(wdb.replace_format_file(1, "EPUB", replacement))
+            self.assertEqual(path.read_bytes(), b"updated")
+
+    def test_path_repair_after_same_book_replacement_requires_separate_batch(self):
+        from pathlib import Path
+
+        old = "Legacy Author/Legacy Title (1)"
+        self._seed_layout(1, old, [("Legacy.epub", b"EPUB")])
+        replacement = Path(self.temp_dir) / "replacement.epub"
+        replacement.write_bytes(b"updated")
+        with self._wdb() as wdb:
+            with wdb.batch():
+                wdb.replace_format_file(1, "EPUB", replacement)
+                with self.assertRaisesRegex(ValueError, "separate batch"):
+                    wdb.update_path(1)
+            self.assertTrue(wdb.update_path(1))
+        path = Path(
+            self._dir("Zed A. Writer/Old Title (1)/Old Title - Zed A. Writer.epub")
+        )
+        self.assertEqual(path.read_bytes(), b"updated")
+
+    def test_original_restore_before_path_repair_requires_separate_batch(self):
+        from pathlib import Path
+
+        old = "Legacy Author/Legacy Title (1)"
+        self._seed_layout(
+            1,
+            old,
+            [("Legacy.epub", b"modified"), ("Legacy.original_epub", b"original")],
+        )
+        with self._wdb() as wdb:
+            with wdb.batch():
+                self.assertTrue(wdb.restore_original_format(1, "ORIGINAL_EPUB"))
+                with self.assertRaisesRegex(ValueError, "separate batch"):
+                    wdb.update_path(1)
+            self.assertTrue(wdb.update_path(1))
+        path = Path(
+            self._dir("Zed A. Writer/Old Title (1)/Old Title - Zed A. Writer.epub")
+        )
+        self.assertEqual(path.read_bytes(), b"original")
+
     def test_update_path_refuses_an_occupied_directory_without_losing_files(self):
         old = "Legacy Author/Legacy Title (1)"
         new = "Zed A. Writer/Old Title (1)"
@@ -4164,6 +4279,10 @@ class TestOriginalFormat(unittest.TestCase):
             """
             CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, sort TEXT,
                 timestamp TEXT, last_modified TEXT, path TEXT);
+            CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT);
+            CREATE TABLE books_authors_link (id INTEGER PRIMARY KEY, book INTEGER, author INTEGER);
+            INSERT INTO authors VALUES (1, 'Zed A. Writer');
+            INSERT INTO books_authors_link VALUES (1, 1, 1);
             CREATE TABLE data (id INTEGER PRIMARY KEY, book INTEGER,
                 format TEXT, uncompressed_size INTEGER, name TEXT);
             CREATE TABLE metadata_dirtied (id INTEGER PRIMARY KEY,
@@ -4244,6 +4363,112 @@ class TestOriginalFormat(unittest.TestCase):
                 ("EPUB", 8, "One - Zed A. Writer"),
                 ("ORIGINAL_EPUB", 14, "One - Zed A. Writer"),
             ],
+        )
+
+    def test_repairing_another_format_can_share_the_replacement_batch(self):
+        from pathlib import Path
+
+        replacement = Path(self.temp_dir) / "replacement.epub"
+        replacement.write_bytes(b"replacement")
+        self.write_file("Legacy.pdf", b"pdf")
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.add_format(1, "PDF", "Legacy", 3)
+            with wdb.batch():
+                self.assertTrue(wdb.update_path(1))
+                self.assertTrue(wdb.replace_format_file(1, "EPUB", replacement))
+        self.assertEqual(self.read_file("One - Zed A. Writer.epub"), b"replacement")
+        self.assertEqual(self.read_file("One - Zed A. Writer.pdf"), b"pdf")
+
+    def test_sqlite_automatic_rollback_restores_files_and_discards_queue(self):
+        from pathlib import Path
+        from unittest.mock import patch
+
+        replacement = Path(self.temp_dir) / "replacement.epub"
+        replacement.write_bytes(b"replacement")
+        with WritableCalibreDB(self.db_path) as wdb:
+            connection = wdb.conn
+
+            class AutoRollback:
+                def __getattr__(self, name):
+                    return getattr(connection, name)
+
+                def commit(self):
+                    connection.rollback()
+                    raise sqlite3.OperationalError("database or disk is full")
+
+            with (
+                patch.object(wdb, "conn", AutoRollback()),
+                self.assertRaisesRegex(sqlite3.OperationalError, "disk is full"),
+                wdb.batch(),
+            ):
+                wdb.replace_format_file(1, "EPUB", replacement, preserve_original=True)
+                wdb._pending_post_commit.append(("fs_op", lambda: None))
+            self.assertEqual(wdb._pending_post_commit, [])
+        self.assertEqual(self.read_file("One - Zed A. Writer.epub"), b"ORIGINAL-BYTES")
+        self.assertFalse(
+            (Path(self.book_dir) / "One - Zed A. Writer.original_epub").exists()
+        )
+
+    def test_replace_format_preserves_original_without_hard_links(self):
+        import errno
+        from pathlib import Path
+        from unittest.mock import patch
+
+        replacement = Path(self.temp_dir) / "replacement.epub"
+        replacement.write_bytes(b"replacement")
+        with (
+            WritableCalibreDB(self.db_path) as wdb,
+            patch("os.link", side_effect=OSError(errno.EOPNOTSUPP, "no hard links")),
+        ):
+            wdb.replace_format_file(1, "EPUB", replacement, preserve_original=True)
+        self.assertEqual(self.read_file("One - Zed A. Writer.epub"), b"replacement")
+        self.assertEqual(
+            self.read_file("One - Zed A. Writer.original_epub"), b"ORIGINAL-BYTES"
+        )
+
+    def test_replace_format_rolls_back_the_original_copy_on_later_failure(self):
+        import errno
+        from pathlib import Path
+        from unittest.mock import patch
+
+        replacement = Path(self.temp_dir) / "replacement.epub"
+        replacement.write_bytes(b"replacement")
+        other = Path(self.temp_dir) / "other.pdf"
+        other.write_bytes(b"new pdf")
+        self.write_file("One - Zed A. Writer.pdf", b"old pdf")
+        with (
+            WritableCalibreDB(self.db_path) as wdb,
+            patch("os.link", side_effect=OSError(errno.EOPNOTSUPP, "no hard links")),
+        ):
+            wdb.add_format(1, "PDF", "One - Zed A. Writer", 7)
+            before = self._data()
+            with self.assertRaises(OSError), wdb.batch():
+                wdb.replace_format_file(1, "EPUB", replacement, preserve_original=True)
+                wdb.replace_format_file(1, "PDF", other)
+                other.unlink()
+        self.assertEqual(self._data(), before)
+        self.assertEqual(self.read_file("One - Zed A. Writer.epub"), b"ORIGINAL-BYTES")
+        self.assertEqual(self.read_file("One - Zed A. Writer.pdf"), b"old pdf")
+        self.assertFalse(
+            (Path(self.book_dir) / "One - Zed A. Writer.original_epub").exists()
+        )
+
+    def test_replace_format_refuses_untracked_original_file(self):
+        from pathlib import Path
+
+        replacement = Path(self.temp_dir) / "replacement.epub"
+        replacement.write_bytes(b"replacement")
+        self.write_file("One - Zed A. Writer.original_epub", b"uncatalogued")
+        before = self._data()
+        with (
+            WritableCalibreDB(self.db_path) as wdb,
+            self.assertRaisesRegex(ValueError, "already exists"),
+        ):
+            wdb.replace_format_file(1, "EPUB", replacement, preserve_original=True)
+        self.assertEqual(self._data(), before)
+        self.assertEqual(self.read_file("One - Zed A. Writer.epub"), b"ORIGINAL-BYTES")
+        self.assertEqual(
+            self.read_file("One - Zed A. Writer.original_epub"), b"uncatalogued"
         )
 
     def test_caught_replacement_failure_rolls_back_its_original_row(self):
@@ -5503,13 +5728,11 @@ class TestRestoreFromTrash(unittest.TestCase):
                 raise OSError("transient")
 
             wdb._pending_post_commit.append(("fs_op", boom))
-        # The exit flush ran the restore's move, then the raiser; the
-        # queue kept both entries.
+        # The exit flush ran the restore's move and retained the failing entry.
         trash_dir = os.path.join(self.temp_dir, ".caltrash", "b", "3")
         self.assertFalse(os.path.isdir(trash_dir))  # moved out
         self.assertTrue(os.path.isdir(book_dir))  # and landed
-        # The retry re-runs the move against its consumed source: it must
-        # skip, never rmtree the restored directory.
+        # The retry leaves the restored directory intact.
         with self.assertRaises(OSError):
             wdb._flush_pending_post_commit()
         self.assertTrue(os.path.isdir(book_dir))
@@ -7446,11 +7669,8 @@ class TestBatchSavepointSemantics(_Batch3Fixture):
         )
 
     def test_retried_flush_requeues_are_idempotent(self):
-        # The stale-queue retry (issue #16 review): a flush failure after a
-        # successful fs op leaves the queue populated, and a retried flush
-        # re-runs the already-succeeded op. The cover place is harmless on
-        # a re-run (makedirs + write), pinning the retry contract the
-        # unified queue's failure shape keeps.
+        # A successful cover write and relayout are consumed. The failed
+        # entry stays queued for the next flush.
         wdb = self._wdb().__enter__()
         try:
             with self.assertRaises(OSError), wdb.batch():
@@ -7461,8 +7681,8 @@ class TestBatchSavepointSemantics(_Batch3Fixture):
                     raise OSError("transient")
 
                 wdb._pending_post_commit.append(("fs_op", boom))
-            # The exit flush ran the cover place and the relayout, then
-            # the raiser; the queue keeps all three entries.
+            # The exit flush completed the cover placement and relayout.
+            self.assertEqual(len(wdb._pending_post_commit), 1)
             self.assertTrue(
                 os.path.isfile(
                     os.path.join(self.temp_dir, "Alice/New Title (1)", "cover.jpg")
@@ -7470,8 +7690,7 @@ class TestBatchSavepointSemantics(_Batch3Fixture):
             )
             with self.assertRaises(OSError):
                 wdb._flush_pending_post_commit()
-            # The re-run rewrites the cover in place and re-applies the
-            # (now no-op) relayout; nothing is lost or duplicated.
+            # Retrying the remaining entry leaves the cover alone.
             self.assertTrue(
                 os.path.isfile(
                     os.path.join(self.temp_dir, "Alice/New Title (1)", "cover.jpg")

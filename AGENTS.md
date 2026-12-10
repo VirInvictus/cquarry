@@ -3,7 +3,7 @@
 Per-project guidance. Overrides the global file where they conflict.
 
 ## What this is
-The canonical SQLite database layer and search grammar engine for Calibre; every read path is strictly read-only, and writes exist only behind the explicit opt-in `cquarry.write` module. Extracted from CalibreQuarry to serve as a shared backend for Hermitage, Wings (Carrel), bindery-cli, and the CalibreQuarry CLI.
+The canonical SQLite database layer and search grammar engine for Calibre; every read path is strictly read-only, and writes exist only behind the explicit opt-in `cquarry.write` module. Extracted from CalibreQuarry to serve as a shared backend for Hermitage, Wings (Carrel), bindery-cli, the CalibreQuarry CLI, and cquarry-plugins.
 
 ## Hard constraints
 - **No external dependencies.** Must run on pure Python 3.14+ standard library (`sqlite3`, `re`, `json`).
@@ -31,7 +31,7 @@ Implementation or review alone is not release authorization. Before starting a r
 Commit and push verified work (the standing push grant in the global file; force-pushes still need approval), wait for CI to go green, then tag: annotated `vX.Y.Z` at the release commit, message = that release's `## vX.Y.Z` patchnotes entry verbatim (`--cleanup=verbatim`; the full tag procedure lives in `~/.zcode/AGENTS.md`). The PyPI publish rides the tag; the downstream repos in the Cross-Repo Implementation Rule pick up the new floor in their own waves.
 
 ## Cross-Repo Implementation Rule
-If any major update or new feature is added to `cquarry`, you MUST immediately assess and implement it throughout `~/.gitrepos/CalibreQuarry`, `~/.gitrepos/bindery-cli`, `~/.gitrepos/Hermitage`, and `~/.gitrepos/Carrel-calibre-web` if the update logically fits their respective domains. Keep the entire Calibre ecosystem synchronized with `cquarry`'s latest capabilities.
+If any major update or new feature is added to `cquarry`, you MUST immediately assess and implement it throughout `~/.gitrepos/CalibreQuarry`, `~/.gitrepos/bindery-cli`, `~/.gitrepos/Hermitage`, `~/.gitrepos/Carrel-calibre-web`, and `~/.gitrepos/cquarry-plugins` if the update logically fits their respective domains. Keep the entire Calibre ecosystem synchronized with `cquarry`'s latest capabilities.
 
 ## Programmer-facing contracts
 

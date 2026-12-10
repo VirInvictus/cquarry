@@ -1,3 +1,13 @@
+## v1.34.3 (2026-12-10)
+
+- Remove empty author directories after path repair and place or remove
+  queued covers in the repaired directory. Retry pending file work without
+  repeating completed moves, and undo file changes if SQLite automatically
+  rolls back a failed commit (#46).
+- Preserve originals without hard-link support. Refuse to overwrite an
+  untracked original and give an actionable error when a format replacement
+  needs a path change to commit first (#46).
+
 ## v1.34.2 (2026-12-10)
 
 - Validate trash entry IDs and format codes before resolving paths. Restore

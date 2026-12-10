@@ -185,33 +185,15 @@ class _TxMixin:
                                 self._commit_file_changes()
                             else:
                                 self.conn.commit()
-                        except BaseException:
-                            # A REJECTED commit (issue #24): SQLite commit is
-                            # atomic, so a busy/IO rejection leaves the
-                            # transaction open and uncommitted. The pass
-                            # must end exactly like a failed one: undo the
-                            # SQL, drop the queued fs work (its rows no
-                            # longer exist), and compensate the directories
-                            # add_book created -- then re-raise. Skipping
-                            # this arm stranded copied files with no rows,
-                            # and a caller that caught the error inside a
-                            # writer context published the dead pass through
-                            # the context exit's bare _commit().
-                            #
-                            # The in_transaction gate: an async exception
-                            # (Ctrl-C) delivered after the commit's C call
-                            # returned lands here with the rows ALREADY
-                            # COMMITTED -- in_transaction False. Compensating
-                            # then would delete committed books' directories
-                            # and drop the committed pass's retry tail; such
-                            # an exception propagates untouched instead,
-                            # rows and files in agreement, the queue left for
-                            # a retried flush (the 1.20.1 post-commit
-                            # contract). The breadth is deliberate: a Ctrl-C
-                            # BEFORE the commit ran (in_transaction True) is
-                            # a failed pass and compensates, the same rule
-                            # the setters' BaseException rollbacks follow.
-                            if self.conn.in_transaction:
+                        except BaseException as exc:
+                            # A SQLite commit error can leave the transaction
+                            # open or roll it back automatically. An interrupt
+                            # after a successful commit leaves no transaction
+                            # and keeps the committed file work queued.
+                            if (
+                                isinstance(exc, sqlite3.Error)
+                                or self.conn.in_transaction
+                            ):
                                 with contextlib.suppress(sqlite3.Error):
                                     self.conn.rollback()
                                 self._pending_post_commit.clear()
@@ -267,13 +249,18 @@ class _TxMixin:
         # The write lock stays held while installing file changes. Keep
         # the changes reversible until SQLite confirms the rows are committed.
         with contextlib.ExitStack() as cleanup, contextlib.ExitStack() as undo:
+            rejected = False
             try:
                 for change in self._pending_file_changes:
                     change.install(cleanup, undo)
                 self.conn.commit()
+            except sqlite3.Error:
+                rejected = True
+                raise
             finally:
-                if not self.conn.in_transaction:
+                if not rejected and not self.conn.in_transaction:
                     undo.pop_all()
+                    self._retarget_repaired_covers()
 
     def transaction(self) -> contextlib.AbstractContextManager[Self]:
         """Pre-1.7.0 name for :meth:`batch`, kept as an exact alias.

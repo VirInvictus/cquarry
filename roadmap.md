@@ -51,6 +51,7 @@ Standing rules for any lane, unchanged by the reopen:
 | Upstream watch | Calibre 9.15 audit: zero schema/search/annotations diff; one hardening candidate logged (see Logged hardening candidates) | 2026-09-18 | no release |
 | Durability fixes | Setter savepoints, commit-before-removal, atomic backups and snapshot cleanup (#42, #44, #61) | 2026-12-10 | v1.34.1 |
 | Library file fixes | Trash restoration and extra-file path handling (#56, #57) | 2026-12-10 | v1.34.2 |
+| Book and format paths | Repair cleanup, ordered cover changes, safe original-format copies (#46) | 2026-12-10 | v1.34.3 |
 
 ## The parity program (defined 2026-09-29)
 

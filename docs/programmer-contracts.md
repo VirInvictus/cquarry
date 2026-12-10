@@ -3,7 +3,7 @@
 Detailed repository reference. Start with [AGENTS.md](../AGENTS.md) for the working rules, test command, and release gates.
 
 ## Programmer-facing contract notes
-- **Book path repair (1.34.0).** `update_path` shares Calibre layout calculation with metadata setters. It refuses occupied destinations and applies reversible filesystem moves under the existing batch commit boundary.
+- **Book path repair (1.34.0).** `update_path` shares Calibre layout calculation with metadata setters. It refuses occupied destinations and applies reversible filesystem moves under the existing batch commit boundary. Queued covers follow the repaired directory. Format replacements that depend on a pending path change use a separate batch.
 
 - **List-typed fields.** `get_all_books()` / `get_book()` expose `authors`, `tags`, `languages`, `formats` as native `list[str]` (never comma-joined strings). Downstream code must NOT `.split(",")` them. Multi-valued custom columns are native lists end to end too (1.16): `field()` and `load_custom_column()` return `list[str]`, and `set_custom_column` treats a bare string as ONE value rather than comma-splitting it, so `Doe, John` survives as a single value.
 - **Rows include `size`, `uuid`, `identifiers`.** `get_book()` and `get_all_books()` rows are shape-identical: both carry `size` = SUM(data.uncompressed_size) (may be None on odd schemas), per-book `uuid` ("" on schemas predating the column), and the `identifiers` EAV dict. Never add a field to one and not the other.
