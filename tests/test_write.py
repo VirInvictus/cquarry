@@ -8317,48 +8317,255 @@ class TestConversionOptionsPayload(unittest.TestCase):
 
 
 class TestVLScopedRename(unittest.TestCase):
-    """Issue #35: rename_entity(restrict_to_book_ids=...) renames the row
-    everywhere but only touches/queues/relays the scoped books."""
+    """A partial rename changes links only for the chosen books."""
 
     def setUp(self):
-        self.temp_dir = tempfile.mkdtemp()
-        self.db_path = os.path.join(self.temp_dir, "metadata.db")
-        conn = sqlite3.connect(self.db_path)
-        conn.executescript(
+        from pathlib import Path
+
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.db_path = str(self.root / "metadata.db")
+        self._script(
             """
             CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, sort TEXT,
                 author_sort TEXT, timestamp TEXT, pubdate TEXT, series_index REAL,
                 has_cover INTEGER DEFAULT 0, last_modified TEXT, path TEXT);
-            CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT UNIQUE, sort TEXT);
-            CREATE TABLE books_authors_link (id INTEGER PRIMARY KEY, book INTEGER, author INTEGER);
+            CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE UNIQUE, sort TEXT);
+            CREATE TABLE books_authors_link (id INTEGER PRIMARY KEY, book INTEGER, author INTEGER,
+                UNIQUE(book, author));
+            CREATE TABLE series (id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE UNIQUE, sort TEXT);
+            CREATE TABLE books_series_link (id INTEGER PRIMARY KEY, book INTEGER UNIQUE, series INTEGER);
+            CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE UNIQUE);
+            CREATE TABLE books_tags_link (id INTEGER PRIMARY KEY, book INTEGER, tag INTEGER,
+                UNIQUE(book, tag));
+            CREATE TABLE publishers (id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE UNIQUE, sort TEXT);
+            CREATE TABLE books_publishers_link (id INTEGER PRIMARY KEY, book INTEGER UNIQUE, publisher INTEGER);
             CREATE TABLE data (id INTEGER PRIMARY KEY, book INTEGER, format TEXT,
                 uncompressed_size INTEGER, name TEXT);
             CREATE TABLE metadata_dirtied (id INTEGER PRIMARY KEY,
                 book INTEGER NOT NULL, UNIQUE(book));
             INSERT INTO books (id, title, sort, author_sort, path, last_modified) VALUES
-                (1, 'Scoped', 'Scoped', 'A. Author', 'A. Author/Scoped (1)', '2024-01-01'),
-                (2, 'Unscoped', 'Unscoped', 'A. Author', 'A. Author/Unscoped (2)', '2024-01-01');
+                (1, 'Scoped', 'Scoped', 'Author, A.', 'A. Author/Scoped (1)', '2024-01-01'),
+                (2, 'Unscoped', 'Unscoped', 'Author, A.', 'A. Author/Unscoped (2)', '2024-01-01');
             INSERT INTO authors (id, name, sort) VALUES (1, 'A. Author', 'Author, A.');
             INSERT INTO books_authors_link (book, author) VALUES (1, 1), (2, 1);
             """
         )
-        conn.commit()
-        conn.close()
+        for name in ("Scoped (1)", "Unscoped (2)"):
+            directory = self.root / "A. Author" / name
+            directory.mkdir(parents=True)
+            (directory / "keep.txt").write_text(name)
 
-    def tearDown(self):
-        shutil.rmtree(self.temp_dir)
+    def _script(self, sql):
+        from contextlib import closing
 
-    def test_row_renames_everywhere_but_only_scoped_book_touched(self):
-        wdb = WritableCalibreDB(self.db_path)
-        wdb.rename_entity("authors", "A. Author", "B. Author", restrict_to_book_ids=[1])
-        row = wdb.conn.execute("SELECT name FROM authors WHERE id = 1").fetchone()
-        self.assertEqual(row[0], "B. Author")  # the row renamed everywhere
-        dirtied = [
-            r[0]
-            for r in wdb.conn.execute("SELECT book FROM metadata_dirtied").fetchall()
-        ]
-        self.assertEqual(dirtied, [1])  # only the scoped book queued
-        wdb.close()
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.executescript(sql)
+
+    def _rows(self, sql):
+        from contextlib import closing
+
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            return conn.execute(sql).fetchall()
+
+    def test_partial_author_rename_creates_target_and_preserves_unscoped_book(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            count = wdb.rename_entity(
+                "authors", "A. Author", "B. Author", restrict_to_book_ids=[1]
+            )
+        self.assertEqual(count, 1)
+        self.assertEqual(
+            self._rows("SELECT name FROM authors ORDER BY id"),
+            [("A. Author",), ("B. Author",)],
+        )
+        self.assertEqual(
+            self._rows("SELECT author_sort, path FROM books ORDER BY id"),
+            [
+                ("Author, B.", "B. Author/Scoped (1)"),
+                ("Author, A.", "A. Author/Unscoped (2)"),
+            ],
+        )
+        self.assertEqual(
+            self._rows("SELECT book, author FROM books_authors_link ORDER BY book"),
+            [(1, 2), (2, 1)],
+        )
+        self.assertEqual(self._rows("SELECT book FROM metadata_dirtied"), [(1,)])
+        self.assertEqual(
+            self._rows("SELECT last_modified FROM books WHERE id = 2"),
+            [("2024-01-01",)],
+        )
+        self.assertEqual(
+            (self.root / "B. Author/Scoped (1)/keep.txt").read_text(), "Scoped (1)"
+        )
+        self.assertEqual(
+            (self.root / "A. Author/Unscoped (2)/keep.txt").read_text(), "Unscoped (2)"
+        )
+
+    def test_partial_author_merge_reuses_target_and_keeps_first_link_order(self):
+        self._script(
+            """
+            INSERT INTO authors VALUES (2, 'B. Author', 'Target Sort'), (3, 'C. Writer', 'Later');
+            INSERT INTO books_authors_link (book, author) VALUES (1, 3), (1, 2);
+            """
+        )
+        with WritableCalibreDB(self.db_path) as wdb:
+            self.assertEqual(
+                wdb.rename_entity(
+                    "authors", "A. Author", "B. Author", restrict_to_book_ids=[1]
+                ),
+                1,
+            )
+        self.assertEqual(
+            self._rows("SELECT book, author FROM books_authors_link ORDER BY id"),
+            [(1, 2), (2, 1), (1, 3)],
+        )
+        self.assertEqual(
+            self._rows("SELECT author_sort FROM books ORDER BY id"),
+            [("Target Sort & Later",), ("Author, A.",)],
+        )
+        self.assertTrue((self.root / "B. Author/Scoped (1)/keep.txt").is_file())
+
+    def test_partial_series_merge_appends_to_target_without_changing_unscoped_indices(
+        self,
+    ):
+        self._script(
+            """
+            INSERT INTO books (id, series_index) VALUES (3, 99), (4, 7);
+            UPDATE books SET series_index = 50 WHERE id IN (1, 2);
+            INSERT INTO series VALUES (1, 'Before', 'Before'), (2, 'After', 'After');
+            INSERT INTO books_series_link (book, series) VALUES (1, 1), (2, 1), (3, 1), (4, 2);
+            """
+        )
+        with WritableCalibreDB(self.db_path) as wdb:
+            self.assertEqual(
+                wdb.rename_entity(
+                    "series", "Before", "After", restrict_to_book_ids=[3, 1]
+                ),
+                2,
+            )
+        self.assertEqual(
+            self._rows(
+                "SELECT b.id, l.series, b.series_index FROM books b JOIN books_series_link l ON l.book = b.id ORDER BY b.id"
+            ),
+            [(1, 2, 8.0), (2, 1, 50.0), (3, 2, 9.0), (4, 2, 7.0)],
+        )
+        self.assertEqual(
+            self._rows("SELECT book FROM metadata_dirtied ORDER BY book"), [(1,), (3,)]
+        )
+
+    def test_partial_tag_and_publisher_renames_preserve_other_links(self):
+        self._script(
+            """
+            INSERT INTO tags VALUES (1, 'Old Tag');
+            INSERT INTO books_tags_link (book, tag) VALUES (1, 1), (2, 1);
+            INSERT INTO publishers VALUES (1, 'Old Publisher', 'Old Publisher');
+            INSERT INTO books_publishers_link (book, publisher) VALUES (1, 1), (2, 1);
+            """
+        )
+        with WritableCalibreDB(self.db_path) as wdb:
+            self.assertEqual(
+                wdb.rename_entity(
+                    "tags", "Old Tag", "New Tag", restrict_to_book_ids=[1]
+                ),
+                1,
+            )
+            self.assertEqual(
+                wdb.rename_entity(
+                    "publishers",
+                    "Old Publisher",
+                    "New Publisher",
+                    restrict_to_book_ids=[2],
+                ),
+                1,
+            )
+        self.assertEqual(
+            self._rows(
+                "SELECT name FROM tags JOIN books_tags_link ON tags.id = tag ORDER BY book"
+            ),
+            [("New Tag",), ("Old Tag",)],
+        )
+        self.assertEqual(
+            self._rows(
+                "SELECT name FROM publishers JOIN books_publishers_link ON publishers.id = publisher ORDER BY book"
+            ),
+            [("Old Publisher",), ("New Publisher",)],
+        )
+
+    def test_partial_merge_prefers_exact_spelling_in_legacy_tag_table(self):
+        self._script(
+            """
+            DROP TABLE tags;
+            CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT UNIQUE);
+            INSERT INTO tags VALUES (1, 'Source'), (2, 'Beta'), (3, 'beta');
+            INSERT INTO books_tags_link (book, tag) VALUES (1, 1), (2, 1);
+            """
+        )
+        with WritableCalibreDB(self.db_path) as wdb:
+            self.assertEqual(
+                wdb.rename_entity("tags", "Source", "beta", restrict_to_book_ids=[1]), 1
+            )
+        self.assertEqual(
+            self._rows("SELECT book, tag FROM books_tags_link ORDER BY book"),
+            [(1, 3), (2, 1)],
+        )
+
+    def test_partial_author_merge_prefers_exact_piped_spelling(self):
+        self._script(
+            """
+            DROP TABLE authors;
+            CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT UNIQUE, sort TEXT);
+            INSERT INTO authors VALUES
+                (1, 'A. Author', 'Author, A.'),
+                (2, 'ALPHA, J.', 'Legacy Sort'),
+                (3, 'Alpha| J.', 'Piped Sort');
+            """
+        )
+        with WritableCalibreDB(self.db_path) as wdb:
+            self.assertEqual(
+                wdb.rename_entity(
+                    "authors", "A. Author", "Alpha, J.", restrict_to_book_ids=[1]
+                ),
+                1,
+            )
+        self.assertEqual(
+            self._rows("SELECT book, author FROM books_authors_link ORDER BY book"),
+            [(1, 3), (2, 1)],
+        )
+
+    def test_empty_subset_does_not_change_shared_row(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            for scope in ([], [99]):
+                self.assertEqual(
+                    wdb.rename_entity(
+                        "authors", "A. Author", "B. Author", restrict_to_book_ids=scope
+                    ),
+                    0,
+                )
+        self.assertEqual(self._rows("SELECT name FROM authors"), [("A. Author",)])
+        self.assertEqual(self._rows("SELECT book FROM metadata_dirtied"), [])
+
+    def test_subset_covering_all_links_renames_in_place(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            self.assertEqual(
+                wdb.rename_entity(
+                    "authors", "A. Author", "B. Author", restrict_to_book_ids=[2, 1]
+                ),
+                2,
+            )
+        self.assertEqual(self._rows("SELECT id, name FROM authors"), [(1, "B. Author")])
+        self.assertEqual(
+            self._rows("SELECT book FROM metadata_dirtied ORDER BY book"), [(1,), (2,)]
+        )
+
+    def test_case_only_partial_rename_refuses_to_change_shared_spelling(self):
+        with (
+            WritableCalibreDB(self.db_path) as wdb,
+            self.assertRaisesRegex(ValueError, "case-only"),
+        ):
+            wdb.rename_entity(
+                "authors", "A. Author", "a. author", restrict_to_book_ids=[1]
+            )
+        self.assertEqual(self._rows("SELECT name FROM authors"), [("A. Author",)])
+        self.assertEqual(self._rows("SELECT book FROM metadata_dirtied"), [])
 
 
 class TestAddBookDefaultsAndLanguageSort(unittest.TestCase):
