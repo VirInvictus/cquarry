@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import contextlib
 import os
 import shutil
+import tempfile
 
-from cquarry.helpers import safe_data_relpath
+from cquarry.helpers import _contained_path, _data_directory, safe_data_relpath
 
 
 class _ExtrasMixin:
@@ -29,34 +29,25 @@ class _ExtrasMixin:
         touching, and no batch interaction. When the target exists:
         ``replace`` overwrites, ``auto_rename`` writes beside it under
         ``merge conflict[N]/`` (upstream's layout), and neither set answers
-        None. Unsafe relpaths (absolute, ``..``, empty components) raise
+        None. Unsafe relpaths and linked components raise
         ValueError -- the same guard the read side applies -- and a book
         with no on-disk directory raises too.
         """
-        parts = self._safe_data_relpath(relpath)
+        parts = safe_data_relpath(relpath)
         if parts is None:
             raise ValueError(f"Unsafe data-file path: {relpath!r}")
         data_dir = self._book_data_dir(book_id)
         if data_dir is None:
-            # The book exists (or _book_data_dir raised); its data/ dir is
-            # created on first write.
-            brow = self.conn.execute(
-                "SELECT path FROM books WHERE id = ?", (book_id,)
-            ).fetchone()
-            if brow is None:
-                raise ValueError(f"Book {book_id} not found")
-            if not brow["path"]:
-                raise ValueError(f"Book {book_id} has no on-disk directory")
-            data_dir = os.path.join(os.path.dirname(self.db_path), brow["path"], "data")
-        dest = os.path.join(data_dir, *parts)
+            raise ValueError(f"Book {book_id} has no on-disk directory")
+        dest = _contained_path(data_dir, *parts)
         if os.path.lexists(dest) and not replace:
             if not auto_rename:
                 return None
-            dirname, basename = os.path.split(dest)
+            basename = parts[-1]
             num = 0
             while True:
                 conflict = "merge conflict" if num == 0 else f"merge conflict {num}"
-                candidate = os.path.join(dirname, conflict, basename)
+                candidate = _contained_path(data_dir, *parts[:-1], conflict, basename)
                 if not os.path.lexists(candidate):
                     dest = candidate
                     break
@@ -65,28 +56,25 @@ class _ExtrasMixin:
         # Write through a temp file + atomic replace: opening dest directly
         # truncated an existing file whenever the source read or the write
         # failed part way (upstream 9.17's add_extra_file fix).
-        tmp = dest + ".cquarry-tmp"
-        try:
+        with tempfile.TemporaryDirectory(
+            dir=os.path.dirname(dest), prefix=".cquarry-extra-"
+        ) as staging:
+            tmp = os.path.join(staging, "payload")
+            with open(tmp, "wb") as stage:
+                if isinstance(data, (str, os.PathLike)):
+                    with open(data, "rb") as source:
+                        shutil.copyfileobj(source, stage)
+                else:
+                    stage.write(data)
+                stage.flush()
+                os.fsync(stage.fileno())
             if isinstance(data, (str, os.PathLike)):
-                with open(os.fspath(data), "rb") as fsrc, open(tmp, "wb") as fdst:
-                    shutil.copyfileobj(fsrc, fdst)
-                    fdst.flush()
-                    os.fsync(fdst.fileno())
-                shutil.copystat(os.fspath(data), tmp)  # as copy2() did
-            else:
-                with open(tmp, "wb") as f:
-                    f.write(data)
-                    f.flush()
-                    os.fsync(f.fileno())
+                shutil.copystat(data, tmp)
             os.replace(tmp, dest)
-        except BaseException:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp)
-            raise
         return os.path.relpath(dest, data_dir).replace(os.sep, "/")
 
     def _book_data_dir(self, book_id: int) -> str | None:
-        """The book's ``data/`` directory, or None when there is no directory yet."""
+        """The book's ``data/`` path, even before the directory exists."""
         brow = self.conn.execute(
             "SELECT path FROM books WHERE id = ?", (book_id,)
         ).fetchone()
@@ -94,13 +82,7 @@ class _ExtrasMixin:
             raise ValueError(f"Book {book_id} not found")
         if not brow["path"]:
             return None
-        data_dir = os.path.join(os.path.dirname(self.db_path), brow["path"], "data")
-        return data_dir if os.path.isdir(data_dir) else None
-
-    @staticmethod
-    def _safe_data_relpath(relpath: str) -> list[str] | None:
-        """Split a ``data/`` relpath into components, None when unsafe."""
-        return safe_data_relpath(relpath)
+        return _data_directory(os.path.dirname(self.db_path), brow["path"])
 
     def rename_data_file(
         self, book_id: int, relpath: str, new_relpath: str, *, replace: bool = False
@@ -110,8 +92,8 @@ class _ExtrasMixin:
         the target exists without ``replace``; unsafe paths raise ValueError
         (the shared guard).
         """
-        src_parts = self._safe_data_relpath(relpath)
-        dst_parts = self._safe_data_relpath(new_relpath)
+        src_parts = safe_data_relpath(relpath)
+        dst_parts = safe_data_relpath(new_relpath)
         if src_parts is None:
             raise ValueError(f"Unsafe data-file path: {relpath!r}")
         if dst_parts is None:
@@ -119,14 +101,16 @@ class _ExtrasMixin:
         data_dir = self._book_data_dir(book_id)
         if data_dir is None:
             return False
-        src = os.path.join(data_dir, *src_parts)
-        dest = os.path.join(data_dir, *dst_parts)
+        src = _contained_path(data_dir, *src_parts)
+        dest = _contained_path(data_dir, *dst_parts)
         if not os.path.isfile(src):
             return False
         if os.path.lexists(dest) and not replace:
             return False
+        if os.path.isdir(dest):
+            raise ValueError(f"Data-file destination is a directory: {new_relpath!r}")
         os.makedirs(os.path.dirname(dest), exist_ok=True)
-        shutil.move(src, dest)
+        os.replace(src, dest)
         return True
 
     def remove_data_files(
@@ -139,19 +123,17 @@ class _ExtrasMixin:
         raise ValueError before anything is removed.
         """
         results: dict[str, Exception | None] = {}
-        parts_map: dict[str, list[str]] = {}
+        paths: dict[str, str] = {}
         data_dir = self._book_data_dir(book_id)
         for relpath in relpaths:
-            parts = self._safe_data_relpath(relpath)
+            parts = safe_data_relpath(relpath)
             if parts is None:
                 raise ValueError(f"Unsafe data-file path: {relpath!r}")
-            parts_map[relpath] = parts
             if data_dir is None:
                 results[relpath] = FileNotFoundError(relpath)
-        if data_dir is None:
-            return results
-        for relpath, parts in parts_map.items():
-            path = os.path.join(data_dir, *parts)
+            else:
+                paths[relpath] = _contained_path(data_dir, *parts)
+        for relpath, path in paths.items():
             try:
                 os.remove(path)
                 results[relpath] = None

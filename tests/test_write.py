@@ -4987,6 +4987,77 @@ class TestSeriesClearAgainstNotNullSchema(unittest.TestCase):
             )
 
 
+class TestExtraFiles(unittest.TestCase):
+    def setUp(self):
+        from contextlib import closing
+        from pathlib import Path
+
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.db_path = str(self.root / "metadata.db")
+        self.data = self.root / "Author/Book (1)/data"
+        self.data.mkdir(parents=True)
+        (self.data / "note.txt").write_bytes(b"note")
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute("CREATE TABLE books (id INTEGER PRIMARY KEY, path TEXT)")
+            conn.execute("INSERT INTO books VALUES (1, 'Author/Book (1)')")
+
+    def test_explicit_reads_refuse_links_and_listing_skips_them(self):
+        from cquarry.db import CalibreDB
+
+        (self.data / "alias.txt").symlink_to("note.txt")
+        with CalibreDB(self.db_path) as db:
+            with self.assertRaises(ValueError):
+                db.get_data_file(1, "alias.txt")
+            self.assertEqual(
+                [e["relpath"] for e in db.list_data_files(1)], ["note.txt"]
+            )
+            self.assertEqual(db.get_data_file(1, "note.txt"), b"note")
+
+    def test_writes_refuse_linked_directories_inside_data(self):
+        (self.data / "files").mkdir()
+        (self.data / "files" / "keep.txt").write_bytes(b"keep")
+        (self.data / "alias").symlink_to("files", target_is_directory=True)
+        with WritableCalibreDB(self.db_path) as wdb:
+            for operation, args in (
+                (wdb.add_data_file, ("alias/new.txt", b"new")),
+                (wdb.rename_data_file, ("note.txt", "alias/new.txt")),
+                (wdb.remove_data_files, (["note.txt", "alias/keep.txt"],)),
+            ):
+                with self.subTest(operation=operation.__name__):
+                    with self.assertRaises(ValueError):
+                        operation(1, *args)
+                    self.assertTrue((self.data / "note.txt").is_file())
+                    self.assertFalse((self.data / "files/new.txt").exists())
+                    self.assertEqual(
+                        (self.data / "files/keep.txt").read_bytes(), b"keep"
+                    )
+
+    def test_rename_refuses_directory_destination_with_replace(self):
+        (self.data / "directory").mkdir()
+        with WritableCalibreDB(self.db_path) as wdb, self.assertRaises(ValueError):
+            wdb.rename_data_file(1, "note.txt", "directory", replace=True)
+        self.assertTrue((self.data / "note.txt").is_file())
+        self.assertEqual(list((self.data / "directory").iterdir()), [])
+
+    def test_byte_backed_extra_file_uses_normal_creation_mode(self):
+        from stat import S_IMODE
+
+        with WritableCalibreDB(self.db_path) as wdb:
+            self.assertEqual(wdb.add_data_file(1, "second.txt", b"new"), "second.txt")
+        self.assertEqual(
+            S_IMODE((self.data / "second.txt").stat().st_mode),
+            S_IMODE((self.data / "note.txt").stat().st_mode),
+        )
+
+    def test_add_does_not_reuse_an_existing_user_file_as_staging(self):
+        existing = self.data / "second.txt.cquarry-tmp"
+        existing.write_bytes(b"keep")
+        with WritableCalibreDB(self.db_path) as wdb:
+            self.assertEqual(wdb.add_data_file(1, "second.txt", b"new"), "second.txt")
+        self.assertEqual(existing.read_bytes(), b"keep")
+        self.assertEqual((self.data / "second.txt").read_bytes(), b"new")
+
+
 class TestRestoreFromTrash(unittest.TestCase):
     """The Phase 14 restore-from-trash verbs (1.24): a trashed book or
     format is not a dead end. The book half rebuilds the row from the
@@ -5114,6 +5185,78 @@ class TestRestoreFromTrash(unittest.TestCase):
         if opf:
             self._write_opf(book_dir, title)
         return rel, book_dir
+
+    def test_trash_verbs_validate_ids_and_format_codes(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            with self.assertRaisesRegex(ValueError, "book ID"):
+                wdb.delete_trash_entry(-1, "b")
+            with self.assertRaisesRegex(ValueError, "book ID"):
+                wdb.copy_book_from_trash(True, self.temp_dir)
+            with self.assertRaisesRegex(ValueError, "format code"):
+                wdb.copy_format_from_trash(1, "bad format", self.temp_dir)
+            with self.assertRaisesRegex(ValueError, "format code"):
+                wdb.move_format_from_trash(1, "bad format")
+
+    def test_copy_trashed_book_skips_directory_junctions(self):
+        from pathlib import Path
+        from unittest.mock import patch
+
+        root = Path(self.temp_dir)
+        trash = root / ".caltrash/b/3"
+        (trash / "directory").mkdir(parents=True)
+        (trash / "metadata.opf").write_bytes(b"metadata")
+        dest = root / "rescued"
+        with (
+            WritableCalibreDB(self.db_path) as wdb,
+            patch(
+                "os.path.isjunction",
+                side_effect=lambda path: Path(path).name == "directory",
+            ),
+        ):
+            wdb.copy_book_from_trash(3, dest)
+        self.assertFalse((dest / "directory").exists())
+        self.assertEqual((dest / "metadata.opf").read_bytes(), b"metadata")
+
+    def test_restore_keeps_bookkeeping_and_collision_files_out_of_catalog(self):
+        from pathlib import Path
+
+        trashed = Path(self.temp_dir) / ".caltrash/b/3"
+        trashed.mkdir(parents=True)
+        self._write_opf(trashed)
+        stem = "The Doomed Title - Doomed Author"
+        (trashed / f"{stem}.epub").write_bytes(b"primary")
+        (trashed / f"{stem}.collision-1.epub").write_bytes(b"secondary")
+        (trashed / "metadata.json").write_text("{}")
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.move_book_from_trash(3)
+        self.assertEqual(self._sql("SELECT format, name FROM data"), [("EPUB", stem)])
+        book_path = self._sql("SELECT path FROM books WHERE id = 3")[0][0]
+        restored = Path(self.temp_dir) / book_path
+        self.assertEqual((restored / f"{stem}.epub").read_bytes(), b"primary")
+        self.assertEqual(
+            (restored / f"{stem}.collision-1.epub").read_bytes(), b"secondary"
+        )
+        self.assertTrue((restored / "metadata.json").is_file())
+
+    def test_restore_defaults_timestamp_and_leaves_png_only_cover_uncatalogued(self):
+        from pathlib import Path
+        from unittest.mock import patch
+
+        trashed = Path(self.temp_dir) / ".caltrash/b/3"
+        trashed.mkdir(parents=True)
+        (trashed / "metadata.opf").write_text(
+            "<package><metadata><title>Restored</title></metadata></package>"
+        )
+        (trashed / "cover.png").write_bytes(b"legacy cover")
+        now = "2026-12-10 17:00:00+00:00"
+        with (
+            WritableCalibreDB(self.db_path) as wdb,
+            patch.object(wdb, "_now", return_value=now),
+        ):
+            wdb.move_book_from_trash(3)
+        self.assertEqual(
+            self._sql("SELECT timestamp, has_cover FROM books WHERE id = 3"), [(now, 0)]
+        )
 
     def test_move_book_round_trip(self):
         rel, book_dir = self._seed_book_dir(3)
@@ -5421,6 +5564,18 @@ class TestRestoreFromTrash(unittest.TestCase):
             )
         )
         self.assertFalse(os.path.exists(entry))
+
+    def test_restoring_one_legacy_format_keeps_the_other_format_in_trash(self):
+        from pathlib import Path
+
+        trash = Path(self.temp_dir) / ".caltrash/f/1"
+        trash.mkdir(parents=True)
+        (trash / "epub").write_bytes(b"restored")
+        (trash / "pdf").write_bytes(b"keep")
+        with WritableCalibreDB(self.db_path) as wdb:
+            self.assertTrue(wdb.move_format_from_trash(1, "epub"))
+        self.assertFalse((trash / "epub").exists())
+        self.assertEqual((trash / "pdf").read_bytes(), b"keep")
 
     def test_move_format_from_trash_missing_targets_raise(self):
         with WritableCalibreDB(self.db_path) as wdb:
