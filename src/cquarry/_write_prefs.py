@@ -443,7 +443,6 @@ class _PrefsMixin:
                 "INSERT OR REPLACE INTO preferences(key, val) VALUES (?, ?)",
                 (key, payload),
             )
-            self._commit()
             return True
 
     def _read_pref_map(self, key: str) -> dict[str, Any]:
@@ -479,7 +478,6 @@ class _PrefsMixin:
                 "INSERT OR REPLACE INTO preferences(key, val) VALUES (?, ?)",
                 ("saved_searches", json.dumps(searches)),
             )
-            self._commit()
             return True
 
     def saved_search_delete(self, name: str) -> bool:
@@ -498,7 +496,6 @@ class _PrefsMixin:
                 "INSERT OR REPLACE INTO preferences(key, val) VALUES (?, ?)",
                 ("saved_searches", json.dumps(searches)),
             )
-            self._commit()
             return True
 
     def saved_search_rename(self, old_name: str, new_name: str) -> bool:
@@ -539,5 +536,4 @@ class _PrefsMixin:
                 "INSERT OR REPLACE INTO preferences(key, val) VALUES (?, ?)",
                 ("saved_searches", json.dumps(searches)),
             )
-            self._commit()
             return True

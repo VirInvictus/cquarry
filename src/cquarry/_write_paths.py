@@ -235,7 +235,6 @@ class _PathsMixin:
                 (new, self._now(), book_id),
             )
             self._mark_dirty(book_id)
-            self._commit()
             return True
 
     def set_cover(self, book_id: int, data: bytes | str | os.PathLike) -> bool:

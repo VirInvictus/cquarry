@@ -3,7 +3,7 @@
 The full per-method reference. The [README](README.md) keeps the hero, the
 quick-starts, and the search grammar; everything callable lives here.
 
-**Version:** 1.34.0
+**Version:** 1.34.1
 
 ## Public API
 
@@ -65,7 +65,7 @@ with CalibreDB("/path/to/metadata.db") as db:
 | `list_data_files(book_id)` | `list[dict[str, Any]]` | Every file under the book's `data/` directory (since 1.25.0, the extra-files family the content server serves): `[{relpath, path, size, mtime}]`, `relpath` the forward-slash path under `data/`. Formats/covers/`metadata.opf` live outside `data/` and never appear. Empty list without a `data/` directory; `ValueError` for unknown books. |
 | `get_data_file(book_id, relpath)` | `bytes \| None` | One extra file's bytes (since 1.25.0), None when absent. Unsafe relpaths (absolute, `..`, empty components) raise `ValueError` -- the traversal guard the write side shares. |
 | `get_library_uuid()` | `str \| None` | The library's identity UUID (`library_id` table); stable across moves/restores, unlike per-book uuids; the right cache key for per-library state. None on very old schemas. |
-| `backup_to(dest)` | `str` | Copy `metadata.db` to `dest` as one consistent snapshot via sqlite3's backup API (since 1.23.0; a file copy of main+`-wal`+`-shm` can tear when Calibre checkpoints mid-copy). Creates `dest` (replacing an existing file) and returns its absolute path. On a locked-DB snapshot connection, the snapshot is what gets copied. |
+| `backup_to(dest)` | `str` | Copy `metadata.db` to `dest` as one consistent snapshot via sqlite3's backup API (since 1.23.0; a file copy of main+`-wal`+`-shm` can tear when Calibre checkpoints mid-copy). Creates or atomically replaces `dest` after a successful copy and returns its absolute path. An existing backup survives a failed copy. Refuses the source database and destinations with SQLite journal or WAL files. On a locked-DB snapshot connection, the snapshot is what gets copied. |
 | `external_changes_detected()` | `bool` | True when another connection has committed writes to this database file since this connection last looked (since 1.23.0, via `PRAGMA data_version`): the cheap staleness token for long-lived holders -- poll it and call `refresh()` only on True. Stays True until `refresh()` re-primes the baseline; on a snapshot connection it can never answer True (the copy is isolated), which is that boundary's reminder to reopen. |
 | `get_entities(kind)` | `list[dict[str, Any]]` | Entity rows for `authors` / `series` / `publishers` / `tags` / `languages` / `ratings`: `{id, name, sort, link, count}`, name-sorted (ratings carry the half-star integer as `name`). Raises `ValueError` for unknown kinds. |
 | `get_preference(key, default=None)` | `Any` | Typed read of any Calibre preference from the `preferences` table (JSON decoded where it parses). |

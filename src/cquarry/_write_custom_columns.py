@@ -117,7 +117,6 @@ class _CustomColumnsMixin:
                 changed = self._write_pattern_b(meta, value_table, book_id, value)
             if changed:
                 self._touch_book(book_id)
-            self._commit()
             return changed
 
     def _clear_pattern_a(
@@ -468,7 +467,6 @@ class _CustomColumnsMixin:
                 added += 1
             if added:
                 self._touch_book(book_id)
-            self._commit()
             return added
 
     def set_custom_series_index(
@@ -510,7 +508,6 @@ class _CustomColumnsMixin:
                 (new, book_id, row["value"]),
             )
             self._touch_book(book_id)
-            self._commit()
             return True
 
     # Upstream library/custom_columns.py CUSTOM_DATA_TYPES; the storage
@@ -798,7 +795,6 @@ class _CustomColumnsMixin:
                 "UPDATE custom_columns SET mark_for_delete = 1 WHERE id = ?",
                 (row["id"],),
             )
-            self._commit()
             return True
 
     def set_custom_column_metadata(
@@ -869,5 +865,4 @@ class _CustomColumnsMixin:
                 "INSERT OR REPLACE INTO preferences(key, val) VALUES (?, ?)",
                 ("update_all_last_mod_dates_on_start", "true"),
             )
-            self._commit()
             return True

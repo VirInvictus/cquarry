@@ -359,8 +359,9 @@ class _TxMixin:
         and the savepoint slot is freed."""
         if self._batch_depth:
             if self._savepoint_stack:
-                name, _, _ = self._savepoint_stack.pop()
+                name, _, _ = self._savepoint_stack[-1]
                 self.conn.execute(f"RELEASE SAVEPOINT {name}")
+                self._savepoint_stack.pop()
             return
         self.conn.commit()
 
@@ -399,26 +400,19 @@ class _TxMixin:
         commit/rollback land on the setter's savepoint (identical
         effect for a no-write body), and both the clear and the flush
         defer to the outermost exit exactly as before."""
+        queue_mark = len(self._pending_post_commit)
         self._begin()
         try:
             yield
             self._commit()
-            if flush and not self._batch_depth:
-                # The queued ops are this call's own: apply them now that
-                # the rows are committed (inside a batch the outermost
-                # exit flushes them instead).
-                self._flush_pending_post_commit()
         except BaseException:
-            # A failed BODY or a failed COMMIT both land here (the old
-            # hand-rolled blocks committed inside their try too): the
-            # rollback undoes uncommitted SQL (a no-op after a landed
-            # commit), and outside a batch the queue clears so a failed
-            # pass never leaves its fs ops for a LATER flush against
-            # resurrected rows.
             self._rollback()
             if not self._batch_depth:
-                self._pending_post_commit.clear()
+                del self._pending_post_commit[queue_mark:]
             raise
+        if flush and not self._batch_depth:
+            # A flush failure occurs after commit. Keep its retry tail.
+            self._flush_pending_post_commit()
 
     @staticmethod
     def _now() -> str:

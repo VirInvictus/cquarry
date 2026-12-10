@@ -146,7 +146,6 @@ class _EntitiesMixin:
                 )
             if changed or recased:
                 self._touch_book(book_id)
-            self._commit()
             return changed or recased
 
     def remove_tag(self, book_id: int, tag: str) -> bool:
@@ -184,7 +183,6 @@ class _EntitiesMixin:
                 cur.execute("DELETE FROM tags WHERE id = ?", (tag_id,))
             if changed:
                 self._touch_book(book_id)
-            self._commit()
             return changed
 
     def clear_tags(self, book_id: int) -> int:
@@ -205,7 +203,6 @@ class _EntitiesMixin:
             if removed:
                 self._prune_orphans("tags")
                 self._touch_book(book_id)
-            self._commit()
             return removed
 
     def set_identifier(self, book_id: int, id_type: str, val: str | None) -> bool:
@@ -250,7 +247,6 @@ class _EntitiesMixin:
                 changed = True
             if changed:
                 self._touch_book(book_id)
-            self._commit()
             return changed
 
     def set_identifiers(self, book_id: int, pairs: dict[str, str | None]) -> int:
@@ -285,7 +281,6 @@ class _EntitiesMixin:
                 cur.execute("DELETE FROM identifiers WHERE id = ?", (row["id"],))
                 self._touch_book(book_id)
                 changed = True
-            self._commit()
             return changed
 
     _ENTITY_TABLES = {
@@ -1207,7 +1202,6 @@ class _EntitiesMixin:
                 (new, self._now(), book_id),
             )
             self._mark_dirty(book_id)
-            self._commit()
             return True
 
     def set_publisher(self, book_id: int, name: str | None) -> bool:
@@ -1260,7 +1254,6 @@ class _EntitiesMixin:
                 )
             self._prune_orphans("publishers")
             self._touch_book(book_id)
-            self._commit()
             return True
 
     def set_rating(self, book_id: int, stars: float | None) -> bool:
@@ -1316,7 +1309,6 @@ class _EntitiesMixin:
                     )
             self._prune_orphans("ratings")
             self._touch_book(book_id)
-            self._commit()
             return True
 
     def clear_rating(self, book_id: int) -> bool:
@@ -1405,7 +1397,6 @@ class _EntitiesMixin:
                         )
             self._prune_orphans("languages")
             self._touch_book(book_id)
-            self._commit()
             return True
 
     def set_comments(self, book_id: int, text: str | None) -> bool:
@@ -1441,7 +1432,6 @@ class _EntitiesMixin:
                     )
             if changed:
                 self._touch_book(book_id)
-            self._commit()
             return changed
 
     def set_pubdate(self, book_id: int, value: str | date | datetime | None) -> bool:
@@ -1525,5 +1515,4 @@ class _EntitiesMixin:
                 (new, self._now(), book_id),
             )
             self._mark_dirty(book_id)
-            self._commit()
             return True

@@ -28,7 +28,12 @@ from cquarry._db_search_provider import (
     _UNSET,
     _SearchProviderMixin,
 )
-from cquarry._db_snapshot import _backup_into, _discard_snapshot, _snapshot_copy
+from cquarry._db_snapshot import (
+    _backup_into,
+    _discard_snapshot,
+    _open_snapshot,
+    _snapshot_copy,
+)
 from cquarry.helpers import db_uri_ro
 from cquarry.search import SearchEngine
 
@@ -61,6 +66,7 @@ class CalibreDB(
         if not os.path.exists(db_path):
             raise FileNotFoundError(f"Database not found: {db_path}")
         self.db_path = db_path
+        self._source_db_path = os.path.realpath(db_path)
         self._tmp_path: str | None = None
         self._init_caches()
 
@@ -152,11 +158,10 @@ class CalibreDB(
             "Reading from a snapshot copy.",
             file=sys.stderr,
         )
-        fd, tmp = tempfile.mkstemp(suffix=".db", prefix="cquarry_")
-        os.close(fd)
-        _snapshot_copy(db_path, tmp, self.SNAPSHOT_LEASH)
-        self._tmp_path = tmp
-        return sqlite3.connect(db_uri_ro(tmp), uri=True)
+        conn, self._tmp_path = _open_snapshot(
+            db_path, self.SNAPSHOT_LEASH, prefix="cquarry_"
+        )
+        return conn
 
     def close(self) -> None:
         self.conn.close()
@@ -187,22 +192,37 @@ class CalibreDB(
 
         A plain file copy of main+``-wal``+``-shm`` can tear when Calibre
         checkpointed mid-copy; the backup API cannot. ``dest`` is created
-        (an existing file is replaced wholesale) and returned as the
-        absolute path. When this connection rides a locked-database
+        or atomically replaced after the copy succeeds and returned as
+        the absolute path. The destination must be distinct from the source
+        and must have no SQLite journal or WAL sidecars. When this connection rides a locked-database
         snapshot copy, the snapshot is what gets copied -- reopen for a
         copy of the live file. Consumers backing up a library
         (CalibreQuarry's ``--backup`` shape) belong here instead of
         re-deriving the copy.
         """
         dest = os.path.abspath(os.path.expanduser(dest))
+        for source in (self._source_db_path, self._tmp_path):
+            if source is None:
+                continue
+            if os.path.realpath(dest) == os.path.realpath(source):
+                raise ValueError("backup destination is the source database")
+            with contextlib.suppress(FileNotFoundError):
+                if os.path.samefile(dest, source):
+                    raise ValueError("backup destination is the source database")
+        if any(
+            os.path.lexists(dest + suffix) for suffix in ("-wal", "-shm", "-journal")
+        ):
+            raise ValueError("backup destination has SQLite journal or WAL files")
         parent = os.path.dirname(dest)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        dst = sqlite3.connect(dest)
+        os.makedirs(parent, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=parent, prefix=".cquarry-backup-", suffix=".db")
         try:
-            _backup_into(self.conn, dst)
+            os.close(fd)
+            with contextlib.closing(sqlite3.connect(tmp)) as dst:
+                _backup_into(self.conn, dst)
+            os.replace(tmp, dest)
         finally:
-            dst.close()
+            _discard_snapshot(tmp)
         return dest
 
     def external_changes_detected(self) -> bool:

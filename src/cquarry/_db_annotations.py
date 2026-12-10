@@ -7,10 +7,9 @@ import json
 import os
 import sqlite3
 import sys
-import tempfile
 from typing import Any
 
-from cquarry._db_snapshot import _snapshot_copy
+from cquarry._db_snapshot import _open_snapshot
 from cquarry.annotations import annotation_sort_key, annotations_to_markdown
 from cquarry.helpers import db_uri_ro
 from cquarry.search import _fold
@@ -38,11 +37,9 @@ class _AnnotationsMixin:
         except sqlite3.OperationalError as e:
             conn.close()
             if "locked" in str(e).lower():
-                fd, tmp = tempfile.mkstemp(suffix=".db", prefix="cquarry_notes_")
-                os.close(fd)
-                _snapshot_copy(path, tmp, self.SNAPSHOT_LEASH)
-                self._notes_tmp_path = tmp
-                conn = sqlite3.connect(db_uri_ro(tmp), uri=True)
+                conn, self._notes_tmp_path = _open_snapshot(
+                    path, self.SNAPSHOT_LEASH, prefix="cquarry_notes_"
+                )
             else:
                 return None
         conn.row_factory = sqlite3.Row
@@ -344,11 +341,9 @@ class _AnnotationsMixin:
             "Reading from a snapshot copy.",
             file=sys.stderr,
         )
-        fd, tmp = tempfile.mkstemp(suffix=".db", prefix="cquarry_fts_")
-        os.close(fd)
-        _snapshot_copy(path, tmp, self.SNAPSHOT_LEASH)
-        self._fts_tmp_path = tmp
-        self._fts_conn = sqlite3.connect(db_uri_ro(tmp), uri=True)
+        self._fts_conn, self._fts_tmp_path = _open_snapshot(
+            path, self.SNAPSHOT_LEASH, prefix="cquarry_fts_"
+        )
         self._fts_conn.row_factory = sqlite3.Row
         return self._fts_conn
 

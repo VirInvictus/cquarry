@@ -1,3 +1,11 @@
+## v1.34.1 (2026-12-10)
+
+- Keep book files in place if a standalone removal fails to commit (#42).
+- Release each setter's savepoint once, so caught errors in nested writes
+  roll back that setter without leaking partial changes into the batch (#44).
+- Replace backups atomically, apply one timeout across snapshot retries, and
+  remove temporary snapshots that fail to open (#61).
+
 ## v1.34.0 (2026-12-04)
 
 - Add `WritableCalibreDB.update_path(book_id)` for repairing a book's

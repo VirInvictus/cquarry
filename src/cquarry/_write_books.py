@@ -190,7 +190,6 @@ class _BooksMixin:
                         "UPDATE books_pages_link SET needs_scan = 1 WHERE book = ?",
                         (book_id,),
                     )
-            self._commit()
             return added
 
     def fts_reindex_all(self) -> int:
@@ -213,7 +212,6 @@ class _BooksMixin:
             if added:
                 with contextlib.suppress(sqlite3.OperationalError):
                     self.conn.execute("UPDATE books_pages_link SET needs_scan = 1")
-            self._commit()
             return added
 
     def fts_queue_clear(
@@ -246,7 +244,6 @@ class _BooksMixin:
                     (book_id, str(fmt).strip().upper()),
                 )
             removed = self.conn.total_changes - before
-            self._commit()
             return removed
 
     def add_format(self, book_id: int, fmt: str, name: str, size: int) -> bool:
@@ -283,7 +280,6 @@ class _BooksMixin:
             )
             self._mark_fts_dirty(book_id, fmt)
             self._touch_book(book_id)
-            self._commit()
             return True
 
     def remove_format(self, book_id: int, fmt: str) -> bool:
@@ -314,7 +310,6 @@ class _BooksMixin:
                         (book_id,),
                     )
                 self._touch_book(book_id)
-            self._commit()
             return changed
 
     def set_format(self, book_id: int, fmt: str, name: str, size: int) -> bool:
@@ -605,7 +600,6 @@ class _BooksMixin:
                 (book_id, new[0], new[1], new[2], new[3], self._now()),
             )
             self._touch_book(book_id)
-            self._commit()
             return True
 
     def save_original_format(self, book_id: int, fmt: str) -> bool:
@@ -1354,7 +1348,7 @@ class _BooksMixin:
         # ATTACH must precede the transaction (see _ensure_fts_attached):
         # the dirtied_formats clears below join it.
         self._ensure_fts_attached()
-        with self._write_tx():
+        with self._write_tx(flush=True):
             self._require_book(book_id)
             # Capture the directory before the cascade: the row (and its
             # path) must exist to resolve it, and the fs step only runs
@@ -1422,12 +1416,7 @@ class _BooksMixin:
             # fkc_delete_on_* guards are satisfied.
             for table in self._ENTITY_TABLES:
                 self._prune_orphans(table)
-            # File removal strictly after the rows commit: outside a batch
-            # this runs now; inside one it defers to the outermost commit.
             if book_dir is not None:
-                if self._batch_depth:
-                    self._pending_post_commit.append(
-                        ("removal", (book_id, book_dir, delete_files))
-                    )
-                else:
-                    self._remove_book_dir(book_id, book_dir, delete_files)
+                self._pending_post_commit.append(
+                    ("removal", (book_id, book_dir, delete_files))
+                )
