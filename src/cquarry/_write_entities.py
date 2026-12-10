@@ -633,19 +633,15 @@ class _EntitiesMixin:
         *,
         restrict_to_book_ids: list[int] | None = None,
     ) -> int:
-        """Rename an author, series, publisher, or tag everywhere.
+        """Rename an author, series, publisher, or tag, optionally within a scope.
 
         The fix-the-misspelled-name verb (upstream ``rename_items``,
         cache.py:2758-2862). ``old`` resolves case-insensitively (authors
         also try the piped display form as a final stage, 1.27); ``new``
-        is the row's new spelling. When ``new`` already exists as another
-        row (a case-variant or duplicate spelling; for authors, also the
-        piped spelling of the comma form, 1.27) the rows MERGE: the old
-        row's links move to the survivor, duplicate links are dropped, and
-        the old row is deleted (the survivor keeps its stored name,
-        exactly upstream's replace path). Every affected book is touched
-        and queued
-        for OPF resync. For authors, ``books.author_sort`` is recomputed
+        is the row's new spelling. A whole-library rename to an existing
+        row moves the links to that row, drops duplicate links, and removes
+        the old row. The surviving row keeps its spelling. Every affected
+        book is touched and queued for OPF resync. For authors, ``books.author_sort`` is recomputed
         from the surviving authors' sort keys and each affected book's
         on-disk layout re-lays (the directory carries the author name; the
         fs half lands after the commit, riding the batch machinery). For a
@@ -654,8 +650,14 @@ class _EntitiesMixin:
         keeps every index. Returns the number of affected books; renaming
         to the row's current spelling is an honest 0.
 
-        Raises ValueError for an unknown kind, an empty name, or when no
-        row matches ``old``.
+        With ``restrict_to_book_ids``, move only the selected books' links.
+        If the scope includes every linked book, use the whole-library
+        rename or merge. A scope with no matching books returns 0.
+        A case-only change that would re-case the shared source row
+        requires a whole-library rename.
+
+        Raises ValueError for an unknown kind, an empty name, an
+        unrepresentable partial rename, or when no row matches ``old``.
         """
         table, name_col, fk = self._entity_name_table(kind)
         old = old.strip() if isinstance(old, str) else ""
@@ -665,7 +667,7 @@ class _EntitiesMixin:
         affected: list[int] = []
 
         with self.batch():
-            if kind == "authors":
+            if table == "authors":
                 # Exact spelling wins; the NOCASE fallback (lowest id) only
                 # fires when no exact match exists, so a library with
                 # several case variants resolves deterministically. 1.27
@@ -700,7 +702,7 @@ class _EntitiesMixin:
                 f"AND id != ?",
                 (new, row["id"]),
             ).fetchone()
-            if other is None and kind == "authors":
+            if other is None and table == "authors":
                 # Merge detection by the display form too (1.27, upstream
                 # compares id_map display forms): renaming to a comma
                 # spelling merges into an existing piped row, whose stored
@@ -713,18 +715,41 @@ class _EntitiesMixin:
                         f"AND id != ?",
                         (piped_new, row["id"]),
                     ).fetchone()
-            affected = [
+            linked = [
                 r["book"]
                 for r in self.conn.execute(
                     f"SELECT book FROM books_{table}_link WHERE {fk} = ? ORDER BY book",
                     (row["id"],),
                 )
-                # Upstream's VL-scoped rename (issue #35): the row
-                # renames everywhere; only scoped books are touched/queued.
-                if restrict_to_book_ids is None or r["book"] in restrict_to_book_ids
             ]
-            merge = other is not None
-            if merge:
+            affected = linked
+            if restrict_to_book_ids is not None:
+                scope = set(restrict_to_book_ids)
+                affected = [book_id for book_id in linked if book_id in scope]
+                if not affected:
+                    return 0
+
+            if len(affected) < len(linked):
+                target = new.replace("|", ",") if table == "authors" else new
+                survivor, _ = self._resolve_or_create(
+                    table, name_col, target, case_change=False
+                )
+                if survivor == row["id"]:
+                    if table == "authors" and target == row["name"].replace("|", ","):
+                        return 0
+                    raise ValueError(
+                        "A case-only rename of a shared entity requires all "
+                        "linked books. Omit restrict_to_book_ids to rename everywhere."
+                    )
+                self._move_scoped_entity_links(
+                    table,
+                    fk,
+                    row["id"],
+                    survivor,
+                    affected,
+                    renumber_series=table == "series" and other is not None,
+                )
+            elif other is not None:
                 survivor = other["id"]
                 # Drop links that would collide with the survivor's
                 # UNIQUE(book, fk), then move the rest.
@@ -738,7 +763,7 @@ class _EntitiesMixin:
                     (survivor, row["id"]),
                 )
                 self.conn.execute(f"DELETE FROM {table} WHERE id = ?", (row["id"],))
-                if kind == "series":
+                if table == "series":
                     for book_id in affected:
                         # Next free index over the survivor's OTHER books
                         # (the moving book's stale index must not count).
@@ -758,10 +783,10 @@ class _EntitiesMixin:
                     (new, row["id"]),
                 )
             for book_id in affected:
-                if kind == "authors":
+                if table == "authors":
                     self._recompute_books_author_sort(book_id)
                 self._touch_book(book_id)
-            if kind == "authors":
+            if table == "authors":
                 for book_id in affected:
                     title = self.conn.execute(
                         "SELECT title FROM books WHERE id = ?", (book_id,)
@@ -772,6 +797,45 @@ class _EntitiesMixin:
                         self._first_author_name(book_id),
                     )
         return len(affected)
+
+    def _move_scoped_entity_links(
+        self,
+        table: str,
+        fk: str,
+        source: int,
+        target: int,
+        book_ids: list[int],
+        *,
+        renumber_series: bool,
+    ) -> None:
+        links = f"books_{table}_link"
+        next_index = None
+        if renumber_series:
+            next_index = self.conn.execute(
+                "SELECT COALESCE(MAX(b.series_index), 0) + 1 "
+                "FROM books_series_link l JOIN books b ON b.id = l.book "
+                "WHERE l.series = ?",
+                (target,),
+            ).fetchone()[0]
+        for book_id in book_ids:
+            # Keep the earliest link when both spellings occur in one
+            # book. The author link order determines its primary author.
+            self.conn.execute(
+                f"DELETE FROM {links} WHERE book = ? AND {fk} IN (?, ?) "
+                f"AND id != (SELECT MIN(id) FROM {links} "
+                f"WHERE book = ? AND {fk} IN (?, ?))",
+                (book_id, source, target, book_id, source, target),
+            )
+            self.conn.execute(
+                f"UPDATE {links} SET {fk} = ? WHERE book = ? AND {fk} = ?",
+                (target, book_id, source),
+            )
+            if next_index is not None:
+                self.conn.execute(
+                    "UPDATE books SET series_index = ? WHERE id = ?",
+                    (next_index, book_id),
+                )
+                next_index += 1
 
     def remove_entity_everywhere(self, kind: str, name: str) -> int:
         """Remove an author, series, publisher, or tag from every book.

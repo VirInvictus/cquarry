@@ -1,3 +1,14 @@
+## v2.0.0 (2026-12-10)
+
+- Make `rename_entity(..., restrict_to_book_ids=...)` update only the
+  selected books when the scope is partial. Unselected books keep their
+  entity links, author sorts, paths, and series positions. An empty match
+  leaves the library unchanged (#48).
+- Migration for callers that relied on the old global rename with scoped OPF
+  updates. Omit `restrict_to_book_ids` to rename throughout the library
+  and update all linked books. A case-only rename of a shared row also
+  requires the whole-library form.
+
 ## v1.34.3 (2026-12-10)
 
 - Remove empty author directories after path repair and place or remove
