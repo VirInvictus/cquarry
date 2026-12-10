@@ -1,4 +1,4 @@
-## v2.0.0 (2026-12-10)
+## v2.0.0 (2026-12-10): Restrict entity renames to selected books
 
 - Make `rename_entity(..., restrict_to_book_ids=...)` update only the
   selected books when the scope is partial. Unselected books keep their
@@ -9,7 +9,7 @@
   and update all linked books. A case-only rename of a shared row also
   requires the whole-library form.
 
-## v1.34.3 (2026-12-10)
+## v1.34.3 (2026-12-10): Keep book paths and format writes consistent
 
 - Remove empty author directories after path repair and place or remove
   queued covers in the repaired directory. Retry pending file work without
@@ -19,7 +19,7 @@
   untracked original and give an actionable error when a format replacement
   needs a path change to commit first (#46).
 
-## v1.34.2 (2026-12-10)
+## v1.34.2 (2026-12-10): Harden trash restores and extra-file handling
 
 - Validate trash entry IDs and format codes before resolving paths. Restore
   a single catalogue row per format, preserve duplicate files, ignore
@@ -29,7 +29,7 @@
   existing directories intact during rename and use unique staging files
   for extra-file writes (#57).
 
-## v1.34.1 (2026-12-10)
+## v1.34.1 (2026-12-10): Protect book files and backups during failed writes
 
 - Keep book files in place if a standalone removal fails to commit (#42).
 - Release each setter's savepoint once, so caught errors in nested writes
