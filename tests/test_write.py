@@ -1535,6 +1535,39 @@ class _WriteSideTests:
             [("fre", 0), ("eng", 1)],
         )
 
+    def test_set_languages_compares_the_stored_item_order(self):
+        with self._wdb() as wdb:
+            self.assertTrue(wdb.set_languages(1, ["eng", "fre"]))
+            wdb.conn.execute(
+                "UPDATE books_languages_link SET item_order = 1 - item_order WHERE book = 1"
+            )
+            wdb.conn.execute("DELETE FROM metadata_dirtied WHERE book = 1")
+            wdb.conn.commit()
+
+            with CalibreDB(self.db_path) as db:
+                self.assertEqual(db.get_book(1)["languages"], ["fre", "eng"])
+
+            self.assertTrue(wdb.set_languages(1, ["eng", "fre"]))
+            self.assertEqual(self._sql2("SELECT book FROM metadata_dirtied"), [(1,)])
+            with CalibreDB(self.db_path) as db:
+                self.assertEqual(db.get_book(1)["languages"], ["eng", "fre"])
+
+            wdb.conn.execute("DELETE FROM metadata_dirtied WHERE book = 1")
+            wdb.conn.commit()
+            self.assertFalse(wdb.set_languages(1, ["eng", "fre"]))
+            self.assertEqual(self._sql2("SELECT book FROM metadata_dirtied"), [])
+
+    def test_set_languages_falls_back_to_link_ids_without_item_order(self):
+        with self._wdb() as wdb:
+            wdb.conn.execute("ALTER TABLE books_languages_link DROP COLUMN item_order")
+            wdb.conn.commit()
+
+            self.assertTrue(wdb.set_languages(1, ["eng", "fre"]))
+            self.assertFalse(wdb.set_languages(1, ["eng", "fre"]))
+            self.assertTrue(wdb.set_languages(1, ["fre", "eng"]))
+            with CalibreDB(self.db_path) as db:
+                self.assertEqual(db.get_book(1)["languages"], ["fre", "eng"])
+
     def test_set_comments_upsert_and_clear(self):
         with self._wdb() as wdb:
             self.assertTrue(wdb.set_comments(1, "<p>Wise words.</p>"))
