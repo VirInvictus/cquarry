@@ -8260,6 +8260,29 @@ class TestRefreshFormatSizes(unittest.TestCase):
         self.assertEqual(wdb.refresh_format_sizes(), 0)
         wdb.close()
 
+    def test_syncs_lowercase_format(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.conn.execute("UPDATE data SET format = 'epub' WHERE id = 1")
+            wdb.conn.commit()
+
+            self.assertEqual(wdb.refresh_format_sizes(), 1)
+            fmt, size = wdb.conn.execute(
+                "SELECT format, uncompressed_size FROM data WHERE id = 1"
+            ).fetchone()
+            self.assertEqual((fmt, size), ("epub", 10))
+
+    def test_skips_missing_format_codes(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.conn.executemany(
+                "INSERT INTO data (book, format, uncompressed_size, name) VALUES (?, ?, ?, ?)",
+                [(1, None, 3, "Null format"), (1, "", 5, "Empty format")],
+            )
+            wdb.conn.commit()
+
+            self.assertEqual(wdb.refresh_format_sizes(), 1)
+            rows = wdb.conn.execute("SELECT uncompressed_size FROM data ORDER BY id")
+            self.assertEqual([row[0] for row in rows], [10, 3, 5])
+
 
 class TestConversionOptionsPayload(unittest.TestCase):
     """Issue #35: conversion_options payloads decode through a restricted

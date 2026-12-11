@@ -501,7 +501,8 @@ class _BooksMixin:
     def refresh_format_sizes(self) -> int:
         """Sync every ``data.uncompressed_size`` against the file on disk
         (issue #35, upstream ``cache.refresh_format_sizes``): one pass
-        over :meth:`CalibreDB.format_path_index`, missing files skipped.
+        over catalogued format paths, skipping missing files and rows
+        without a format code.
         Returns how many rows changed; the rows commit through the write
         connection, and a read-side holder must
         :meth:`refresh() <CalibreDB.refresh>` before its cache sees them.
@@ -511,10 +512,10 @@ class _BooksMixin:
             # One join builds every catalogued format path exactly like the
             # read side's format_path_index (the writer has no CalibreDB
             # read connection to borrow it from).
-            for book_id, fmt, rel_path, name in self.conn.execute(
-                "SELECT d.book, d.format, b.path, d.name FROM data d "
+            for row_id, fmt, rel_path, name, stored in self.conn.execute(
+                "SELECT d.id, d.format, b.path, d.name, d.uncompressed_size FROM data d "
                 "JOIN books b ON b.id = d.book WHERE b.path != '' "
-                "AND d.name != ''"
+                "AND d.name != '' AND d.format != ''"
             ).fetchall():
                 path = os.path.join(
                     os.path.dirname(self.db_path),
@@ -524,16 +525,10 @@ class _BooksMixin:
                 if not os.path.isfile(path):
                     continue
                 actual = os.path.getsize(path)
-                stored = self.conn.execute(
-                    "SELECT uncompressed_size FROM data WHERE book = ? "
-                    "AND upper(format) = ?",
-                    (book_id, fmt),
-                ).fetchone()
-                if stored is not None and stored[0] != actual:
+                if stored != actual:
                     self.conn.execute(
-                        "UPDATE data SET uncompressed_size = ? WHERE "
-                        "book = ? AND upper(format) = ?",
-                        (actual, book_id, fmt),
+                        "UPDATE data SET uncompressed_size = ? WHERE id = ?",
+                        (actual, row_id),
                     )
                     changed += 1
         return changed
