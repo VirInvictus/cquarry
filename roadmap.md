@@ -53,6 +53,7 @@ Standing rules for any lane, unchanged by the reopen:
 | Library file fixes | Trash restoration and extra-file path handling (#56, #57) | 2026-12-10 | v1.34.2 |
 | Book and format paths | Repair cleanup, ordered cover changes, safe original-format copies (#46) | 2026-12-10 | v1.34.3 |
 | Scoped entity renames | Restrict entity relinking, sorts, paths, series indices, and OPF updates to selected books (#48) | 2026-12-10 | v2.0.0 |
+| Metadata write fixes | Format-size refresh, conversion recipes, links, language order, author-sort previews, and isolated helper tests (#50, #52, #54, #55, #63, #66) | 2026-12-12 | v2.0.1 |
 
 ## The parity program (defined 2026-09-29)
 

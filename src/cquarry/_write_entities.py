@@ -1059,7 +1059,7 @@ class _EntitiesMixin:
                     continue  # equal link: honest no-op
                 self.conn.execute(
                     f"UPDATE {table} SET link = ? WHERE id = ?",
-                    (link, row["id"]),
+                    ("" if link is None else link, row["id"]),
                 )
                 affected.update(
                     r["book"]
@@ -1068,6 +1068,8 @@ class _EntitiesMixin:
                         (row["id"],),
                     )
                 )
+            for book_id in affected:
+                self._touch_book(book_id)
         return len(affected)
 
     def _custom_by_meta_label(self) -> dict[str, dict]:
@@ -1123,7 +1125,7 @@ class _EntitiesMixin:
                 continue
             self.conn.execute(
                 f"UPDATE {value_table} SET link = ? WHERE id = ?",
-                (link, row["id"]),
+                ("" if link is None else link, row["id"]),
             )
             affected.update(
                 r["book"]
@@ -1407,11 +1409,17 @@ class _EntitiesMixin:
                 cleaned.append(canon)
         with self._write_tx():
             self._require_book(book_id)
+            # Match the reader's ordering, including the legacy fallback.
+            has_item_order = "item_order" in {
+                r[1]
+                for r in self.conn.execute("PRAGMA table_info(books_languages_link)")
+            }
+            order_by = "item_order, id" if has_item_order else "id"
             old_ids = [
                 r["lang_code"]
                 for r in self.conn.execute(
                     "SELECT lang_code FROM books_languages_link WHERE book=? "
-                    "ORDER BY id",
+                    f"ORDER BY {order_by}",
                     (book_id,),
                 )
             ]
@@ -1437,15 +1445,6 @@ class _EntitiesMixin:
                 self.conn.execute(
                     "DELETE FROM books_languages_link WHERE book=?", (book_id,)
                 )
-                # item_order is written when the schema carries it: Calibre
-                # orders a book's languages by it, and leaving every row at
-                # 0 handed ordering to the link-id tiebreaker instead.
-                has_item_order = "item_order" in {
-                    r[1]
-                    for r in self.conn.execute(
-                        "PRAGMA table_info(books_languages_link)"
-                    )
-                }
                 for pos, lid in enumerate(new_ids):
                     if has_item_order:
                         self.conn.execute(

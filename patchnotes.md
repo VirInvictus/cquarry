@@ -1,3 +1,19 @@
+## v2.0.1 (2026-12-12): Fix metadata writes and isolate terminal tests
+
+- Refresh format sizes by catalogue row, including lowercase format codes.
+  Skip missing codes and read the old size in the catalogue query (#50).
+- Decode UTF-8 conversion-option text and older protocol-2 recipes containing
+  sets or frozensets (#52).
+- Clear entity and custom-column links on Calibre's non-nullable schema and
+  queue affected books for OPF resync (#54).
+- Compare book languages in their stored display order and correct the order
+  when requested (#55).
+- Isolate terminal color tests from the caller's environment and cover
+  title-sort patterns and relative data paths directly (#63).
+- Preview the same author sort keys that book creation will store (#66).
+- Thanks to @ChinesePrince07 for the format-size and language-order fixes
+  in #80 and #81.
+
 ## v2.0.0 (2026-12-10): Restrict entity renames to selected books
 
 - Make `rename_entity(..., restrict_to_book_ids=...)` update only the

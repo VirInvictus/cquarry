@@ -16,6 +16,7 @@ from unittest import mock
 
 from cquarry import config, helpers
 from cquarry.search import canonical_language
+from cquarry.template import evaluate_template
 
 
 class ConfigPathTrioTests(unittest.TestCase):
@@ -192,13 +193,26 @@ class FindDbChainTests(unittest.TestCase):
 
 class ColorTests(unittest.TestCase):
     def test_tty_gets_ansi_wrapping(self):
-        with mock.patch.object(sys, "stdout") as out:
+        with (
+            mock.patch.dict(os.environ, {"NO_COLOR": ""}),
+            mock.patch.object(sys, "stdout") as out,
+        ):
             out.isatty.return_value = True
             self.assertEqual(helpers.color("x", "31"), "\033[31mx\033[0m")
 
     def test_piped_output_stays_plain(self):
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(helpers.color("x", "31"), "x")
+
+
+class TemplateTests(unittest.TestCase):
+    def test_renders_fields_and_keeps_literal_text(self):
+        self.assertEqual(
+            evaluate_template(
+                "Shelf: {#shelf}, book {id:04d}", {"id": 7}, {"#shelf": "Top"}
+            ),
+            "Shelf: Top, book 0007",
+        )
 
 
 class AuthorDisplayTests(unittest.TestCase):

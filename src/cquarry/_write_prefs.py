@@ -153,13 +153,12 @@ class _PrefsMixin:
             return True
 
     def conversion_options_payload(self, book_id: int, fmt: str = "PIPE"):
-        """Decode one ``conversion_options`` blob's option dict (issue
-        #35; Brandon's recorded 2026-12-01 reversal: the decode is SAFE --
-        a restricted ``pickle.Unpickler`` allowlisting only the container
-        types upstream's recipe dicts use, rejecting every global lookup,
-        so an untrusted database cannot execute code through it). Returns
-        the decoded payload (typically a dict) or None when the row is
-        absent/undecodable. ``fmt`` defaults to Calibre's ``PIPE``.
+        """Decode one conversion-options blob (issue #35).
+
+        A restricted unpickler permits the set types used by protocol-2
+        recipes. Text in older BINSTRING frames is decoded as UTF-8.
+        Returns the decoded payload or None when absent or undecodable.
+        The default format is Calibre's ``PIPE``.
 
         Read-side callers should go through the write module's
         :class:`WritableCalibreDB` -- the decode is deliberately not on
@@ -177,16 +176,18 @@ class _PrefsMixin:
 
         class _RestrictedUnpickler(_pickle.Unpickler):
             def find_class(self, module, name):
-                # Only the containers/atoms upstream's recipe dicts use.
-                # Everything else -- every __builtin__ global, every
-                # module class -- raises UnpicklingError.
+                if module in ("builtins", "__builtin__"):
+                    if name == "set":
+                        return set
+                    if name == "frozenset":
+                        return frozenset
                 raise _pickle.UnpicklingError(
                     f"Forbidden global {module}.{name} in conversion-options "
                     "payload (restricted unpickler)"
                 )
 
         try:
-            return _RestrictedUnpickler(io.BytesIO(row[0])).load()
+            return _RestrictedUnpickler(io.BytesIO(row[0]), encoding="utf-8").load()
         except Exception:
             return None
 

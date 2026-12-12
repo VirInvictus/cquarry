@@ -25,7 +25,7 @@ from cquarry._write_paths import (
 )
 from cquarry._write_prefs import _unframe_conversion_blob
 from cquarry._write_tx import _normalize_pubdate
-from cquarry.helpers import sniff_image_format, title_sort
+from cquarry.helpers import author_to_author_sort, sniff_image_format, title_sort
 
 if TYPE_CHECKING:
     from cquarry.db import CalibreDB
@@ -501,7 +501,8 @@ class _BooksMixin:
     def refresh_format_sizes(self) -> int:
         """Sync every ``data.uncompressed_size`` against the file on disk
         (issue #35, upstream ``cache.refresh_format_sizes``): one pass
-        over :meth:`CalibreDB.format_path_index`, missing files skipped.
+        over catalogued format paths, skipping missing files and rows
+        without a format code.
         Returns how many rows changed; the rows commit through the write
         connection, and a read-side holder must
         :meth:`refresh() <CalibreDB.refresh>` before its cache sees them.
@@ -511,10 +512,10 @@ class _BooksMixin:
             # One join builds every catalogued format path exactly like the
             # read side's format_path_index (the writer has no CalibreDB
             # read connection to borrow it from).
-            for book_id, fmt, rel_path, name in self.conn.execute(
-                "SELECT d.book, d.format, b.path, d.name FROM data d "
+            for row_id, fmt, rel_path, name, stored in self.conn.execute(
+                "SELECT d.id, d.format, b.path, d.name, d.uncompressed_size FROM data d "
                 "JOIN books b ON b.id = d.book WHERE b.path != '' "
-                "AND d.name != ''"
+                "AND d.name != '' AND d.format != ''"
             ).fetchall():
                 path = os.path.join(
                     os.path.dirname(self.db_path),
@@ -524,16 +525,10 @@ class _BooksMixin:
                 if not os.path.isfile(path):
                     continue
                 actual = os.path.getsize(path)
-                stored = self.conn.execute(
-                    "SELECT uncompressed_size FROM data WHERE book = ? "
-                    "AND upper(format) = ?",
-                    (book_id, fmt),
-                ).fetchone()
-                if stored is not None and stored[0] != actual:
+                if stored != actual:
                     self.conn.execute(
-                        "UPDATE data SET uncompressed_size = ? WHERE "
-                        "book = ? AND upper(format) = ?",
-                        (actual, book_id, fmt),
+                        "UPDATE data SET uncompressed_size = ? WHERE id = ?",
+                        (actual, row_id),
                     )
                     changed += 1
         return changed
@@ -1287,18 +1282,15 @@ class _BooksMixin:
     def _author_sort_keys(self, names: list[str]) -> list[tuple[str, str, bool]]:
         """Resolve author names to (name, sort, is_new) without writing.
 
-        Existing rows keep their hand-tuned ``sort``; new ones default it
-        to the display name, Calibre's starting point. Resolution matches
-        ``_resolve_or_create``, so an existing piped row is reported as
-        ``new: False`` with its stored sort instead of a phantom new
-        author (issue #5); the display-default sort for genuinely new
-        authors predates this and is the plan's documented shape.
+        Existing rows keep their hand-tuned ``sort``. New rows use the
+        same name-to-sort conversion as ``_resolve_or_create``. Both
+        paths resolve the piped storage form of existing names.
         """
         resolved: list[tuple[str, str, bool]] = []
         for name in names:
             row = self._author_row_for_name(name)
             if row is None:
-                resolved.append((name, name, True))
+                resolved.append((name, author_to_author_sort(name), True))
             else:
                 resolved.append((name, row["sort"] or name, False))
         return resolved

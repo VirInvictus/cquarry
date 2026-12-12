@@ -6,6 +6,7 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from cquarry.helpers import (
     author_to_author_sort,
@@ -17,10 +18,12 @@ from cquarry.helpers import (
     get_image_size,
     get_jpeg_size,
     get_png_size,
+    get_title_sort_pat,
     identifier_link,
     isbn_check_digit_is_valid,
     isbn_normalize,
     normalize_rating,
+    safe_data_relpath,
     strip_html,
     tag_rollup,
     tags_to_tree,
@@ -416,12 +419,8 @@ class TestColorNoColor(unittest.TestCase):
             return True
 
     def setUp(self):
-        self._real_stdout = sys.stdout
-        sys.stdout = self._FakeTTY()
-
-    def tearDown(self):
-        sys.stdout = self._real_stdout
-        os.environ.pop("NO_COLOR", None)
+        self.enterContext(mock.patch.dict(os.environ))
+        self.enterContext(mock.patch.object(sys, "stdout", self._FakeTTY()))
 
     def test_no_color_set_suppresses(self):
         os.environ["NO_COLOR"] = "1"
@@ -497,3 +496,31 @@ class TestLanguageAwareTitleSort(unittest.TestCase):
             title_sort("The Book", lang="eng", articles={"eng": ("[unclosed",)}),
             "Book, The",
         )
+
+
+class TestTitleSortPattern(unittest.TestCase):
+    def test_language_aliases_and_fallback(self):
+        for lang in ("fr", "French", "fra"):
+            with self.subTest(lang=lang):
+                self.assertIsNotNone(get_title_sort_pat(lang).match("Le livre"))
+        self.assertIsNotNone(get_title_sort_pat("unknown").match("The Book"))
+        self.assertIsNone(get_title_sort_pat("pol").match("The Book"))
+
+    def test_article_override_and_invalid_pattern(self):
+        self.assertIsNotNone(
+            get_title_sort_pat("en", {"eng": [r"Some\s+"]}).match("Some Book")
+        )
+        self.assertIsNone(get_title_sort_pat("en", {"eng": []}).match("The Book"))
+        self.assertIsNotNone(get_title_sort_pat("en", {"eng": ["("]}).match("The Book"))
+
+
+class TestSafeDataRelpath(unittest.TestCase):
+    def test_normalizes_components(self):
+        self.assertEqual(
+            safe_data_relpath(r"images\cover.jpg"), ["images", "cover.jpg"]
+        )
+
+    def test_refuses_unsafe_components(self):
+        for value in ("", "/file", "./file", "../file", "a//b", "a/", None, 1):
+            with self.subTest(value=value):
+                self.assertIsNone(safe_data_relpath(value))
