@@ -43,6 +43,12 @@ class TestVersionSync(unittest.TestCase):
             self.assertIn(f"**Version:** {VERSION}", _read_text(name), name)
         self.assertEqual(_read_text("VERSION").strip(), VERSION, "VERSION")
 
+    def test_package_exposes_inline_typing_marker(self):
+        from importlib.resources import files
+
+        self.assertTrue(files("cquarry").joinpath("py.typed").is_file())
+        self.assertIn('"Typing :: Typed"', _read_text("pyproject.toml"))
+
     def test_patchnotes_head_is_the_current_release(self):
         first = _read_text("patchnotes.md").splitlines()[0]
         self.assertTrue(

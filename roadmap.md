@@ -59,6 +59,7 @@ Standing rules for any lane, unchanged by the reopen:
 | Documentation refresh | Current library contracts and a condensed release ledger (#68, #69) | 2026-12-12 | v2.0.4 |
 | Catalogue and search performance | Single-pass format hydration, reused search data, stable key sorting, and fewer query folds (#64) | 2026-12-12 | v2.0.5 |
 | Snapshot and entity internals | Shared read-only SQLite lifecycle and shared write-side entity and custom-value resolution (#72) | 2026-12-12 | v2.0.6 |
+| Reader features and typing | Per-field sort directions, note attachments, inline typing, and compatibility deprecations (#65, #70, #71, #73) | 2026-12-12 | v2.1.0 |
 
 ## The parity program (defined 2026-09-29)
 
@@ -353,8 +354,7 @@ every item: a cquarry ship is not done until the named consumers adopt or waive.
 
 - Library movement, whole-name plugin data deletion, scoped `remove_items`,
   `set_uuid`, `newly_added_book_ids`, and a `last_modified` filesystem-time read.
-- Per-field sort direction in `list_books()`, a public
-  `author_sort_from_authors` read, and custom-column value-ID resolution.
+- A public `author_sort_from_authors` read and custom-column value-ID resolution.
 - An opt-in annotation rebuild on the vacuum command. The dedicated
   `reindex_annotations()` writer already covers the index rebuild.
 - Open and gated work in the phases above retains its own conditions.
@@ -373,6 +373,12 @@ the known deviations.
   are the plausible asker). Size S.
 - [ ] **`ratings.link`** read (waived at the v1.4.0 entity-columns ship). No consumer
   need yet. Trigger: on demand. Size XS.
+
+## Deprecated APIs
+
+- `cquarry.helpers.color()` and its ANSI constants, and the
+  `WritableCalibreDB.transaction()` alias, were deprecated in v2.1.0
+  on 2026-12-12. Removal is reserved for a future major release (#73).
 
 ## Deferred on consumer demand (unchanged)
 

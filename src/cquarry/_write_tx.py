@@ -11,6 +11,7 @@ import uuid as _uuid
 from collections.abc import Generator, Iterator, Mapping, Sequence
 from datetime import UTC, date, datetime
 from typing import Any, Self
+from warnings import deprecated
 
 from cquarry.helpers import title_sort
 
@@ -262,6 +263,7 @@ class _TxMixin:
                     undo.pop_all()
                     self._retarget_repaired_covers()
 
+    @deprecated("WritableCalibreDB.transaction() is deprecated. Use batch().")
     def transaction(self) -> contextlib.AbstractContextManager[Self]:
         """Pre-1.7.0 name for :meth:`batch`, kept as an exact alias.
 

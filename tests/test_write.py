@@ -2098,11 +2098,16 @@ class TestBatchContext(_WriteSideFixture, unittest.TestCase):
         # Pre-1.7.0 call shape (the name a 2026-08-29 phase-3 import reached
         # for). Identity at the API level; the failure twin below still
         # exercises the alias end to end.
-        with self._wdb() as wdb:
+        with self._wdb() as wdb, self.assertWarnsRegex(DeprecationWarning, "Use batch"):
             self.assertIs(type(wdb.transaction()), type(wdb.batch()))
 
     def test_transaction_alias_rolls_back_on_failure(self):
-        with self._wdb() as wdb, self.assertRaises(ValueError), wdb.transaction():
+        with (
+            self._wdb() as wdb,
+            self.assertWarns(DeprecationWarning),
+            self.assertRaises(ValueError),
+            wdb.transaction(),
+        ):
             wdb.add_tag(1, "Audited")
             wdb.add_tag(999, "Never")  # unknown book raises mid-batch
         self.assertEqual(self._sql2("SELECT COUNT(*) FROM books_tags_link"), [(0,)])

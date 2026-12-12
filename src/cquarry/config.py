@@ -9,7 +9,7 @@ import json
 import os
 import sys
 
-VERSION = "2.0.6"
+VERSION = "2.1.0"
 
 DEFAULT_DB_PATHS = [
     "metadata.db",

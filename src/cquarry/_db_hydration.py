@@ -1163,7 +1163,9 @@ class _HydrationMixin:
         on series name then series index); each is one of ``sort``
         (Calibre's title-sort), ``title``, ``timestamp``, ``pubdate``,
         ``rating``, ``series_index``, ``author_sort``, ``series``, ``id``;
-        None values sort last regardless of direction. The special key
+        Prefix a key with ``-`` for descending or ``+`` for ascending.
+        Unprefixed keys follow ``descending``. None and undefined publication
+        dates sort last regardless of direction. The special key
         ``ids`` (since 1.21.0, requires ``ids``) replaces the sort instead
         of naming one: the rows come back in the caller's id sequence, so
         a frontend that carries its own ordering (relevance rank, shelf
@@ -1176,12 +1178,20 @@ class _HydrationMixin:
         keys = (sort,) if isinstance(sort, str) else tuple(sort)
         if not keys:
             raise ValueError("sort must name at least one key")
-        for key in keys:
-            if key not in self._LIST_BOOKS_SORT_KEYS:
+        specs = []
+        for criterion in keys:
+            prefix = criterion[:1] if isinstance(criterion, str) else ""
+            explicit_direction = prefix in ("+", "-")
+            key = criterion[1:] if explicit_direction else criterion
+            if key not in self._LIST_BOOKS_SORT_KEYS or (
+                key == "ids" and explicit_direction
+            ):
                 raise ValueError(
-                    f"Unknown sort key {key!r}. Available: "
+                    f"Unknown sort key {criterion!r}. Available: "
                     + ", ".join(self._LIST_BOOKS_SORT_KEYS)
                 )
+            reverse = prefix == "-" if explicit_direction else descending
+            specs.append((self._ROW_KEY_ALIASES.get(key, key), reverse))
         if offset < 0:
             raise ValueError("offset must be >= 0")
         if limit is not None and limit < 0:
@@ -1218,8 +1228,7 @@ class _HydrationMixin:
 
         # Stable passes from the last key to the first preserve the
         # preceding order for ties and keep empty keys last in either direction.
-        for key in reversed(keys):
-            row_key = self._ROW_KEY_ALIASES.get(key, key)
+        for row_key, reverse in reversed(specs):
             present = []
             missing = []
             for row in rows:
@@ -1228,7 +1237,7 @@ class _HydrationMixin:
                     missing.append(row)
                 else:
                     present.append((value, row))
-            present.sort(key=lambda pair: pair[0], reverse=descending)
+            present.sort(key=lambda pair: pair[0], reverse=reverse)
             rows = [row for _, row in present] + missing
 
         return rows[offset:end]

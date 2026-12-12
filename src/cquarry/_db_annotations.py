@@ -5,12 +5,20 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import sqlite3
 from typing import Any
 
 from cquarry._db_snapshot import _open_ro_with_snapshot
 from cquarry.annotations import annotation_sort_key, annotations_to_markdown
+from cquarry.helpers import _contained_path
 from cquarry.search import _fold
+
+_NOTE_RESOURCE_HASH = re.compile(r"([A-Za-z0-9]+):([A-Fa-f0-9]{2,})")
+_NOTE_RESOURCE_URI = re.compile(
+    r"calres://([A-Za-z0-9]+)/([A-Fa-f0-9]{2,})"
+    r"(?:\?placement=[A-Fa-f0-9]{8}(?:-[A-Fa-f0-9]{4}){3}-[A-Fa-f0-9]{12})?"
+)
 
 
 class _AnnotationsMixin:
@@ -68,6 +76,65 @@ class _AnnotationsMixin:
             sql += " WHERE " + " AND ".join(conditions)
         sql += " ORDER BY item, colname"
         return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+    def get_note_resource_path(self, resource_hash: str) -> str | None:
+        """Resolve a Calibre resource hash or calres URI to an existing file.
+
+        Calibre includes an optional placement UUID in URIs embedded in
+        notes. The resource path depends only on the algorithm and digest.
+        Malformed identifiers and linked paths raise ValueError.
+        """
+        match = None
+        if isinstance(resource_hash, str):
+            match = _NOTE_RESOURCE_HASH.fullmatch(
+                resource_hash
+            ) or _NOTE_RESOURCE_URI.fullmatch(resource_hash)
+        if match is None:
+            raise ValueError(
+                f"Invalid Calibre note resource identifier: {resource_hash!r}"
+            )
+        algorithm, digest = match.groups()
+        path = _contained_path(
+            os.path.dirname(self.db_path),
+            ".calnotes",
+            "resources",
+            digest[:2],
+            f"{algorithm}-{digest}",
+        )
+        return path if os.path.isfile(path) else None
+
+    def get_entity_note_resources(
+        self, item: int, colname: str
+    ) -> list[dict[str, str | None]]:
+        """List resources linked to an entity note, ordered by name and hash.
+
+        Each result contains the resource hash, name, and path. A missing
+        file gives a None path. A missing sidecar, note, or resource table
+        gives an empty list.
+        """
+        conn = self._notes_connect()
+        if conn is None:
+            return []
+        try:
+            rows = conn.execute(
+                "SELECT r.hash, r.name FROM main.notes n "
+                "JOIN main.notes_resources_link l ON l.note = n.id "
+                "JOIN main.resources r ON r.hash = l.resource "
+                "WHERE n.item = ? AND n.colname = ? ORDER BY r.name, r.hash",
+                (int(item), str(colname)),
+            ).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return []
+            raise
+        return [
+            {
+                "hash": row["hash"],
+                "name": row["name"],
+                "path": self.get_note_resource_path(row["hash"]),
+            }
+            for row in rows
+        ]
 
     def get_annotations(
         self, book_id: int | None = None, *, sort_by_cfi: bool = False
