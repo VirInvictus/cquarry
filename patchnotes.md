@@ -1,3 +1,10 @@
+## v2.0.4 (2026-12-12): Bring the library docs and roadmap up to date
+
+- Document entity notes, annotation FTS5 and export, composite search, and
+  transactional format replacement and path repair in the project guides (#68).
+- Condense shipped work into the roadmap ledger, correct the Hermitage
+  compat pin, and retire the superseded completion record (#69).
+
 ## v2.0.3 (2026-12-12): Correct search and metadata edge cases
 
 - Match duplicate-book titles symmetrically when they differ by an English
@@ -2157,7 +2164,7 @@ section D (the four-program wave).
 - **`list_books(sort="sort")` never sorted.** The hydrated rows store
   Calibre's title-sort under `title_sort`, so the public `sort` key
   resolved to a missing field, every comparator result was "equal", and
-  the listing came back in cache order — which happens to BE title-sort
+  the listing came back in cache order, which happens to BE title-sort
   order (the SELECT's `ORDER BY b.author_sort, b.sort`), so nothing
   looked wrong and the 1.10.0 tests passed by that coincidence. Found by
   the first real consumer: Carrel's descending search sort returned
@@ -2173,7 +2180,7 @@ section D (the four-program wave).
 
 - **`sort` accepts a key sequence** (primary first, one direction for
   all) alongside a single key, and `author_sort`/`series` join the key
-  set — together covering the eight-button search-page sort header
+  set, together covering the eight-button search-page sort header
   (`authaz` = author_sort, series, series_index; `authza` = the same
   descending) that motivated the API. None-valued keys still sink last
   regardless of direction; unknown keys raise. Implemented as an explicit
@@ -2190,8 +2197,7 @@ section D (the four-program wave).
 
 - **`CalibreDB.list_books(*, ids, sort, descending, offset, limit)`** pages
   the cached rows for frontends that resolve a book-id set through the
-  search engine and then paginate it — the read-side answer that lets
-  Carrel unwind its hybrid (cquarry id sets paged through the fork's stock
+  search engine and then paginate it. This lets Carrel unwind its hybrid (cquarry id sets paged through the fork's stock
   ORM `fill_indexpage`). Pure over the cache, no SQL of its own; the
   sort keys are `sort` (Calibre's title-sort), `title`, `timestamp`,
   `pubdate`, `rating`, `series_index`, `id`; None-valued keys sort last
@@ -2213,7 +2219,7 @@ section D (the four-program wave).
 - **Columns are addressable three ways.** `load_custom_column()` accepted only
   the exact *Display Name* (e.g. `Translator(s)`), while Calibre's native
   search, `WritableCalibreDB.set_custom_column`, and the `#` search grammar all
-  speak the internal `#label` (`#translators`) — a UX asymmetry the 2026-09-02
+  speak the internal `#label` (`#translators`), a UX asymmetry the 2026-09-02
   import batch kept paying for. New `find_custom_column(key)` resolves one
   record by `#label`, bare label, or display name: a leading `#` matches the
   label only (labels are unique, never ambiguous); otherwise an exact
