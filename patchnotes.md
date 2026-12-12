@@ -1,3 +1,16 @@
+## v2.1.0 (2026-12-12): Add mixed sorting, note attachments, and typed packaging
+
+- Include the PEP 561 typing marker in the wheel and source distribution
+  so downstream type checkers can use cquarry's inline annotations (#65).
+- Sort cached books with per-field directions such as `["-rating", "sort"]`.
+  Unprefixed fields keep the global direction, and missing values stay
+  last (#70).
+- List attachments linked to an entity note and resolve Calibre resource
+  hashes and `calres://` URLs to contained files on disk (#71).
+- Deprecate the ANSI styling helpers and `WritableCalibreDB.transaction()`.
+  The callables warn while the ANSI constants remain available for existing
+  imports. Use frontend styling and `batch()` for new code (#73).
+
 ## v2.0.6 (2026-12-12): Consolidate snapshot and entity resolution
 
 - Share read-only SQLite opening, locked-database snapshots, and cleanup

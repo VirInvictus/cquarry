@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "cquarry"
-version = "2.0.6"
+version = "2.1.0"
 description = "Canonical Calibre database layer and search grammar engine: read-only access by design, with an explicit opt-in write module for sanctioned mutations."
 readme = "README.md"
 requires-python = ">=3.14"
@@ -15,6 +15,7 @@ classifiers = [
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3.14",
+    "Typing :: Typed",
     "Topic :: Database",
 ]
 

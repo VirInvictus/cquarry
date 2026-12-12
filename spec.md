@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 2.0.6
+**Version:** 2.1.0
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -22,6 +22,8 @@ These are invariants. Violating any of them is a spec breach.
 - **Search parity.** `SearchEngine` must behave like Calibre's native search bar. This includes implicit AND evaluation, hierarchical tag anchoring, identifier keypair routing, date math with precision levels, custom column type dispatch, saved-search interpolation, multi-valued count operators, language canonicalization, and virtual library cross-reference recursion detection. Documented deviations (see §5) are acceptable only when they are dependency-bound (ICU, the `regex` module), GUI-state-bound, or correctness-bound -- the deviation fixes an upstream defect (a mis-lex that silently degrades a valid query, a precision loss, an error-contract leak) -- and the dependency- and GUI-state-bound classes must not change the result set for queries a user would plausibly write. A correctness-bound deviation changes results only by being more faithful to the query the user actually wrote (§5.10, §5.16, §5.19); it is recorded with the upstream defect it repairs.
 - **No silent data loss.** The lock-escape snapshot takes one consistent copy through the backup API (WAL content folded in; since 1.23). A snapshot torn mid-checkpoint can silently read stale data, and (issue #25, since 1.29.9) a raw main-file copy can read UNCOMMITTED rows -- a rollback-journal writer that spills dirty pages before its commit leaves the copied B-tree structurally valid but mixed, so the pre-1.29.9 leash fallback to the raw file trio is REMOVED: a writer holding the lock past `SNAPSHOT_LEASH` now raises an actionable `OperationalError` (release the lock or raise the leash) and the failed snapshot's temp artifacts are cleaned up on the spot; committed copies clean their temp files on `close()` and on context manager exit.
 
+The `color()` helper, its ANSI constants, and the `transaction()` alias are deprecated as of 2.1.0. Frontends supply terminal styling and write callers use `batch()`.
+
 ## 3. Architecture
 
 ### 3.1 The database layer (`db.py`)
@@ -34,13 +36,13 @@ These are invariants. Violating any of them is a spec breach.
 
 **Custom column dispatch.** `load_custom_column()` checks `sqlite_master` for the existence of `books_custom_column_N_link` to decide between the normalized path (text, enumeration, series, rating: value table joined through a link table) and the direct path (int, float, bool, datetime, comments: value table with a `book` column). This is safer than keying off `is_multiple`, because a single-valued enumeration is normalized but not multi-valued. Multi-valued columns yield native `list[str]` values end to end (cquarry >= 1.16): the old comma-join-on-load, re-split-on-use round-trip turned stored values like `Doe, John` into phantom values.
 
-**Paginated listing (cquarry ≥ 1.10).** `list_books(ids=, sort=, descending=, offset=, limit=)` pages the cached rows for frontends that resolve an id set through the search engine and then paginate. `sort` takes one key or a sequence (primary first, one direction for all; the author-sort/series-name/series-index shape). Pure over the cache (no SQL of its own); None-valued sort keys sort last regardless of direction; unknown sort keys and negative offsets/limits raise. The special key ``ids`` (cquarry ≥ 1.21, requires ``ids``, stands alone) replaces the sort with the caller's id sequence (duplicates keep their first slot, absent ids are skipped, ``descending`` reverses, slicing applies after) for frontends that carry their own ordering.
+**Paginated listing (cquarry ≥ 1.10).** `list_books(ids=, sort=, descending=, offset=, limit=)` pages the cached rows for frontends that resolve an id set through the search engine and then paginate. `sort` takes one key or a sequence (primary first; the author-sort/series-name/series-index shape). Pure over the cache (no SQL of its own); None-valued sort keys sort last regardless of direction; unknown sort keys and negative offsets/limits raise. The special key ``ids`` (cquarry ≥ 1.21, requires ``ids``, stands alone) replaces the sort with the caller's id sequence (duplicates keep their first slot, absent ids are skipped, ``descending`` reverses, slicing applies after) for frontends that carry their own ordering. Since 2.1.0, a key can start with `-` for descending or `+` for ascending. Unprefixed keys use the global `descending` flag. The special `ids` key still stands alone and uses the global flag.
 
 **Custom column lookup parity (cquarry ≥ 1.9).** Columns are addressable by `#label`, bare label, or display name through `find_custom_column()` / `load_custom_column()`: a leading `#` matches the label only (labels are unique, never ambiguous), otherwise an exact display-name match wins (the historical key, so existing callers keep working) and a bare label is the graceful fallback; label matching is case-insensitive, mirroring the write module's `_custom_column_meta`. `get_custom_columns()` stays keyed by display name.
 
 **MetadataProvider implementation.** `CalibreDB` implements the `MetadataProvider` protocol (§3.2) so that `SearchEngine` can be constructed with it directly. The provider methods (`all_ids`, `field`, `vl_expression`, `custom_locations`) are public but are primarily the search engine's interface; most consumers use `search()` and `resolve_vl()` instead.
 
-**Entity notes.** `get_entity_notes()` reads `.calnotes/notes.db` through a read-only sidecar connection. The `item` and `colname` filters work independently. A locked notes database uses the same consistent SQLite backup as `metadata.db`, and any temporary snapshot is discarded on refresh or close.
+**Entity notes.** `get_entity_notes()` reads `.calnotes/notes.db` through a read-only sidecar connection. The `item` and `colname` filters work independently. A locked notes database uses the same consistent SQLite backup as `metadata.db`, and any temporary snapshot is discarded on refresh or close. `get_entity_note_resources()` lists an entity note's attachments. `get_note_resource_path()` accepts Calibre hashes or `calres://` URIs and resolves existing files under the library's `.calnotes/resources/` directory. Symbolic links in that path raise `ValueError`.
 
 ### 3.2 The search engine (`search.py`)
 

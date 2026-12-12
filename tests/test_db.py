@@ -187,6 +187,36 @@ class TestListBooks(unittest.TestCase):
                 [2, 5, 3, 1, 4],
             )
 
+    def test_mix_sort_directions_and_keep_missing_values_last(self):
+        from unittest.mock import patch
+
+        rows = [
+            {"id": 1, "rating": 8, "title_sort": "Z", "pubdate": "0101-01-01"},
+            {"id": 2, "rating": 8, "title_sort": "A", "pubdate": "2020-05-07"},
+            {"id": 3, "rating": None, "title_sort": "B", "pubdate": None},
+            {"id": 4, "rating": 4, "title_sort": "C", "pubdate": "2020-05-07"},
+        ]
+        with patch.object(self.db, "get_all_books", return_value=rows):
+            self.assertEqual(
+                self._ids(self.db.list_books(sort=["-rating", "sort"])), [2, 1, 4, 3]
+            )
+            self.assertEqual(
+                self._ids(
+                    self.db.list_books(sort=["rating", "+sort"], descending=True)
+                ),
+                [2, 1, 4, 3],
+            )
+            self.assertEqual(
+                self._ids(self.db.list_books(sort=["-pubdate", "+sort"])), [2, 4, 3, 1]
+            )
+            self.assertEqual(
+                self._ids(self.db.list_books(sort="+rating", descending=True)),
+                [4, 1, 2, 3],
+            )
+        for sort in ("-", "+ids", "-ids", ("-rating", "--sort"), (1,)):
+            with self.subTest(sort=sort), self.assertRaises(ValueError):
+                self.db.list_books(sort=sort)
+
     def test_sort_key_actually_sorts_against_insertion_order(self):
         # Regression (v1.11.1): the public "sort" key maps to the row's
         # title_sort field; when it silently missed, the sort no-oped and
@@ -4812,6 +4842,78 @@ class TestEntityNotes(unittest.TestCase):
                 getattr(db, method)()
                 self.assertIsNone(db._fts_tmp_path)
                 self.assertFalse(any(path.exists() for path in artifacts))
+
+    def test_linked_resources_use_real_note_schema(self):
+        from pathlib import Path
+
+        root = Path(self.temp_dir) / ".calnotes"
+        with contextlib.closing(sqlite3.connect(root / "notes.db")) as conn:
+            conn.executescript(
+                """
+                CREATE TABLE resources (hash TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL);
+                CREATE TABLE notes_resources_link (id INTEGER PRIMARY KEY, note INTEGER, resource TEXT);
+                INSERT INTO resources VALUES
+                    ('xxh64:abcdef0123456789', 'cover.png'),
+                    ('xxh64:0123456789abcdef', 'missing.png'),
+                    ('xxh64:bacedf0123456789', 'unlinked.png');
+                INSERT INTO notes_resources_link (note, resource) VALUES
+                    (1, 'xxh64:abcdef0123456789'), (1, 'xxh64:0123456789abcdef'),
+                    (2, 'xxh64:bacedf0123456789');
+                """
+            )
+        attachment = root / "resources" / "ab" / "xxh64-abcdef0123456789"
+        attachment.parent.mkdir(parents=True)
+        attachment.write_bytes(b"cover")
+        with CalibreDB(self.db_path) as db:
+            uri = "calres://xxh64/abcdef0123456789?placement=01234567-89ab-cdef-0123-456789abcdef"
+            self.assertEqual(db.get_note_resource_path(uri), str(attachment))
+            self.assertEqual(
+                db.get_note_resource_path("xxh64:abcdef0123456789"), str(attachment)
+            )
+            self.assertIsNone(db.get_note_resource_path("xxh64:0123456789abcdef"))
+            self.assertEqual(
+                db.get_entity_note_resources(1, "authors"),
+                [
+                    {
+                        "hash": "xxh64:abcdef0123456789",
+                        "name": "cover.png",
+                        "path": str(attachment),
+                    },
+                    {
+                        "hash": "xxh64:0123456789abcdef",
+                        "name": "missing.png",
+                        "path": None,
+                    },
+                ],
+            )
+            self.assertEqual(db.get_entity_note_resources(2, "authors"), [])
+            self.assertEqual(len(db.get_entity_note_resources(1, "series")), 1)
+
+    def test_resources_degrade_on_older_notes_schema_and_validate_ids(self):
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(db.get_entity_note_resources(1, "authors"), [])
+            self.assertIsNone(db.get_note_resource_path("xxh64:abcdef0123456789"))
+            for value in (
+                "xxh64:../book",
+                "xxh64:a",
+                "xxh64:xx",
+                r"xxh64:ab\cd",
+                "calres://xxh64/ab/cd",
+                "calres://xxh64/ab?placement=bad",
+            ):
+                with self.subTest(value=value), self.assertRaises(ValueError):
+                    db.get_note_resource_path(value)
+
+    def test_resources_refuse_linked_directories(self):
+        from pathlib import Path
+
+        root = Path(self.temp_dir)
+        (root / "elsewhere").mkdir()
+        (root / ".calnotes" / "resources").symlink_to(
+            root / "elsewhere", target_is_directory=True
+        )
+        with CalibreDB(self.db_path) as db, self.assertRaises(ValueError):
+            db.get_note_resource_path("xxh64:abcdef0123456789")
 
     def test_absent_sidecar_degrades_to_empty(self):
         shutil.rmtree(os.path.join(self.temp_dir, ".calnotes"))

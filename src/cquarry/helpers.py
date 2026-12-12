@@ -13,6 +13,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
+from warnings import deprecated
 
 from cquarry.config import (
     CALIBRE_RATING_SCALE,
@@ -313,6 +314,9 @@ def _data_directory(library: str, book_path: str) -> str:
     return _contained_path(library, *parts, "data")
 
 
+@deprecated(
+    "cquarry.helpers.color() is deprecated. Use the consumer's terminal styling."
+)
 def color(text: str, code: str) -> str:
     """Wrap text in ANSI color codes if stdout is a TTY and NO_COLOR is
     unset (the https://no-color.org convention, issue #31: an empty value

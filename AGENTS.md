@@ -18,6 +18,7 @@ The canonical SQLite database layer and search grammar engine for Calibre; every
 - Preserve collision checks, path containment, and Calibre's OPF resync/dirtied-queue behavior. Read the relevant contract below before changing files, paths, formats, trash, or custom columns.
 - `replace_format_file()` and `update_path()` queue reversible file changes before SQLite commits. A failed commit restores the prior files. Follow-up work uses the post-commit queue.
 - `get_entity_notes()` opens `.calnotes/notes.db` read-only. `search_annotations()` and `annotation_search_count()` query the annotation indexes. Rebuilding those indexes belongs to `WritableCalibreDB.reindex_annotations()`.
+- Entity-note resources use validated hashes or `calres://` URIs and paths contained inside the library. Use `batch()` for new transaction code and keep terminal styling in the frontend.
 
 ## Testing
 Run with the source tree on the path so you exercise this repo, not a stale installed copy:

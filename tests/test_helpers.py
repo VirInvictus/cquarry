@@ -424,15 +424,18 @@ class TestColorNoColor(unittest.TestCase):
 
     def test_no_color_set_suppresses(self):
         os.environ["NO_COLOR"] = "1"
-        self.assertEqual(color("x", "31"), "x")
+        with self.assertWarns(DeprecationWarning):
+            self.assertEqual(color("x", "31"), "x")
 
     def test_no_color_empty_counts_as_unset(self):
         os.environ["NO_COLOR"] = ""
-        self.assertEqual(color("x", "31"), "\033[31mx\033[0m")
+        with self.assertWarns(DeprecationWarning):
+            self.assertEqual(color("x", "31"), "\033[31mx\033[0m")
 
     def test_no_color_unset_colors(self):
         os.environ.pop("NO_COLOR", None)
-        self.assertEqual(color("x", "31"), "\033[31mx\033[0m")
+        with self.assertWarns(DeprecationWarning):
+            self.assertEqual(color("x", "31"), "\033[31mx\033[0m")
 
 
 class TestDetectSeriesGapsBounds(unittest.TestCase):
