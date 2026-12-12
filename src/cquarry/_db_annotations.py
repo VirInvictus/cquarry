@@ -6,12 +6,10 @@ import contextlib
 import json
 import os
 import sqlite3
-import sys
 from typing import Any
 
-from cquarry._db_snapshot import _open_snapshot
+from cquarry._db_snapshot import _open_ro_with_snapshot
 from cquarry.annotations import annotation_sort_key, annotations_to_markdown
-from cquarry.helpers import db_uri_ro
 from cquarry.search import _fold
 
 
@@ -22,7 +20,7 @@ class _AnnotationsMixin:
         recorded 2026-12-01 reversal of the 2026-09-05 no-data decline --
         the build goes in against synthetic fixtures, live-data risk
         noted). A missing sidecar, or one without the ``notes``
-        table, caches as absent so every read degrades to empty. Same
+        table, returns no records until the sidecar is ready. Same
         lock-escape as metadata.db: a locked sidecar snapshots through
         the backup API and reads from the copy.
         """
@@ -31,20 +29,14 @@ class _AnnotationsMixin:
         path = os.path.join(os.path.dirname(self.db_path), ".calnotes", "notes.db")
         if not os.path.exists(path):
             return None
-        conn = sqlite3.connect(db_uri_ro(path), uri=True)
-        try:
-            conn.execute("SELECT 1 FROM main.notes LIMIT 1")
-        except sqlite3.OperationalError as e:
-            conn.close()
-            if "locked" in str(e).lower():
-                conn, self._notes_tmp_path = _open_snapshot(
-                    path, self.SNAPSHOT_LEASH, prefix="cquarry_notes_"
-                )
-            else:
-                return None
-        conn.row_factory = sqlite3.Row
-        self._notes_conn = conn
-        return conn
+        self._notes_conn, self._notes_tmp_path = _open_ro_with_snapshot(
+            path,
+            "SELECT 1 FROM main.notes LIMIT 1",
+            prefix="cquarry_notes_",
+            leash=self.SNAPSHOT_LEASH,
+            optional=True,
+        )
+        return self._notes_conn
 
     def get_entity_notes(
         self, item: int | None = None, colname: str | None = None
@@ -324,35 +316,19 @@ class _AnnotationsMixin:
             return None
         if self._fts_conn is not None:
             return self._fts_conn
-        path = os.path.join(
-            os.path.dirname(os.path.abspath(self.db_path)), "full-text-search.db"
-        )
+        path = os.path.join(os.path.dirname(self.db_path), "full-text-search.db")
         if not os.path.exists(path):
             self._fts_missing = True
             return None
-        conn: sqlite3.Connection | None = None
-        try:
-            conn = sqlite3.connect(db_uri_ro(path), uri=True)
-            conn.row_factory = sqlite3.Row
-            conn.execute("SELECT 1 FROM books_text LIMIT 1")
-            self._fts_conn = conn
-            return conn
-        except sqlite3.OperationalError as e:
-            if conn is not None:
-                conn.close()
-            if "locked" not in str(e).lower():
-                # Created but never initialized (no books_text): absent.
-                self._fts_missing = True
-                return None
-        print(
-            "NOTE: full-text-search.db is locked (Calibre is running). "
-            "Reading from a snapshot copy.",
-            file=sys.stderr,
+        self._fts_conn, self._fts_tmp_path = _open_ro_with_snapshot(
+            path,
+            "SELECT 1 FROM books_text LIMIT 1",
+            prefix="cquarry_fts_",
+            leash=self.SNAPSHOT_LEASH,
+            locked_notice="NOTE: full-text-search.db is locked (Calibre is running). Reading from a snapshot copy.",
+            optional=True,
         )
-        self._fts_conn, self._fts_tmp_path = _open_snapshot(
-            path, self.SNAPSHOT_LEASH, prefix="cquarry_fts_"
-        )
-        self._fts_conn.row_factory = sqlite3.Row
+        self._fts_missing = self._fts_conn is None
         return self._fts_conn
 
     def get_book_text(self, book_id: int, fmt: str) -> dict[str, Any] | None:
@@ -545,7 +521,6 @@ class _AnnotationsMixin:
             return 0
         table = "annotations_fts_stemmed" if stemmed else "annotations_fts"
         sql = f"SELECT COUNT(*) FROM {table} f JOIN annotations a ON a.id = f.rowid"
-        params: list[Any] = []
         params: list[Any] = [query]
         sql += f" WHERE {table} MATCH ?"
         if book_id is not None:

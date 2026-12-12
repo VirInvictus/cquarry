@@ -131,6 +131,34 @@ class _CustomColumnsMixin:
                 f"(SELECT value FROM {link_table})"
             )
 
+    def _resolve_or_create_pattern_a_value(
+        self, datatype, link_table, value_table, value
+    ) -> int:
+        """Reuse an exact value or apply the text-family case-change rule."""
+        row = self.conn.execute(
+            f"SELECT id, value FROM {value_table} WHERE value = ?", (value,)
+        ).fetchone()
+        if row is None and datatype not in ("enumeration", "rating"):
+            row = self.conn.execute(
+                f"SELECT id, value FROM {value_table} WHERE value = ? COLLATE NOCASE",
+                (value,),
+            ).fetchone()
+            if row is not None and row["value"] != value:
+                self.conn.execute(
+                    f"UPDATE {value_table} SET value = ? WHERE id = ?",
+                    (value, row["id"]),
+                )
+                for linked in self.conn.execute(
+                    f"SELECT book FROM {link_table} WHERE value = ? ORDER BY book",
+                    (row["id"],),
+                ).fetchall():
+                    self._touch_book(linked["book"])
+        if row is not None:
+            return row["id"]
+        return self.conn.execute(
+            f"INSERT INTO {value_table} (value) VALUES (?)", (value,)
+        ).lastrowid
+
     def _write_pattern_a(self, meta, link_table, value_table, book_id, value) -> bool:
         old_rows = [
             r["v"]
@@ -231,40 +259,8 @@ class _CustomColumnsMixin:
             r[1] for r in self.conn.execute(f"PRAGMA table_info({link_table})")
         }
         for val in new_vals:
-            vrow = self.conn.execute(
-                f"SELECT id, value FROM {value_table} WHERE value = ?", (val,)
-            ).fetchone()
-            if (
-                vrow is None and datatype not in ("enumeration", "rating")
-                # Upstream's enum writer hardcodes allow_case_change=False
-                # (and exact membership was validated above); ratings are
-                # numeric, so the NOCASE re-case is text-family only.
-            ):
-                vrow = self.conn.execute(
-                    f"SELECT id, value FROM {value_table} "
-                    f"WHERE value = ? COLLATE NOCASE",
-                    (val,),
-                ).fetchone()
-                if vrow is not None and vrow["value"] != val:
-                    # 1.28: re-case the shared value row (upstream
-                    # many_one/many_many change_case) and touch every book
-                    # that shows it.
-                    self.conn.execute(
-                        f"UPDATE {value_table} SET value = ? WHERE id = ?",
-                        (val, vrow["id"]),
-                    )
-                    linked = self.conn.execute(
-                        f"SELECT book FROM {link_table} WHERE value = ? ORDER BY book",
-                        (vrow["id"],),
-                    ).fetchall()
-                    for r in linked:
-                        self._touch_book(r["book"])
-            vid = (
-                vrow["id"]
-                if vrow is not None
-                else self.conn.execute(
-                    f"INSERT INTO {value_table} (value) VALUES (?)", (val,)
-                ).lastrowid
+            vid = self._resolve_or_create_pattern_a_value(
+                datatype, link_table, value_table, val
             )
             if datatype == "series" and "extra" in link_cols:
                 # Upstream seeds a fresh series assignment's index at 1.0
@@ -423,39 +419,8 @@ class _CustomColumnsMixin:
             existing_ids = set(existing.values())
             added = 0
             for val in items:
-                vrow = self.conn.execute(
-                    f"SELECT id, value FROM {value_table} WHERE value = ?", (val,)
-                ).fetchone()
-                if vrow is None and datatype not in ("enumeration", "rating"):
-                    vrow = self.conn.execute(
-                        f"SELECT id, value FROM {value_table} "
-                        f"WHERE value = ? COLLATE NOCASE",
-                        (val,),
-                    ).fetchone()
-                    if vrow is not None and vrow["value"] != val:
-                        # 1.28: re-case the shared value row (upstream
-                        # change_case) and touch every book that shows it;
-                        # this book may already link it under the old
-                        # spelling, which the id-dedupe below absorbs.
-                        # Exclusions match _write_pattern_a: enums are
-                        # validated exact (upstream hardcodes case changes
-                        # off) and ratings are numeric.
-                        self.conn.execute(
-                            f"UPDATE {value_table} SET value = ? WHERE id = ?",
-                            (val, vrow["id"]),
-                        )
-                        for r in self.conn.execute(
-                            f"SELECT book FROM {link_table} WHERE value = ? "
-                            f"ORDER BY book",
-                            (vrow["id"],),
-                        ).fetchall():
-                            self._touch_book(r["book"])
-                vid = (
-                    vrow["id"]
-                    if vrow is not None
-                    else self.conn.execute(
-                        f"INSERT INTO {value_table} (value) VALUES (?)", (val,)
-                    ).lastrowid
+                vid = self._resolve_or_create_pattern_a_value(
+                    datatype, link_table, value_table, val
                 )
                 if vid in existing_ids:
                     continue

@@ -107,16 +107,8 @@ class _EntitiesMixin:
         cur = self.conn.cursor()
         with self._write_tx():
             self._require_book(book_id)
-            row = cur.execute(
-                "SELECT id, name FROM tags WHERE name = ?", (tag,)
-            ).fetchone()
+            row = self._resolve_entity_row("tags", "name", tag, columns="id, name")
             recased = False
-            if row is None:
-                row = cur.execute(
-                    "SELECT id, name FROM tags WHERE name = ? COLLATE NOCASE "
-                    "ORDER BY id LIMIT 1",
-                    (tag,),
-                ).fetchone()
             if row is None:
                 cur.execute("INSERT INTO tags(name) VALUES (?)", (tag,))
                 tag_id = cur.execute(
@@ -160,13 +152,7 @@ class _EntitiesMixin:
         tag = tag.strip()
         cur = self.conn.cursor()
         with self._write_tx():
-            row = cur.execute("SELECT id FROM tags WHERE name = ?", (tag,)).fetchone()
-            if row is None:
-                row = cur.execute(
-                    "SELECT id FROM tags WHERE name = ? COLLATE NOCASE "
-                    "ORDER BY id LIMIT 1",
-                    (tag,),
-                ).fetchone()
+            row = self._resolve_entity_row("tags", "name", tag)
             if row is None:
                 return False
             tag_id = row["id"]
@@ -360,33 +346,34 @@ class _EntitiesMixin:
                 return row
         return None
 
-    def _resolve_author_id(self, name: str) -> int | None:
-        """The author row id for an incoming name, or None.
+    def _resolve_entity_row(
+        self,
+        table: str,
+        name_col: str,
+        name: str,
+        *,
+        columns: str = "id",
+        author_display: bool = True,
+    ) -> sqlite3.Row | None:
+        """Resolve exact spelling, then the lowest-ID case-insensitive row.
 
-        The 1.19 resolution contract (exact spelling first, then that
-        spelling NOCASE, lowest id) with 1.27's display-form stage
-        appended: the piped spelling NOCASE. Upstream keys ALL author
-        lookups by the display form, so the name-taking author verbs must
-        reach a piped row from its comma spelling to match.
+        Author name-taking verbs also try the piped display spelling after
+        those steps. Author creation uses its own precedence rules.
         """
-        row = self.conn.execute(
-            "SELECT id FROM authors WHERE name = ?", (name,)
-        ).fetchone()
+        select = f"SELECT {columns} FROM {table} WHERE {name_col} = ?"
+        row = self.conn.execute(select, (name,)).fetchone()
         if row is not None:
-            return row["id"]
-        row = self.conn.execute(
-            "SELECT id FROM authors WHERE name = ? COLLATE NOCASE ORDER BY id LIMIT 1",
-            (name,),
-        ).fetchone()
-        if row is not None:
-            return row["id"]
-        piped = name.replace(",", "|")
-        if piped == name:
-            return None
-        row = self.conn.execute(
-            "SELECT id FROM authors WHERE name = ? COLLATE NOCASE ORDER BY id LIMIT 1",
-            (piped,),
-        ).fetchone()
+            return row
+        nocase = select + " COLLATE NOCASE ORDER BY id LIMIT 1"
+        row = self.conn.execute(nocase, (name,)).fetchone()
+        if row is None and table == "authors" and author_display:
+            piped = name.replace(",", "|")
+            if piped != name:
+                row = self.conn.execute(nocase, (piped,)).fetchone()
+        return row
+
+    def _resolve_author_id(self, name: str) -> int | None:
+        row = self._resolve_entity_row("authors", "name", name)
         return row["id"] if row is not None else None
 
     def _resolve_or_create(
@@ -421,20 +408,9 @@ class _EntitiesMixin:
         if table == "authors":
             row = self._author_row_for_name(name)
         else:
-            # Exact spelling first (issue #19, the add_tag shape): on a
-            # table holding pre-existing case-variant rows the NOCASE-only
-            # probe picked the lower-id variant and the re-case UPDATE
-            # below then collided with the exact spelling's own row.
-            row = self.conn.execute(
-                f"SELECT id, {name_col} AS name FROM {table} WHERE {name_col} = ?",
-                (name,),
-            ).fetchone()
-            if row is None:
-                row = self.conn.execute(
-                    f"SELECT id, {name_col} AS name FROM {table} "
-                    f"WHERE {name_col} = ? COLLATE NOCASE ORDER BY id LIMIT 1",
-                    (name,),
-                ).fetchone()
+            row = self._resolve_entity_row(
+                table, name_col, name, columns=f"id, {name_col} AS name"
+            )
         if row is not None:
             if case_change:
                 stored = row["name"]
@@ -667,32 +643,9 @@ class _EntitiesMixin:
         affected: list[int] = []
 
         with self.batch():
-            if table == "authors":
-                # Exact spelling wins; the NOCASE fallback (lowest id) only
-                # fires when no exact match exists, so a library with
-                # several case variants resolves deterministically. 1.27
-                # appends the piped display form as a final stage (upstream
-                # keys author lookups by the display form).
-                oid = self._resolve_author_id(old)
-                row = (
-                    None
-                    if oid is None
-                    else self.conn.execute(
-                        f"SELECT id, {name_col} AS name FROM {table} WHERE id = ?",
-                        (oid,),
-                    ).fetchone()
-                )
-            else:
-                row = self.conn.execute(
-                    f"SELECT id, {name_col} AS name FROM {table} WHERE {name_col} = ?",
-                    (old,),
-                ).fetchone()
-                if row is None:
-                    row = self.conn.execute(
-                        f"SELECT id, {name_col} AS name FROM {table} "
-                        f"WHERE {name_col} = ? COLLATE NOCASE ORDER BY id LIMIT 1",
-                        (old,),
-                    ).fetchone()
+            row = self._resolve_entity_row(
+                table, name_col, old, columns=f"id, {name_col} AS name"
+            )
             if row is None:
                 raise ValueError(f"No {kind} row matching {old!r}")
             if row["name"] == new:
@@ -858,25 +811,9 @@ class _EntitiesMixin:
             raise ValueError("Entity name must not be empty")
         affected: list[int] = []
         with self.batch():
-            if kind == "authors":
-                aid = self._resolve_author_id(name)
-                row = (
-                    None
-                    if aid is None
-                    else self.conn.execute(
-                        f"SELECT id FROM {table} WHERE id = ?", (aid,)
-                    ).fetchone()
-                )
-            else:
-                row = self.conn.execute(
-                    f"SELECT id FROM {table} WHERE {name_col} = ?", (name,)
-                ).fetchone()
-                if row is None:
-                    row = self.conn.execute(
-                        f"SELECT id FROM {table} WHERE {name_col} = ? COLLATE NOCASE "
-                        f"ORDER BY id LIMIT 1",
-                        (name,),
-                    ).fetchone()
+            row = self._resolve_entity_row(
+                table, name_col, name, author_display=kind == "authors"
+            )
             if row is None:
                 return 0
             affected = [
@@ -1029,28 +966,9 @@ class _EntitiesMixin:
                 value = value.strip() if isinstance(value, str) else ""
                 if not value:
                     raise ValueError("Entity values must not be empty")
-                if table == "authors":
-                    # 1.27: the display-form stage too (upstream keys
-                    # author lookups by the display form).
-                    vid = self._resolve_author_id(value)
-                    row = (
-                        None
-                        if vid is None
-                        else self.conn.execute(
-                            f"SELECT id, link FROM {table} WHERE id = ?", (vid,)
-                        ).fetchone()
-                    )
-                else:
-                    row = self.conn.execute(
-                        f"SELECT id, link FROM {table} WHERE {name_col} = ?",
-                        (value,),
-                    ).fetchone()
-                    if row is None:
-                        row = self.conn.execute(
-                            f"SELECT id, link FROM {table} WHERE {name_col} = ? "
-                            "COLLATE NOCASE ORDER BY id LIMIT 1",
-                            (value,),
-                        ).fetchone()
+                row = self._resolve_entity_row(
+                    table, name_col, value, columns="id, link"
+                )
                 if row is None:
                     raise ValueError(f"No {kind} row matching {value!r}")
                 if only_set_if_no_existing_link and row["link"]:

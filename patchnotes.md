@@ -1,3 +1,11 @@
+## v2.0.6 (2026-12-12): Consolidate snapshot and entity resolution
+
+- Share read-only SQLite opening, locked-database snapshots, and cleanup
+  across metadata, full-text, and entity-note databases. Clear remaining
+  SQLite sidecar files even when the temporary main file is already gone.
+- Share exact-spelling entity lookup and custom-column value reuse across
+  writers while preserving author, enumeration, and rating rules (#72).
+
 ## v2.0.5 (2026-12-12): Reduce catalogue scan and search overhead
 
 - Load formats and sizes in one catalogue scan. Reuse hydrated identifiers

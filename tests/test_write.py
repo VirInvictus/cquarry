@@ -6021,6 +6021,26 @@ class TestAuthorSortNameAndLinkMap(_WriteSideFixture, unittest.TestCase):
             # Same link again: 0 books affected.
             self.assertEqual(wdb.set_link_map("tags", {"Space": "https://t"}), 0)
 
+    def test_tag_link_and_removal_resolve_exact_case_before_fallback(self):
+        with self._wdb() as wdb:
+            wdb.add_tag(1, "Fiction")
+            wdb.conn.execute("INSERT INTO tags (name) VALUES ('FICTION')")
+            wdb.conn.execute(
+                "INSERT INTO books_tags_link (book, tag) "
+                "SELECT 2, id FROM tags WHERE name = 'FICTION'"
+            )
+            wdb.conn.commit()
+            self.assertEqual(
+                wdb.set_link_map("tags", {"FICTION": "https://example.com"}), 1
+            )
+            self.assertEqual(
+                self._sql2("SELECT name, link FROM tags ORDER BY name"),
+                [("FICTION", "https://example.com"), ("Fiction", "")],
+            )
+            self.assertTrue(wdb.remove_tag(2, "FICTION"))
+            self.assertEqual(self._sql2("SELECT name FROM tags"), [("Fiction",)])
+            self.assertEqual(wdb.remove_entity_everywhere("tags", "fiction"), 1)
+
     def test_set_link_map_unknown_value_and_kind_raise(self):
         with self._wdb() as wdb:
             with self.assertRaises(ValueError):
