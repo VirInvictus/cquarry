@@ -3,16 +3,16 @@
 The full per-method reference. The [README](README.md) keeps the hero, the
 quick-starts, and the search grammar; everything callable lives here.
 
-**Version:** 2.0.1
+**Version:** 2.0.2
 
 ## Public API
 
 ### `CalibreDB` (from `cquarry.db`)
 
-The primary interface. Constructed with a path to `metadata.db`.
+The primary interface accepts a string or path-like path to `metadata.db`. It expands a leading tilde and resolves relative paths at open time.
 
 ```python
-db = CalibreDB(db_path: str)
+db = CalibreDB("/path/to/metadata.db")
 ```
 
 Raises `FileNotFoundError` if the path does not exist. If the database is locked by Calibre, transparently snapshots it through sqlite3's backup API into a temp file and reads from the snapshot instead (since 1.23.0; immune to a mid-copy checkpoint, unlike a file copy of the database plus its `-wal`/`-shm`).
@@ -23,7 +23,6 @@ Supports the context manager protocol:
 with CalibreDB("/path/to/metadata.db") as db:
     ...  # db.close() called automatically on exit
 ```
-
 
 #### Properties
 
@@ -106,6 +105,7 @@ with CalibreDB("/path/to/metadata.db") as db:
 | `get_annotation_users()` | `list[tuple[str, str]]` | Every `(user_type, user)` account holding annotations (since 1.25.0, upstream `all_annotation_users`): the "whose highlights" picker's options. |
 | `get_annotation_types()` | `list[str]` | Every annotation type present (since 1.25.0, upstream `all_annotation_types`): `highlight`, `bookmark`, ... sorted. |
 | `get_annotation_styles()` | `list[dict[str, Any]]` | The distinct highlight styles the library actually holds (since 1.25.0, the DB half of upstream `all_annotation_styles`): `{"kind", "which"}` dicts from the stored payloads, sorted, deduped, with each style's arbitrary scalar fields (`light`/`dark`/`background-color`) preserved on builtin entries too. Since 1.29.9 (issue #34) custom highlight styles fold in keyed `kind: "custom"` (upstream's `friendly_name`-or-`which` keying), and removed tombstones are excluded like upstream's `$.removed IS NULL` filter. Upstream also lists its viewer's builtin catalog, which is GUI constants, not data; styles nobody used appear in Calibre's picker and not here. |
+| `get_entity_notes(item=None, colname=None)` | `list[dict[str, Any]]` | Read entity notes from `.calnotes/notes.db`. Both filters are optional and independent. Rows contain `item`, `colname`, `doc`, `ctime`, and `mtime`, ordered by item then column. Returns an empty list if the notes table is absent. |
 | `get_last_read_positions(book_id=None, *, fmt=None, user=None, order_by=None, limit=None)` | `list[dict[str, Any]]` | Per-device reading progress (`device`, `cfi`, `pos_frac` 0.0–1.0, `epoch`). The 1.25.0 filters mirror upstream's: `fmt` (case-insensitive) and `user` narrow the rows, `order_by` accepts `"pos_frac"` or `"epoch"` (descending: most-progressed / most-recent first), `limit` caps the count -- the "where was I in THIS book" read. Defaults unchanged (`ORDER BY book, device`). |
 | `get_plugin_data(book_id=None, name=None)` | `list[dict[str, Any]]` | Third-party payloads from `books_plugin_data` (Goodreads IDs, word counts, ...). |
 | `get_conversion_profiles(book_id=None)` | `list[dict[str, Any]]` | Books with manual conversion overrides; the pickled recipe blob stays raw bytes (`data_size` gives its length). |
@@ -344,6 +344,7 @@ print(cquarry.__version__)  # the release version, e.g. "1.25.0"
 | `fts_reindex_book(book_id, fmts=None)` | `int` | Queue a book's formats for FTS re-extraction and a pages rescan (since 1.24.0, upstream `reindex_fts_book`): `fmts=None` queues every catalogued format, explicit formats queue verbatim, already-queued pairs do not duplicate. Returns the inserted count; 0 when the sidecar is absent (nothing to write to). |
 | `fts_reindex_all()` | `int` | Queue every catalogued format for re-extraction (since 1.24.0, upstream's `dirty_existing` sweep): the close cousin of upstream's delete-the-sidecar `reindex_fts` that keeps the index tables untouched and lets Calibre's extraction pool re-write every row through its own triggers. |
 | `fts_queue_clear(book_id=None, fmt=None)` | `int` | Remove FTS extraction-queue entries (since 1.24.0): everything, one book's, or one pair (`fmt` without `book_id` raises). The queue half of upstream's `fts_unindex`/`remove_dirty`/`clear_all_dirty`; the index rows themselves are process-bound (the `books_text` delete triggers tokenize through Calibre's custom FTS5 tokenizer), so removing indexed text stays Calibre's job. |
+| `reindex_annotations(book_ids=None)` | `int` | Rebuild both annotation FTS5 indexes from the annotations table in one transaction. `book_ids` scopes the count returned. An empty list skips the rebuild and returns 0. Raises `ValueError` if either index is missing. |
 | `maintain(*, vacuum=True, analyze=True, integrity_check=False, include_fts=True)` | `dict[str, Any]` | Vacuum / analyze / integrity-check the library DB and its attached FTS sidecar (since 1.24.0, upstream `backend.py` `vacuum` plus the two statements calibredb users run by hand; the notes DB stays out of scope). Returns `{vacuumed, analyzed, fts_attached, integrity_check, fts_integrity_check}`; the check rows are `["ok"]` on a healthy file and `None` when not requested. Raises `RuntimeError` inside `batch()` or mid-transaction (VACUUM cannot run in a transaction). |
 | `set_preference(key, value)` | `bool` | Typed upsert of one search-grammar preference row (since 1.24.0): `saved_searches`, `virtual_libraries`, `user_categories`, `grouped_search_terms` (each validated by key before anything lands), or `fts_enabled` (bool). Stored as one JSON row in Calibre's shape; an equal payload is an honest False. |
 | `saved_search_add(name, expression)` / `saved_search_delete(name)` / `saved_search_rename(old, new)` | `bool` | Single-entry saved-search mutations (since 1.24.0, the calibredb `saved_searches` parity item): add is a stripped upsert, delete pops the exact stored spelling (an unknown name is an honest False), rename resolves case-insensitively to the stored spelling and REFUSES to overwrite an existing name where upstream silently overwrites. |
