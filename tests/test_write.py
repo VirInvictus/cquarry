@@ -780,17 +780,17 @@ CREATE TABLE books (
     timestamp TEXT, pubdate TEXT, series_index REAL,
     has_cover INTEGER DEFAULT 0, uuid TEXT, path TEXT, last_modified TEXT
 );
-CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT UNIQUE, sort TEXT, link TEXT DEFAULT '');
+CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT UNIQUE, sort TEXT, link TEXT NOT NULL DEFAULT '');
 CREATE TABLE books_authors_link (id INTEGER PRIMARY KEY, book INTEGER, author INTEGER);
-CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT UNIQUE, link TEXT DEFAULT '');
+CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT UNIQUE, link TEXT NOT NULL DEFAULT '');
 CREATE TABLE books_tags_link (id INTEGER PRIMARY KEY, book INTEGER, tag INTEGER, UNIQUE(book, tag));
-CREATE TABLE series (id INTEGER PRIMARY KEY, name TEXT UNIQUE, sort TEXT, link TEXT DEFAULT '');
+CREATE TABLE series (id INTEGER PRIMARY KEY, name TEXT UNIQUE, sort TEXT, link TEXT NOT NULL DEFAULT '');
 CREATE TABLE books_series_link (id INTEGER PRIMARY KEY, book INTEGER, series INTEGER);
-CREATE TABLE publishers (id INTEGER PRIMARY KEY, name TEXT UNIQUE, sort TEXT, link TEXT DEFAULT '');
+CREATE TABLE publishers (id INTEGER PRIMARY KEY, name TEXT UNIQUE, sort TEXT, link TEXT NOT NULL DEFAULT '');
 CREATE TABLE books_publishers_link (id INTEGER PRIMARY KEY, book INTEGER, publisher INTEGER);
-CREATE TABLE ratings (id INTEGER PRIMARY KEY, rating INTEGER UNIQUE, link TEXT DEFAULT '');
+CREATE TABLE ratings (id INTEGER PRIMARY KEY, rating INTEGER UNIQUE, link TEXT NOT NULL DEFAULT '');
 CREATE TABLE books_ratings_link (id INTEGER PRIMARY KEY, book INTEGER, rating INTEGER);
-CREATE TABLE languages (id INTEGER PRIMARY KEY, lang_code TEXT UNIQUE, link TEXT DEFAULT '');
+CREATE TABLE languages (id INTEGER PRIMARY KEY, lang_code TEXT UNIQUE, link TEXT NOT NULL DEFAULT '');
 CREATE TABLE books_languages_link (id INTEGER PRIMARY KEY, book INTEGER, lang_code INTEGER, item_order INTEGER);
 CREATE TABLE comments (id INTEGER PRIMARY KEY, book INTEGER NOT NULL, text TEXT, UNIQUE(book));
 CREATE TABLE data (id INTEGER PRIMARY KEY, book INTEGER, format TEXT, uncompressed_size INTEGER, name TEXT);
@@ -801,10 +801,10 @@ CREATE TABLE custom_columns (
     editable BOOL DEFAULT 1, display TEXT DEFAULT '{}',
     is_multiple BOOL DEFAULT 0, normalized BOOL DEFAULT 0
 );
-CREATE TABLE custom_column_1 (id INTEGER PRIMARY KEY, value TEXT UNIQUE, link TEXT DEFAULT '');
+CREATE TABLE custom_column_1 (id INTEGER PRIMARY KEY, value TEXT UNIQUE, link TEXT NOT NULL DEFAULT '');
 CREATE TABLE books_custom_column_1_link (book INTEGER, value INTEGER, UNIQUE(book, value));
 CREATE TABLE custom_column_2 (id INTEGER PRIMARY KEY, book INTEGER, value BOOL);
-CREATE TABLE custom_column_3 (id INTEGER PRIMARY KEY, value TEXT UNIQUE, link TEXT DEFAULT '');
+CREATE TABLE custom_column_3 (id INTEGER PRIMARY KEY, value TEXT UNIQUE, link TEXT NOT NULL DEFAULT '');
 CREATE TABLE books_custom_column_3_link (book INTEGER, value INTEGER, UNIQUE(book, value));
 CREATE TABLE metadata_dirtied (id INTEGER PRIMARY KEY, book INTEGER NOT NULL, UNIQUE(book));
 """
@@ -1534,6 +1534,39 @@ class _WriteSideTests:
             ),
             [("fre", 0), ("eng", 1)],
         )
+
+    def test_set_languages_compares_the_stored_item_order(self):
+        with self._wdb() as wdb:
+            self.assertTrue(wdb.set_languages(1, ["eng", "fre"]))
+            wdb.conn.execute(
+                "UPDATE books_languages_link SET item_order = 1 - item_order WHERE book = 1"
+            )
+            wdb.conn.execute("DELETE FROM metadata_dirtied WHERE book = 1")
+            wdb.conn.commit()
+
+            with CalibreDB(self.db_path) as db:
+                self.assertEqual(db.get_book(1)["languages"], ["fre", "eng"])
+
+            self.assertTrue(wdb.set_languages(1, ["eng", "fre"]))
+            self.assertEqual(self._sql2("SELECT book FROM metadata_dirtied"), [(1,)])
+            with CalibreDB(self.db_path) as db:
+                self.assertEqual(db.get_book(1)["languages"], ["eng", "fre"])
+
+            wdb.conn.execute("DELETE FROM metadata_dirtied WHERE book = 1")
+            wdb.conn.commit()
+            self.assertFalse(wdb.set_languages(1, ["eng", "fre"]))
+            self.assertEqual(self._sql2("SELECT book FROM metadata_dirtied"), [])
+
+    def test_set_languages_falls_back_to_link_ids_without_item_order(self):
+        with self._wdb() as wdb:
+            wdb.conn.execute("ALTER TABLE books_languages_link DROP COLUMN item_order")
+            wdb.conn.commit()
+
+            self.assertTrue(wdb.set_languages(1, ["eng", "fre"]))
+            self.assertFalse(wdb.set_languages(1, ["eng", "fre"]))
+            self.assertTrue(wdb.set_languages(1, ["fre", "eng"]))
+            with CalibreDB(self.db_path) as db:
+                self.assertEqual(db.get_book(1)["languages"], ["fre", "eng"])
 
     def test_set_comments_upsert_and_clear(self):
         with self._wdb() as wdb:
@@ -2711,7 +2744,8 @@ class TestAddBook(_WriteSideFixture, unittest.TestCase):
         )
         self.assertEqual(plan["books_row"]["sort"], "Fifth Head of Data, The")
         self.assertEqual(
-            plan["authors"], [{"name": "Ann Leckie", "sort": "Ann Leckie", "new": True}]
+            plan["authors"],
+            [{"name": "Ann Leckie", "sort": "Leckie, Ann", "new": True}],
         )
         self.assertEqual(
             plan["formats"],
@@ -2729,6 +2763,26 @@ class TestAddBook(_WriteSideFixture, unittest.TestCase):
         self.assertEqual(self._count("SELECT COUNT(*) FROM authors"), 1)
         self.assertEqual(self._count("SELECT COUNT(*) FROM metadata_dirtied"), 0)
         self.assertFalse(os.path.isdir(os.path.join(self.temp_dir, "Ann Leckie")))
+
+    def test_add_book_dry_run_matches_new_and_existing_author_sorts(self):
+        authors = ["Ann Leckie", "Zed A. Writer"]
+        with self._wdb() as wdb:
+            plan = wdb.add_book("Mixed authors", authors, dry_run=True)
+            book_id = wdb.add_book("Mixed authors", authors)
+        expected = "Leckie, Ann & Writer, Zed A."
+        self.assertEqual(plan["author_sort_computed"], expected)
+        self.assertEqual(plan["books_row"]["author_sort"], expected)
+        self.assertEqual(
+            plan["authors"],
+            [
+                {"name": "Ann Leckie", "sort": "Leckie, Ann", "new": True},
+                {"name": "Zed A. Writer", "sort": "Writer, Zed A.", "new": False},
+            ],
+        )
+        self.assertEqual(
+            self._sql2("SELECT author_sort FROM books WHERE id=?", (book_id,)),
+            [(expected,)],
+        )
 
     def test_add_book_dry_run_prediction_tracks_adds(self):
         with self._wdb() as wdb:
@@ -5921,10 +5975,15 @@ class TestAuthorSortNameAndLinkMap(_WriteSideFixture, unittest.TestCase):
     def test_set_link_map_clears_with_none_and_skips_existing(self):
         with self._wdb() as wdb:
             wdb.set_link_map("authors", {"Zed A. Writer": "https://a"})
-            wdb.set_link_map("authors", {"Zed A. Writer": None})
+            wdb.conn.execute("DELETE FROM metadata_dirtied")
+            wdb.conn.commit()
+            self.assertEqual(wdb.set_link_map("authors", {"Zed A. Writer": None}), 2)
+            self.assertEqual(self._sql2("SELECT link FROM authors WHERE id=1"), [("",)])
             self.assertEqual(
-                self._sql2("SELECT link FROM authors WHERE id=1"), [(None,)]
+                self._sql2("SELECT book FROM metadata_dirtied ORDER BY book"),
+                [(1,), (2,)],
             )
+            self.assertEqual(wdb.set_link_map("authors", {"Zed A. Writer": None}), 0)
             wdb.set_link_map(
                 "authors",
                 {"Zed A. Writer": "https://b"},
@@ -5941,6 +6000,18 @@ class TestAuthorSortNameAndLinkMap(_WriteSideFixture, unittest.TestCase):
             self.assertEqual(
                 self._sql2("SELECT link FROM authors WHERE id=1"), [("https://b",)]
             )
+
+    def test_clear_link_in_created_custom_column(self):
+        with self._wdb() as wdb:
+            cid = wdb.create_custom_column("shelf", "Shelf", "text")
+            wdb.set_custom_column(1, "shelf", "Top")
+            wdb.set_link_map("#shelf", {"Top": "https://example.com/top"})
+            wdb.conn.execute("DELETE FROM metadata_dirtied")
+            wdb.conn.commit()
+            self.assertEqual(wdb.set_link_map("#shelf", {"Top": None}), 1)
+            self.assertEqual(wdb.set_link_map("#shelf", {"Top": None}), 0)
+        self.assertEqual(self._sql2(f"SELECT link FROM custom_column_{cid}"), [("",)])
+        self.assertEqual(self._sql2("SELECT book FROM metadata_dirtied"), [(1,)])
 
     def test_set_link_map_all_entity_kinds_and_honest_noop(self):
         with self._wdb() as wdb:
@@ -8260,6 +8331,29 @@ class TestRefreshFormatSizes(unittest.TestCase):
         self.assertEqual(wdb.refresh_format_sizes(), 0)
         wdb.close()
 
+    def test_syncs_lowercase_format(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.conn.execute("UPDATE data SET format = 'epub' WHERE id = 1")
+            wdb.conn.commit()
+
+            self.assertEqual(wdb.refresh_format_sizes(), 1)
+            fmt, size = wdb.conn.execute(
+                "SELECT format, uncompressed_size FROM data WHERE id = 1"
+            ).fetchone()
+            self.assertEqual((fmt, size), ("epub", 10))
+
+    def test_skips_missing_format_codes(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.conn.executemany(
+                "INSERT INTO data (book, format, uncompressed_size, name) VALUES (?, ?, ?, ?)",
+                [(1, None, 3, "Null format"), (1, "", 5, "Empty format")],
+            )
+            wdb.conn.commit()
+
+            self.assertEqual(wdb.refresh_format_sizes(), 1)
+            rows = wdb.conn.execute("SELECT uncompressed_size FROM data ORDER BY id")
+            self.assertEqual([row[0] for row in rows], [10, 3, 5])
+
 
 class TestConversionOptionsPayload(unittest.TestCase):
     """Issue #35: conversion_options payloads decode through a restricted
@@ -8294,6 +8388,23 @@ class TestConversionOptionsPayload(unittest.TestCase):
         self.assertEqual(wdb.conversion_options_payload(1), "upstream-recipe-bytes")
         self.assertIsNone(wdb.conversion_options_payload(1, "MOBI"))
         wdb.close()
+
+    def test_round_trips_utf8_text(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            self.assertTrue(wdb.set_conversion_options(1, "café"))
+            self.assertEqual(wdb.conversion_options_payload(1), "café")
+
+    def test_decodes_protocol_two_sets(self):
+        import pickle
+
+        value = {"tags": {"fiction"}, "profiles": frozenset({"reader"})}
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.conn.execute(
+                "INSERT INTO conversion_options (book, format, data) VALUES (1, 'PIPE', ?)",
+                (pickle.dumps(value, protocol=2),),
+            )
+            wdb.conn.commit()
+            self.assertEqual(wdb.conversion_options_payload(1), value)
 
     def test_rejects_arbitrary_globals(self):
         import pickle
