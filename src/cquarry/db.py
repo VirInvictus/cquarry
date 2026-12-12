@@ -17,7 +17,6 @@ to empty results rather than errors on schemas that predate a table.
 import contextlib
 import os
 import sqlite3
-import sys
 import tempfile
 from typing import Any, Self
 
@@ -30,11 +29,11 @@ from cquarry._db_search_provider import (
 )
 from cquarry._db_snapshot import (
     _backup_into,
+    _close_ro_handle,
     _discard_snapshot,
-    _open_snapshot,
+    _open_ro_with_snapshot,
     _snapshot_copy,
 )
-from cquarry.helpers import db_uri_ro
 from cquarry.search import SearchEngine
 
 __all__ = ["CalibreDB", "_backup_into", "_discard_snapshot", "_snapshot_copy"]
@@ -72,7 +71,6 @@ class CalibreDB(
         self._init_caches()
 
         self.conn = self._open(db_path)
-        self.conn.row_factory = sqlite3.Row
 
     def _init_caches(self) -> None:
         """(Re)initialize every lazy cache; __init__ and refresh() share it."""
@@ -128,66 +126,37 @@ class CalibreDB(
         next read still answers from the copy taken at open time. Reopen
         the ``CalibreDB`` for truly current data in that situation.
         """
-        if self._fts_conn is not None:
-            self._fts_conn.close()
-        self._fts_conn = None
-        if self._notes_conn is not None:
-            self._notes_conn.close()
-        self._notes_conn = None
-        if self._notes_tmp_path:
-            _discard_snapshot(self._notes_tmp_path)
-            self._notes_tmp_path = None
-        self._fts_missing = False
-        if self._fts_tmp_path:
-            with contextlib.suppress(OSError):
-                for suffix in ("", "-wal", "-shm"):
-                    os.unlink(self._fts_tmp_path + suffix)
-            self._fts_tmp_path = None
+        self._close_sidecars()
         self._init_caches()
 
     def _open(self, db_path: str) -> sqlite3.Connection:
-        """Open the database read-only; fall back to a temp copy if locked."""
-        conn = sqlite3.connect(db_uri_ro(db_path), uri=True)
-        try:
-            conn.execute("SELECT 1 FROM books LIMIT 1")
-            return conn
-        except sqlite3.OperationalError as e:
-            conn.close()
-            if "locked" not in str(e).lower():
-                raise
-        # Calibre has the DB locked — snapshot through the backup API and
-        # read from the copy.
-        print(
-            "NOTE: Database is locked (Calibre is running). "
-            "Reading from a snapshot copy.",
-            file=sys.stderr,
+        """Open the database read-only, falling back to a snapshot if locked."""
+        conn, self._tmp_path = _open_ro_with_snapshot(
+            db_path,
+            "SELECT 1 FROM books LIMIT 1",
+            prefix="cquarry_",
+            leash=self.SNAPSHOT_LEASH,
+            locked_notice="NOTE: Database is locked (Calibre is running). Reading from a snapshot copy.",
         )
-        conn, self._tmp_path = _open_snapshot(
-            db_path, self.SNAPSHOT_LEASH, prefix="cquarry_"
-        )
+        assert conn is not None
         return conn
 
+    def _close_sidecars(self) -> None:
+        notes = self._notes_conn, self._notes_tmp_path
+        fts = self._fts_conn, self._fts_tmp_path
+        self._notes_conn = self._notes_tmp_path = None
+        self._fts_conn = self._fts_tmp_path = None
+        try:
+            _close_ro_handle(*notes)
+        finally:
+            _close_ro_handle(*fts)
+
     def close(self) -> None:
-        self.conn.close()
-        if self._notes_conn is not None:
-            self._notes_conn.close()
-            self._notes_conn = None
-        if self._notes_tmp_path:
-            _discard_snapshot(self._notes_tmp_path)
-            self._notes_tmp_path = None
-        if self._fts_conn is not None:
-            self._fts_conn.close()
-            self._fts_conn = None
-        if self._tmp_path:
-            with contextlib.suppress(OSError):
-                for suffix in ("", "-wal", "-shm"):
-                    os.unlink(self._tmp_path + suffix)
+        try:
+            _close_ro_handle(self.conn, self._tmp_path)
+        finally:
             self._tmp_path = None
-        if self._fts_tmp_path:
-            with contextlib.suppress(OSError):
-                for suffix in ("", "-wal", "-shm"):
-                    os.unlink(self._fts_tmp_path + suffix)
-            self._fts_tmp_path = None
+            self._close_sidecars()
 
     def backup_to(self, dest: str) -> str:
         """Copy the library's ``metadata.db`` to ``dest`` as one consistent

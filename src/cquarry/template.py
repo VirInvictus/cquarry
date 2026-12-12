@@ -44,8 +44,6 @@ _TOKEN_RE = re.compile(
     r"|(?P<field>[^{}:]+)(?::(?P<spec>[^{}]*))?)\}"
 )
 
-_LIST_FIELDS = ("authors", "tags", "formats", "languages")
-
 
 def evaluate_template(
     template: str,

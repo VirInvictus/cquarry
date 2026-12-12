@@ -4783,6 +4783,36 @@ class TestEntityNotes(unittest.TestCase):
                     self.assertEqual(db.db_path, self.db_path)
                     self.assertEqual(len(db.get_entity_notes()), 3)
 
+    def test_optional_notes_table_is_retried_when_it_appears(self):
+        notes_path = os.path.join(self.temp_dir, ".calnotes", "notes.db")
+        with contextlib.closing(sqlite3.connect(notes_path)) as writer:
+            writer.execute("DROP TABLE notes")
+            writer.commit()
+            with CalibreDB(self.db_path) as db:
+                self.assertEqual(db.get_entity_notes(), [])
+                writer.executescript(
+                    "CREATE TABLE notes(item INTEGER, colname TEXT, doc TEXT, ctime REAL, mtime REAL);"
+                    "INSERT INTO notes VALUES (1, 'authors', 'New note', 0, 0);"
+                )
+                self.assertEqual(db.get_entity_notes(item=1)[0]["doc"], "New note")
+
+    def test_cleanup_discards_sidecars_even_if_snapshot_file_is_gone(self):
+        from pathlib import Path
+
+        for method in ("refresh", "close"):
+            with self.subTest(method=method), CalibreDB(self.db_path) as db:
+                snapshot = Path(self.temp_dir) / "fts-copy.db"
+                artifacts = [
+                    Path(str(snapshot) + suffix) for suffix in ("-wal", "-shm")
+                ]
+                for artifact in artifacts:
+                    artifact.touch()
+                db._fts_tmp_path = str(snapshot)
+                db._fts_conn = sqlite3.connect(":memory:")
+                getattr(db, method)()
+                self.assertIsNone(db._fts_tmp_path)
+                self.assertFalse(any(path.exists() for path in artifacts))
+
     def test_absent_sidecar_degrades_to_empty(self):
         shutil.rmtree(os.path.join(self.temp_dir, ".calnotes"))
         db = CalibreDB(self.db_path)

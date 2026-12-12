@@ -3,6 +3,7 @@
 import contextlib
 import os
 import sqlite3
+import sys
 import tempfile
 import time
 
@@ -101,3 +102,46 @@ def _discard_snapshot(tmp: str) -> None:
     for suffix in ("", "-wal", "-shm", "-journal"):
         with contextlib.suppress(OSError):
             os.unlink(tmp + suffix)
+
+
+def _open_ro_with_snapshot(
+    path: str,
+    probe_sql: str,
+    *,
+    prefix: str,
+    leash: float,
+    locked_notice: str | None = None,
+    optional: bool = False,
+) -> tuple[sqlite3.Connection | None, str | None]:
+    """Open and probe a read-only SQLite handle, snapshotting on a held lock."""
+    conn = None
+    try:
+        conn = sqlite3.connect(db_uri_ro(path), uri=True)
+        conn.execute(probe_sql)
+    except sqlite3.OperationalError as exc:
+        _close_ro_handle(conn, None)
+        if "locked" not in str(exc).lower():
+            if optional:
+                return None, None
+            raise
+    except BaseException:
+        _close_ro_handle(conn, None)
+        raise
+    else:
+        conn.row_factory = sqlite3.Row
+        return conn, None
+    if locked_notice is not None:
+        print(locked_notice, file=sys.stderr)
+    conn, snapshot = _open_snapshot(path, leash, prefix=prefix)
+    conn.row_factory = sqlite3.Row
+    return conn, snapshot
+
+
+def _close_ro_handle(conn: sqlite3.Connection | None, snapshot: str | None) -> None:
+    """Close a SQLite connection and discard all of its snapshot files."""
+    try:
+        if conn is not None:
+            conn.close()
+    finally:
+        if snapshot is not None:
+            _discard_snapshot(snapshot)
