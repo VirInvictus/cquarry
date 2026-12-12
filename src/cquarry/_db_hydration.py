@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import functools
 import hashlib
 import json
 import os
@@ -155,19 +154,21 @@ class _HydrationMixin:
             )
         for row in lang_rows:
             lmap.setdefault(row["book"], []).append(row["lang_code"])
-        # Formats
+        # Older schemas carry formats without uncompressed sizes.
         fmap = {}
-        for row in self.conn.execute("SELECT book, format FROM data"):
-            fmap.setdefault(row["book"], []).append(row["format"])
-        # Total on-disk size across all formats (for the size: search location)
         smap = {}
         try:
-            for row in self.conn.execute(
-                "SELECT book, SUM(uncompressed_size) as total FROM data GROUP BY book"
-            ):
-                smap[row["book"]] = row["total"]
+            format_rows = self.conn.execute(
+                "SELECT book, format, uncompressed_size + 0 AS size FROM data"
+            )
         except sqlite3.OperationalError:
-            pass  # very old schemas may lack uncompressed_size
+            format_rows = self.conn.execute(
+                "SELECT book, format, NULL AS size FROM data"
+            )
+        for book_id, form, size in format_rows:
+            fmap.setdefault(book_id, []).append(form)
+            if size is not None:
+                smap[book_id] = smap.get(book_id, 0) + size
 
         # Page counts: Calibre now manages them natively in books_pages_link;
         # older conventions put them in an int custom column labelled 'pages'.
@@ -1203,16 +1204,6 @@ class _HydrationMixin:
         wanted = set(ids) if ids is not None else None
         rows = [r for r in self.get_all_books() if wanted is None or r["id"] in wanted]
 
-        # Multi-key with one direction flag, None-valued keys last regardless
-        # of direction; numbers (rating, series_index) and ISO-ish strings
-        # both compare naturally within their type. The public ``sort`` key
-        # names Calibre's title-sort, stored on the row as ``title_sort``
-        # (v1.11.1: an absent row key used to make the sort a silent no-op
-        # that only looked right because the cache arrives title-sorted).
-        specs = []
-        for key in keys:
-            specs.append((self._ROW_KEY_ALIASES.get(key, key), descending))
-
         def _sort_value(row: dict[str, Any], row_key: str) -> Any:
             val = row.get(row_key)
             # The undefined-date sentinel sorts as dateless (the search
@@ -1225,22 +1216,20 @@ class _HydrationMixin:
                 return None
             return val
 
-        def _cmp(ra: dict[str, Any], rb: dict[str, Any]) -> int:
-            for row_key, desc in specs:
-                a, b = _sort_value(ra, row_key), _sort_value(rb, row_key)
-                if a is None and b is None:
-                    continue
-                if a is None:
-                    return 1
-                if b is None:
-                    return -1
-                if a < b:
-                    return 1 if desc else -1
-                if a > b:
-                    return -1 if desc else 1
-            return 0
-
-        rows.sort(key=functools.cmp_to_key(_cmp))
+        # Stable passes from the last key to the first preserve the
+        # preceding order for ties and keep empty keys last in either direction.
+        for key in reversed(keys):
+            row_key = self._ROW_KEY_ALIASES.get(key, key)
+            present = []
+            missing = []
+            for row in rows:
+                value = _sort_value(row, row_key)
+                if value is None:
+                    missing.append(row)
+                else:
+                    present.append((value, row))
+            present.sort(key=lambda pair: pair[0], reverse=descending)
+            rows = [row for _, row in present] + missing
 
         return rows[offset:end]
 

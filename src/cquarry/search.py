@@ -491,7 +491,9 @@ def _matchkind(query: str) -> tuple[int, str]:
     return kind, query
 
 
-def _match_text(query: str, values: list[str], kind: int) -> bool:
+def _match_text(
+    query: str, values: list[str], kind: int, *, folded_query: str | None = None
+) -> bool:
     """Match a (single- or multi-valued) plain text field.
 
     Under ``=`` exact match, Calibre's leading-dot modifiers apply to every
@@ -502,7 +504,7 @@ def _match_text(query: str, values: list[str], kind: int) -> bool:
         pat = _compiled_regex(query)
         return any(pat.search(v) is not None for v in values)
 
-    q = _fold(query)
+    q = _fold(query) if folded_query is None else folded_query
     for v in values:
         fv = _fold(v)
         if kind == EQUALS:
@@ -529,7 +531,9 @@ def _match_text(query: str, values: list[str], kind: int) -> bool:
     return False
 
 
-def _match_hier(query: str, values: list[str], kind: int) -> bool:
+def _match_hier(
+    query: str, values: list[str], kind: int, *, folded_query: str | None = None
+) -> bool:
     """Match a hierarchical tag field.
 
     Default (contains): anchored — ``Foo`` matches ``Foo`` and ``Foo.*``.
@@ -540,7 +544,7 @@ def _match_hier(query: str, values: list[str], kind: int) -> bool:
         pat = _compiled_regex(query)
         return any(pat.search(v) is not None for v in values)
 
-    q = _fold(query)
+    q = _fold(query) if folded_query is None else folded_query
     for v in values:
         fv = _fold(v)
         if kind == EQUALS:
@@ -1165,7 +1169,12 @@ class SearchEngine:
                 if any(v.strip() for v in self._values(b, location)) == want
             }
         matcher = _match_hier if datatype == DT_HIER else _match_text
-        return {b for b in candidates if matcher(q, self._values(b, location), kind)}
+        folded = _fold(q) if kind != REGEXP else None
+        return {
+            b
+            for b in candidates
+            if matcher(q, self._values(b, location), kind, folded_query=folded)
+        }
 
     def _match_numeric(self, location, datatype, query, candidates) -> set[int]:
         if not query.strip():
@@ -1338,7 +1347,11 @@ class SearchEngine:
         # Bare terms reach numeric fields as exact-equality probes (upstream
         # parity); languages are canonicalized in the sweep like any other
         # path.
-        lang_q = _canonical_languages(q) if ":" not in q else q
+        lang_q = _canonical_languages(q)
+        q_folded = _fold(q) if kind != REGEXP else None
+        lang_folded = (
+            _fold(lang_q) if q_folded is not None and lang_q != q else q_folded
+        )
         try:
             n = float(q)
         except ValueError:
@@ -1354,13 +1367,13 @@ class SearchEngine:
             for loc in fields:
                 if loc == "languages":
                     vals = self._values(b, loc)
-                    if _match_text(lang_q, vals, kind):
+                    if _match_text(lang_q, vals, kind, folded_query=lang_folded):
                         out.add(b)
                         break
                     continue
                 vals = self._values(b, loc)
                 # 'all' treats every field as plain substring text
-                if _match_text(q, vals, kind):
+                if _match_text(q, vals, kind, folded_query=q_folded):
                     out.add(b)
                     break
             else:
@@ -1369,7 +1382,7 @@ class SearchEngine:
                 # its keys -- DS:73-75 over fields.py:637-642); values
                 # stay unswept. Then the numeric exact-equality probes.
                 ids = self.provider.field(b, "identifiers") or {}
-                if any(_match_text(q, [k], kind) for k in ids):
+                if any(_match_text(q, [k], kind, folded_query=q_folded) for k in ids):
                     out.add(b)
                     continue
                 if n is not None or ni is not None:

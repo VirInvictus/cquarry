@@ -166,6 +166,27 @@ class TestListBooks(unittest.TestCase):
         )
         self.assertEqual([r["id"] for r in rows], [1, 2, 3])
 
+    def test_multi_key_sort_keeps_missing_dates_last_in_both_directions(self):
+        from unittest.mock import patch
+
+        rows = [
+            {"id": 1, "pubdate": "0101-01-01", "title_sort": "Z"},
+            {"id": 2, "pubdate": "2020-01-01", "title_sort": "Z"},
+            {"id": 3, "pubdate": "2020-01-01", "title_sort": "A"},
+            {"id": 4, "pubdate": None, "title_sort": "A"},
+            {"id": 5, "pubdate": "2020-01-01", "title_sort": "Z"},
+        ]
+        with patch.object(self.db, "get_all_books", return_value=rows):
+            self.assertEqual(
+                self._ids(self.db.list_books(sort=("pubdate", "sort"))), [3, 2, 5, 4, 1]
+            )
+            self.assertEqual(
+                self._ids(
+                    self.db.list_books(sort=("pubdate", "sort"), descending=True)
+                ),
+                [2, 5, 3, 1, 4],
+            )
+
     def test_sort_key_actually_sorts_against_insertion_order(self):
         # Regression (v1.11.1): the public "sort" key maps to the row's
         # title_sort field; when it silently missed, the sort no-oped and
@@ -299,6 +320,45 @@ class TestSingleEntityAndPaths(TestCalibreDB):
             self.assertTrue(db.has_format(2, "PDF"))
             self.assertFalse(db.has_format(1, "PDF"))
             self.assertFalse(db.has_format(999, "EPUB"))
+
+    def test_cold_search_reads_hydrated_identifiers_uuid_and_data_once(self):
+        import re
+
+        self.conn.execute("ALTER TABLE books ADD COLUMN uuid TEXT")
+        self.conn.execute("UPDATE books SET uuid = 'book-uuid' WHERE id = 1")
+        self.conn.execute("INSERT INTO identifiers VALUES (1, 1, 'isbn', '123')")
+        self.conn.execute(
+            "INSERT INTO data (book, format, uncompressed_size, name) VALUES (1, 'AZW3', NULL, 'BookOne')"
+        )
+        self.conn.execute("UPDATE data SET uncompressed_size = NULL WHERE book = 2")
+        self.conn.commit()
+        with CalibreDB(self.db_path) as db:
+            statements = []
+            db.conn.set_trace_callback(statements.append)
+            self.assertEqual(db.search("title:Book"), {1, 2})
+            self.assertEqual(db.search("identifiers:isbn:=123"), {1})
+            self.assertEqual(db.search("uuid:=book-uuid"), {1})
+            rows = db.get_all_books()
+            self.assertEqual(rows[0]["formats"], ["EPUB", "AZW3"])
+            self.assertEqual(rows[0]["size"], 2048)
+            self.assertIsNone(rows[1]["size"])
+        self.assertEqual(
+            sum(bool(re.search(r"\bFROM data\b", sql)) for sql in statements), 1
+        )
+        self.assertEqual(sum("FROM identifiers" in sql for sql in statements), 1)
+        self.assertEqual(
+            sum(sql.startswith("SELECT id, uuid FROM books") for sql in statements), 1
+        )
+
+    def test_hydration_works_without_format_sizes(self):
+        self.conn.execute("ALTER TABLE data DROP COLUMN uncompressed_size")
+        self.conn.commit()
+        with CalibreDB(self.db_path) as db:
+            rows = db.get_all_books()
+            self.assertEqual(rows[0]["formats"], ["EPUB"])
+            self.assertEqual(rows[1]["formats"], ["PDF"])
+            self.assertIsNone(rows[0]["size"])
+            self.assertIsNone(rows[1]["size"])
 
     def test_get_book_single_record(self):
         db = CalibreDB(self.db_path)

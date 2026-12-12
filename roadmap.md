@@ -57,6 +57,7 @@ Standing rules for any lane, unchanged by the reopen:
 | Annotation and library reads | FTS5 index rebuilds, note snapshots, database paths, and reading-progress and disk checks (#43, #45, #62, #67) | 2026-12-12 | v2.0.2 |
 | Search and metadata fixes | Template rendering, case-insensitive custom fields, exact searches, series and date handling, duplicate matching, preference decoding, and API coverage (#47, #49, #51, #53, #58, #59, #60) | 2026-12-12 | v2.0.3 |
 | Documentation refresh | Current library contracts and a condensed release ledger (#68, #69) | 2026-12-12 | v2.0.4 |
+| Catalogue and search performance | Single-pass format hydration, reused search data, stable key sorting, and fewer query folds (#64) | 2026-12-12 | v2.0.5 |
 
 ## The parity program (defined 2026-09-29)
 

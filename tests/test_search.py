@@ -296,6 +296,22 @@ class TestMatching(unittest.TestCase):
         self.assertEqual(self.s("Dune"), {3})
         self.assertEqual(self.s("Allomancy"), {2})  # matches comments
 
+    def test_text_search_folds_query_once(self):
+        from unittest.mock import patch
+
+        from cquarry.search import _fold
+
+        token = "UniqueMissingToken"
+        for pattern in ("{}", "title:{}", "tags:{}"):
+            with (
+                self.subTest(pattern=pattern),
+                patch("cquarry.search._fold", wraps=_fold) as fold,
+            ):
+                self.assertEqual(self.s(pattern.format(token)), set())
+                self.assertEqual(
+                    sum(call.args == (token,) for call in fold.call_args_list), 1
+                )
+
     def test_numeric_rating(self):
         self.assertEqual(self.s("rating:5"), {1})
         self.assertEqual(self.s("rating:>=4"), {1, 2})
