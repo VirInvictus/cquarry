@@ -1,3 +1,11 @@
+## v2.0.5 (2026-12-12): Reduce catalogue scan and search overhead
+
+- Load formats and sizes in one catalogue scan. Reuse hydrated identifiers
+  and UUIDs when building the search cache.
+- Use stable sorting with one key computation per row per sort field. Keep
+  missing fields and undefined publication dates last in either direction.
+- Fold search queries once per matcher instead of once per candidate (#64).
+
 ## v2.0.4 (2026-12-12): Bring the library docs and roadmap up to date
 
 - Document entity notes, annotation FTS5 and export, composite search, and

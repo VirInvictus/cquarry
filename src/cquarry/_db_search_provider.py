@@ -844,26 +844,10 @@ class _SearchProviderMixin:
                 "timestamp": b["timestamp"],
                 "last_modified": b["last_modified"],
                 "cover": bool(b["has_cover"]),
-                "identifiers": {},
+                "identifiers": dict(b["identifiers"]),
                 "comments": "",
-                "uuid": "",
+                "uuid": b["uuid"],
             }
-
-        cur = self.conn.cursor()
-        try:
-            for row in cur.execute("SELECT book, type, val FROM identifiers"):
-                rec = view.get(row["book"])
-                if rec is not None:
-                    rec["identifiers"][row["type"]] = row["val"]
-        except sqlite3.OperationalError:
-            pass  # schema predates the identifiers table
-        try:
-            for row in cur.execute("SELECT id, uuid FROM books"):
-                rec = view.get(row["id"])
-                if rec is not None:
-                    rec["uuid"] = row["uuid"] or ""
-        except sqlite3.OperationalError:
-            pass
 
         self._search_view = view
         return view
