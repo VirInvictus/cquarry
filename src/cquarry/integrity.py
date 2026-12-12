@@ -502,7 +502,7 @@ def check_library_disk(
                 for f in os.listdir(book_path)
                 if f not in ignores
                 and (
-                    "." + f.rpartition(".")[2].lower() not in ext_ignores
+                    os.path.splitext(f)[1].lower() not in ext_ignores
                     or f in ("cover.jpg", "cover.png")
                 )
             }

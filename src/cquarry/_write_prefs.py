@@ -28,42 +28,33 @@ def _unframe_conversion_blob(blob: bytes) -> bytes:
 
 class _PrefsMixin:
     def reindex_annotations(self, book_ids: list[int] | None = None) -> int:
-        """Rebuild the ``annotations_fts`` / ``annotations_fts_stemmed``
-        rows for one book list or the whole library (issue #35): the FTS
-        tables are content-less external-content tables (content=
-        'annotations', content_rowid='id'), so the rebuild is DELETE by
-        rowid + reINSERT of the annotations table's searchable_text --
-        exactly what the insert triggers do. ``None`` reindexes every
-        annotation; returns the count. Raises ``ValueError`` on schemas
-        without the FTS tables (they arrived with Calibre 6; the writer
-        refuses instead of silently no-oping a schema Calibre itself
-        would have indexed).
+        """Rebuild both external-content annotation search indexes.
+
+        SQLite rebuilds the full indexes from the annotations table.
+        ``book_ids`` limits the returned annotation count. An empty list
+        skips the rebuild, and ``None`` returns the library-wide count.
+        Raises ``ValueError`` if either index is missing.
         """
-        if not self._table_exists("annotations_fts"):
-            raise ValueError("Schema predates the annotations_fts tables")
-        scope = ""
-        params: list[Any] = []
-        if book_ids is not None:
-            ids = [int(b) for b in book_ids]
-            scope = " WHERE " + ",".join("?" * len(ids)) if ids else " WHERE 0"
-            params = list(ids)
+        tables = ("annotations_fts", "annotations_fts_stemmed")
+        if not all(self._table_exists(table) for table in tables):
+            raise ValueError("Schema is missing annotations_fts tables")
+        ids = None if book_ids is None else {int(book_id) for book_id in book_ids}
+        if ids is not None and not ids:
+            return 0
         with self._write_tx():
-            for table in ("annotations_fts", "annotations_fts_stemmed"):
-                self.conn.execute(f"DELETE FROM {table}{scope}", params)
-            self.conn.execute(
-                f"INSERT INTO annotations_fts(rowid, searchable_text)"
-                f" SELECT id, searchable_text FROM annotations{scope}",
-                params,
+            for table in tables:
+                self.conn.execute(f"INSERT INTO {table}({table}) VALUES('rebuild')")
+            if ids is None:
+                return self.conn.execute("SELECT COUNT(*) FROM annotations").fetchone()[
+                    0
+                ]
+            return sum(
+                count
+                for book_id, count in self.conn.execute(
+                    "SELECT book, COUNT(*) FROM annotations GROUP BY book"
+                )
+                if book_id in ids
             )
-            self.conn.execute(
-                f"INSERT INTO annotations_fts_stemmed(rowid, searchable_text)"
-                f" SELECT id, searchable_text FROM annotations{scope}",
-                params,
-            )
-            count = self.conn.execute(
-                "SELECT COUNT(*) FROM annotations" + scope, params
-            ).fetchone()[0]
-        return count
 
     def write_metadata_db_prefs_backup(self) -> str:
         """Write ``metadata_db_prefs_backup.json`` beside metadata.db

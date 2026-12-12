@@ -3442,6 +3442,7 @@ class TestSmallerReads(unittest.TestCase):
         with CalibreDB(self.db_path) as db:
             rows = db.get_last_read_positions(1, fmt="epub")
             self.assertEqual(len(rows), 2)  # format filter is case-insensitive
+            self.assertEqual(db.get_last_read_positions(1, limit=0), [])
             rows = db.get_last_read_positions(1, order_by="epoch", limit=1)
             self.assertEqual(rows[0]["device"], "kindle")  # most recent first
             rows = db.get_last_read_positions(1, order_by="pos_frac", limit=1)
@@ -3831,6 +3832,13 @@ class TestBookStorageRead(unittest.TestCase):
         con.close()
         # A non-str->str map fails upstream's validation; the viewer answers
         # None and so does this read.
+        with CalibreDB(self.db_path) as db:
+            self.assertIsNone(db.get_book_storage(1, "EPUB"))
+
+    def test_corrupt_timestamp_answers_none(self):
+        with contextlib.closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute("UPDATE book_storage SET timestamp = 'unknown'")
+            conn.commit()
         with CalibreDB(self.db_path) as db:
             self.assertIsNone(db.get_book_storage(1, "EPUB"))
 
@@ -4500,16 +4508,6 @@ class TestAnnotationsFts(unittest.TestCase):
                  '{"type": "bookmark"}', 'chapter twelve notes');
             """
         )
-        # The triggers were added AFTER the inserts -- populate the FTS
-        # tables the way Calibre's triggers would have.
-        conn.execute(
-            "INSERT INTO annotations_fts(rowid, searchable_text)"
-            " SELECT id, searchable_text FROM annotations"
-        )
-        conn.execute(
-            "INSERT INTO annotations_fts_stemmed(rowid, searchable_text)"
-            " SELECT id, searchable_text FROM annotations"
-        )
         conn.commit()
         conn.close()
 
@@ -4537,6 +4535,42 @@ class TestAnnotationsFts(unittest.TestCase):
             )
         finally:
             db.close()
+
+    def test_reindex_restores_external_content_indexes(self):
+        tables = ("annotations_fts", "annotations_fts_stemmed")
+        for book_ids, count in ((None, 3), ([1], 2), ([1, 2], 3), ([], 0)):
+            with self.subTest(book_ids=book_ids):
+                with WritableCalibreDB(self.db_path) as writer:
+                    for table in tables:
+                        writer.conn.execute(
+                            f"INSERT INTO {table}({table}) VALUES('delete-all')"
+                        )
+                    writer.conn.commit()
+                    self.assertEqual(writer.reindex_annotations(book_ids), count)
+                    if book_ids != []:
+                        for table in tables:
+                            writer.conn.execute(
+                                f"INSERT INTO {table}({table}, rank) VALUES('integrity-check', 1)"
+                            )
+                with CalibreDB(self.db_path) as db:
+                    expected = [] if book_ids == [] else [3]
+                    for stemmed in (True, False):
+                        self.assertEqual(
+                            [
+                                row["id"]
+                                for row in db.search_annotations(
+                                    "twelve", stemmed=stemmed
+                                )
+                            ],
+                            expected,
+                        )
+
+    def test_reindex_requires_both_fts_tables(self):
+        with WritableCalibreDB(self.db_path) as writer:
+            writer.conn.execute("DROP TABLE annotations_fts_stemmed")
+            writer.conn.commit()
+            with self.assertRaises(ValueError):
+                writer.reindex_annotations()
 
     def test_count_and_empty_query(self):
         db = CalibreDB(self.db_path)
@@ -4595,6 +4629,50 @@ class TestEntityNotes(unittest.TestCase):
             self.assertEqual(one[0]["doc"], "Other author")
         finally:
             db.close()
+
+    def test_scope_by_column_without_item(self):
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(
+                [n["item"] for n in db.get_entity_notes(colname="authors")], [1, 2]
+            )
+
+    def test_cleans_snapshot_on_refresh_and_close(self):
+        from pathlib import Path
+
+        for method in ("refresh", "close"):
+            with self.subTest(method=method), CalibreDB(self.db_path) as db:
+                snapshot = Path(self.temp_dir) / "notes-copy.db"
+                paths = [
+                    Path(str(snapshot) + suffix) for suffix in ("", "-wal", "-shm")
+                ]
+                for path in paths:
+                    path.touch()
+                db._notes_tmp_path = str(snapshot)
+                db._notes_conn = sqlite3.connect(":memory:")
+                getattr(db, method)()
+                self.assertIsNone(db._notes_tmp_path)
+                self.assertFalse(any(path.exists() for path in paths))
+                if method == "refresh":
+                    self.assertEqual(len(db.get_entity_notes()), 3)
+
+    def test_relative_and_home_paths_keep_lazy_sidecar_access(self):
+        from pathlib import Path
+        from unittest.mock import patch
+
+        other = Path(self.temp_dir) / "other"
+        other.mkdir()
+        with patch.dict(
+            os.environ, {"HOME": self.temp_dir, "USERPROFILE": self.temp_dir}
+        ):
+            for path in ("metadata.db", "~/metadata.db", Path("metadata.db")):
+                with (
+                    self.subTest(path=path),
+                    contextlib.chdir(self.temp_dir),
+                    CalibreDB(path) as db,
+                    contextlib.chdir(other),
+                ):
+                    self.assertEqual(db.db_path, self.db_path)
+                    self.assertEqual(len(db.get_entity_notes()), 3)
 
     def test_absent_sidecar_degrades_to_empty(self):
         shutil.rmtree(os.path.join(self.temp_dir, ".calnotes"))

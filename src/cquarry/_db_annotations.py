@@ -64,13 +64,16 @@ class _AnnotationsMixin:
         if conn is None:
             return []
         sql = "SELECT item, colname, doc, ctime, mtime FROM main.notes"
+        conditions: list[str] = []
         params: list[Any] = []
         if item is not None:
-            sql += " WHERE item = ?"
+            conditions.append("item = ?")
             params.append(int(item))
         if colname is not None:
-            sql += " AND colname = ?"
+            conditions.append("colname = ?")
             params.append(str(colname))
+        if conditions:
+            sql += " WHERE " + " AND ".join(conditions)
         sql += " ORDER BY item, colname"
         return [dict(r) for r in conn.execute(sql, params).fetchall()]
 
@@ -193,8 +196,9 @@ class _AnnotationsMixin:
             sql += f" ORDER BY {order_by} DESC"
         else:
             sql += " ORDER BY book, device"
-        if limit:
-            sql += f" LIMIT {int(limit)}"
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(int(limit))
         try:
             cur.execute(sql, tuple(params))
         except sqlite3.OperationalError:
@@ -270,7 +274,11 @@ class _AnnotationsMixin:
             isinstance(k, str) and isinstance(v, str) for k, v in data.items()
         ):
             return None  # upstream validate_book_storage's rule
-        return {"timestamp": float(row["timestamp"]), "data": data}
+        try:
+            timestamp = float(row["timestamp"])
+        except TypeError, ValueError:
+            return None
+        return {"timestamp": timestamp, "data": data}
 
     def get_conversion_profiles(
         self, book_id: int | None = None

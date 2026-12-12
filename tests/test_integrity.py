@@ -580,6 +580,17 @@ class TestCheckLibraryDisk(unittest.TestCase):
             ["Moved Author/Muved (3)/Moved - Moved Author.epub"],
         )
 
+    def test_ignored_extension_does_not_hide_a_dotless_file(self):
+        path = "Kept Author/Kept (1)/txt"
+        with open(os.path.join(self.temp_dir, path), "w") as f:
+            f.write("dotless")
+        out = check_library_disk(self.db, extension_ignores={"txt"})
+        self.assertIn(path, [entry["path"] for entry in out["extra_files"]])
+        self.assertNotIn(
+            "Kept Author/Kept (1)/notes.txt",
+            [entry["path"] for entry in out["extra_formats"]],
+        )
+
     def test_top_level_sidecars_are_never_findings(self):
         # .caltrash, full-text-search.db etc. are not books; a walk over a
         # library that uses them reports nothing about them.

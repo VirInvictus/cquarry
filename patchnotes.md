@@ -1,3 +1,16 @@
+## v2.0.2 (2026-12-12): Repair annotation indexes and library reads
+
+- Rebuild both external-content annotation indexes with SQLite FTS5.
+  A book selection scopes the returned count. An empty selection leaves the
+  indexes untouched (#43).
+- Filter entity notes by column alone and clear locked notes snapshots and
+  their SQLite sidecars on refresh or close (#45).
+- Honor a zero reading-position limit, return None for unreadable book-storage
+  timestamps, and report dotless files even when their names match an ignored
+  extension (#62).
+- Resolve home-relative, relative, and path-like database paths when opening a
+  library so later working-directory changes preserve sidecar reads (#67).
+
 ## v2.0.1 (2026-12-12): Fix metadata writes and isolate terminal tests
 
 - Refresh format sizes by catalogue row, including lowercase format codes.

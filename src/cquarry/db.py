@@ -62,7 +62,8 @@ class CalibreDB(
     #: tests can tune it.
     SNAPSHOT_LEASH = 10.0
 
-    def __init__(self, db_path: str):
+    def __init__(self, db_path: str | os.PathLike[str]):
+        db_path = os.path.abspath(os.path.expanduser(db_path))
         if not os.path.exists(db_path):
             raise FileNotFoundError(f"Database not found: {db_path}")
         self.db_path = db_path
@@ -133,6 +134,9 @@ class CalibreDB(
         if self._notes_conn is not None:
             self._notes_conn.close()
         self._notes_conn = None
+        if self._notes_tmp_path:
+            _discard_snapshot(self._notes_tmp_path)
+            self._notes_tmp_path = None
         self._fts_missing = False
         if self._fts_tmp_path:
             with contextlib.suppress(OSError):
@@ -169,8 +173,7 @@ class CalibreDB(
             self._notes_conn.close()
             self._notes_conn = None
         if self._notes_tmp_path:
-            with contextlib.suppress(OSError):
-                os.unlink(self._notes_tmp_path)
+            _discard_snapshot(self._notes_tmp_path)
             self._notes_tmp_path = None
         if self._fts_conn is not None:
             self._fts_conn.close()
