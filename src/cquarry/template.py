@@ -12,7 +12,7 @@ wild):
   and dates; ``:>04d``-style specs work like Calibre's documented subset).
 - ``{#col}`` -- custom column shorthand, same as ``{#col}`` by label.
 - Functions: ``ifempty(a, b)``, ``strcat(a, b, ...)``,
-  ``list_union(a, b, sep)``, ``switch(a, b, c, ...)`` (pairs; an odd tail
+  ``list_union(a, b[, sep])``, ``switch(a, b, c, ...)`` (pairs; an odd tail
   is the else-value).
 - Everything else in a template is literal text.
 
@@ -29,6 +29,8 @@ import re
 from collections.abc import Callable
 from typing import Any
 
+from cquarry.helpers import calibre_rating_to_stars, unpipe_author
+
 __all__ = ["TemplateError", "evaluate_template"]
 
 
@@ -37,8 +39,10 @@ class TemplateError(ValueError):
     braces). Malformed templates never crash a read."""
 
 
-_FIELD_RE = re.compile(r"\{([^{}:]+)(?::([^{}]*))?\}")
-_FUNC_RE = re.compile(r"\{(ifempty|strcat|list_union|switch)\(([^()]*)\)\}")
+_TOKEN_RE = re.compile(
+    r"\{(?:(?P<function>ifempty|strcat|list_union|switch)\((?P<args>[^()]*)\)"
+    r"|(?P<field>[^{}:]+)(?::(?P<spec>[^{}]*))?)\}"
+)
 
 _LIST_FIELDS = ("authors", "tags", "formats", "languages")
 
@@ -55,13 +59,22 @@ def evaluate_template(
     if not template:
         return ""
     custom = custom or {}
-    result = template
 
     def _field_value(name: str) -> Any:
         name = name.strip()
         if name.startswith("#"):
             return custom.get(name)
-        return row.get(name)
+        value = row.get(name)
+        if name == "rating" and isinstance(value, (int, float)):
+            return calibre_rating_to_stars(value)
+        if name == "authors":
+            if isinstance(value, (list, tuple)):
+                return [
+                    unpipe_author(str(author)) for author in value if author is not None
+                ]
+            if isinstance(value, str):
+                return unpipe_author(value)
+        return value
 
     def _render(value: Any, spec: str | None) -> str:
         if value is None:
@@ -88,6 +101,8 @@ def evaluate_template(
         return _render(_field_value(text), None)
 
     def _fn_ifempty(args: list[str]) -> str:
+        if len(args) < 2:
+            raise TemplateError("ifempty requires a value and a fallback")
         rendered = _arg(args[0])
         return rendered if rendered else _arg(args[1])
 
@@ -95,9 +110,12 @@ def evaluate_template(
         return "".join(_arg(a) for a in args)
 
     def _fn_list_union(args: list[str]) -> str:
+        if len(args) < 2:
+            raise TemplateError("list_union requires at least two values")
+        values = args[:-1] if len(args) >= 3 else args
         sep = _arg(args[-1]) if len(args) >= 3 else ", "
         items: list[str] = []
-        for a in args[:-1]:
+        for a in values:
             value = _field_value(a.strip())
             if isinstance(value, (list, tuple)):
                 items.extend(str(v) for v in value if v is not None)
@@ -144,15 +162,22 @@ def evaluate_template(
         parts.append("".join(buf))
         return parts
 
-    def _substitute_function(m: re.Match) -> str:
-        name, arg_text = m.group(1), m.group(2)
-        args = _split_args(arg_text)
-        return functions[name](args)
+    def _append_literal(literal: str) -> None:
+        if "{" in literal or "}" in literal:
+            raise TemplateError(f"Unbalanced braces in template: {template!r}")
+        pieces.append(literal)
 
-    result = _FUNC_RE.sub(_substitute_function, result)
-    result = _FIELD_RE.sub(
-        lambda m: _render(_field_value(m.group(1)), m.group(2)), result
-    )
-    if "{" in result or "}" in result:
-        raise TemplateError(f"Unbalanced braces in template: {template!r}")
-    return result
+    pieces: list[str] = []
+    end = 0
+    for token in _TOKEN_RE.finditer(template):
+        _append_literal(template[end : token.start()])
+        name = token.group("function")
+        if name:
+            pieces.append(functions[name](_split_args(token.group("args"))))
+        else:
+            pieces.append(
+                _render(_field_value(token.group("field")), token.group("spec"))
+            )
+        end = token.end()
+    _append_literal(template[end:])
+    return "".join(pieces)

@@ -502,9 +502,9 @@ class _AnnotationsMixin:
 
         ``query`` is raw FTS5 MATCH syntax (the caller's responsibility;
         an FTS5 syntax error surfaces as ``sqlite3.OperationalError``).
-        Rows carry the annotation columns joined back from ``annotations``
-        (the same shape :meth:`get_annotations` yields, plus ``rank`` --
-        FTS5's bm25 ordering, best first). ``book_id`` scopes to one book,
+        Rows carry the annotation columns joined back from ``annotations``.
+        ``annot_data`` holds the raw JSON text and ``rank`` is the FTS5
+        bm25 rank, best first. ``book_id`` scopes to one book,
         ``stemmed=False`` searches the unstemmed table, ``limit`` caps the
         rows. Empty list on schemas without the FTS tables (they arrived
         with Calibre 6) or on an empty query.

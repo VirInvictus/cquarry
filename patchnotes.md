@@ -1,3 +1,22 @@
+## v2.0.3 (2026-12-12): Correct search and metadata edge cases
+
+- Match duplicate-book titles symmetrically when they differ by an English
+  article and require at least one author (#47).
+- Preserve braces in composite results, evaluate both lists in two-argument
+  unions, and render ratings in stars and authors in display form (#49).
+- Make custom field and facet labels case-insensitive, including derived
+  series-index labels (#51).
+- Compare bare large integers exactly. Report the notes database size,
+  interpret naive tag-age timestamps as UTC, and handle non-object
+  configuration files. Fill out the API reference and close leaked test
+  fixture connections (#53).
+- Preserve malformed Calibre tagged preference objects and return None
+  for a backup without a preferences object (#58).
+- Find free series indices beyond 9999 and leave undefined publication
+  dates out of date buckets (#59).
+- Preserve exact language matching, treat prefixed identifier values
+  literally, and reject dates with extra components (#60).
+
 ## v2.0.2 (2026-12-12): Repair annotation indexes and library reads
 
 - Rebuild both external-content annotation indexes with SQLite FTS5.

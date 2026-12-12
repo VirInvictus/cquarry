@@ -62,18 +62,19 @@ def _decode_calibre_json(obj: dict) -> Any:
     assumed UTC), and ``bytearray`` (base64) -- upstream ``from_json``
     (config_base.py:84). Anything else falls through unchanged, like
     upstream's hook."""
-    custom = obj.get("__class__") if isinstance(obj, dict) else None
-    if custom == "set":
-        return set(obj["__value__"])
-    if custom == "datetime.datetime":
-        try:
-            return datetime.fromisoformat(obj["__value__"].replace("Z", "+00:00"))
-        except ValueError:
-            return obj
-    if custom == "bytearray":
-        import base64
+    custom = obj.get("__class__")
+    value = obj.get("__value__")
+    try:
+        if custom == "set" and isinstance(value, list):
+            return set(value)
+        if custom == "datetime.datetime" and isinstance(value, str):
+            return datetime.fromisoformat(value)
+        if custom == "bytearray" and isinstance(value, str):
+            import base64
 
-        return bytearray(base64.standard_b64decode(obj["__value__"]))
+            return bytearray(base64.b64decode(value, validate=True))
+    except TypeError, ValueError:
+        pass
     return obj
 
 
@@ -474,9 +475,10 @@ class _SearchProviderMixin:
             return None
         try:
             with open(path, "rb") as f:
-                return json.load(f, object_hook=_decode_calibre_json)
-        except json.JSONDecodeError, OSError:
+                decoded = json.load(f, object_hook=_decode_calibre_json)
+        except ValueError, OSError:
             return None
+        return decoded if isinstance(decoded, dict) else None
 
     def _preferences(self) -> dict[str, Any]:
         """Every row of the ``preferences`` table, JSON-decoded where it parses.
@@ -934,6 +936,7 @@ class _SearchProviderMixin:
         return row["value"] if row else None
 
     def _custom_value(self, book_id: int, location: str) -> Any:
+        location = location.lower()
         label = location[1:]
         # The derived series-index location (`#myseries_index`): a float the
         # link table's `extra` column feeds (load_custom_column stashes it
