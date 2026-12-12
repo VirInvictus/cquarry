@@ -12,6 +12,7 @@ import sqlite3
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from datetime import UTC, datetime, timedelta, timezone
 
 from cquarry.db import CalibreDB
@@ -5167,7 +5168,7 @@ class TestSetSeriesIndex(unittest.TestCase):
         ):
             wdb.set_series_index(1, 9.0)
             raise RuntimeError("roll it back")
-        with sqlite3.connect(self.db_path) as check:
+        with closing(sqlite3.connect(self.db_path)) as check:
             self.assertEqual(
                 check.execute("SELECT series_index FROM books WHERE id = 1").fetchone()[
                     0
@@ -5252,7 +5253,7 @@ class TestSeriesClearAgainstNotNullSchema(unittest.TestCase):
         with WritableCalibreDB(self.db_path) as wdb, wdb.batch():
             wdb.set_series(1, None)
             wdb.set_series(2, None)
-        with sqlite3.connect(self.db_path) as check:
+        with closing(sqlite3.connect(self.db_path)) as check:
             self.assertEqual(
                 [
                     r[0]

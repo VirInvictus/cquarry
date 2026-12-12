@@ -650,20 +650,11 @@ def _canonical_languages(query: str) -> str:
     codes and free text keep working.
     """
     if ":" in query or not query:
-        return query  # identifiers-style keypair queries are not language names
-
-    def canon(token: str) -> str:
-        low = token.strip().lower()
-        if not low:
-            return token
-        mapped = _LANG_MAP.get(low)
-        if mapped is None and low.startswith("="):
-            mapped = _LANG_MAP.get(low[1:])
-        if mapped is None and len(low) == 2:
-            mapped = _LANG_2TO3.get(low)
-        return mapped if mapped is not None else token
-
-    return ",".join(canon(t) for t in query.split(","))
+        return query
+    prefix = query[0] if query[0] in "=~^\\" else ""
+    token = query[len(prefix) :]
+    canonical = canonical_language(token)
+    return prefix + canonical if canonical != token.strip() else query
 
 
 # ISO 639-1 two-letter codes for the same languages as _LANG_MAP: upstream
@@ -818,7 +809,8 @@ class _DateQuery:
                 return date(int(parts[0]), 1, 1), 1
             if len(parts) == 2:
                 return date(int(parts[0]), int(parts[1]), 1), 2
-            return date(int(parts[0]), int(parts[1]), int(parts[2])), 3
+            year, month, day = (int(part) for part in parts)
+            return date(year, month, day), 3
         except (ValueError, IndexError, OverflowError) as e:
             # OverflowError: a component past date's C-int range fails in
             # the constructor before calendar validation ever runs (issue
@@ -1243,10 +1235,11 @@ class SearchEngine:
         if ":" in query:
             keyq_raw, _, valq_raw = query.partition(":")
             keyq_kind, keyq = _matchkind(keyq_raw.strip())
-            valq_kind, valq = _matchkind(valq_raw.strip())
         else:
             keyq, keyq_kind = "", CONTAINS
-            valq_kind, valq = _matchkind(query.strip())
+            valq_raw = query
+        valq_raw = valq_raw.strip()
+        valq_kind, valq = _matchkind(valq_raw)
 
         # Upstream's keypair search: only the exact words 'true'/'false'
         # are presence tests (the wider yes/no/checked vocabulary does not
@@ -1256,7 +1249,11 @@ class SearchEngine:
         # on the raw one used to invert identifiers:KEY:TRUE/FALSE on
         # uppercase, returning the complement of the right answer.
         valq_l = valq.lower()
-        if valq_l in ("true", "false"):
+        if (
+            valq_kind == CONTAINS
+            and not valq_raw.startswith("\\")
+            and valq_l in ("true", "false")
+        ):
             found = set()
             for b in candidates:
                 ids = self.provider.field(b, "identifiers") or {}
@@ -1346,12 +1343,12 @@ class SearchEngine:
             n = float(q)
         except ValueError:
             n = None
-        # Hoisted past the candidate loop (the #20/#22 lineage: no
-        # per-book re-derivation).
-        int_locs = ("pages",) + tuple(
-            loc for loc, dt in self._custom.items() if dt == DT_INT
-        )
-        float_locs = tuple(self._ALL_NUMERIC_FIELDS) + tuple(numeric_custom)
+        try:
+            ni = int(q)
+        except ValueError:
+            ni = int(n) if n is not None and n.is_integer() else None
+        int_locs = {"pages", *(loc for loc, dt in self._custom.items() if dt == DT_INT)}
+        numeric_locs = (*self._ALL_NUMERIC_FIELDS, *numeric_custom)
         out = set()
         for b in candidates:
             for loc in fields:
@@ -1375,26 +1372,21 @@ class SearchEngine:
                 if any(_match_text(q, [k], kind) for k in ids):
                     out.add(b)
                     continue
-                if n is not None:
-                    # Integer fields compare exactly (upstream parses
-                    # int(query) "directly to avoid losing precision",
-                    # DS:910-917, and the sweep's int branch matches it
-                    # exactly, DS:958-962); `pages` is the one int builtin
-                    # in the sweep, and int custom columns join it (issue
-                    # #34.4). Float and rating custom columns compare like
-                    # upstream's float branch (ratings arrive as stars;
-                    # the stars-exact divergence is recorded at §5.20).
-                    ni = int(n) if n.is_integer() else None
-                    for loc in float_locs:
+                if n is not None or ni is not None:
+                    for loc in numeric_locs:
                         val = self.provider.field(b, loc)
                         if val is None:
+                            continue
+                        if loc in int_locs:
+                            if ni is not None and val == ni:
+                                out.add(b)
+                                break
                             continue
                         try:
                             fv = float(val)
                         except TypeError, ValueError:
                             continue
-                        target = ni if (loc in int_locs and ni is not None) else n
-                        if fv == target:
+                        if fv == n:
                             out.add(b)
                             break
         return out

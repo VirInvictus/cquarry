@@ -619,24 +619,22 @@ class _HydrationMixin:
             return None
 
     def get_size_stats(self) -> dict[str, int]:
-        """The library's file sizes in bytes (upstream ``Cache.size_stats``):
-        ``{"main", "fts", "notes"}``.
+        """File sizes in bytes for metadata, full text, and entity notes.
 
-        ``main`` is metadata.db itself, ``fts`` the full-text-search.db
-        sidecar (0 when absent), ``notes`` always 0 here -- the notes DB is
-        a recorded decline (``.calnotes/`` is never read), kept in the shape
-        so consumers can render the same three columns.
+        The ``main``, ``fts``, and ``notes`` fields are 0 for absent
+        or unreadable files.
         """
-        main_size = 0
-        with contextlib.suppress(OSError):
-            main_size = os.path.getsize(self.db_path)
-        fts_size = 0
-        fts_path = os.path.join(
-            os.path.dirname(os.path.abspath(self.db_path)), "full-text-search.db"
-        )
-        with contextlib.suppress(OSError):
-            fts_size = os.path.getsize(fts_path)
-        return {"main": main_size, "fts": fts_size, "notes": 0}
+        root = os.path.dirname(self.db_path)
+        paths = {
+            "main": self.db_path,
+            "fts": os.path.join(root, "full-text-search.db"),
+            "notes": os.path.join(root, ".calnotes", "notes.db"),
+        }
+        sizes = dict.fromkeys(paths, 0)
+        for name, path in paths.items():
+            with contextlib.suppress(OSError):
+                sizes[name] = os.path.getsize(path)
+        return sizes
 
     def is_fts_enabled(self) -> bool:
         """Whether Calibre's FTS indexing is switched on for this library
@@ -1431,6 +1429,8 @@ class _HydrationMixin:
                 parsed = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
             except ValueError:
                 continue
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=UTC)
             if parsed.timestamp() < cutoff:
                 out.add(b["id"])
         return out
@@ -1446,8 +1446,8 @@ class _HydrationMixin:
         """Books that look like the same work as (``title``, ``authors``,
         ``language``) (issue #35, upstream ``find_identical_books``
         cache.py:3764+): the title compared fuzzy (everything except
-        letters/digits stripped, case-folded; when ``fuzzy_title`` the
-        FIRST word -- a leading article or series label -- may differ),
+        letters/digits stripped, case-folded; when ``fuzzy_title``,
+        leading English articles may differ),
         every query author present among the book's authors, and the
         book's language matching when ``language`` is given. Books with
         no authors never match. The duplicate *screening* tier above
@@ -1458,27 +1458,22 @@ class _HydrationMixin:
         def _norm(s: str) -> str:
             return re.sub(r"[^\w]", "", s, flags=re.UNICODE).lower()
 
+        def title_key(raw: str) -> str:
+            if fuzzy_title:
+                raw = re.sub(
+                    r",\s*(?:the|an?)$", "", title_sort(raw), flags=re.IGNORECASE
+                )
+            return _norm(raw)
+
         q_authors = {_norm(a) for a in authors if a and a.strip()}
+        q_authors.discard("")
+        if not q_authors:
+            return set()
+        q_title = title_key(title)
         q_lang = (language or "").strip().lower() or None
-        # Upstream compares the TITLE SORT key (fuzzy) or the raw title
-        # (exact): title_sort strips the leading article, which is exactly
-        # why 'The Old Book' identifies as 'Old Book'.
-        # fuzzy: the FROZEN title_sort with its article suffix normalized
-        # away ('Old Book, The' -> 'old book'), which is upstream's
-        # fuzzy_title shape: leading articles may differ.
-        q_title = _norm(title_sort(title)) if fuzzy_title else _norm(title)
         out: set[int] = set()
         for b in self.get_all_books():
-            b_raw = (
-                title_sort(b.get("title") or "")
-                if fuzzy_title
-                else (b.get("title") or "")
-            )
-            b_title = (
-                _norm(re.sub(r",\s*the$", "", b_raw, flags=re.IGNORECASE))
-                if fuzzy_title
-                else _norm(b_raw)
-            )
+            b_title = title_key(b.get("title") or "")
             if not b_title or b_title != q_title:
                 continue
             b_authors = {_norm(a) for a in (b.get("authors") or [])}

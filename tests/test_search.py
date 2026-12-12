@@ -330,6 +330,29 @@ class TestMatching(unittest.TestCase):
         self.assertEqual(self.s("identifiers:isbn:False"), {3, 4})
         self.assertEqual(self.s("identifiers:GOODREADS:True"), {2})
 
+    def test_identifier_prefixes_search_for_literal_boolean_values(self):
+        class Identifiers(_FakeProvider):
+            def field(self, book_id, location):
+                if location == "identifiers":
+                    return {
+                        1: {"isbn": "9780123456789"},
+                        2: {"isbn": "true"},
+                        4: {"isbn": "false"},
+                    }.get(book_id, {})
+                return super().field(book_id, location)
+
+        engine = SearchEngine(Identifiers())
+        self.assertEqual(engine.search("identifiers:isbn:=true"), {2})
+        self.assertEqual(engine.search(r"identifiers:isbn:\true"), {2})
+        self.assertEqual(engine.search("identifiers:isbn:=false"), {4})
+        self.assertEqual(engine.search(r"identifiers:isbn:\false"), {4})
+        self.assertEqual(engine.search("identifiers:isbn:true"), {1, 2, 4})
+        self.assertEqual(engine.search("identifiers:isbn:false"), {3})
+
+    def test_date_rejects_extra_components(self):
+        with self.assertRaises(ParseException):
+            self.s("pubdate:2024-06-15-999")
+
     def test_accent_insensitive(self):
         self.assertEqual(self.s("Bear"), {4})  # query 'Bear' matches 'Beär'
 
@@ -639,6 +662,24 @@ class TestLanguageCanonicalization(unittest.TestCase):
 
     def test_french(self):
         self.assertEqual(self.s("language:French"), {4})
+
+    def test_exact_language_prefix_keeps_exactness(self):
+        class Languages(_FakeProvider):
+            def all_ids(self):
+                return {1, 2, 3}
+
+            def field(self, book_id, location):
+                if location == "languages":
+                    return {1: ["jpn"], 2: ["eng"], 3: ["eng_gb"]}[book_id]
+                return super().field(book_id, location)
+
+        engine = SearchEngine(Languages())
+        self.assertEqual(engine.search("languages:=ja"), {1})
+        self.assertEqual(engine.search("languages:=English"), {2})
+        self.assertEqual(engine.search("languages:English,Japanese"), set())
+        self.assertEqual(
+            engine.search("languages:=English or languages:=Japanese"), {1, 2}
+        )
 
     def test_case_insensitive_and_alias(self):
         self.assertEqual(self.s("lang:eNgLiSh"), {1, 2, 3})
@@ -1687,6 +1728,23 @@ class TestExactIntegerSearch(unittest.TestCase):
     def test_adjacent_ids_distinguish(self):
         self.assertEqual(self.s(f"id:={self.BIG1}"), {self.BIG1})
         self.assertEqual(self.s(f"id:={self.BIG2}"), {self.BIG2})
+
+    def test_bare_large_integer_matches_only_its_value(self):
+        class BigNumbers(_FakeProvider):
+            def all_ids(self):
+                return {1, 2}
+
+            def custom_locations(self):
+                return {"#bignum": "int"}
+
+            def field(self, book_id, location):
+                if location == "#bignum":
+                    return 9007199254740991 + book_id
+                return super().field(book_id, location)
+
+        engine = SearchEngine(BigNumbers())
+        self.assertEqual(engine.search(str(self.BIG1)), {1})
+        self.assertEqual(engine.search(str(self.BIG2)), {2})
 
     def test_huge_operand_compares_safely(self):
         # A 310-digit id can never exist in SQLite; the exact-int rule

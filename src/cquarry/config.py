@@ -9,7 +9,7 @@ import json
 import os
 import sys
 
-VERSION = "2.0.2"
+VERSION = "2.0.3"
 
 DEFAULT_DB_PATHS = [
     "metadata.db",
@@ -27,8 +27,11 @@ def load_config() -> dict:
     if os.path.exists(CONFIG_FILE):
         try:
             with open(CONFIG_FILE, encoding="utf-8") as f:
-                return json.load(f)
-        except (OSError, json.JSONDecodeError) as e:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                raise TypeError("expected a JSON object")
+            return data
+        except (OSError, TypeError, ValueError) as e:
             # A broken config must not silently look like "no config".
             print(
                 f"NOTE: ignoring unreadable config {CONFIG_FILE}: {e}", file=sys.stderr

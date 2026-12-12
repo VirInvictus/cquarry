@@ -293,6 +293,13 @@ class TestCalibreDB(unittest.TestCase):
 class TestSingleEntityAndPaths(TestCalibreDB):
     """Phase 1 APIs: get_book / search_books / get_format_path."""
 
+    def test_has_format_reads_catalogue_rows_case_insensitively(self):
+        with CalibreDB(self.db_path) as db:
+            self.assertTrue(db.has_format(1, "epub"))
+            self.assertTrue(db.has_format(2, "PDF"))
+            self.assertFalse(db.has_format(1, "PDF"))
+            self.assertFalse(db.has_format(999, "EPUB"))
+
     def test_get_book_single_record(self):
         db = CalibreDB(self.db_path)
         book = db.get_book(1)
@@ -1801,6 +1808,7 @@ class TestLockedDBSnapshot(unittest.TestCase):
             " text_hash TEXT, err_msg TEXT, timestamp TEXT)"
         )
         fcon.commit()
+        fcon.close()
         holder = sqlite3.connect(fts_path)
         holder.execute("BEGIN EXCLUSIVE")
         holder.execute("INSERT INTO books_text (book, format) VALUES (1, 'EPUB')")
@@ -2288,6 +2296,7 @@ class TestResidueReads(TestCalibreDB):
 
     def tearDown(self):
         self.db.close()
+        super().tearDown()
 
     def test_get_book_by_uuid(self):
         row = self.db.get_book_by_uuid("uuid-one")
@@ -2392,6 +2401,7 @@ class TestFacetCounts(TestCalibreDB):
 
     def tearDown(self):
         self.db.close()
+        super().tearDown()
 
     def test_counts_are_restricted_to_the_result_set(self):
         facets = self.db.facet_counts("authors:Author")
@@ -3212,6 +3222,33 @@ class TestNextSeriesNum(unittest.TestCase):
         self._set_pref('"last_free"')
         self.assertEqual(self.db.get_next_series_num_for("Radch"), 4.0)
 
+    def test_free_gaps_at_high_series_indices(self):
+        from unittest.mock import patch
+
+        def next_for(values):
+            rows = [
+                {"id": i, "series": "Large", "series_index": value}
+                for i, value in enumerate(values, 1)
+            ]
+            with patch.object(self.db, "get_all_books", return_value=rows):
+                return self.db.get_next_series_num_for("Large")
+
+        self._set_pref('"next_free"')
+        self.assertEqual(next_for([10000, float("inf"), float("nan")]), 10001.0)
+        self._set_pref('"first_free"')
+        self.assertEqual(next_for(range(1, 10000)), 10000.0)
+        self._set_pref('"next"')
+        self.assertEqual(next_for([float("nan"), float("-inf")]), 1.0)
+
+    def test_undefined_datetimes_have_no_date_bucket(self):
+        from datetime import datetime
+
+        self.assertIsNone(self.db._date_bucket(datetime(101, 1, 1, tzinfo=UTC), 1))
+        self.assertIsNone(self.db._date_bucket(datetime(100, 1, 1, tzinfo=UTC), 2))
+        self.assertEqual(
+            self.db._date_bucket(datetime(2024, 2, 1, tzinfo=UTC), 2), (2024, 2)
+        )
+
     def test_case_insensitive_series_match(self):
         self.assertEqual(self.db.get_next_series_num_for("radch"), 6.0)
 
@@ -3231,6 +3268,9 @@ class TestNextSeriesNum(unittest.TestCase):
             ),
             {1: 2.0, 3: 4.0},
         )
+
+    def test_derived_series_field_accepts_uppercase_label(self):
+        self.assertEqual(self.db.field(1, "#MYSERIES_INDEX"), 2.0)
 
     def test_non_series_field_raises(self):
         with self.assertRaises(ValueError):
@@ -3410,6 +3450,14 @@ class TestSmallerReads(unittest.TestCase):
             self.assertGreater(stats["main"], 0)
             self.assertEqual(stats["fts"], 0)  # no sidecar in this fixture
             self.assertEqual(stats["notes"], 0)
+
+    def test_size_stats_reports_notes_sidecar_bytes(self):
+        root = os.path.join(self.temp_dir, ".calnotes")
+        os.mkdir(root)
+        with open(os.path.join(root, "notes.db"), "wb") as f:
+            f.write(b"notes metadata")
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(db.get_size_stats()["notes"], len(b"notes metadata"))
 
     def test_is_fts_enabled_reads_the_preference(self):
         with CalibreDB(self.db_path) as db:
@@ -4519,6 +4567,7 @@ class TestAnnotationsFts(unittest.TestCase):
         try:
             rows = db.search_annotations("heaven")
             self.assertEqual([r["id"] for r in rows], [2])
+            self.assertEqual(rows[0]["annot_data"], '{"type": "highlight"}')
             rows = db.search_annotations("heaven OR mind")
             self.assertEqual(len(rows), 2)  # ranked, best first
             self.assertIn("rank", rows[0])
@@ -4728,6 +4777,36 @@ class TestPrefDecodeAndBackup(unittest.TestCase):
         finally:
             db.close()
 
+    def test_malformed_preferences_preserve_raw_values(self):
+        bad = {
+            "no_value": {"__class__": "set"},
+            "unhashable": {"__class__": "set", "__value__": [[]]},
+            "non_string_date": {"__class__": "datetime.datetime", "__value__": 12},
+            "bad_bytes": {"__class__": "bytearray", "__value__": "ab!"},
+        }
+        with contextlib.closing(sqlite3.connect(self.db_path)) as conn:
+            conn.executemany(
+                "INSERT INTO preferences (key, val) VALUES (?, ?)",
+                [(key, json.dumps(value)) for key, value in bad.items()],
+            )
+            conn.commit()
+        path = os.path.join(self.temp_dir, "metadata_db_prefs_backup.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(bad, f)
+        with CalibreDB(self.db_path) as db:
+            for key, value in bad.items():
+                self.assertEqual(db.get_preference(key), value)
+            self.assertEqual(db.metadata_db_prefs_backup(), bad)
+
+    def test_non_dict_backup_returns_none(self):
+        path = os.path.join(self.temp_dir, "metadata_db_prefs_backup.json")
+        with CalibreDB(self.db_path) as db:
+            for value in ([], "text"):
+                with self.subTest(value=value):
+                    with open(path, "w", encoding="utf-8") as f:
+                        json.dump(value, f)
+                    self.assertIsNone(db.metadata_db_prefs_backup())
+
     def test_backup_read_absent_is_none(self):
         db = CalibreDB(self.db_path)
         try:
@@ -4902,6 +4981,48 @@ class TestBulkHelperTrio(unittest.TestCase):
             self.db.find_identical_books("Old Book", ["Alice"], language="eng"), {1}
         )
 
+    def test_identical_book_lookup_is_symmetric_for_articles(self):
+        for prefix in ("The", "A", "An"):
+            with self.subTest(article=prefix):
+                with contextlib.closing(sqlite3.connect(self.db_path)) as conn:
+                    conn.execute(
+                        "UPDATE books SET title = ? WHERE id = 2",
+                        (f"{prefix} Old Book",),
+                    )
+                    conn.commit()
+                self.db.refresh()
+                self.assertEqual(
+                    self.db.find_identical_books(f"{prefix} Old Book", ["Alice"]),
+                    {1, 2},
+                )
+                self.assertEqual(
+                    self.db.find_identical_books("Old Book", ["Alice"]), {1, 2}
+                )
+                self.assertEqual(self.db.find_identical_books("Old Book", []), set())
+
+    @unittest.skipUnless(hasattr(time, "tzset"), "requires time.tzset")
+    def test_naive_tag_timestamp_uses_utc(self):
+        import calendar
+        from unittest.mock import patch
+
+        with contextlib.closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute(
+                "UPDATE books SET timestamp = '2020-01-01T00:00:00' WHERE id=1"
+            )
+            conn.commit()
+        self.db.refresh()
+        try:
+            with patch.dict(os.environ, {"TZ": "EST5"}):
+                time.tzset()
+                self.assertEqual(
+                    self.db.tags_older_than(
+                        "temp-tag", 0, now=calendar.timegm((2020, 1, 1, 1, 0, 0))
+                    ),
+                    {1},
+                )
+        finally:
+            time.tzset()
+
     def test_plugin_data_bulk_skips_broken_json(self):
         data = self.db.get_plugin_data_for_book(1)
         self.assertEqual(data, {"reader": {"position": 0.5}})
@@ -4991,6 +5112,25 @@ class TestCompositeTemplate(unittest.TestCase):
 
         with self.assertRaises(TemplateError):
             self.db.composite_value(1, "{unclosed")
+
+    def test_template_default_union_and_literal_values(self):
+        from cquarry.template import TemplateError, evaluate_template
+
+        row = {
+            "title": "{id}",
+            "id": 1,
+            "tags": ["Fic"],
+            "authors": ["Leckie| Ann"],
+            "rating": 8,
+        }
+        self.assertEqual(
+            evaluate_template("{list_union(tags, authors)}", row), "Fic, Leckie, Ann"
+        )
+        self.assertEqual(evaluate_template("{title}", row), "{id}")
+        self.assertEqual(evaluate_template("{ifempty(title, 'fallback')}", row), "{id}")
+        self.assertEqual(evaluate_template("{rating:.1f}", row), "4.0")
+        with self.assertRaises(TemplateError):
+            evaluate_template("{ifempty(title)}", {"title": ""})
 
     def test_quoted_comma_arguments_in_functions(self):
         self.assertEqual(
@@ -5082,6 +5222,20 @@ class TestCompositeSearchWiring(unittest.TestCase):
         self.assertEqual(self.db.search("#summary:false"), set())
         # Bare-term sweep reaches composite values (Chilton/Indie literal from ifempty).
         self.assertEqual(self.db.search("Indie"), {2})
+
+    def test_braces_in_book_metadata_remain_searchable_in_composites(self):
+        with contextlib.closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute("UPDATE books SET title = 'Python {Dicts}' WHERE id = 1")
+            conn.commit()
+        self.db.refresh()
+        self.assertEqual(self.db.search("#summary:Dicts"), {1})
+
+    def test_custom_field_and_facets_accept_uppercase_labels(self):
+        self.assertEqual(self.db.field(1, "#THEME"), self.db.field(1, "#theme"))
+        self.assertEqual(
+            self.db.facet_counts_for_ids(None, locations=["#THEME"])["#THEME"],
+            self.db.facet_counts_for_ids(None, locations=["#theme"])["#theme"],
+        )
 
     def test_composite_is_multiple_splits_and_counts(self):
         self.assertEqual(self.db.field(1, "#labels"), ["Classic", "Space", "Desert"])

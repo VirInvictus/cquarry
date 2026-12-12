@@ -44,6 +44,15 @@ class TestLoadConfig(unittest.TestCase):
             self.assertEqual(config.load_config(), {})
         self.assertIn("NOTE: ignoring unreadable config", err.getvalue())
 
+    def test_non_object_json_degrades_with_a_note(self):
+        with open(config.CONFIG_FILE, "w", encoding="utf-8") as f:
+            f.write("[]")
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.assertEqual(config.load_config(), {})
+            self.assertIsNone(config.get_db_path())
+        self.assertIn("NOTE: ignoring unreadable config", err.getvalue())
+
     def test_unreadable_config_degrades_with_a_note(self):
         with open(config.CONFIG_FILE, "w", encoding="utf-8") as f:
             f.write("{}")

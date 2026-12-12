@@ -55,6 +55,7 @@ Standing rules for any lane, unchanged by the reopen:
 | Scoped entity renames | Restrict entity relinking, sorts, paths, series indices, and OPF updates to selected books (#48) | 2026-12-10 | v2.0.0 |
 | Metadata write fixes | Format-size refresh, conversion recipes, links, language order, author-sort previews, and isolated helper tests (#50, #52, #54, #55, #63, #66) | 2026-12-12 | v2.0.1 |
 | Annotation and library reads | FTS5 index rebuilds, note snapshots, database paths, and reading-progress and disk checks (#43, #45, #62, #67) | 2026-12-12 | v2.0.2 |
+| Search and metadata fixes | Template rendering, case-insensitive custom fields, exact searches, series and date handling, duplicate matching, preference decoding, and API coverage (#47, #49, #51, #53, #58, #59, #60) | 2026-12-12 | v2.0.3 |
 
 ## The parity program (defined 2026-09-29)
 

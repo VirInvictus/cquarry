@@ -152,6 +152,8 @@ class _CategoriesMixin:
         :func:`cquarry.integrity.find_sentinel_pubdates`' job, not a bucket's.
         """
         if isinstance(value, datetime):
+            if value.year in (100, 101):
+                return None
             return (value.year, value.month)[:width]
         if not isinstance(value, str) or not value.strip():
             return None
@@ -232,26 +234,22 @@ class _CategoriesMixin:
         def _next_from(indices: list[float]) -> float:
             if isinstance(pref, (int, float)) and not isinstance(pref, bool):
                 return float(pref)
-            ordered = sorted(indices, key=lambda s: s or 0)
-            if not ordered:
+            occupied = {index for index in indices if math.isfinite(index)}
+            if not occupied:
                 return 1.0
             if pref == "next":
-                return float(math.floor(ordered[-1])) + 1
-            if pref == "first_free":
-                return float(next(i for i in range(1, 10000) if i not in ordered))
-            if pref == "next_free":
-                return float(
-                    next(
-                        i
-                        for i in range(math.ceil(ordered[0]), 10000)
-                        if i not in ordered
-                    )
-                )
+                return float(math.floor(max(occupied))) + 1
+            if pref in ("first_free", "next_free"):
+                index = 1 if pref == "first_free" else math.ceil(min(occupied))
+                while index in occupied:
+                    index += 1
+                return float(index)
             if pref == "last_free":
-                for i in range(math.ceil(ordered[-1]), 0, -1):
-                    if i not in ordered:
-                        return float(i)
-                return float(ordered[-1]) + 1
+                largest = max(occupied)
+                for index in range(math.ceil(largest), 0, -1):
+                    if index not in occupied:
+                        return float(index)
+                return float(largest) + 1
             return 1.0
 
         if field == "series":
