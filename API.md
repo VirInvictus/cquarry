@@ -3,7 +3,7 @@
 The full per-method reference. The [README](README.md) keeps the hero, the
 quick-starts, and the search grammar; everything callable lives here.
 
-**Version:** 2.1.0
+**Version:** 2.1.1
 
 ## Public API
 
@@ -285,7 +285,7 @@ The ANSI constants are deprecated as of 2.1.0. Use the consumer's terminal styli
 |----------|-----------|-------------|
 | `sniff_image_format(data)` | `str \| None` | The bytes-level sibling (since 1.14.0): `'jpg'`, `'png'`, or `None` from the same signatures, no file needed; `add_book`'s cover sniff-or-raise builds on it. |
 | `get_image_size(filepath)` | `tuple[int, int] \| None` | Return `(width, height)` for a JPEG or PNG by sniffing the file signature. Returns `None` for unrecognized formats or read errors. |
-| `get_jpeg_size(filepath)` | `tuple[int, int] \| None` | Seek through JPEG segment markers to find the SOF frame dimensions. Handles large EXIF/ICC blocks that a fixed header read would miss. |
+| `get_jpeg_size(filepath)` | `tuple[int, int] \| None` | Seek through JPEG segment markers to find the SOF frame dimensions. Handles large EXIF/ICC blocks that a fixed header read would miss. Stops at the first scan or image boundary and returns `None` if the declared frame segment cannot contain the dimensions. |
 | `get_png_size(filepath)` | `tuple[int, int] \| None` | Read the IHDR chunk of a PNG for its dimensions. |
 
 #### Terminal output

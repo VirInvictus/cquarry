@@ -1,3 +1,12 @@
+## v2.1.1 (2026-12-13): Keep JPEG cover dimensions within the first image
+
+- Read JPEG cover dimensions only from a frame in the first image and
+  within the frame's declared bounds. Cover audits skip malformed headers
+  instead of reporting dimensions taken from unrelated bytes. Valid JPEGs,
+  including progressive covers and covers with large metadata blocks,
+  still use the header-only path.
+- Thanks to @ChinesePrince07 for the fix and regression tests in #89.
+
 ## v2.1.0 (2026-12-12): Add mixed sorting, note attachments, and typed packaging
 
 - Include the PEP 561 typing marker in the wheel and source distribution
