@@ -196,6 +196,22 @@ class TestImageSizing(unittest.TestCase):
         finally:
             os.unlink(p)
 
+    def test_jpeg_dimensions_must_come_from_the_frame_header(self):
+        cases = {
+            "second image after EOI": b"\xff\xd8\xff\xd9" + _jpeg(100, 100),
+            "second SOI": b"\xff\xd8" + _jpeg(100, 100),
+            "scan before frame": _jpeg(
+                100, 100, lead=b"\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00"
+            ),
+            "SOF ends before width": b"\xff\xd8\xff\xc0\x00\x05\x08\x00\x64\xff\xd9",
+        }
+        for name, data in cases.items():
+            with self.subTest(name):
+                p = _write(data)
+                self.addCleanup(os.unlink, p)
+                self.assertIsNone(get_jpeg_size(p))
+                self.assertIsNone(get_image_size(p))
+
     def test_jpeg_sof_past_1kb(self):
         # A large APP1 (EXIF) block ahead of the SOF would defeat a fixed 1 KB
         # header read; the seeking scanner must still find the dimensions.
