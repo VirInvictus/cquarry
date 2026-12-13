@@ -356,8 +356,10 @@ def get_jpeg_size(filepath: str) -> tuple[int, int] | None:
                 if not marker:
                     return None
                 m = marker[0]
-                # Standalone markers (SOI/EOI and RSTn) carry no length payload.
-                if m == 0xD8 or m == 0xD9 or 0xD0 <= m <= 0xD7:
+                # The frame must precede the first scan, EOI or another image.
+                if m in (0xDA, 0xD9, 0xD8):
+                    return None
+                if 0xD0 <= m <= 0xD7:
                     continue
                 seg = f.read(2)
                 if len(seg) < 2:
@@ -366,6 +368,8 @@ def get_jpeg_size(filepath: str) -> tuple[int, int] | None:
                 if length < 2:
                     return None
                 if m in _JPEG_SOF_MARKERS:
+                    if length < 7:  # two length bytes plus precision, height and width
+                        return None
                     payload = f.read(5)  # precision(1) + height(2) + width(2)
                     if len(payload) < 5:
                         return None
