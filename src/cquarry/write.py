@@ -84,7 +84,7 @@ class WritableCalibreDB(
     pass commits exactly once; any failure inside rolls the whole pass back.
     """
 
-    def __init__(self, db_path: str):
+    def __init__(self, db_path: str | os.PathLike[str]):
         db_path = os.path.abspath(os.path.expanduser(db_path))
         if not os.path.exists(db_path):
             raise FileNotFoundError(f"Database not found: {db_path}")

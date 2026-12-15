@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
+import math
 import sqlite3
 from datetime import date, datetime
 
 from cquarry._write_tx import _normalize_pubdate, _normalize_ws, _same_instant
 from cquarry.helpers import author_to_author_sort, title_sort
+
+
+def _clean_identifier(id_type: str, value: str | None) -> tuple[str, str | None]:
+    id_type = (id_type or "").lower().replace(":", "").replace(",", "").strip()
+    if not id_type:
+        raise ValueError("Identifier type must not be empty")
+    return id_type, value.strip().replace(",", "|") if isinstance(value, str) else value
 
 
 class _EntitiesMixin:
@@ -203,45 +211,51 @@ class _EntitiesMixin:
         shape, since a comma in a value collides with the keypair query
         grammar downstream.
         """
-        id_type = (id_type or "").strip().lower().replace(":", "").replace(",", "")
-        if not id_type:
-            raise ValueError("Identifier type must not be empty")
-        clean_val = val.strip().replace(",", "|") if isinstance(val, str) else val
-        cur = self.conn.cursor()
+        id_type, clean_val = _clean_identifier(id_type, val)
         with self._write_tx():
             self._require_book(book_id)
-            row = cur.execute(
-                "SELECT id, val FROM identifiers WHERE book = ? AND type = ?",
-                (book_id, id_type),
-            ).fetchone()
-            changed = False
-            if not clean_val:
-                if row is not None:
-                    cur.execute("DELETE FROM identifiers WHERE id = ?", (row["id"],))
-                    changed = True
-            elif row is None:
-                cur.execute(
-                    "INSERT INTO identifiers(book, type, val) VALUES (?, ?, ?)",
-                    (book_id, id_type, clean_val),
-                )
+            return self._set_clean_identifier(book_id, id_type, clean_val)
+
+    def _set_clean_identifier(
+        self, book_id: int, id_type: str, clean_val: str | None
+    ) -> bool:
+        cur = self.conn.cursor()
+        row = cur.execute(
+            "SELECT id, val FROM identifiers WHERE book = ? AND type = ?",
+            (book_id, id_type),
+        ).fetchone()
+        changed = False
+        if not clean_val:
+            if row is not None:
+                cur.execute("DELETE FROM identifiers WHERE id = ?", (row["id"],))
                 changed = True
-            elif row["val"] != clean_val:
-                cur.execute(
-                    "UPDATE identifiers SET val = ? WHERE id = ?",
-                    (clean_val, row["id"]),
-                )
-                changed = True
-            if changed:
-                self._touch_book(book_id)
-            return changed
+        elif row is None:
+            cur.execute(
+                "INSERT INTO identifiers(book, type, val) VALUES (?, ?, ?)",
+                (book_id, id_type, clean_val),
+            )
+            changed = True
+        elif row["val"] != clean_val:
+            cur.execute(
+                "UPDATE identifiers SET val = ? WHERE id = ?",
+                (clean_val, row["id"]),
+            )
+            changed = True
+        if changed:
+            self._touch_book(book_id)
+        return changed
 
     def set_identifiers(self, book_id: int, pairs: dict[str, str | None]) -> int:
-        """Batch-upsert identifiers. Returns how many entries changed."""
-        changed = 0
-        for id_type, val in pairs.items():
-            if self.set_identifier(book_id, id_type, val):
-                changed += 1
-        return changed
+        """Atomically upsert identifiers. Returns how many entries changed."""
+        if not pairs:
+            return 0
+        cleaned = [_clean_identifier(id_type, val) for id_type, val in pairs.items()]
+        with self._write_tx():
+            self._require_book(book_id)
+            return sum(
+                self._set_clean_identifier(book_id, id_type, val)
+                for id_type, val in cleaned
+            )
 
     def clear_identifier(self, book_id: int, id_type: str) -> bool:
         """Delete one entry from the EAV ``identifiers`` table.
@@ -252,9 +266,7 @@ class _EntitiesMixin:
         honest no-op (False). Deletion queues the book for OPF
         regeneration via ``_touch_book()``.
         """
-        id_type = (id_type or "").strip().lower().replace(":", "").replace(",", "")
-        if not id_type:
-            raise ValueError("Identifier type must not be empty")
+        id_type, _ = _clean_identifier(id_type, None)
         cur = self.conn.cursor()
         with self._write_tx():
             self._require_book(book_id)
@@ -648,8 +660,10 @@ class _EntitiesMixin:
             )
             if row is None:
                 raise ValueError(f"No {kind} row matching {old!r}")
-            if row["name"] == new:
-                return 0  # identical spelling: honest no-op
+            if row["name"] == new or (
+                table == "authors" and old == new == row["name"].replace("|", ",")
+            ):
+                return 0
             other = self.conn.execute(
                 f"SELECT id FROM {table} WHERE {name_col} = ? COLLATE NOCASE "
                 f"AND id != ?",
@@ -949,9 +963,7 @@ class _EntitiesMixin:
         kind = (kind or "").strip()
         affected: set[int] = set()
         with self.batch():
-            if kind.startswith("#") or kind.lower() in {
-                k for k in self._custom_by_meta_label()
-            }:
+            if kind.startswith("#") or kind.lower() in self._custom_by_meta_label():
                 changed = self._set_custom_column_links(
                     kind, value_to_link, only_set_if_no_existing_link
                 )
@@ -993,6 +1005,8 @@ class _EntitiesMixin:
     def _custom_by_meta_label(self) -> dict[str, dict]:
         # The write module addresses custom columns by #label (the reader's
         # _custom_by_label is read-side); labels are case-insensitive.
+        if not self._table_exists("custom_columns"):
+            return {}
         return {
             row["label"].lower(): row
             for row in self.conn.execute(
@@ -1124,6 +1138,8 @@ class _EntitiesMixin:
                 self._touch_book(other)
             if index is not None:
                 new_index = float(index)
+                if not math.isfinite(new_index):
+                    raise ValueError("Series index must be finite")
             elif old is not None and old["series"] == sid:
                 new_index = _current_index() if _current_index() is not None else 1.0
             else:
@@ -1168,6 +1184,8 @@ class _EntitiesMixin:
                 "series and its index is set_series(book_id, None)"
             )
         new = float(index)
+        if not math.isfinite(new):
+            raise ValueError("Series index must be finite")
         with self._write_tx():
             self._require_book(book_id)
             row = self.conn.execute(
@@ -1260,9 +1278,10 @@ class _EntitiesMixin:
                     "DELETE FROM books_ratings_link WHERE book = ?", (book_id,)
                 )
             else:
-                internal = round(float(stars) * 2)
-                if not 0 <= internal <= 10:
+                numeric_stars = float(stars)
+                if not 0 <= numeric_stars <= 5:
                     raise ValueError(f"Rating must be within 0-5 stars, got {stars}")
+                internal = round(numeric_stars * 2)
                 if internal == 0:
                     # Calibre maps 0 to unrated: no row (upstream purges
                     # 0-rating rows), so 0 stars clears like None.

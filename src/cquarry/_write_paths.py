@@ -11,6 +11,7 @@ import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
+from cquarry._atomic_files import _atomic_output
 from cquarry.helpers import (
     _book_directory,
     _contained_path,
@@ -141,33 +142,19 @@ def _place_stream(src: str, dest: str) -> int:
     The bindery ``install_format`` precedent: temp name, fsync the file,
     ``os.replace``, then fsync the directory so the rename survives a crash.
     """
-    tmp = dest + ".cquarry-tmp"
-    with open(src, "rb") as fin, open(tmp, "wb") as fout:
+    with (
+        _atomic_output(dest, sync_directory=True) as temp,
+        open(src, "rb") as fin,
+        open(temp, "wb") as fout,
+    ):
         shutil.copyfileobj(fin, fout, length=1024 * 1024)
-        fout.flush()
-        os.fsync(fout.fileno())
-    os.replace(tmp, dest)
-    dfd = os.open(os.path.dirname(dest) or ".", os.O_RDONLY)
-    try:
-        os.fsync(dfd)
-    finally:
-        os.close(dfd)
     return os.path.getsize(dest)
 
 
 def _place_bytes(data: bytes, dest: str) -> None:
     """Write bytes into place atomically (the cover path)."""
-    tmp = dest + ".cquarry-tmp"
-    with open(tmp, "wb") as fout:
+    with _atomic_output(dest, sync_directory=True) as temp, open(temp, "wb") as fout:
         fout.write(data)
-        fout.flush()
-        os.fsync(fout.fileno())
-    os.replace(tmp, dest)
-    dfd = os.open(os.path.dirname(dest) or ".", os.O_RDONLY)
-    try:
-        os.fsync(dfd)
-    finally:
-        os.close(dfd)
 
 
 def _remove_empty_directory(path: Path) -> None:

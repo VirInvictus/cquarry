@@ -9,7 +9,9 @@ import json
 import os
 import sys
 
-VERSION = "2.1.2"
+from cquarry._atomic_files import _atomic_output
+
+VERSION = "2.1.3"
 
 DEFAULT_DB_PATHS = [
     "metadata.db",
@@ -41,8 +43,11 @@ def load_config() -> dict:
 
 def save_config(config: dict) -> None:
     """Write the config dict to disk, creating parent directories as needed."""
-    os.makedirs(os.path.dirname(CONFIG_FILE), exist_ok=True)
-    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+    os.makedirs(os.path.dirname(CONFIG_FILE) or ".", exist_ok=True)
+    with (
+        _atomic_output(CONFIG_FILE, preserve_mode=True) as payload,
+        open(payload, "w", encoding="utf-8") as f,
+    ):
         json.dump(config, f, indent=4)
 
 
@@ -51,7 +56,7 @@ def get_db_path() -> str | None:
     return load_config().get("db_path")
 
 
-def set_db_path(path: str) -> None:
+def set_db_path(path: str | os.PathLike[str]) -> None:
     """Persist an absolute, expanded ``db_path`` to the config."""
     config = load_config()
     config["db_path"] = os.path.abspath(os.path.expanduser(path))

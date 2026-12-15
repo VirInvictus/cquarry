@@ -6,6 +6,7 @@ import os
 import tempfile
 import unittest
 from contextlib import redirect_stderr
+from pathlib import Path
 from unittest import mock
 
 from cquarry import config
@@ -43,6 +44,22 @@ class TestLoadConfig(unittest.TestCase):
         with redirect_stderr(err):
             self.assertEqual(config.load_config(), {})
         self.assertIn("NOTE: ignoring unreadable config", err.getvalue())
+
+    def test_serialization_failure_preserves_the_previous_config(self):
+        config.save_config({"db_path": "/tmp/example/metadata.db"})
+        with self.assertRaises(TypeError):
+            config.save_config({"bad": object()})
+        self.assertEqual(config.load_config(), {"db_path": "/tmp/example/metadata.db"})
+
+    def test_save_config_supports_bare_filename_and_pathlike_db(self):
+        from contextlib import chdir
+
+        with (
+            chdir(self.temp_dir),
+            mock.patch.object(config, "CONFIG_FILE", "bare.json"),
+        ):
+            config.set_db_path(Path("metadata.db"))
+            self.assertEqual(config.get_db_path(), os.path.abspath("metadata.db"))
 
     def test_non_object_json_degrades_with_a_note(self):
         with open(config.CONFIG_FILE, "w", encoding="utf-8") as f:

@@ -5,6 +5,7 @@ a real Calibre library: books_insert_trg calls the title_sort() and uuid4()
 SQL functions, which only exist after register_udfs().
 """
 
+import contextlib
 import json
 import os
 import shutil
@@ -1506,6 +1507,36 @@ class _WriteSideTests:
             self.assertFalse(wdb.set_rating(2, 4))
             self.assertTrue(wdb.set_rating(1, None))
         self.assertEqual(self._sql2("SELECT rating FROM ratings"), [(8,)])
+
+    def test_invalid_ratings_preserve_existing_rating(self):
+        with self._wdb() as wdb:
+            wdb.set_rating(1, 3)
+            for stars in (-0.2, 5.2, float("nan"), float("inf")):
+                with self.subTest(stars=stars), self.assertRaises(ValueError):
+                    wdb.set_rating(1, stars)
+        self.assertEqual(self._sql2("SELECT rating FROM ratings"), [(6,)])
+
+    def test_series_indices_must_be_finite(self):
+        with self._wdb() as wdb:
+            wdb.set_series(1, "Saga", 2)
+            for index in (float("nan"), float("inf")):
+                with self.subTest(index=index):
+                    with self.assertRaises(ValueError):
+                        wdb.set_series(1, "Another Saga", index)
+                    with self.assertRaises(ValueError):
+                        wdb.set_series_index(1, index)
+        self.assertEqual(self._sql2("SELECT name FROM series"), [("Saga",)])
+
+    def test_identifier_set_rejects_invalid_mapping_atomically(self):
+        with self._wdb() as wdb, self.assertRaises(ValueError):
+            wdb.set_identifiers(1, {"isbn": "1234567890", "": "empty type"})
+        self.assertEqual(self._sql2("SELECT type, val FROM identifiers"), [])
+
+    def test_removing_books_without_a_custom_columns_table(self):
+        with self._wdb() as wdb:
+            wdb.conn.execute("DROP TABLE custom_columns")
+            wdb.remove_book(1)
+        self.assertEqual(self._sql2("SELECT id FROM books WHERE id = 1"), [])
 
     def test_set_rating_out_of_range_raises(self):
         with self._wdb() as wdb, self.assertRaises(ValueError):
@@ -4403,6 +4434,32 @@ class TestOriginalFormat(unittest.TestCase):
         finally:
             fts.close()
 
+    def test_staging_failure_preserves_existing_file_and_cleans_up(self):
+        from pathlib import Path
+        from unittest.mock import patch
+
+        from cquarry._write_paths import _place_bytes, _place_stream
+
+        folder = Path(self.book_dir)
+        destination = folder / "One - Zed A. Writer.epub"
+        source = Path(self.temp_dir) / "backup.epub"
+        source.write_bytes(b"new bytes")
+        before = sorted(folder.iterdir())
+        for install in (
+            lambda: _place_stream(source, destination),
+            lambda: _place_bytes(b"new bytes", destination),
+        ):
+            with (
+                patch(
+                    "os.replace",
+                    side_effect=OSError("replace failed"),
+                ),
+                self.assertRaisesRegex(OSError, "replace failed"),
+            ):
+                install()
+            self.assertEqual(destination.read_bytes(), b"ORIGINAL-BYTES")
+            self.assertEqual(sorted(folder.iterdir()), before)
+
     def test_queued_replacement_refuses_format_removal(self):
         from pathlib import Path
 
@@ -4871,6 +4928,33 @@ class TestCustomColumnSchema(unittest.TestCase):
         with CalibreDB(self.db_path) as db:
             # A.3's derived index location works on created columns too.
             self.assertEqual(db.field(1, "#saga_index"), 2.5)
+
+    def test_create_custom_column_rejects_invalid_name_and_display(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            for name, display in (("", {}), ("  ", {}), (None, {}), ("Name", [])):
+                with (
+                    self.subTest(name=name, display=display),
+                    self.assertRaises((TypeError, ValueError)),
+                ):
+                    wdb.create_custom_column("invalid", name, "text", display=display)
+            self.assertIsNone(
+                wdb.conn.execute(
+                    "SELECT id FROM custom_columns WHERE label = 'invalid'"
+                ).fetchone()
+            )
+
+    def test_single_valued_columns_reject_multiple_values_and_nan(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.create_custom_column("single_value", "Single value", "text")
+            wdb.create_custom_column("float_value", "Float value", "float")
+            wdb.create_custom_column("series_value", "Series value", "series")
+            with self.assertRaises(ValueError):
+                wdb.set_custom_column(1, "single_value", ["One", "Two"])
+            with self.assertRaises(ValueError):
+                wdb.set_custom_column(1, "float_value", float("nan"))
+            wdb.set_custom_column(1, "series_value", "Saga")
+            with self.assertRaises(ValueError):
+                wdb.set_custom_series_index(1, "series_value", float("nan"))
 
     def test_create_bool_direct_storage(self):
         with WritableCalibreDB(self.db_path) as wdb:
@@ -6452,6 +6536,39 @@ class TestCopyBookFromLibrary(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_copy_preserves_literal_title_and_author_sort_equal_to_display(self):
+        with contextlib.closing(sqlite3.connect(self.src_path)) as conn, conn:
+            conn.execute("UPDATE books SET title = 'The Book', sort = 'The Book'")
+            conn.execute("UPDATE authors SET sort = name WHERE id = 1")
+        with CalibreDB(self.src_path) as src, WritableCalibreDB(self.dest_path) as dest:
+            new_id = dest.copy_book_from_library(src, 1)
+        with CalibreDB(self.dest_path) as db:
+            row = db.get_book(new_id)
+            self.assertEqual(row["title_sort"], "The Book")
+            self.assertEqual(row["author_sorts"][0], "Ann Leckie")
+
+    def test_add_book_preview_uses_the_stored_identifier_values(self):
+        with WritableCalibreDB(self.dest_path) as wdb:
+            preview = wdb.add_book(
+                "Book", ["Author"], identifiers={"is:bn": "1,2"}, dry_run=True
+            )
+            self.assertEqual(preview["identifiers"], {"isbn": "1|2"})
+            for identifiers in ({"k": None}, {":,": "123"}):
+                with (
+                    self.subTest(identifiers=identifiers),
+                    self.assertRaises(ValueError),
+                ):
+                    wdb.add_book(
+                        "Book", ["Author"], identifiers=identifiers, dry_run=True
+                    )
+
+    def test_builtin_link_map_without_custom_columns(self):
+        with CalibreDB(self.src_path) as src, WritableCalibreDB(self.dest_path) as dest:
+            dest.copy_book_from_library(src, 1)
+            self.assertEqual(
+                dest.set_link_map("authors", {"Ann Leckie": "https://example.org"}), 1
+            )
+
     def test_copy_carries_every_core_field(self):
         with CalibreDB(self.src_path) as src, WritableCalibreDB(self.dest_path) as dest:
             new_id = dest.copy_book_from_library(src, 1)
@@ -6687,6 +6804,42 @@ class TestBlobWriters(unittest.TestCase):
                 wdb.set_book_storage(1, "EPUB", {"position": 0.42})
             with self.assertRaises(ValueError):
                 wdb.set_book_storage(1, "EPUB", {1: "x"})
+
+    def test_book_storage_repairs_a_nonnumeric_timestamp(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.set_book_storage(1, "EPUB", {"v": "old"})
+            with wdb.conn:
+                wdb.conn.execute("UPDATE book_storage SET timestamp = 'unknown'")
+            self.assertTrue(wdb.set_book_storage(1, "EPUB", {"v": "new"}))
+            self.assertEqual(
+                json.loads(self._sql("SELECT data FROM book_storage")[0][0]),
+                {"v": "new"},
+            )
+
+    def test_missing_conversion_options_table_is_an_absent_payload(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.conn.execute("DROP TABLE conversion_options")
+            self.assertIsNone(wdb.conversion_options_payload(1))
+
+    def test_prefs_backup_replace_failure_preserves_previous_file(self):
+        from pathlib import Path
+        from unittest.mock import patch
+
+        backup = Path(self.db_path).with_name("metadata_db_prefs_backup.json")
+        backup.write_bytes(b"previous backup")
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute("CREATE TABLE preferences (key TEXT, val TEXT)")
+        with (
+            WritableCalibreDB(self.db_path) as wdb,
+            patch(
+                "os.replace",
+                side_effect=OSError("replace failed"),
+            ),
+            self.assertRaisesRegex(OSError, "replace failed"),
+        ):
+            wdb.write_metadata_db_prefs_backup()
+        self.assertEqual(backup.read_bytes(), b"previous backup")
+        self.assertEqual(list(backup.parent.glob(".cquarry-*")), [])
 
     def test_book_storage_newer_entry_wins(self):
         # Upstream's guard: an older entry never overwrites a newer one.
@@ -6965,6 +7118,18 @@ class TestAuthorCreationParity(unittest.TestCase):
             self._sql("SELECT author_sort FROM books WHERE id = 1"),
             [("Hand Tuned, Sort",)],
         )
+
+    def test_same_display_name_does_not_rewrite_piped_author(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            with wdb.conn:
+                wdb.conn.execute(
+                    "INSERT INTO authors VALUES (1, 'Leckie| Ann', 'Leckie, Ann')"
+                )
+            wdb.set_authors(1, ["Leckie, Ann"])
+            self.assertEqual(
+                wdb.rename_entity("authors", "Leckie, Ann", "Leckie, Ann"), 0
+            )
+        self.assertEqual(self._sql("SELECT name FROM authors"), [("Leckie| Ann",)])
 
     def test_piped_row_recases_to_display_form(self):
         # 1.28 (upstream change_case): a case-different display input

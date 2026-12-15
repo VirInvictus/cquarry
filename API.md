@@ -3,7 +3,7 @@
 The full per-method reference. The [README](README.md) keeps the hero, the
 quick-starts, and the search grammar; everything callable lives here.
 
-**Version:** 2.1.2
+**Version:** 2.1.3
 
 ## Public API
 
@@ -66,7 +66,7 @@ with CalibreDB("/path/to/metadata.db") as db:
 | `list_data_files(book_id)` | `list[dict[str, Any]]` | Every regular file under the book's `data/` directory (since 1.25.0, the extra-files family the content server serves): `[{relpath, path, size, mtime}]`, `relpath` the forward-slash path under `data/`. Formats/covers/`metadata.opf` live outside `data/` and never appear. Empty list without a `data/` directory; `ValueError` for unknown books. |
 | `get_data_file(book_id, relpath)` | `bytes \| None` | One extra file's bytes (since 1.25.0), None when absent. Unsafe or linked paths raise `ValueError`. |
 | `get_library_uuid()` | `str \| None` | The library's identity UUID (`library_id` table); stable across moves/restores, unlike per-book uuids; the right cache key for per-library state. None on very old schemas. |
-| `backup_to(dest)` | `str` | Copy `metadata.db` to `dest` as one consistent snapshot via sqlite3's backup API (since 1.23.0; a file copy of main+`-wal`+`-shm` can tear when Calibre checkpoints mid-copy). Creates or atomically replaces `dest` after a successful copy and returns its absolute path. An existing backup survives a failed copy. Refuses the source database and destinations with SQLite journal or WAL files. On a locked-DB snapshot connection, the snapshot is what gets copied. |
+| `backup_to(dest)` | `str` | Copy `metadata.db` to `dest` as one consistent snapshot via sqlite3's backup API (since 1.23.0; a file copy of main+`-wal`+`-shm` can tear when Calibre checkpoints mid-copy). Creates or atomically replaces `dest` after a successful copy and returns its absolute path. An existing backup survives a failed copy. Refuses the source database and destinations with SQLite journal or WAL files. On a locked-DB snapshot connection, the snapshot is what gets copied. Accepts a string or an `os.PathLike[str]` destination. |
 | `external_changes_detected()` | `bool` | True when another connection has committed writes to this database file since this connection last looked (since 1.23.0, via `PRAGMA data_version`): the cheap staleness token for long-lived holders -- poll it and call `refresh()` only on True. Stays True until `refresh()` re-primes the baseline; on a snapshot connection it can never answer True (the copy is isolated), which is that boundary's reminder to reopen. |
 | `get_entities(kind)` | `list[dict[str, Any]]` | Entity rows for `authors` / `series` / `publishers` / `tags` / `languages` / `ratings`: `{id, name, sort, link, count}`, name-sorted (ratings carry the half-star integer as `name`). Raises `ValueError` for unknown kinds. |
 | `get_preference(key, default=None)` | `Any` | Typed read of any Calibre preference from the `preferences` table (JSON decoded where it parses). |
@@ -329,7 +329,7 @@ print(cquarry.__version__)  # the release version, e.g. "1.25.0"
 
 | Member | Returns | Description |
 |--------|---------|-------------|
-| `WritableCalibreDB(db_path)` | `Handle` | Read/write handle. Registers Calibre's trigger dependencies (`title_sort()`, `uuid4()`, `PYNOCASE`) before any statement; context-manager supported. |
+| `WritableCalibreDB(db_path)` | `Handle` | Read/write handle. Registers Calibre's trigger dependencies (`title_sort()`, `uuid4()`, `PYNOCASE`) before any statement; context-manager supported. The database path accepts `str \| os.PathLike[str]`. |
 | `__enter__()` | `Self` | Context manager entry. |
 | `__exit__(*exc)` | `None` | Context manager exit: commits on a clean exit; rolls back when an exception is in flight (`BaseException` included, so Ctrl-C unwinds instead of committing a torn edit); commit failures propagate; then closes the connection. |
 | `close()` | `None` | Close the database connection and context. |
@@ -370,8 +370,8 @@ print(cquarry.__version__)  # the release version, e.g. "1.25.0"
 | `list_trash()` | `list[dict[str, Any]]` | Inventory the trash (since 1.20.0): `{category, book_id, mtime, files}` per entry across `.caltrash/b` and `.caltrash/f`. |
 | `empty_trash()` | `int` | Permanently remove every trash entry and recreate the empty directories (since 1.20.0); returns the count. |
 | `expire_trash(older_than=None)` | `int` | Remove trash entries older than the age (since 1.20.0; seconds or `timedelta`; upstream's 14-day default; `<= 0` expires all). |
-| `copy_format_from_trash(book_id, fmt, dest)` | `str` | Copy a trashed format file (stored under its bare extension in `.caltrash/f/<id>/`) out to `dest` (since 1.24.0); returns the absolute path. Pure filesystem; raises when the entry or file is missing. |
-| `copy_book_from_trash(book_id, dest)` | `str` | Copy a trashed book directory (OPF sidecar, covers, format files) out to `dest` (since 1.24.0); returns the absolute path. Pure filesystem; raises when the entry is missing. |
+| `copy_format_from_trash(book_id, fmt, dest)` | `str` | Copy a trashed format file (stored under its bare extension in `.caltrash/f/<id>/`) out to `dest` (since 1.24.0); returns the absolute path. Pure filesystem; raises when the entry or file is missing. Accepts a string or an `os.PathLike[str]` destination. |
+| `copy_book_from_trash(book_id, dest)` | `str` | Copy a trashed book directory (OPF sidecar, covers, format files) out to `dest` (since 1.24.0); returns the absolute path. Pure filesystem; raises when the entry is missing. Accepts a string or an `os.PathLike[str]` destination. |
 | `move_format_from_trash(book_id, fmt)` | `bool` | Undelete one trashed format into its live book (since 1.24.0): re-registers the `data` row under the book's shared filename stem, places the file after the commit, queues FTS re-extraction, and removes the trash entry once only `metadata.json` remains. |
 | `move_book_from_trash(book_id)` | `None` | Undelete a whole trashed book (since 1.24.0): rebuilds the row from the entry's sidecar `metadata.opf` (title/title sort, authors with the OPF's `author_sort` verbatim, tags, identifiers, comments, publisher, languages, pubdate, timestamp, series, rating, preserved uuid), re-registers every other extension-bearing file, sets `has_cover` from a cover file, queues OPF resync + FTS re-extraction, and moves the directory back after the rows commit. The move lands at the book's COMMITTED `books.path` (since 1.29.5 it re-reads the path after the metadata setters run, issue #16). Creator roles resolve the bare and `opf:`-namespaced attribute spellings (since 1.29.4, issue #17: only `aut`/`author`/roleless creators become authors, never editors or translators). The id must NOT exist; custom columns/annotations/plugin data are not restored (the OPF carries none of them). |
 | `delete_trash_entry(book_id, category)` | `bool` | Remove one trash entry outright (since 1.24.0; `category` is `'b'` or `'f'`). Irreversible; honest `False` when absent. |

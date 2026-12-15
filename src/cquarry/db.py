@@ -158,7 +158,7 @@ class CalibreDB(
             self._tmp_path = None
             self._close_sidecars()
 
-    def backup_to(self, dest: str) -> str:
+    def backup_to(self, dest: str | os.PathLike[str]) -> str:
         """Copy the library's ``metadata.db`` to ``dest`` as one consistent
         snapshot, via sqlite3's backup API (1.23).
 

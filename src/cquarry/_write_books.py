@@ -15,6 +15,7 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from cquarry._write_entities import _clean_identifier
 from cquarry._write_paths import (
     _construct_file_name,
     _construct_path_name,
@@ -910,15 +911,15 @@ class _BooksMixin:
 
         clean_identifiers: dict[str, str] = {}
         for id_type, val in (identifiers or {}).items():
-            id_type = id_type.strip().lower()
-            if not id_type:
-                raise ValueError("Identifier type must not be empty")
-            if not str(val).strip():
+            id_type, clean_value = _clean_identifier(
+                id_type, str(val) if val is not None else None
+            )
+            if not clean_value:
                 raise ValueError(
                     f"Identifier value for {id_type!r} must not be empty "
                     "(set_identifier deletes; add_book has nothing to delete)"
                 )
-            clean_identifiers[id_type] = str(val).strip()
+            clean_identifiers[id_type] = clean_value
 
         clean_language: str | None = None
         if language is not None:
@@ -1284,14 +1285,14 @@ class _BooksMixin:
             # the book-level sort verbatim, so a hand-tuned override
             # survives the copy exactly as it reads in the source.
             for name, stored in zip(authors, author_sorts):
-                if stored and stored != name:
+                if stored:
                     # update_books=False, upstream's postprocess_copy: the
                     # sort ROW is set but existing destination books keep
                     # their author_sort (only the new book reflects it).
                     self.set_author_sort_name(name, stored, update_books=False)
             if row["author_sort"]:
                 self.set_author_sort(new_id, row["author_sort"])
-            if row["title_sort"] and row["title_sort"] != row["title"]:
+            if row["title_sort"]:
                 self.set_title_sort(new_id, row["title_sort"])
             # Upstream stamps now() when not preserving; an empty source
             # timestamp gets the same treatment either way.
@@ -1441,10 +1442,11 @@ class _BooksMixin:
                 ]
             # Custom columns: both patterns, for every defined column.
             # int() before the f-string table names (corrupt-store defense).
-            col_ids = [
-                int(r[0])
-                for r in self.conn.execute("SELECT id FROM custom_columns").fetchall()
-            ]
+            col_ids = (
+                [int(r[0]) for r in self.conn.execute("SELECT id FROM custom_columns")]
+                if self._table_exists("custom_columns")
+                else []
+            )
             for cid in col_ids:
                 link_table = f"books_custom_column_{cid}_link"
                 value_table = f"custom_column_{cid}"
