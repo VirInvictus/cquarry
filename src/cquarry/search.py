@@ -491,6 +491,17 @@ def _matchkind(query: str) -> tuple[int, str]:
     return kind, query
 
 
+def _match_equals_folded(query: str, value: str) -> bool:
+    if query.startswith(".."):
+        return value == query[1:] or query[2:] in (
+            part.strip() for part in value.split(".") if part.strip()
+        )
+    if query.startswith("."):
+        root = query[1:]
+        return value == root or value.startswith(root + ".")
+    return value == query
+
+
 def _match_text(
     query: str, values: list[str], kind: int, *, folded_query: str | None = None
 ) -> bool:
@@ -508,22 +519,7 @@ def _match_text(
     for v in values:
         fv = _fold(v)
         if kind == EQUALS:
-            if q.startswith(".."):
-                # Upstream's component form: '.X' compares the value with a
-                # literal leading dot; '..X' matches a stripped dot-component
-                # exactly ('..SciFi' matches 'Fic.SciFi').
-                if fv == q[1:]:
-                    return True
-                sq = q[2:]
-                if sq in (c.strip() for c in fv.split(".") if c.strip()):
-                    return True
-            elif q.startswith("."):
-                qq = q[1:]
-                if fv.startswith(qq) and (
-                    len(fv) == len(qq) or fv[len(qq) : len(qq) + 1] == "."
-                ):
-                    return True
-            elif fv == q:
+            if _match_equals_folded(q, fv):
                 return True
         else:  # CONTAINS / ACCENT both fold accents here
             if q in fv:
@@ -548,20 +544,7 @@ def _match_hier(
     for v in values:
         fv = _fold(v)
         if kind == EQUALS:
-            if q.startswith(".."):
-                # Same component rules as _match_text (upstream parity).
-                if fv == q[1:]:
-                    return True
-                sq = q[2:]
-                if sq in (c.strip() for c in fv.split(".") if c.strip()):
-                    return True
-            elif q.startswith("."):
-                qq = q[1:]
-                if fv.startswith(qq) and (
-                    len(fv) == len(qq) or fv[len(qq) : len(qq) + 1] == "."
-                ):
-                    return True
-            elif fv == q:
+            if _match_equals_folded(q, fv):
                 return True
         elif kind == ACCENT:
             if q in fv:
@@ -1253,6 +1236,8 @@ class SearchEngine:
             valq_raw = query
         valq_raw = valq_raw.strip()
         valq_kind, valq = _matchkind(valq_raw)
+        folded_key = _fold(keyq) if keyq_kind != REGEXP else None
+        folded_value = _fold(valq) if valq_kind != REGEXP else None
 
         # Upstream's keypair search: only the exact words 'true'/'false'
         # are presence tests (the wider yes/no/checked vocabulary does not
@@ -1271,7 +1256,10 @@ class SearchEngine:
             for b in candidates:
                 ids = self.provider.field(b, "identifiers") or {}
                 if keyq:
-                    if any(_match_text(keyq, [k], keyq_kind) for k in ids):
+                    if any(
+                        _match_text(keyq, [k], keyq_kind, folded_query=folded_key)
+                        for k in ids
+                    ):
                         found.add(b)
                 elif ids:
                     found.add(b)
@@ -1281,9 +1269,13 @@ class SearchEngine:
         for b in candidates:
             ids = self.provider.field(b, "identifiers") or {}
             for k, v in ids.items():
-                if keyq and not _match_text(keyq, [k], keyq_kind):
+                if keyq and not _match_text(
+                    keyq, [k], keyq_kind, folded_query=folded_key
+                ):
                     continue
-                if valq and not _match_text(valq, [v], valq_kind):
+                if valq and not _match_text(
+                    valq, [v], valq_kind, folded_query=folded_value
+                ):
                     continue
                 out.add(b)
                 break
@@ -1436,6 +1428,42 @@ class SearchEngine:
             return candidates - matches
         return matches
 
+    def _reference_can_narrow(self, node, *, can_skip: bool = False) -> bool:
+        op = node[0]
+        if op == "not":
+            return self._reference_can_narrow(node[1], can_skip=can_skip)
+        if op in ("and", "or"):
+            return self._reference_can_narrow(
+                node[1], can_skip=can_skip
+            ) and self._reference_can_narrow(node[2], can_skip=True)
+        _, location, query = node
+        location = self._canonical(location)
+        if not query.strip():
+            return True
+        if location in ("vl", "search", "template"):
+            return not can_skip
+        kind, _ = _matchkind(query)
+        if kind == REGEXP:
+            return False
+        if location == "all":
+            return True
+        datatype = self._datatype(location)
+        if datatype is None or datatype == DT_IDENTIFIERS:
+            return False
+        if datatype in (DT_TEXT, DT_HIER, DT_TEXT_MULTI):
+            return not can_skip or query[:2] not in ("#=", "#<", "#>", "#!")
+        return not can_skip
+
+    def _evaluate_reference(
+        self, expr: str, candidates: set[int], seen: set[str]
+    ) -> set[int]:
+        tree = _Parser(self.locations).parse(expr.strip())
+        if self._reference_can_narrow(tree):
+            return self._evaluate(tree, candidates, seen)
+        # A narrower set can skip a fallible branch that ran on the whole
+        # library before optimization. Keep its original error behavior.
+        return candidates & self._evaluate(tree, self.provider.all_ids(), seen)
+
     def _match_vl(self, name: str, candidates: set[int], seen: set[str]) -> set[int]:
         key = "vl:" + name.strip().strip('"').strip().lower()
         if key in seen:
@@ -1452,10 +1480,7 @@ class SearchEngine:
         if not expr.strip():
             return set(candidates)
         try:
-            tree = _Parser(self.locations).parse(expr.strip())
-            return candidates & self._evaluate(
-                tree, self.provider.all_ids(), seen | {key}
-            )
+            return self._evaluate_reference(expr, candidates, seen | {key})
         except RuntimeError as e:
             # Deep vl: chains overflow through the recursion guard's own
             # recursion; upstream converts at its VL site too (db/search.py:
@@ -1478,10 +1503,7 @@ class SearchEngine:
         # parse below and raises ParseException there, exactly like
         # upstream's evaluate_token -> _parse("") (issue #30).
         try:
-            tree = _Parser(self.locations).parse(expr.strip())
-            return candidates & self._evaluate(
-                tree, self.provider.all_ids(), seen | {key}
-            )
+            return self._evaluate_reference(expr, candidates, seen | {key})
         except RuntimeError as e:
             raise ParseException(
                 f"Saved search chain is too deep to evaluate: {name}"

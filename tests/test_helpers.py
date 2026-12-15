@@ -249,6 +249,20 @@ class TestImageSizing(unittest.TestCase):
         finally:
             os.unlink(p)
 
+    def test_get_image_size_opens_each_header_once(self):
+        for payload, dims in (
+            (_jpeg(400, 600), (400, 600)),
+            (_png(300, 500), (300, 500)),
+        ):
+            with self.subTest(dims=dims):
+                p = _write(payload)
+                try:
+                    with mock.patch("builtins.open", wraps=open) as opened:
+                        self.assertEqual(get_image_size(p), dims)
+                    opened.assert_called_once_with(p, "rb")
+                finally:
+                    os.unlink(p)
+
     def test_not_an_image(self):
         p = _write(b"not an image at all")
         try:

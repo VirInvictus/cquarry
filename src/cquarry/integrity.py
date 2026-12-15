@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Any
 from cquarry.helpers import (
     SENTINEL_DATE_PREFIXES,
     _book_directory,
+    _book_file,
     detect_series_gaps,
     get_image_size,
     normalize_author_display,
@@ -93,12 +94,15 @@ def find_coverless(db: CalibreDB) -> list[int]:
     return sorted(b["id"] for b in _books(db) if not b["has_cover"])
 
 
-def _cover_path_for(db: CalibreDB, book_path: str) -> str:
+def _cover_path_for(db: CalibreDB, book_path: str) -> str | None:
     """The book's cover.jpg, built the way :meth:`CalibreDB.get_cover_path`
     builds it (library root from the original DB location, cover.jpg only)
     -- inlined so a whole-library audit does not run one SQL query per
     book (issue #31)."""
-    return os.path.join(os.path.dirname(db.db_path), book_path, "cover.jpg")
+    try:
+        return _book_file(os.path.dirname(db.db_path), book_path, "cover.jpg")
+    except ValueError:
+        return None
 
 
 def find_missing_cover_files(db: CalibreDB) -> list[int]:
@@ -113,7 +117,8 @@ def find_missing_cover_files(db: CalibreDB) -> list[int]:
     for b in _books(db):
         if not b["has_cover"] or not b["path"]:
             continue
-        if not os.path.exists(_cover_path_for(db, b["path"])):
+        cover_path = _cover_path_for(db, b["path"])
+        if cover_path is None or not os.path.exists(cover_path):
             out.append(b["id"])
     return sorted(out)
 
@@ -176,6 +181,8 @@ def find_low_res_covers(
         if not b["has_cover"] or not b["path"]:
             continue
         cover = _cover_path_for(db, b["path"])
+        if cover is None:
+            continue
         if not os.path.exists(cover):
             continue
         size = get_image_size(cover)
@@ -448,7 +455,18 @@ def check_library_disk(
     for auth_dir in author_dirs:
         if auth_dir in ignores or auth_dir in _TOP_LEVEL_IGNORES:
             continue
-        auth_path = os.path.join(root, auth_dir)
+        try:
+            auth_path = _book_directory(root, auth_dir)
+        except ValueError as error:
+            out["failed_folders"].append(
+                {
+                    "book_id": 0,
+                    "title_dir": auth_dir,
+                    "path": auth_dir,
+                    "error": str(error),
+                }
+            )
+            continue
         if not os.path.isdir(auth_path):
             continue  # a stray file at the root is nobody's book
         found_titles = False
@@ -456,7 +474,19 @@ def check_library_disk(
             for title_dir in sorted(os.listdir(auth_path)):
                 if title_dir in ignores:
                     continue
-                title_path = os.path.join(auth_path, title_dir)
+                rel = auth_dir + "/" + title_dir
+                try:
+                    title_path = _book_directory(root, rel)
+                except ValueError as error:
+                    out["failed_folders"].append(
+                        {
+                            "book_id": 0,
+                            "title_dir": title_dir,
+                            "path": rel,
+                            "error": str(error),
+                        }
+                    )
+                    continue
                 m = _BOOK_DIR_ID_RE.fullmatch(title_dir)
                 if m is None or not os.path.isdir(title_path):
                     out["extra_titles"].append(
@@ -468,7 +498,6 @@ def check_library_disk(
                     )
                     continue
                 book_id = int(m.group(1))
-                rel = auth_dir + "/" + title_dir
                 row = books_by_path.get(rel)
                 if row is None:
                     row = row_by_id.get(book_id)
@@ -508,8 +537,8 @@ def check_library_disk(
             )
 
     for rel, title_dir, book_id, row in book_dirs:
-        book_path = os.path.join(root, rel)
         try:
+            book_path = _book_directory(root, rel)
             filenames = {
                 f
                 for f in os.listdir(book_path)
@@ -519,7 +548,7 @@ def check_library_disk(
                     or f in ("cover.jpg", "cover.png")
                 )
             }
-        except OSError as error:
+        except (OSError, ValueError) as error:
             out["failed_folders"].append(
                 {
                     "book_id": book_id,

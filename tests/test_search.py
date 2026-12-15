@@ -331,6 +331,51 @@ class TestMatching(unittest.TestCase):
         self.assertEqual(self.s("formats:MOBI"), {2})
         self.assertEqual(self.s("languages:fra"), {4})
 
+    def test_text_references_scan_only_narrowed_candidates(self):
+        class Tracking(_FakeProvider):
+            def __init__(self):
+                self.scanned = []
+
+            def field(self, book_id, location):
+                if location == "tags":
+                    self.scanned.append(book_id)
+                return super().field(book_id, location)
+
+            def vl_expression(self, name):
+                return "not tags:Fic.Fantasy"
+
+            def saved_search(self, name):
+                return "not tags:Fic.Fantasy"
+
+        for ref in ("vl:Outside", "search:Outside"):
+            with self.subTest(ref=ref):
+                provider = Tracking()
+                self.assertEqual(
+                    SearchEngine(provider).search(f"title:Dune and {ref}"), {3}
+                )
+                self.assertEqual(provider.scanned, [3])
+
+    def test_scoped_reference_preserves_errors_in_fallible_branches(self):
+        class Referenced(_FakeProvider):
+            def saved_search(self, name):
+                return "tags:Fic.Fantasy and vl:Unknown"
+
+        engine = SearchEngine(Referenced())
+        with self.assertRaisesRegex(ParseException, "Unknown virtual library"):
+            engine.search("title:Dune and search:Saved")
+
+    def test_identifier_queries_are_folded_once(self):
+        from unittest.mock import patch
+
+        from cquarry.search import _fold
+
+        with patch("cquarry.search._fold", wraps=_fold) as fold:
+            self.assertEqual(self.e.search("identifiers:goodreads:684"), {2})
+        self.assertEqual(
+            [call.args for call in fold.call_args_list].count(("goodreads",)), 2
+        )
+        self.assertEqual([call.args for call in fold.call_args_list].count(("684",)), 1)
+
     def test_identifiers(self):
         self.assertEqual(self.s("identifiers:isbn:true"), {1, 2})
         self.assertEqual(self.s("identifiers:goodreads:true"), {2})

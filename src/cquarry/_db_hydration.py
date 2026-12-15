@@ -17,9 +17,11 @@ from typing import Any
 from cquarry.helpers import (
     SENTINEL_DATE_PREFIXES,
     _book_directory,
+    _book_file,
     _contained_path,
     _data_directory,
     _format_file_path,
+    _tag_prefixes,
     isbn_normalize,
     safe_data_relpath,
     strip_html,
@@ -520,7 +522,7 @@ class _HydrationMixin:
         root = os.path.dirname(os.path.abspath(self.db_path))
         if not brow["path"]:
             return None
-        jpg = _contained_path(_book_directory(root, brow["path"]), "cover.jpg")
+        jpg = _book_file(root, brow["path"], "cover.jpg")
         if not verify:
             return jpg
         if os.path.exists(jpg):
@@ -614,7 +616,7 @@ class _HydrationMixin:
         if not brow["path"]:
             return None  # nowhere to look, the empty-path rule
         root = os.path.dirname(self.db_path)
-        path = _contained_path(_book_directory(root, brow["path"]), "metadata.opf")
+        path = _book_file(root, brow["path"], "metadata.opf")
         try:
             with open(path, "rb") as f:
                 return f.read()
@@ -1004,30 +1006,12 @@ class _HydrationMixin:
         return row["uuid"] if row else None
 
     def schema_version(self) -> int | None:
-        """The library's schema version: ``PRAGMA user_version`` (1..28 on
-        any schema Calibre has ever written) plus the ``PRAGMA
-        application_id`` sanity check (issue #35, the roadmap's gated XS
-        item -- its gate condition, a consumer ask, is satisfied by the
-        issue itself; recorded 2026-12-01).
-
-        Calibre's capability detection lives on this: a schema predating a
-        table is the user_version staying below the version that added it.
-        The ``application_id`` magic (``0x63616c69`` = "cali") distinguishes
-        a real Calibre database from an arbitrary SQLite file. Returns None
-        on a file with no user_version set (never initialized by Calibre).
-        """
+        """Read SQLite's schema version, or None if the file has no version."""
         try:
             version = self.conn.execute("PRAGMA user_version").fetchone()[0]
-            app_id = self.conn.execute("PRAGMA application_id").fetchone()[0]
         except sqlite3.OperationalError:
             return None
-        if not version:
-            return None
-        # Calibre's magic is informational only -- a mismatch on a file
-        # WITH a user_version still answers the version (older Calibres
-        # predate the application_id convention).
-        self._last_application_id: int | None = app_id or None
-        return int(version)
+        return int(version) if version else None
 
     def get_format_stats(self) -> dict[str, dict[str, int]]:
         """Per-format aggregates across the library: ``{fmt: {count, bytes}}``.
@@ -1093,9 +1077,8 @@ class _HydrationMixin:
             if ids is not None and b["id"] not in ids:
                 continue
             for tag in b["tags"] or []:
-                parts = [p for p in str(tag).split(".") if p]
-                for i in range(1, len(parts) + 1):
-                    out.setdefault(".".join(parts[:i]), set()).add(b["id"])
+                for prefix in _tag_prefixes(tag):
+                    out.setdefault(prefix, set()).add(b["id"])
         return {k: frozenset(v) for k, v in out.items()}
 
     def precedent_tags(self, authors: list[str], limit: int = 12) -> list[str]:

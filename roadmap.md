@@ -1,6 +1,6 @@
 # cquarry Roadmap
 
-**Status.** The ecosystem Calibre parity program reopened this roadmap on 2026-09-29. The utility survey became Phases 14–18. Current gates and recorded declines follow the phase descriptions.
+**Status.** The ecosystem Calibre parity program reopened this roadmap on 2026-09-29. The utility survey became Phases 14–18. Current gates and recorded declines follow the completed ledger.
 
 The original roadmap carried the full phase-by-phase build history (Phases 1-13 with
 per-item ship notes, upstream-sync checkboxes, cascade notes, and dated audit blocks).
@@ -16,8 +16,8 @@ Standing rules for any lane, unchanged by the reopen:
 - **Parity claims name their lanes.** No roadmap in the ecosystem claims bare "1:1 parity";
   claims count native (N), owned native gaps (G), and orchestrated (O) coverage, and name
   the excluded process-bound (P) and declined (D) surface. Definitions below.
-- **Version sync is guarded** (all eight carriers) by `tests/test_version_sync.py`;
-  releases follow the release procedure, including the verbatim patchnotes tag.
+- **Version sync.** The test suite checks seven files. The publish workflow
+  checks the release tag against the package version.
 - **Hermitage Flatpak pin.** The manifest pins cquarry `v1.28.3+py313.1` on `compat-py313`. Update it when a new compatible tag ships. The Python 3.14+ installation path uses Hermitage's PyPI floor.
 
 ## Completed phases (ledger)
@@ -60,6 +60,11 @@ Standing rules for any lane, unchanged by the reopen:
 | Catalogue and search performance | Single-pass format hydration, reused search data, stable key sorting, and fewer query folds (#64) | 2026-12-12 | v2.0.5 |
 | Snapshot and entity internals | Shared read-only SQLite lifecycle and shared write-side entity and custom-value resolution (#72) | 2026-12-12 | v2.0.6 |
 | Reader features and typing | Per-field sort directions, note attachments, inline typing, and compatibility deprecations (#65, #70, #71, #73) | 2026-12-12 | v2.1.0 |
+| JPEG cover dimensions | Kept frame dimensions within the first image and declared frame (#89) | 2026-12-13 | v2.1.1 |
+| Book paths and format batches | Validated catalogue paths and refused conflicting file changes (#93, #94, #97) | 2026-12-15 | v2.1.2 |
+| Metadata and atomic writes | Preserved sort keys, validated metadata, and staged file replacements (#92, #95, #96, #104, #105, #108) | 2026-12-15 | v2.1.3 |
+| Catalogue reads | Corrected search, annotations, templates, catalogue reads, and test discovery (#91, #98–#103, #106) | 2026-12-15 | v2.1.4 |
+| Search performance and documentation | Reduced repeated library work and consolidated path, file and reference logic (#107, #109–#111) | 2026-12-15 | v2.1.5 |
 
 ## The parity program (defined 2026-09-29)
 
@@ -110,245 +115,19 @@ ledger records it as the boundary's standing cost, revisitable only by a new dec
 These rows stay visible here so nothing is silently out of scope; claiming one is a
 normal lane decision, not a reversal.
 
-## Parity phases (committed 2026-09-29)
-
-Sequenced, undated; ship order within a phase is free. Upstream evidence cites the
-reference clone's `src/calibre/...` lines. The Cross-Repo Implementation Rule applies to
-every item: a cquarry ship is not done until the named consumers adopt or waive.
-
-### Phase 14: Completion wave (finishes contracts cquarry owns)
-
-- [x] **Restore-from-trash verbs** (committed 2026-09-29 under the automation-set
-  decision; was survey-logged). `copy_format_from_trash`/`move_format_from_trash`,
-  `copy_book_from_trash`/`move_book_from_trash`, `delete_trash_entry`
-  (`cache.py:3503-3568`): cquarry's own `remove_book(delete_files="trash")` is write-only
-  today. Size S for the format half; the book half needs sidecar-OPF parsing (adjacent to,
-  but distinct from, the declined OPF-generation family: this reads Calibre's own stored
-  OPF, it does not generate one). **Shipped 1.24**: the book half parses the entry's
-  sidecar `metadata.opf` (stdlib ElementTree) to rebuild the core row; custom-column
-  values, annotations, and plugin data are not restored (the OPF carries none of them).
-- [x] **`get_dirtied_formats()` read** beside `get_dirtied_books()` and
-  `get_annotations_dirtied_books()`. Retires CalibreQuarry's raw sidecar read
-  (`modes/fts.py:91`) and unblocks its `fts-index` verb. Size XS.
-  **Shipped 1.24**: `list[tuple[int, str]]`, sorted, formats uppercased as stored.
-- [x] **`set_custom_column_metadata`** (`backend.py:1407`, `cache.py:3233`): modify an
-  existing column's name/editable/display JSON, notably `enum_values`, without Calibre
-  open; today nothing can populate that list. Size S. **Shipped 1.24**: honest no-op on
-  equal values; a change sets `update_all_last_mod_dates_on_start` like upstream's
-  wrapper; datatype and label changes are refused by omission (schema compatibility).
-- [x] **The Carrel residue trio, ungated**: `get_book_by_uuid` (the Calibre-Companion
-  endpoint dependency), the entity-to-ids resolver, and a bulk formats map. The standing
-  gate ("waits for Carrel's lane") is answered: the fork's roadmap (created 2026-09-29)
-  pulls them. Size S each. **Shipped 1.24** as `get_book_by_uuid` (NOCASE, None on miss),
-  `get_entity_book_ids(kind, name)` (authors/series/publishers/tags/languages; tags are
-  the engine's anchored-subtree rule; ratings out, a rating slice is a search), and
-  `get_all_formats()` (cached `{book_id: [FMT]}`). Carrel's adoption stays waived this
-  round per the decision record.
-- [x] **`facet_counts`**: browse facets over a search result; ungated with Carrel's lane,
-  ships together with Phase 18's restricted tag browser. Size M. **Shipped 1.24** as
-  `facet_counts(query)` + the Phase 18 seam `facet_counts_for_ids(ids)`: per-value counts
-  over the restricted set, builtin facet fields plus custom columns by `#label`, ratings
-  in stars, count-desc then value-asc.
-
-### Phase 15: Maintenance ring (the lifecycle layer around the write module)
-
-- [x] **`vacuum` / `analyze` / `integrity_check` verb** (upstream `backend.py:1638`
-  vacuums the main DB and the attached FTS sidecar; the notes DB stays out of scope).
-  Size XS-S. **Shipped 1.24** as `WritableCalibreDB.maintain(*, vacuum, analyze,
-  integrity_check, include_fts)`: refuses to run inside `batch()` or mid-transaction,
-  reports the check rows, and names the sidecar's attach state.
-- [x] **check_library extra-side disk checks** for the integrity family: extra format
-  files, extra covers, malformed paths, extra files in book dirs, failed folders
-  (upstream `src/calibre/library/check_library.py:50`); cquarry ships the missing-side
-  checks only. Size M. Consumer: CalibreQuarry's `--health` lane. **Shipped 1.24** as
-  `integrity.check_library_disk(db, *, name_ignores, extension_ignores)`: one walk,
-  categorized findings (extra_titles/extra_authors/malformed_paths/malformed_formats/
-  extra_formats/extra_files/extra_covers/failed_folders); the missing side is not
-  re-answered (find_missing_format_files/find_missing_cover_files own it); the format
-  classifier is structural (token extension minus the image/OPF/junk set), not
-  upstream's curated BOOK_EXTENSIONS, and POSIX case sensitivity is assumed.
-- [x] **FTS queue management verbs** (`fts_unindex`, per-book reindex, full reset): pure
-  sidecar SQL against `books_text`/`dirtied_formats` (`cache.py:603-698`,
-  `fts/connect.py:75-92`); extraction itself stays Calibre's. Size S. **Shipped 1.24**
-  with one boundary named: `fts_reindex_book`/`fts_reindex_all`/`fts_queue_clear` are the
-  queue half (upstream `dirty_book`/`dirty_existing`/`remove_dirty`/`clear_all_dirty`);
-  upstream `fts_unindex`'s index-row deletion is process-bound -- the `books_text`
-  delete triggers tokenize through Calibre's custom FTS5 tokenizer (the schema fact the
-  CLAUDE.md NEVER-delete rule is built on), so removing indexed text stays Calibre's
-  (an O-lane `calibredb fts_unindex` wrap if a consumer asks).
-- [x] **Typed `set_preference` writer** (the 2026-09-29 automation-set reversal; the
-  survey's "needs a recorded decision" note is satisfied by that decision): saved-search
-  add/delete/rename (`cache.py:3379-3399`), virtual libraries, user categories, grouped
-  search terms, and the FTS enable flag (`cache.py:588` + `fts/connect.py:60`) are all
-  plain preference rows; cquarry reads all of them and writes none. One schema-faithful
-  JSON upsert unlocks the set; this is the calibredb `saved_searches` parity item.
-  Size S. **Shipped 1.24** as `set_preference(key, value)` over a five-key whitelist
-  (payload validated per key before anything lands) plus `saved_search_add`/
-  `saved_search_delete`/`saved_search_rename` (rename resolves NOCASE and REFUSES to
-  overwrite an existing name, where upstream silently overwrites -- documented).
-
-### Phase 16: Read-surface wave and shared-helper promotions
-
-- [x] Cover bytes and freshness: `Cache.cover()` / `cover_last_modified()`
-  (`cache.py:1426`, `:1481`); web frontends need bytes and conditional-GET mtimes. Size XS.
-  **Shipped 1.25** as `get_cover_bytes` / `get_cover_last_modified` (aware-UTC stamp),
-  riding `get_cover_path`'s resolution and unknown-book ValueError.
-- [x] Inverse virtual-library map: `virtual_libraries_for_books` (`cache.py:3600`).
-  Size S. **Shipped 1.25**: `{book: sorted wing-name tuple}`, every requested id
-  answered (upstream's shape); a wing that fails to evaluate is skipped with a
-  warning where upstream splices an error string into the name tuple.
-- [x] Inverse user-category map: `user_categories_for_books` (`cache.py:3645`). Size S.
-  **Shipped 1.25**: members probed exactly like the `@Name` location (so
-  `@Name:Category` and the map answer identically); composite and unknown-location members
-  match nothing rather than erroring.
-- [x] `format_hash` / `format_metadata` (`cache.py:1255`, `:1268`): the file-changed
-  detector the FTS sidecar's own hash columns compare against. Size XS.
-  **Shipped 1.25**: SHA-256 over `get_format_path`'s verified resolution; metadata is
-  `{path, size, mtime}` with an aware-UTC stamp.
-- [x] `books_by_year` / `books_by_month` over any date field (`cache.py:1057`, `:1080`);
-  `analytics.addition_timeline` buckets only the fixed `timestamp` field into counts.
-  Size S. **Shipped 1.25**: builtin date locations plus date-typed custom columns,
-  restriction-shaped like facet_counts_for_ids; sentinels/blank land nowhere.
-- [x] `get_next_series_num_for` (+ custom-column variant, `cache.py:2567`,
-  `legacy.py:873`): the preference-aware next series number. Size XS-S. **Shipped
-  1.25** with one boundary named: upstream reads `series_index_auto_increment` from
-  its tweaks files, which metadata.db never carries, so cquarry reads the library's
-  `preferences` table (fallback: upstream's shipped default `"next"`); a local
-  tweaks.py override is invisible to any database-side reader. Custom columns by
-  `#label`; `current_indices=True` returns the `{book: index}` map.
-- [x] Annotation conveniences: filter/limit/user/type variants over `get_annotations`,
-  removed-skeleton handling, style discovery (`cache.py:3896-3924`). Size S.
-  **Shipped 1.25** as `get_annotations_filtered` (the decoded view plus
-  user_type/user/removed, upstream's exact-dict style match, tombstones hidden by
-  default -- upstream's ignore_removed inverted to the renderer-facing default) and
-  the discoveries `get_annotation_users`/`get_annotation_types`/`get_annotation_styles`
-  (styles are what the library holds; upstream's builtin viewer catalog is GUI
-  constants, not data).
-- [x] `read_backup` (`cache.py:2212`): read the stored sidecar `metadata.opf` to diff
-  Calibre's last write against the rows; reads what Calibre wrote, does not generate.
-  Size XS. **Shipped 1.25** as `CalibreDB.read_backup` (bytes; None on no
-  directory/backup yet, the empty-path rule included; the OPF-generation decline
-  untouched).
-- [x] Smaller: `size_stats` (`cache.py:1753`), a per-book all-fields link map
-  (`cache.py:3130`), `is_fts_enabled` (`cache.py:551`), last-read-position filters
-  (`cache.py:3751`). Size XS each. **Shipped 1.25** in one commit: `get_size_stats`
-  (notes always 0 -- the recorded decline -- kept for the three-column shape),
-  `get_all_link_maps_for_book` (the four builtin fields plus link-carrying custom
-  columns via the custom_column_links seam), `is_fts_enabled` (the preference; the
-  in-process pool state is not database-visible), and `get_last_read_positions`
-  fmt/user/order_by/limit filters. Rode one fix: the custom-column link map was
-  stashed series-only inside load_custom_column, so custom_column_links answered
-  empty for text/enumeration/rating despite its documented promise.
-- [x] **Ordered-VL-names helper**: promotes the near-identical copies at Carrel
-  `cps/wings.py:33-47` and Hermitage `app.py:1605-1616` (Calibre sidebar order:
-  stored tab position first, unknown names alphabetical). Size XS. **Shipped 1.25**
-  as `CalibreDB.ordered_virtual_library_names()`; per the waiver both consumers
-  still carry their private copies, to retire in a future consumer wave.
-  **Retired 2026-10-02**: the consumer wave shipped (Carrel 0.6.43,
-  Hermitage 1.8.6) and both private copies are gone.
-- [x] **Unpiped-author display helper**: retires the nine `replace("|", ",")` copies
-  across Carrel-calibre-web and Hermitage. Size XS. **Shipped 1.25** as
-  `helpers.unpipe_author` (render-identical: a bare comma, so switching call sites
-  is not a visual change); per the waiver the copies stay until a consumer wave.
-  **Retired 2026-10-02** in the consumer wave (Carrel 0.6.43: seven code sites,
-  thirteen template lines through a Jinja filter; Hermitage 1.8.6).
-- [x] **Tag-membership id-set rollup**: Carrel `cps/categories.py:29-52` builds
-  `tag_path -> frozenset(book_ids)` privately because `tag_rollup` returns counts only.
-  Size S. **Shipped 1.25** as `CalibreDB.tag_rollup_ids(ids=None)`; the counts-only
-  helper stays for count consumers, and Carrel's private copy retires in a consumer
-  wave per the waiver. **Retired 2026-10-02** (Carrel 0.6.43 adopts it).
-- [x] **Identifier-link helper, Open Library canonical** (Brandon's 2026-09-29 call):
-  ISBN links resolve to `openlibrary.org/isbn/`; Carrel's WorldCat mapping
-  (`quarry_grid.py:581`) switches; Hermitage's mapping is already the canonical shape
-  (`codex.py:124-138`). Size XS. **Shipped 1.25** as `helpers.IDENTIFIER_LINKS` +
-  `identifier_link()` (Hermitage's table verbatim, unknown types None); Carrel's
-  WorldCat switch is its consumer wave's business. **Switched 2026-10-02** in the
-  consumer wave (Carrel 0.6.43 adopts the canonical table and drops WorldCat;
-  Hermitage 1.8.6 retires its now-redundant private copy).
-
-### Phase 17: Write-side extras
-
-- [x] Author `sort`/`link` writers (`cache.py:3050`, `:3073`, and the generic
-  `set_link_map`, `cache.py:3176`): cquarry reads `author_links` and recomputes author
-  sort inside its own setters but cannot edit a link column. Size S. **Shipped 1.25**
-  as `set_author_sort_name` (row-level `authors.sort`, book-level `author_sort`
-  recomputed " & "-joined) and the generic `set_link_map` over the four entity kinds
-  plus custom columns by `#label`; one named deviation from upstream: unknown values
-  raise instead of vanishing silently (a link targeted at a misspelled name should
-  fail loudly).
-- [x] Pages value writer (`set_pages`, `cache.py:2100`): a frontend that computes page
-  counts itself cannot record the value or clear the `needs_scan` flag today. Size XS.
-  **Shipped 1.25**: one row per book (the book column is the table's PRIMARY KEY),
-  `needs_scan` lands 0, honest no-op on an identical clean row, pending scans always
-  rewrite.
-- [x] Extra-files (`data/` dir) verbs (`cache.py:4099-4181`): cquarry ignores the data
-  directory entirely, reads included. Size S-M. **Shipped 1.25** as `list_data_files`/
-  `get_data_file` (reads) and `add_data_file`/`rename_data_file`/`remove_data_files`
-  (writes, pure filesystem like the trash verbs: no rows exist for extra files, so no
-  queues and no touching). Shared traversal guard on both sides (absolute, `..`, empty
-  components raise); upstream's `merge conflict[N]` auto-rename layout reproduced;
-  the recycle-bin remove mode stays GUI-only. `merge_extra_files` stays out -- item
-  17's copy primitive deliberately excludes data/ extras.
-- [x] A blessed cross-library copy primitive (modeled on `copy_to_library.py:77`):
-  composable from existing reads + writes except the declined annotations postprocess
-  and data/ extras; duplicate/automerge policy stays frontend. Size M. **Shipped
-  1.25** as `WritableCalibreDB.copy_book_from_library(src_db, book_id,
-  *, preserve_timestamp=True)`: one `batch()` on the destination, format files
-  through `add_book`'s seed path, per-author sorts then the book-level
-  `author_sort` verbatim. Plugin data and conversion options gain carriage with
-  this release's blob writers; custom columns and the uuid stay uncopied (the
-  source-OPF rule; always-fresh like upstream's default).
-- [x] book_storage / plugin-data / conversion-options writers (`cache.py:4053-4082`,
-  `:2913`, `backend.py:2955`): reads exist for all three tables, writes none;
-  opaque-blob passthrough. Size XS-S. **Shipped 1.25** as `set_plugin_data`
-  (str verbatim, other payloads json.dumps'd like upstream; None deletes),
-  `set_conversion_options` (bytes verbatim, str UTF-8; upstream's in-process
-  pickling named as the caller's boundary), and `set_book_storage` (upstream's
-  JSON shape with the timestamp stamped here). None of the three queue OPF
-  resync, matching upstream. The copy primitive gained conversion-option
-  carriage in the same commit (upstream's copy_one_book postprocess copies
-  them; plugin data it does not).
-
-### Phase 18: Restricted tag browser (the large candidate)
-
-- [x] **`get_categories` with restriction and per-node book sets** (`cache.py:1897` ->
-  `categories.py:312`; upstream's `Tag` carries `id_set` and `search_expression`, plus
-  synthesized `search` and `news` categories). The tag-browser-over-a-search-result story
-  `get_tag_browser_counts` (whole-library SQL views, counts only) cannot answer. The
-  portable subset is builtin + storage-backed custom columns + restriction + id sets;
-  composite-column categories stay gated by the §7 template-engine boundary. Ships
-  together with Phase 14's `facet_counts` for Carrel. Size M-L. **Shipped 1.25** as
-  `CalibreDB.get_categories(book_ids=None)`: nodes carry `{id, name, sort, count,
-  avg_rating, id_set, search_expression}` (the expression reproduces the id set,
-  swept per-node in tests); counts and entity-view average ratings
-  agree with `get_tag_browser_counts` where they overlap. Named in the ship notes: the
-  views' ratings `avg_rating` column is an upstream cross-join artifact (every row
-  identical, verified live), so only counts are held to agreement there; rating nodes
-  surface stars per the cquarry convention; zero-count unlinked entities appear only
-  when held (upstream's get_categories rule); user categories/`search`/`news` stay
-  outside the portable subset. Verified against the live library: 12 categories, ~8k
-  books, per-node roundtrips OK.
+Phases 14–18 shipped in the parity program release range in the ledger
+above. The [API reference](API.md) documents the resulting surfaces, and
+the [programmer contracts](docs/programmer-contracts.md) preserve write,
+snapshot, and process-bound behavior.
 
 ## Still gated (reopen conditions unchanged by the program)
 
 - [ ] **`merge_books(book, duplicate, policy)`**: waits for the acquisition-importer lane
   to pull it (standing gate). Size M.
-- [x] **`schema_version()`**: shipped in v1.31.0 (issue #35, reopened on consumer ask).
 - [ ] **pypi environment tag-deployment policy**: UI-only on GitHub today (Settings ->
   Environments -> pypi -> Deployment branches and tags); the REST API creates
   branch-type policies only, and any branch policy rejects tag deployments outright
   (the v1.22.0 erratum). Apply if and when GitHub ships REST/UI parity.
-- [x] **Hermitage's Flatpak side** (that repo's gate, recorded here for the trigger map):
-  the pip-floor policy decision and the forward-only tag the manifest's `hermitage`
-  module pins. **Decided and landed 2026-10-02** (Brandon): the install floor drops
-  to 3.13+ and the manifest repins cquarry to `v1.25.0+py313.1` -- the compat-py313
-  branch synced forward through the 1.25 line (90-commit merge; bare except-groups
-  re-parenthesized; one genuine fix: a TYPE_CHECKING annotation 3.13 evaluates
-  eagerly, quoted; the 3.13.15 suite green, 653 tests; the publish trigger stays
-  defused). Hermitage 1.8.6 shipped with the decision.
-- [x] **Dependabot's two open major-bump PRs** (actions/checkout 4 -> 7,
-  actions/setup-python 5 -> 7): resolved 2026-09-30, both merged and CI green
-  (#3 setup-python 5.6.0 -> 7.0.0, #4 checkout 4.4.0 -> 7.0.1).
 
 ## Open parity gaps from the audits
 
@@ -357,7 +136,6 @@ every item: a cquarry ship is not done until the named consumers adopt or waive.
 - A public `author_sort_from_authors` read and custom-column value-ID resolution.
 - An opt-in annotation rebuild on the vacuum command. The dedicated
   `reindex_annotations()` writer already covers the index rebuild.
-- Open and gated work in the phases above retains its own conditions.
 
 The 2026-10-02 parity audit and Calibre 9.16–9.18 watch reports are preserved
 in Git history. The ledger and [patchnotes](patchnotes.md) carry the shipped
@@ -366,7 +144,6 @@ the known deviations.
 
 ## Logged hardening candidates (unchanged; trigger-gated, not program phases)
 
-- [x] **Snapshot-retry hardening** (logged 2026-09-18; shipped in v1.31.0, issue #36.6): `_snapshot_copy` and `backup_to` now share the unified `_backup_into` core with transient `SQLITE_IOERR` retries.
 - [ ] **`find_orphan_custom_column_links`** (design-time waiver, Phase 9 expansion).
   Schema-probing integrity predicate for link rows pointing at purged columns; needs
   its own fixture work. Trigger: an integrity consumer asks (the bindery OPF audits
@@ -472,8 +249,8 @@ the queue. cquarry's half of every item is phased above.
   alone rather than force-pushed.
 - Upstream parity watch: Calibre release audits land here as dated upstream-watch
   entries (workspace automation plus the `calibre-parity-diff` script, seeded at
-  v9.15.0). The 9.15 audit found zero parity diff and one hardening candidate, logged
-  above.
+  v9.15.0). The 9.15 audit found no parity changes and led to the snapshot
+  retry hardening shipped in v1.31.0.
 - The 2026-09-29 restructure draws its upstream evidence from a full-surface taxonomy
   pass over the reference clone (tool set `src/calibre/linux.py:23-54`, conversion
   `ebooks/conversion/`, devices `devices/`, 1,094 recipes `recipes/`, GPM
