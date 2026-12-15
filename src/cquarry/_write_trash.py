@@ -16,7 +16,12 @@ from cquarry._write_paths import (
     _place_bytes,
 )
 from cquarry._write_tx import _normalize_pubdate
-from cquarry.helpers import _contained_path, title_sort
+from cquarry.helpers import (
+    _book_directory,
+    _contained_path,
+    _format_file_path,
+    title_sort,
+)
 
 _COLLISION_SUFFIX = re.compile(r"\.collision-[1-9]\d*$")
 
@@ -379,7 +384,7 @@ class _TrashMixin:
             book_dir = self._book_dir_path(book_id)
             if book_dir is None:
                 raise ValueError(f"Book {book_id} has no path to place a format in")
-            dest = os.path.join(book_dir, f"{stem}.{fmt.lower()}")
+            dest = _format_file_path(book_dir, stem, fmt)
             self.set_format(book_id, fmt, stem, len(data))
 
             def _place(dest=dest, data=data):
@@ -553,7 +558,7 @@ class _TrashMixin:
                 ).fetchone()["path"]
                 or rel_path
             )
-            book_dir = os.path.join(os.path.dirname(self.db_path), final_rel)
+            book_dir = _book_directory(os.path.dirname(self.db_path), final_rel)
 
             def _move_back(trash_dir=trash_dir, book_dir=book_dir):
                 # Idempotent on a retried flush like every queued verb: a

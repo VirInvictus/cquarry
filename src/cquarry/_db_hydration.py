@@ -15,8 +15,10 @@ from typing import Any
 
 from cquarry.helpers import (
     SENTINEL_DATE_PREFIXES,
+    _book_directory,
     _contained_path,
     _data_directory,
+    _format_file_path,
     isbn_normalize,
     safe_data_relpath,
     strip_html,
@@ -440,7 +442,7 @@ class _HydrationMixin:
                 f"{', '.join(avail) or 'none'}"
             )
         root = os.path.dirname(os.path.abspath(self.db_path))
-        path = os.path.join(root, brow["path"], drow["name"] + "." + fmt.lower())
+        path = _format_file_path(_book_directory(root, brow["path"]), drow["name"], fmt)
         if verify and not os.path.exists(path):
             raise FileNotFoundError(f"Format file missing on disk: {path}")
         return path
@@ -485,8 +487,8 @@ class _HydrationMixin:
             if not fmt:
                 continue
             out[fmt.upper()] = {
-                "path": os.path.join(
-                    root, brow["path"], row["name"] + "." + fmt.lower()
+                "path": _format_file_path(
+                    _book_directory(root, brow["path"]), row["name"], fmt
                 ),
                 "size_bytes": row["uncompressed_size"],
                 "name": row["name"],
@@ -504,9 +506,9 @@ class _HydrationMixin:
         the GUI's own answer (heal it with one ``set_cover`` call, which
         rewrites the bytes at ``cover.jpg``). With ``verify`` set (default),
         returns None instead of a path when no cover file exists on disk;
-        without it, returns the .jpg path unconditionally so callers can
-        distinguish 'catalogued' from 'present'. Raises ValueError when the
-        book is unknown.
+        without it, a book with a valid directory gets the .jpg path even
+        when the file is missing. A pathless book returns None. Raises
+        ValueError for unknown books and invalid catalogue paths.
         """
         cur = self.conn.cursor()
         brow = cur.execute(
@@ -515,7 +517,9 @@ class _HydrationMixin:
         if brow is None:
             raise ValueError(f"Book {book_id} not found")
         root = os.path.dirname(os.path.abspath(self.db_path))
-        jpg = os.path.join(root, brow["path"], "cover.jpg")
+        if not brow["path"]:
+            return None
+        jpg = _contained_path(_book_directory(root, brow["path"]), "cover.jpg")
         if not verify:
             return jpg
         if os.path.exists(jpg):
@@ -608,11 +612,8 @@ class _HydrationMixin:
             raise ValueError(f"Book {book_id} not found")
         if not brow["path"]:
             return None  # nowhere to look, the empty-path rule
-        path = os.path.join(
-            os.path.dirname(os.path.abspath(self.db_path)),
-            brow["path"],
-            "metadata.opf",
-        )
+        root = os.path.dirname(self.db_path)
+        path = _contained_path(_book_directory(root, brow["path"]), "metadata.opf")
         try:
             with open(path, "rb") as f:
                 return f.read()
@@ -810,8 +811,8 @@ class _HydrationMixin:
 
         One ``data ⋈ books`` query; each path is built exactly as
         :meth:`get_format_path` builds it (library root from the original DB
-        location), keyed ``normcase(normpath())``: redundant separators and
-        dot segments collapse, but ``normcase`` is the identity on POSIX, so
+        location), keyed ``normcase(normpath())``. Invalid catalogue paths
+        are skipped. ``normcase`` is the identity on POSIX, so
         differently-CASED spellings do NOT resolve (callers needing caseless
         lookup re-normalize, as bindery does with ``resolve().lower()``).
         Cached like the row cache: the database is read-only and the
@@ -833,8 +834,13 @@ class _HydrationMixin:
             fmt = row["format"]
             if not fmt:
                 continue
-            p = os.path.join(root, row["path"], row["name"] + "." + fmt.lower())
-            idx[os.path.normcase(os.path.normpath(p))] = row["book"]
+            try:
+                path = _format_file_path(
+                    _book_directory(root, row["path"]), row["name"], fmt
+                )
+            except ValueError:
+                continue
+            idx[os.path.normcase(os.path.normpath(path))] = row["book"]
         self._format_path_index = idx
         return idx
 
