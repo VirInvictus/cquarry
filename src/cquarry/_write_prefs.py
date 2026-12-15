@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import os
 import time
 from datetime import datetime
 from typing import Any
+
+from cquarry._atomic_files import _atomic_output
 
 
 def _unframe_conversion_blob(blob: bytes) -> bytes:
@@ -87,8 +90,11 @@ class _PrefsMixin:
                 }
             raise TypeError(repr(obj) + " is not JSON serializable")
 
-        with open(path, "wb") as f:
-            f.write(json.dumps(prefs, indent=2, default=_to_json).encode("utf-8"))
+        with (
+            _atomic_output(path, preserve_mode=True) as payload,
+            open(payload, "w", encoding="utf-8") as f,
+        ):
+            json.dump(prefs, f, indent=2, default=_to_json)
         return path
 
     def _write_preferences_dump(self) -> dict[str, Any]:
@@ -157,6 +163,8 @@ class _PrefsMixin:
         machinery.
         """
         fmt = (fmt or "").strip().upper()
+        if not self._table_exists("conversion_options"):
+            return None
         row = self.conn.execute(
             "SELECT data FROM conversion_options WHERE book = ? AND format = ?",
             (book_id, fmt),
@@ -313,9 +321,18 @@ class _PrefsMixin:
                 "format = ? AND user_type = ? AND user = ?",
                 (book_id, fmt, user_type, user),
             ).fetchone()
-            if existing is not None and float(existing["timestamp"]) > timestamp:
-                # Upstream's guard: a newer stored entry never regresses.
-                return False
+            if existing is not None:
+                try:
+                    old_timestamp = float(existing["timestamp"])
+                except TypeError, ValueError:
+                    old_timestamp = None
+                if (
+                    old_timestamp is not None
+                    and math.isfinite(old_timestamp)
+                    and old_timestamp > timestamp
+                ):
+                    # Keep a valid newer entry. An invalid timestamp can be repaired.
+                    return False
             self.conn.execute(
                 "INSERT OR REPLACE INTO book_storage "
                 "(book, format, user_type, user, timestamp, data) "

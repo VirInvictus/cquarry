@@ -1,3 +1,16 @@
+## v2.1.3 (2026-12-15): Preserve copied metadata and make library writes atomic
+
+- Preserve verbatim title and per-author sort keys when copying a book,
+  including keys equal to the display names (#92).
+- Validate ratings, series indices and custom column inputs before storing
+  them. Update identifier sets in one transaction (#95, #96).
+- Preserve existing preferences and config files on a failed write, and
+  use unique staging files for format and cover placement. Repair malformed
+  viewer timestamps and tolerate optional tables on older schemas (#104, #105, #108).
+- Show normalized identifiers in import previews and preserve piped author
+  names on a no-op rename. Accept path objects in backup, trash-copy and
+  configuration APIs (#105, #108).
+
 ## v2.1.2 (2026-12-15): Keep book paths and queued format changes consistent
 
 - Validate catalogued book directories and format names before opening or

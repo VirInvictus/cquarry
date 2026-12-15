@@ -276,7 +276,9 @@ class _TrashMixin:
             os.path.dirname(self.db_path), self._TRASH_DIR_NAME, category, str(book_id)
         )
 
-    def copy_format_from_trash(self, book_id: int, fmt: str, dest: str) -> str:
+    def copy_format_from_trash(
+        self, book_id: int, fmt: str, dest: str | os.PathLike[str]
+    ) -> str:
         """Copy a trashed format file out of the trash to ``dest``.
 
         The rescue half of the format trash (upstream
@@ -297,7 +299,7 @@ class _TrashMixin:
         shutil.copyfile(src, dest)
         return dest
 
-    def copy_book_from_trash(self, book_id: int, dest: str) -> str:
+    def copy_book_from_trash(self, book_id: int, dest: str | os.PathLike[str]) -> str:
         """Copy a trashed book directory out of the trash to ``dest``.
 
         The rescue half of the book trash (upstream

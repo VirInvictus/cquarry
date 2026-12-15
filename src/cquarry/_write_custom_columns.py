@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import sqlite3
 from typing import Any
@@ -171,6 +172,8 @@ class _CustomColumnsMixin:
         ]
         datatype = str(meta["datatype"]).lower()
         is_multiple = bool(meta["is_multiple"])
+        if not is_multiple and isinstance(value, (list, tuple)) and len(value) > 1:
+            raise ValueError(f"#{meta['label']} accepts only one value")
         if value is None or value == "":
             if not old_rows:
                 return False
@@ -300,6 +303,8 @@ class _CustomColumnsMixin:
             stored = int(value)
         elif datatype == "float":
             stored = float(value)
+            if math.isnan(stored):
+                raise ValueError(f"#{meta['label']} does not accept NaN")
         elif datatype == "datetime":
             # The set_pubdate convention: ISO text in UTC, never a naive
             # str() without the offset (Calibre reads these as timestamps).
@@ -466,6 +471,8 @@ class _CustomColumnsMixin:
                     "(set_custom_column assigns one first)"
                 )
             new = round(float(index), 2) if index is not None else 1.0
+            if not math.isfinite(new):
+                raise ValueError("Series index must be finite")
             if row["extra"] is not None and float(row["extra"]) == new:
                 return False
             self.conn.execute(
@@ -558,7 +565,11 @@ class _CustomColumnsMixin:
         datatype = (datatype or "").strip().lower()
         if datatype not in self._CUSTOM_DATA_TYPES:
             raise ValueError(f"{datatype!r} is not a supported data type")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("Custom column name must not be empty")
         display = display if display is not None else {}
+        if not isinstance(display, dict):
+            raise TypeError("Custom column display must be a dict")
         if self.conn.execute(
             "SELECT 1 FROM custom_columns WHERE label = ?", (label,)
         ).fetchone():

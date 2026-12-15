@@ -861,7 +861,7 @@ def detect_series_gaps(indices_str: str, max_index: float | None) -> list[int]:
     return missing
 
 
-def _resolve_path(path: str) -> str | None:
+def _resolve_path(path: str | os.PathLike[str]) -> str | None:
     """Expand and validate a path to metadata.db. Returns None if not found."""
     path = os.path.expanduser(path)
     if os.path.isdir(path):
@@ -880,7 +880,7 @@ def _try_save_db_path(path: str) -> bool:
     return True
 
 
-def find_db(explicit: str | None = None) -> str:
+def find_db(explicit: str | os.PathLike[str] | None = None) -> str:
     """Locate metadata.db.
 
     Resolution order:
