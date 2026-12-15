@@ -209,15 +209,14 @@ def cfi_sort_key(cfi: str, only_path: bool = True) -> CFISortKey:
         return _EMPTY_SORT_KEY
     try:
         if only_path:
-            pcfi = _parse_path(cfi)[0]
+            steps = _collect_steps(_parse_path(cfi)[0])
         else:
             parent, start = _parse_epubcfi(cfi)[:2]
-            pcfi = start or parent
+            steps = _collect_steps(parent) + _collect_steps(start)
     except Exception:
         return _EMPTY_SORT_KEY
-    if not pcfi:
+    if not steps:
         return _EMPTY_SORT_KEY
-    steps = _collect_steps(pcfi)
     step_nums = tuple(int(s.get("num", 0)) for s in steps)
     last = steps[-1] if steps else {}
     spatial = last.get("spatial_offset", (0.0, 0.0))
@@ -307,6 +306,16 @@ def format_annotation_timestamp(ts: str, *, local: bool = False) -> str:
     return dt.strftime("%Y-%m-%d %H:%M")
 
 
+def _highlight_link_cfi(cfi: str, spine: Any) -> str | None:
+    if cfi.startswith("epubcfi(") and cfi.endswith(")"):
+        return cfi
+    try:
+        index = int(spine)
+    except TypeError, ValueError, OverflowError:
+        return None
+    return f"epubcfi(/{(index + 1) * 2}{cfi})" if index >= 0 else None
+
+
 def render_highlight_as_text(
     hl: dict[str, Any],
     lines: list[str],
@@ -321,13 +330,11 @@ def render_highlight_as_text(
     date = render_timestamp(str(data.get("timestamp") or ""))
     if as_markdown and link_prefix:
         cfi = data.get("start_cfi")
-        si = data.get("spine_index")
-        if isinstance(cfi, str) and cfi and si is not None:
-            spine_index = (1 + int(si)) * 2
-            link = (link_prefix + quote(f"epubcfi(/{spine_index}{cfi})")).replace(
-                ")", "%29"
-            )
-            date = f"[{date}]({link})"
+        if isinstance(cfi, str) and cfi:
+            target = _highlight_link_cfi(cfi, data.get("spine_index"))
+            if target is not None:
+                link = (link_prefix + quote(target)).replace(")", "%29")
+                date = f"[{date}]({link})"
     if as_markdown:
         date = f"*{date}*"
     lines.append(date)

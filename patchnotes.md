@@ -1,3 +1,19 @@
+## v2.1.4 (2026-12-15): Correct search and catalogue read edge cases
+
+- Keep custom series indices separate from real columns with a matching
+  name. Fix fractional series gaps, duplicate facet counts, format-list
+  cache isolation, and Unicode title matching (#91, #103).
+- Treat escaped presence words as literals, handle malformed preferences,
+  and resolve custom labels regardless of stored case (#99).
+- Keep parent CFI steps when sorting ranges, tolerate malformed highlight
+  locations, and honor a zero annotation limit. Render template list
+  literals, dates, and integer series indices correctly (#100, #101).
+- Improve title, HTML, image and database-path helpers. Normalize authors
+  in analytics and duplicate groups, skip sentinel timestamps, and report
+  catalogue and directory errors accurately in disk audits (#98, #102).
+- Run every test class on direct module invocation, clean up temporary
+  libraries, and cover additional format, sort, note and layout paths (#106).
+
 ## v2.1.3 (2026-12-15): Preserve copied metadata and make library writes atomic
 
 - Preserve verbatim title and per-author sort keys when copying a book,

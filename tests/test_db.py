@@ -187,6 +187,12 @@ class TestListBooks(unittest.TestCase):
                 [2, 5, 3, 1, 4],
             )
 
+    def test_mixed_directions_on_hydrated_rows(self):
+        self.assertEqual(
+            self._ids(self.db.list_books(sort=["-series_index", "+sort"])),
+            [2, 1, 3],
+        )
+
     def test_mix_sort_directions_and_keep_missing_values_last(self):
         from unittest.mock import patch
 
@@ -2461,8 +2467,13 @@ class TestResidueReads(TestCalibreDB):
     def test_get_all_formats(self):
         # The base fixture catalogues EPUB for book 1 and PDF for book 2.
         self.assertEqual(self.db.get_all_formats(), {1: ["EPUB"], 2: ["PDF"]})
-        # Cached: a second call answers from the map without re-deriving.
-        self.assertIs(self.db.get_all_formats(), self.db.get_all_formats())
+        from unittest.mock import patch
+
+        # Return a fresh result without re-deriving the cached format map.
+        with patch.object(
+            self.db, "get_all_books", side_effect=AssertionError("cache miss")
+        ):
+            self.assertEqual(self.db.get_all_formats(), {1: ["EPUB"], 2: ["PDF"]})
         # refresh() clears the map with everything else.
         self.conn.execute(
             "INSERT INTO data (book, format, uncompressed_size, name)"
@@ -2553,10 +2564,6 @@ class TestFacetCounts(TestCalibreDB):
         self.db.refresh()
         facets = self.db.facet_counts_for_ids(None, locations=("#aud",))
         self.assertEqual(facets["#aud"], [("Adults", 1)])
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class TestCustomColumnIdCastAndComposite(unittest.TestCase):
@@ -3314,6 +3321,17 @@ class TestNextSeriesNum(unittest.TestCase):
         self.assertEqual(self.db.get_next_series_num_for("Radch"), 6.0)
         self.assertEqual(self.db.get_next_series_num_for("Vorkosigan"), 2.0)
 
+    def test_last_free_prefers_gaps_below_a_fractional_maximum(self):
+        self._set_pref('"last_free"')
+        for indices, expected in (((1.0, 3.0, 3.5), 2.0), ((1.0, 2.0, 2.5), 3.0)):
+            with contextlib.closing(sqlite3.connect(self.db_path)) as conn, conn:
+                conn.executemany(
+                    "UPDATE books SET series_index = ? WHERE id = ?",
+                    zip(indices, (1, 2, 3), strict=True),
+                )
+            self.db.refresh()
+            self.assertEqual(self.db.get_next_series_num_for("Radch"), expected)
+
     def test_unknown_series_and_numeric_pref(self):
         self.assertEqual(self.db.get_next_series_num_for("Ghost Series"), 1.0)
         self._set_pref("7")
@@ -3446,6 +3464,10 @@ class TestAnnotationConveniences(unittest.TestCase):
         # A partial dict still requires every key it names.
         rows = self.db.get_annotations_filtered(style={"kind": "color"})
         self.assertEqual([r["annot_id"] for r in rows], ["a1", "a2"])
+
+    def test_zero_annotation_limit_returns_no_rows(self):
+        self.assertTrue(self.db.get_annotations_filtered())
+        self.assertEqual(self.db.get_annotations_filtered(limit=0), [])
 
     def test_limit_applies_after_filtering(self):
         rows = self.db.get_annotations_filtered(kind="highlight", limit=1)
@@ -4060,9 +4082,9 @@ class _ReadSide1293(unittest.TestCase):
     """The shared v1.29.3 read-side fixture. Carries no tests itself."""
 
     def setUp(self):
-        self.temp_dir = tempfile.mkdtemp()
+        self.temp_dir = self.enterContext(tempfile.TemporaryDirectory())
         self.db_path = os.path.join(self.temp_dir, "metadata.db")
-        con = sqlite3.connect(self.db_path)
+        con = self.enterContext(contextlib.closing(sqlite3.connect(self.db_path)))
         con.executescript(_SCHEMA_1293)
         con.executemany(
             "INSERT INTO books (id,title,sort,path) VALUES (?,?,?,?)",
@@ -4153,7 +4175,84 @@ class _ReadSide1293(unittest.TestCase):
             [(1, 1, 1.0), (2, 1, 30.0), (3, 2, 2.0)],
         )
         con.commit()
-        con.close()
+
+
+class TestCatalogueReadRegressions(_ReadSide1293):
+    def _update(self, statement, params=()):
+        with contextlib.closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute(statement, params)
+
+    def test_custom_series_ignores_real_index_collision_and_refreshes(self):
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(db.get_next_series_num_for("Saga", "#myseries"), 31.0)
+            self.assertEqual(db.field(1, "#myseries_index"), 999)
+            self.assertEqual(db.search("#myseries_index:>100"), {1})
+            self.assertEqual(
+                db.get_next_series_num_for("Saga", "#myseries", True), {1: 1.0, 2: 30.0}
+            )
+            self._update(
+                "UPDATE books_custom_column_1_link SET extra = 7 WHERE book = 2"
+            )
+            db.refresh()
+            self.assertEqual(db.get_next_series_num_for("Saga", "#myseries"), 8.0)
+
+    def test_mixed_case_catalogue_labels_and_literal_presence_words(self):
+        self._update("UPDATE custom_columns SET label = 'NoTeS' WHERE id = 3")
+        self._update("UPDATE books SET title = 'True Story' WHERE id = 1")
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(db.search("#notes:one"), {1})
+            self.assertEqual(db.field(1, "#notes"), "<p>note one</p>")
+            self.assertEqual(db.search(r"title:\true"), {1})
+            self.assertEqual(db.search(r"\true"), {1})
+
+    def test_virtual_library_preference_validation_and_name_padding(self):
+        from cquarry.search import ParseException
+
+        self._update(
+            "INSERT INTO preferences (key, val) VALUES ('virtual_libraries', ?)",
+            (json.dumps({"BadVal": 12, " Spaced ": "id:2", " A ": 'vl:"A"'}),),
+        )
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(db.resolve_vl(" Spaced "), {2})
+            with self.assertRaisesRegex(ParseException, "Invalid.*expression"):
+                db.search("vl:BadVal")
+            with self.assertRaisesRegex(ParseException, "Recursive"):
+                db.search('vl:" A "')
+
+    def test_corrupt_user_category_members_return_empty_entries(self):
+        self._update(
+            "INSERT INTO preferences (key, val) VALUES ('user_categories', ?)",
+            (json.dumps({"bad": 123, "worse": [["member", ["invalid"]]]}),),
+        )
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(
+                db.user_categories_for_books([1]), {1: {"bad": [], "worse": []}}
+            )
+
+    def test_facets_count_each_normalized_author_once(self):
+        self._update("UPDATE authors SET name = 'Leckie, Ann' WHERE id = 3")
+        self._update("INSERT INTO books_authors_link (book, author) VALUES (1, 3)")
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(
+                db.facet_counts_for_ids({1}, ["authors"]),
+                {"authors": [("Leckie, Ann", 1)]},
+            )
+
+    def test_bulk_formats_normalize_case_and_keep_the_cache_private(self):
+        self._update("INSERT INTO data (book, format, name) VALUES (1, 'epub', 'Book')")
+        with CalibreDB(self.db_path) as db:
+            got = db.get_all_formats()
+            self.assertEqual(got[1], ["EPUB"])
+            got[1].clear()
+            got.clear()
+            self.assertEqual(db.get_all_formats()[1], ["EPUB"])
+
+    def test_identical_book_titles_match_across_unicode_normalization(self):
+        self._update("UPDATE books SET title = 'Café' WHERE id = 1")
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(
+                db.find_identical_books("Cafe\u0301", ["Leckie, Ann"]), {1}
+            )
 
 
 class TestPipedAuthorLookups(_ReadSide1293):
@@ -4922,6 +5021,27 @@ class TestEntityNotes(unittest.TestCase):
                 with self.subTest(value=value), self.assertRaises(ValueError):
                     db.get_note_resource_path(value)
 
+    def test_note_resource_lookup_rejects_linked_shards_and_files(self):
+        from pathlib import Path
+
+        folder = Path(self.temp_dir) / ".calnotes" / "resources"
+        folder.mkdir()
+        ordinary = folder / "visible"
+        ordinary.mkdir()
+        shard = folder / "ab"
+        resource = "xxh64-abcdef0123456789"
+        with CalibreDB(self.db_path) as db:
+            shard.symlink_to(ordinary, target_is_directory=True)
+            with self.assertRaises(ValueError):
+                db.get_note_resource_path("xxh64:abcdef0123456789")
+            shard.unlink()
+            shard.mkdir()
+            original = shard / "attachment"
+            original.write_bytes(b"fixture")
+            (shard / resource).symlink_to(original)
+            with self.assertRaises(ValueError):
+                db.get_note_resource_path("xxh64:abcdef0123456789")
+
     def test_resources_refuse_linked_directories(self):
         from pathlib import Path
 
@@ -5311,6 +5431,29 @@ class TestCompositeTemplate(unittest.TestCase):
             "Fic|Sci|Alice",
         )
 
+    def test_template_union_literals_and_date_and_index_formats(self):
+        from cquarry.template import evaluate_template
+
+        row = {
+            "tags": ["SciFi"],
+            "series": "",
+            "pubdate": "2024-06-15 00:00:00+00:00",
+            "series_index": 2.0,
+        }
+        self.assertEqual(
+            evaluate_template("{list_union(tags, 'Featured', ', ')}", row),
+            "SciFi, Featured",
+        )
+        self.assertEqual(
+            evaluate_template("{list_union(series, tags, ', ')}", row), "SciFi"
+        )
+        self.assertEqual(evaluate_template("{pubdate:%Y}", row), "2024")
+        self.assertEqual(evaluate_template("{series_index:>04d}", row), "0002")
+        self.assertEqual(
+            evaluate_template("{pubdate:%Y}", {"pubdate": "0101-01-01 00:00:00+00:00"}),
+            "",
+        )
+
     def test_format_spec(self):
         self.assertEqual(self.db.composite_value(1, "{series_index:06.1f}"), "0002.0")
 
@@ -5650,3 +5793,7 @@ class TestDecompositionIsolation(unittest.TestCase):
             check=False,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

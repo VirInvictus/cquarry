@@ -196,6 +196,20 @@ class TestImageSizing(unittest.TestCase):
         finally:
             os.unlink(p)
 
+    def test_jpeg_standalone_marker_and_invalid_dimensions(self):
+        for payload, answer in (
+            (_jpeg(400, 600, lead=b"\xff\x01"), (400, 600)),
+            (_jpeg(0, 600), None),
+            (_png(300, 0), None),
+            (_png(300, 500)[:8] + b"\0\0\0\x08" + _png(300, 500)[12:], None),
+        ):
+            with self.subTest(answer=answer):
+                p = _write(payload)
+                try:
+                    self.assertEqual(get_image_size(p), answer)
+                finally:
+                    os.unlink(p)
+
     def test_jpeg_dimensions_must_come_from_the_frame_header(self):
         cases = {
             "second image after EOI": b"\xff\xd8\xff\xd9" + _jpeg(100, 100),
@@ -222,6 +236,10 @@ class TestImageSizing(unittest.TestCase):
             self.assertEqual(get_image_size(p), (1200, 800))
         finally:
             os.unlink(p)
+
+    def test_comments_and_spaced_script_end_tags_are_removed(self):
+        self.assertEqual(strip_html("<!-- a > b --><p>Keep</p>"), "Keep")
+        self.assertEqual(strip_html("<script>x=1</script ><p>Keep me</p>"), "Keep me")
 
     def test_png(self):
         p = _write(_png(300, 500))
@@ -308,10 +326,6 @@ class TestNormalizeRatingAlias(unittest.TestCase):
     def test_alias_matches_canonical(self):
         self.assertIs(normalize_rating, calibre_rating_to_stars)
         self.assertEqual(normalize_rating(8), 4.0)
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class TestUnpipeAuthor(unittest.TestCase):
@@ -492,6 +506,11 @@ class TestLanguageAwareTitleSort(unittest.TestCase):
         self.assertEqual(title_sort("Der Prozess", lang="German"), "Prozess, Der")
         self.assertEqual(title_sort("El Quijote", lang="spa"), "Quijote, El")
 
+    def test_title_sort_with_no_articles_handles_empty_titles(self):
+        self.assertEqual(title_sort("   ", lang="pol"), "")
+        self.assertEqual(title_sort('""', lang="pol"), "")
+        self.assertIsNone(get_title_sort_pat("pol").search(""))
+
     def test_polish_explicit_empty_does_not_fall_back_to_english(self):
         self.assertEqual(title_sort("A Polish Title", lang="pol"), "A Polish Title")
         self.assertEqual(title_sort("The Polish Book", lang="pol"), "The Polish Book")
@@ -543,3 +562,7 @@ class TestSafeDataRelpath(unittest.TestCase):
         for value in ("", "/file", "./file", "../file", "a//b", "a/", None, 1):
             with self.subTest(value=value):
                 self.assertIsNone(safe_data_relpath(value))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -20,6 +20,7 @@ Every id list is sorted.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import uuid
@@ -27,9 +28,11 @@ from typing import TYPE_CHECKING, Any
 
 from cquarry.helpers import (
     SENTINEL_DATE_PREFIXES,
+    _book_directory,
     detect_series_gaps,
     get_image_size,
     normalize_author_display,
+    unpipe_author,
 )
 
 if TYPE_CHECKING:
@@ -200,7 +203,9 @@ def find_duplicate_books(
         authors = b["authors"] or []
         if not title or not authors:
             continue
-        primary = normalize_author_display(authors, primary_only=True)
+        primary = normalize_author_display(
+            [unpipe_author(a) for a in authors], primary_only=True
+        )
         key = (title, primary.strip().lower())
         groups.setdefault(key, []).append(b["id"])
     return {k: sorted(v) for k, v in groups.items() if len(v) > 1}
@@ -432,7 +437,15 @@ def check_library_disk(
     }
     book_dirs: list[tuple[str, str, int, dict[str, Any]]] = []
 
-    for auth_dir in sorted(os.listdir(root)):
+    try:
+        author_dirs = sorted(os.listdir(root))
+    except OSError as error:
+        out["failed_folders"].append(
+            {"book_id": 0, "title_dir": "", "path": ".", "error": str(error)}
+        )
+        return out
+
+    for auth_dir in author_dirs:
         if auth_dir in ignores or auth_dir in _TOP_LEVEL_IGNORES:
             continue
         auth_path = os.path.join(root, auth_dir)
@@ -458,10 +471,13 @@ def check_library_disk(
                 rel = auth_dir + "/" + title_dir
                 row = books_by_path.get(rel)
                 if row is None:
-                    canonical = row_by_id.get(book_id, {}).get("path")
-                    if canonical is None or os.path.exists(
-                        os.path.join(root, canonical)
-                    ):
+                    row = row_by_id.get(book_id)
+                    canonical = row.get("path") if row is not None else None
+                    existing = False
+                    if canonical:
+                        with contextlib.suppress(ValueError, OSError):
+                            existing = os.path.isdir(_book_directory(root, canonical))
+                    if row is None or existing:
                         # Unknown id, or the id's real directory exists
                         # elsewhere: a stale directory nobody owns.
                         out["extra_titles"].append(
@@ -474,18 +490,15 @@ def check_library_disk(
                     out["malformed_paths"].append(
                         {"book_id": book_id, "title_dir": title_dir, "path": rel}
                     )
-                    row = row_by_id.get(book_id)
-                    if row is None:
-                        continue
                 found_titles = True
                 book_dirs.append((rel, title_dir, book_id, row))
-        except OSError:
+        except OSError as error:
             out["failed_folders"].append(
                 {
                     "book_id": 0,
                     "title_dir": auth_dir,
                     "path": auth_dir,
-                    "error": "unreadable author directory",
+                    "error": str(error),
                 }
             )
             continue
@@ -506,13 +519,13 @@ def check_library_disk(
                     or f in ("cover.jpg", "cover.png")
                 )
             }
-        except OSError:
+        except OSError as error:
             out["failed_folders"].append(
                 {
                     "book_id": book_id,
                     "title_dir": title_dir,
                     "path": rel,
-                    "error": "unreadable book directory",
+                    "error": str(error),
                 }
             )
             continue

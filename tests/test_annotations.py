@@ -24,6 +24,29 @@ from cquarry.db import CalibreDB
 
 
 class TestCFISortKey(unittest.TestCase):
+    def test_range_cfi_keeps_the_parent_steps(self):
+        key = cfi_sort_key("epubcfi(/6/20!,/4/2,/4/4)", only_path=False)
+        self.assertEqual(key[0], (6, 20, 4, 2))
+        self.assertGreater(key, cfi_sort_key("epubcfi(/6/2!/4/2)", only_path=False))
+
+    def test_highlight_render_handles_bad_spine_and_full_cfi(self):
+        lines = []
+        render_highlight_as_text(
+            {"start_cfi": "!/4", "spine_index": "bad"},
+            lines,
+            as_markdown=True,
+            link_prefix="calibre:",
+        )
+        self.assertNotIn("calibre:", "\n".join(lines))
+        lines = []
+        render_highlight_as_text(
+            {"start_cfi": "epubcfi(/6/4!/4/2)", "spine_index": "bad"},
+            lines,
+            as_markdown=True,
+            link_prefix="calibre:",
+        )
+        self.assertEqual("\n".join(lines).count("epubcfi"), 1)
+
     def test_basic_path_ordering(self):
         k1 = cfi_sort_key("/2/4/1:5")
         k2 = cfi_sort_key("/2/4/1:12")

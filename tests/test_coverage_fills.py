@@ -98,9 +98,10 @@ class FindDbChainTests(unittest.TestCase):
         p = self._db()
         config.save_config({"db_path": p})
         with mock.patch.object(
-            helpers, "_resolve_path", side_effect=AssertionError("step 1 ran")
-        ):
+            helpers, "_resolve_path", wraps=helpers._resolve_path
+        ) as resolve:
             self.assertEqual(helpers.find_db(), p)
+        resolve.assert_called_once_with(p)
 
     def test_default_path_is_third_and_persists(self):
         p = self._db()
@@ -110,6 +111,29 @@ class FindDbChainTests(unittest.TestCase):
         self.assertEqual(found, os.path.abspath(p))
         # the discovery saved itself for the next run
         self.assertEqual(config.get_db_path(), os.path.abspath(p))
+
+    def test_saved_directory_expands_and_requires_a_database_file(self):
+        p = self._db()
+        with (
+            mock.patch.dict(
+                os.environ, {"HOME": self._tmp.name, "USERPROFILE": self._tmp.name}
+            ),
+            mock.patch.object(helpers, "get_db_path", return_value="~"),
+        ):
+            self.assertEqual(helpers.find_db(), p)
+
+    def test_find_db_skips_a_mistyped_saved_path_and_directory_named_metadata_db(self):
+        bogus = os.path.join(self._tmp.name, "bogus")
+        os.makedirs(os.path.join(bogus, "metadata.db"))
+        with (
+            mock.patch.object(helpers, "get_db_path", return_value=123),
+            mock.patch.object(sys, "stdin") as stdin,
+        ):
+            stdin.isatty.return_value = False
+            with self.assertRaises(FileNotFoundError):
+                helpers.find_db()
+            with self.assertRaises(FileNotFoundError):
+                helpers.find_db(bogus)
 
     def test_default_path_works_with_read_only_config(self):
         p = self._db()
@@ -184,6 +208,7 @@ class FindDbChainTests(unittest.TestCase):
                 self.subTest(exc=exc),
                 mock.patch.object(helpers, "get_db_path", return_value=None),
                 mock.patch.object(sys, "stdin") as stdin,
+                contextlib.redirect_stdout(io.StringIO()),
                 mock.patch("builtins.input", side_effect=exc),
             ):
                 stdin.isatty.return_value = True

@@ -772,10 +772,6 @@ class TestTypedPreferences(unittest.TestCase):
             self.assertEqual(db.resolve_vl("wing"), {1})
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 _WRITE_SCHEMA = """
 CREATE TABLE books (
     id INTEGER PRIMARY KEY, title TEXT, sort TEXT, author_sort TEXT,
@@ -3040,6 +3036,18 @@ class TestPathRelaying(_WriteSideFixture, unittest.TestCase):
             self.assertEqual(stream.read(), b"COVER")
         self.assertEqual(self._sql2("SELECT book FROM metadata_dirtied"), [(1,)])
 
+    def test_update_path_unknown_book_does_not_change_other_rows(self):
+        with self._wdb() as wdb:
+            before = wdb.conn.execute(
+                "SELECT id, path FROM books ORDER BY id"
+            ).fetchall()
+            with self.assertRaisesRegex(ValueError, "not found"):
+                wdb.update_path(999)
+            self.assertEqual(
+                wdb.conn.execute("SELECT id, path FROM books ORDER BY id").fetchall(),
+                before,
+            )
+
     def test_update_path_removes_emptied_author_directory(self):
         self._seed_layout(
             1, "Legacy Author/Legacy Title (1)", [("Legacy.epub", b"EPUB")]
@@ -4493,6 +4501,31 @@ class TestOriginalFormat(unittest.TestCase):
                     wdb.replace_format_file(1, "EPUB", replacement)
                     verb(1, fmt)
         self.assertEqual(self.read_file("One - Zed A. Writer.epub"), b"ORIGINAL-BYTES")
+
+    def test_replace_format_checks_expected_digest_and_source(self):
+        import hashlib
+        from pathlib import Path
+
+        replacement = Path(self.temp_dir) / "replacement.epub"
+        replacement.write_bytes(b"replacement")
+        with WritableCalibreDB(self.db_path) as wdb:
+            for fmt in ("", "ORIGINAL_EPUB"):
+                with self.subTest(fmt=fmt), self.assertRaises(ValueError):
+                    wdb.replace_format_file(1, fmt, replacement)
+            with self.assertRaises(FileNotFoundError):
+                wdb.replace_format_file(1, "EPUB", replacement.with_name("absent.epub"))
+            with self.assertRaisesRegex(ValueError, "changed after planning"):
+                wdb.replace_format_file(
+                    1, "EPUB", replacement, expected_digest="0" * 64
+                )
+            self.assertEqual(
+                self.read_file("One - Zed A. Writer.epub"), b"ORIGINAL-BYTES"
+            )
+            digest = hashlib.sha256(b"ORIGINAL-BYTES").hexdigest()
+            self.assertTrue(
+                wdb.replace_format_file(1, "EPUB", replacement, expected_digest=digest)
+            )
+        self.assertEqual(self.read_file("One - Zed A. Writer.epub"), b"replacement")
 
     def test_replace_format_keeps_the_name_and_saves_an_original(self):
         from pathlib import Path
@@ -9091,3 +9124,7 @@ class TestAddBookDefaultsAndLanguageSort(unittest.TestCase):
             wdb.set_custom_column(bid, "editors", "Leckie, Ann & Palmer, Ada")
         with CalibreDB(self.db_path) as db:
             self.assertEqual(db.field(bid, "#editors"), ["Leckie, Ann", "Palmer, Ada"])
+
+
+if __name__ == "__main__":
+    unittest.main()

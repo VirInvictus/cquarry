@@ -86,9 +86,9 @@ def _canonical_pref_name(name: str, names) -> str | None:
     ``" My VL "`` and ``'"My VL"'`` resolve to a KNOWN ``My VL`` instead of
     raising as unknown after the guard already blessed them.
     """
-    low = name.lower().strip().strip('"')
+    low = name.strip().strip('"').strip().lower()
     for n in names:
-        if n.lower().strip().strip('"') == low:
+        if n.strip().strip('"').strip().lower() == low:
             return n
     return None
 
@@ -266,19 +266,7 @@ class _SearchProviderMixin:
                 # empty for the other three).
                 self._custom_link_cache["#" + col["label"]] = link_map
                 if col["datatype"] == "series":
-                    # Serve the registered-but-previously-unresolvable
-                    # `#label_index` float location. An exact label that
-                    # literally ends in `_index` keeps the token (exact
-                    # label wins, mirroring find_custom_column), so the
-                    # stash only happens for the derived spelling. The
-                    # probe is the derived BARE label against
-                    # _custom_by_label()'s bare-label keys: probing with
-                    # the `#`-prefixed token always missed, so the stash
-                    # clobbered a real `#<label>_index` column's cache
-                    # (issue #20).
-                    derived = col["label"] + "_index"
-                    if derived not in self._custom_by_label():
-                        self._custom_val_cache["#" + derived] = index_map
+                    self._custom_series_indices[col["label"].lower()] = index_map
                 if col["is_multiple"]:
                     # Native lists, never a comma-joined string: a stored
                     # value like "Doe, John" is ONE value, and re-splitting
@@ -673,19 +661,25 @@ class _SearchProviderMixin:
         the 4.0-star float ``field()`` yields, which is upstream's own
         string-vs-number behavior. ``book_ids=None`` means every book.
         """
-        user_cats = self.get_user_categories()
+        user_cats = {
+            name: [
+                member
+                for member in members
+                if isinstance(member, (list, tuple))
+                and len(member) >= 2
+                and isinstance(member[1], str)
+            ]
+            if isinstance(members, list)
+            else []
+            for name, members in self.get_user_categories().items()
+        }
         ids = self._get_all_book_ids() if book_ids is None else book_ids
         # One field() sweep per distinct member location (1.30.0, issue
         # #36): the old triple loop called field() per book x category x
         # member, re-reading the same location for every category sharing
         # it. Same answers; the per-location maps are read-only here.
         member_locations = sorted(
-            {
-                member[1]
-                for members in user_cats.values()
-                for member in members
-                if isinstance(member, (list, tuple)) and len(member) >= 2
-            }
+            {member[1] for members in user_cats.values() for member in members}
         )
         ids_list = list(ids)
         values_by_loc: dict[str, dict[int, Any]] = {}
@@ -703,8 +697,6 @@ class _SearchProviderMixin:
             for ucat, members in user_cats.items():
                 held: list[list[str]] = []
                 for member in members:
-                    if not isinstance(member, (list, tuple)) or len(member) < 2:
-                        continue  # corrupt member entry: degrade like the prefs do
                     name, location = member[0], member[1]
                     value = values_by_loc[location].get(book_id)
                     if isinstance(value, (list, tuple)):
@@ -722,19 +714,15 @@ class _SearchProviderMixin:
 
     def vl_expression(self, name: str) -> str | None:
         """Case-insensitive lookup of a virtual library's search expression."""
-        low = name.lower().strip().strip('"')
-        for n, expr in self.get_virtual_libraries().items():
-            if n.lower() == low:
-                return expr
-        return None
+        entries = self.get_virtual_libraries()
+        key = _canonical_pref_name(name, entries)
+        return entries[key] if key is not None else None
 
     def saved_search(self, name: str) -> str | None:
         """Case-insensitive lookup of a saved search expression."""
-        low = name.lower().strip().strip('"')
-        for n, expr in self.get_saved_searches().items():
-            if n.lower() == low:
-                return expr
-        return None
+        entries = self.get_saved_searches()
+        key = _canonical_pref_name(name, entries)
+        return entries[key] if key is not None else None
 
     def custom_locations(self) -> dict[str, str]:
         """MetadataProvider hook: ``{#label: engine datatype}`` per custom column."""
@@ -868,21 +856,22 @@ class _SearchProviderMixin:
 
     def _build_custom_locations(self) -> dict[str, str]:
         out: dict[str, str] = {}
-        for col in self.get_custom_columns().values():
+        by_label = self._custom_by_label()
+        for label, col in by_label.items():
             engine_dt = self._CUSTOM_DT_MAP.get(col["datatype"])
             if engine_dt is None:
                 continue
             if col["datatype"] in ("text", "composite") and col["is_multiple"]:
                 engine_dt = DT_TEXT_MULTI
-            out["#" + col["label"]] = engine_dt
-            if col["datatype"] == "series":
-                out["#" + col["label"] + "_index"] = DT_FLOAT
+            out["#" + label] = engine_dt
+            if col["datatype"] == "series" and label + "_index" not in by_label:
+                out["#" + label + "_index"] = DT_FLOAT
         return out
 
     def _custom_by_label(self) -> dict[str, dict[str, Any]]:
         if self._custom_label_cache is None:
             self._custom_label_cache = {
-                c["label"]: c for c in self.get_custom_columns().values()
+                c["label"].lower(): c for c in self.get_custom_columns().values()
             }
         return self._custom_label_cache
 
@@ -929,7 +918,8 @@ class _SearchProviderMixin:
         if label.endswith("_index") and label not in self._custom_by_label():
             base = self._custom_by_label().get(label[: -len("_index")])
             if base is not None and base["datatype"] == "series":
-                base_token = "#" + base["label"]
+                base_label = base["label"].lower()
+                base_token = "#" + base_label
                 # Cache the load: load_custom_column RETURNS the value map,
                 # it never stores it, so an unchecked call here re-ran the
                 # full-table JOIN once per candidate book (issue #20).
@@ -940,9 +930,7 @@ class _SearchProviderMixin:
                         )
                     except ValueError, sqlite3.OperationalError:
                         self._custom_val_cache[base_token] = {}
-                return self._custom_val_cache.get(base_token + "_index", {}).get(
-                    book_id
-                )
+                return self._custom_series_indices.get(base_label, {}).get(book_id)
         col = self._custom_by_label().get(label)
         if not col:
             return None

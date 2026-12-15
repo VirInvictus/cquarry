@@ -1291,10 +1291,6 @@ class TestUserCategorySearch(unittest.TestCase):
         self.assertEqual(SearchEngine(_FakeProvider()).search("@Favorites:true"), set())
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestDateOverflowGuard(unittest.TestCase):
     """A gigantic daysago count underflows date's supported range; the
     parser's error contract is ParseException, never a raw OverflowError
@@ -1938,3 +1934,7 @@ class TestFoldAsciiParity(unittest.TestCase):
 
         self.assertEqual(_fold("École"), "ecole")
         self.assertEqual(_fold("Straße"), "strasse")
+
+
+if __name__ == "__main__":
+    unittest.main()

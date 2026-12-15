@@ -27,9 +27,14 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
+from datetime import datetime
 from typing import Any
 
-from cquarry.helpers import calibre_rating_to_stars, unpipe_author
+from cquarry.helpers import (
+    SENTINEL_DATE_PREFIXES,
+    calibre_rating_to_stars,
+    unpipe_author,
+)
 
 __all__ = ["TemplateError", "evaluate_template"]
 
@@ -83,6 +88,19 @@ def evaluate_template(
         elif isinstance(value, bool):
             rendered = "1" if value else "0"
         elif spec:
+            if isinstance(value, str) and "%" in spec:
+                try:
+                    date = datetime.fromisoformat(value)
+                except ValueError:
+                    pass
+                else:
+                    return (
+                        ""
+                        if value.startswith(SENTINEL_DATE_PREFIXES)
+                        else date.strftime(spec)
+                    )
+            if isinstance(value, float) and value.is_integer() and spec[-1] in "bcdoxX":
+                value = int(value)
             try:
                 rendered = format(value, spec)
             except ValueError, TypeError:
@@ -92,11 +110,14 @@ def evaluate_template(
         return rendered
 
     # Functions first (their arguments are field names or literals).
-    def _arg(text: str) -> str:
+    def _argument(text: str) -> Any:
         text = text.strip()
         if len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", '"'):
             return text[1:-1]
-        return _render(_field_value(text), None)
+        return _field_value(text)
+
+    def _arg(text: str) -> str:
+        return _render(_argument(text), None)
 
     def _fn_ifempty(args: list[str]) -> str:
         if len(args) < 2:
@@ -114,14 +135,12 @@ def evaluate_template(
         sep = _arg(args[-1]) if len(args) >= 3 else ", "
         items: list[str] = []
         for a in values:
-            value = _field_value(a.strip())
+            value = _argument(a)
             if isinstance(value, (list, tuple)):
-                items.extend(str(v) for v in value if v is not None)
-            elif value is not None:
+                items.extend(str(v) for v in value if v is not None and v != "")
+            elif value is not None and value != "":
                 items.append(str(value))
-        seen: set[str] = set()
-        unique = [x for x in items if not (x in seen or seen.add(x))]
-        return sep.join(unique)
+        return sep.join(dict.fromkeys(items))
 
     def _fn_switch(args: list[str]) -> str:
         value = _arg(args[0])

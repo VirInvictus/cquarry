@@ -104,7 +104,7 @@ class _CategoriesMixin:
                     # get_categories (issue #23); the rows stay raw.
                     values = [unpipe_author(v) for v in values]
                 counts = out[location]
-                for one in values:
+                for one in dict.fromkeys(values):
                     if one is None or (isinstance(one, str) and not one.strip()):
                         continue
                     counts[one] = counts.get(one, 0) + 1
@@ -246,10 +246,10 @@ class _CategoriesMixin:
                 return float(index)
             if pref == "last_free":
                 largest = max(occupied)
-                for index in range(math.ceil(largest), 0, -1):
+                for index in range(math.floor(largest), 0, -1):
                     if index not in occupied:
                         return float(index)
-                return float(largest) + 1
+                return float(math.floor(largest) + 1)
             return 1.0
 
         if field == "series":
@@ -268,16 +268,14 @@ class _CategoriesMixin:
                 raise ValueError(
                     f"{field!r} is a {col['datatype']} column, not a series field"
                 )
-            name = col["name"]
-            values = self.load_custom_column(name)
-            token = "#" + col["label"]
+            label = col["label"].lower()
+            token = "#" + label
             if token not in self._custom_val_cache:
-                self._custom_val_cache[token] = values
+                self._custom_val_cache[token] = self.load_custom_column(col["name"])
+            values = self._custom_val_cache[token]
             index_map = {
                 book_id: extra
-                for book_id, extra in self._custom_val_cache.get(
-                    token + "_index", {}
-                ).items()
+                for book_id, extra in self._custom_series_indices.get(label, {}).items()
                 if values.get(book_id)
                 and values[book_id].lower() == (series or "").lower()
                 and isinstance(extra, (int, float))

@@ -175,6 +175,19 @@ class TestAnalytics(unittest.TestCase):
             ],
         )
 
+    def test_author_stats_unpipes_primary_author_names(self):
+        from unittest.mock import patch
+
+        rows = [
+            {"authors": ["Leckie| Ann"], "rating": None, "formats": []},
+            {"authors": ["Leckie, Ann"], "rating": None, "formats": []},
+        ]
+        with patch.object(self.db, "get_all_books", return_value=rows):
+            result = author_stats(self.db)
+        self.assertEqual(
+            [(row["author"], row["book_count"]) for row in result], [("Leckie, Ann", 2)]
+        )
+
     def test_authorless_books_are_skipped(self):
         # Book 4 has no author link, so it lands in no author's rollup;
         # Alice(2) + Bob(1) account for every authorable book.
@@ -241,6 +254,16 @@ class TestAnalytics(unittest.TestCase):
         self.assertEqual(dist, {3.0: 1, 4.0: 1, "unrated": 2})
         self.assertEqual(list(dist)[-1], "unrated")
 
+    def test_case_variants_of_one_wing_do_not_self_overlap(self):
+        self.assertEqual(vl_overlap(self.db, ["Wing A", "wing a"]), {})
+
+    def test_timeline_skips_calibre_timestamp_sentinels(self):
+        self.conn.execute("UPDATE books SET timestamp = '0101-01-01' WHERE id = 1")
+        self.conn.execute("UPDATE books SET timestamp = '0100-01-01' WHERE id = 2")
+        self.conn.commit()
+        self.db.refresh()
+        self.assertEqual(addition_timeline(self.db), {"2024-03": 1})
+
     def test_vl_overlap_multi_wing_only(self):
         # Wing A = tags:Fic → books 1, 3. Wing B = rating:>3 → books 1, 2
         # (8 and 6 on the 0-10 scale). Only book 1 is in both.
@@ -250,10 +273,6 @@ class TestAnalytics(unittest.TestCase):
         self.assertEqual(vl_overlap(self.db, ["Wing A"]), {})
         with self.assertRaises(ValueError):
             vl_overlap(self.db, ["No Such Wing"])
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class TestVlOverlapMaxArity(unittest.TestCase):
@@ -278,3 +297,7 @@ class TestVlOverlapMaxArity(unittest.TestCase):
         full = vl_overlap(_Db())
         self.assertEqual(len(full), 26)
         self.assertEqual(len(vl_overlap(_Db(), max_arity=3)), 10 + 10)
+
+
+if __name__ == "__main__":
+    unittest.main()
