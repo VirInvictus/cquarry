@@ -1159,7 +1159,11 @@ class SearchEngine:
         # the bare true/false presence test (Calibre's contains special
         # case, DS:849-855: exactly these two words; 'yes'/'checked' etc.
         # stay ordinary text to match)
-        if kind == CONTAINS and q.lower() in ("true", "false"):
+        if (
+            kind == CONTAINS
+            and not query.startswith("\\")
+            and q.lower() in ("true", "false")
+        ):
             want = q.lower() == "true"
             # Whitespace-only values are absent, exactly like upstream's
             # val.strip() check.
@@ -1323,7 +1327,7 @@ class SearchEngine:
         # the identifiers dict, i.e. the keys. The text loop below now does
         # the same; only the VALUES stay unswept.)
         ql = q.lower()
-        if kind == CONTAINS and ql in ("true", "false"):
+        if kind == CONTAINS and not query.startswith("\\") and ql in ("true", "false"):
             # Upstream's sequential loop (DS:848-866): per swept location,
             # the still-standing candidates are probed and the pool shrinks
             # by everything matched so far. `true` accumulates the present
@@ -1433,10 +1437,12 @@ class SearchEngine:
         return matches
 
     def _match_vl(self, name: str, candidates: set[int], seen: set[str]) -> set[int]:
-        key = "vl:" + name.lower()
+        key = "vl:" + name.strip().strip('"').strip().lower()
         if key in seen:
             raise ParseException(f"Recursive virtual library reference: {name!r}")
         expr = self.provider.vl_expression(name)
+        if expr is not None and not isinstance(expr, str):
+            raise ParseException(f"Invalid virtual library expression: {name!r}")
         if not expr:
             # Upstream's falsy probe: an EMPTY stored expression is "no
             # such virtual library" (db/search.py:672-675), while a
@@ -1466,6 +1472,8 @@ class SearchEngine:
         expr = self.provider.saved_search(name)
         if expr is None:
             raise ParseException(f"Unknown saved search: {name!r}")
+        if not isinstance(expr, str):
+            raise ParseException(f"Invalid saved search expression: {name!r}")
         # An empty/whitespace stored expression falls through to the
         # parse below and raises ParseException there, exactly like
         # upstream's evaluate_token -> _parse("") (issue #30).

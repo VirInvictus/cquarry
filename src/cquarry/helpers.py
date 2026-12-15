@@ -177,7 +177,7 @@ PER_LANGUAGE_TITLE_SORT_ARTICLES: dict[str, tuple[str, ...]] = {
 }
 
 _DEFAULT_ENG_TITLE_PAT = re.compile(r"^(A|The|An)\s+", re.IGNORECASE)
-_NEVER_MATCH_PAT = re.compile(r"^$")
+_NEVER_MATCH_PAT = re.compile(r"(?!)")
 
 
 @functools.lru_cache(maxsize=64)
@@ -381,7 +381,7 @@ def get_jpeg_size(filepath: str) -> tuple[int, int] | None:
                 # The frame must precede the first scan, EOI or another image.
                 if m in (0xDA, 0xD9, 0xD8):
                     return None
-                if 0xD0 <= m <= 0xD7:
+                if m == 0x01 or 0xD0 <= m <= 0xD7:
                     continue
                 seg = f.read(2)
                 if len(seg) < 2:
@@ -396,7 +396,7 @@ def get_jpeg_size(filepath: str) -> tuple[int, int] | None:
                     if len(payload) < 5:
                         return None
                     height, width = struct.unpack(">HH", payload[1:5])
-                    return width, height
+                    return (width, height) if width and height else None
                 f.seek(length - 2, os.SEEK_CUR)
     except Exception:
         return None
@@ -409,13 +409,13 @@ def get_png_size(filepath: str) -> tuple[int, int] | None:
             if f.read(8) != b"\x89PNG\r\n\x1a\n":
                 return None
             chunk = f.read(8)  # length(4) + type(4)
-            if len(chunk) < 8 or chunk[4:8] != b"IHDR":
+            if chunk != b"\x00\x00\x00\x0dIHDR":
                 return None
             wh = f.read(8)
             if len(wh) < 8:
                 return None
             width, height = struct.unpack(">II", wh)
-            return width, height
+            return (width, height) if width and height else None
     except Exception:
         return None
 
@@ -472,7 +472,8 @@ def strip_html(html: str | None) -> str:
         return ""
     from html import unescape
 
-    text = re.sub(r"(?is)<(script|style)\b.*?>.*?</\1>", " ", html)
+    text = re.sub(r"(?s)<!--.*?(?:-->|\Z)", " ", html)
+    text = re.sub(r"(?is)<(script|style)\b.*?>.*?</\1\s*>", " ", text)
     # Malformed converter HTML: an unterminated script/style block leaks its
     # whole body if only the paired-tag form is removed.
     text = re.sub(r"(?is)<(script|style)\b[^>]*>.*\Z", " ", text)
@@ -866,7 +867,7 @@ def _resolve_path(path: str | os.PathLike[str]) -> str | None:
     path = os.path.expanduser(path)
     if os.path.isdir(path):
         path = os.path.join(path, "metadata.db")
-    if os.path.exists(path):
+    if os.path.isfile(path):
         return os.path.abspath(path)
     return None
 
@@ -901,12 +902,12 @@ def find_db(explicit: str | os.PathLike[str] | None = None) -> str:
 
     # 2. Saved config
     saved = get_db_path()
-    if saved and os.path.exists(saved):
-        return saved
+    if isinstance(saved, str) and saved and (resolved := _resolve_path(saved)):
+        return resolved
 
     # 3. Default paths
     for p in DEFAULT_DB_PATHS:
-        if os.path.exists(p):
+        if os.path.isfile(p):
             path = os.path.abspath(p)
             _try_save_db_path(path)
             return path

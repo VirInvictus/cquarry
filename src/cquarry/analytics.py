@@ -17,7 +17,12 @@ from __future__ import annotations
 import itertools
 from typing import TYPE_CHECKING, Any
 
-from cquarry.helpers import calibre_rating_to_stars, normalize_author_display
+from cquarry.helpers import (
+    SENTINEL_DATE_PREFIXES,
+    calibre_rating_to_stars,
+    normalize_author_display,
+    unpipe_author,
+)
 
 if TYPE_CHECKING:
     from cquarry.db import CalibreDB
@@ -44,7 +49,7 @@ def addition_timeline(db: CalibreDB, granularity: str = "month") -> dict[str, in
     out: dict[str, int] = {}
     for b in db.get_all_books():
         ts = b["timestamp"] or ""
-        if not ts:
+        if not ts or ts.startswith(SENTINEL_DATE_PREFIXES):
             continue
         key = ts[:width]
         if not key[0].isdigit():
@@ -69,7 +74,9 @@ def author_stats(db: CalibreDB) -> list[dict[str, Any]]:
     for b in db.get_all_books():
         if not b["authors"]:
             continue
-        author = normalize_author_display(b["authors"], primary_only=True)
+        author = normalize_author_display(
+            [unpipe_author(a) for a in b["authors"]], primary_only=True
+        )
         ad = data.setdefault(author, {"count": 0, "ratings": [], "formats": set()})
         ad["count"] += 1
         stars = calibre_rating_to_stars(b["rating"])
@@ -198,14 +205,20 @@ def vl_overlap(
     """
     if names is None:
         names = sorted(db.get_virtual_libraries())
-    ids_by_wing: dict[str, set[int]] = {n: db.resolve_vl(n) for n in names}
+    ids_by_wing: dict[str, set[int]] = {}
+    seen: set[str] = set()
+    for name in names:
+        key = name.strip().strip('"').strip().lower()
+        if key not in seen:
+            ids_by_wing[name] = db.resolve_vl(name)
+            seen.add(key)
 
     wings_of: dict[int, list[str]] = {}
     for wing, ids in ids_by_wing.items():
         for book_id in ids:
             wings_of.setdefault(book_id, []).append(wing)
 
-    top = len(names) if max_arity is None else min(max_arity, len(names))
+    top = len(ids_by_wing) if max_arity is None else min(max_arity, len(ids_by_wing))
     out: dict[tuple[str, ...], list[int]] = {}
     for book_id, wings in wings_of.items():
         if len(wings) < 2:

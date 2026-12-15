@@ -670,6 +670,8 @@ class _AnnotationsMixin:
         first N of that ordering. Empty list on schemas predating the
         table, like every annotations read.
         """
+        if limit is not None and limit <= 0:
+            return []
         rows = self.get_annotations(book_id)
         out: list[dict[str, Any]] = []
         for row in rows:

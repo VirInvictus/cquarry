@@ -223,6 +223,18 @@ class TestIntegrity(unittest.TestCase):
     def test_find_low_res_covers(self):
         self.assertEqual(find_low_res_covers(self.db), {4: (100, 100)})
 
+    def test_find_duplicate_books_resolves_piped_primary_author(self):
+        from unittest.mock import patch
+
+        rows = [
+            {"id": 1, "title": "Book", "authors": ["Leckie| Ann"]},
+            {"id": 2, "title": "Book", "authors": ["Leckie, Ann"]},
+        ]
+        with patch.object(self.db, "get_all_books", return_value=rows):
+            self.assertEqual(
+                find_duplicate_books(self.db), {("book", "leckie, ann"): [1, 2]}
+            )
+
     def test_find_duplicate_books(self):
         self.assertEqual(
             find_duplicate_books(self.db), {("shared title", "alice"): [1, 4, 5]}
@@ -481,6 +493,27 @@ class TestCheckLibraryDisk(unittest.TestCase):
 
         shutil.rmtree(self.temp_dir)
 
+    def test_live_book_with_an_empty_path_is_reported_as_malformed(self):
+        from contextlib import closing
+
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute("UPDATE books SET path = '' WHERE id = 2")
+        self.db.refresh()
+        out = check_library_disk(self.db)
+        self.assertIn(2, [entry["book_id"] for entry in out["malformed_paths"]])
+        self.assertNotIn(2, [entry["book_id"] for entry in out["extra_titles"]])
+
+    def test_unreadable_root_reports_the_os_error(self):
+        from unittest.mock import patch
+
+        with patch(
+            "cquarry.integrity.os.listdir", side_effect=PermissionError("access denied")
+        ):
+            self.assertEqual(
+                check_library_disk(self.db)["failed_folders"][0]["error"],
+                "access denied",
+            )
+
     def test_the_extra_side_is_categorized(self):
         out = check_library_disk(self.db)
         # Book 1: the extensionless file is an extra file; the txt is a
@@ -604,10 +637,6 @@ class TestCheckLibraryDisk(unittest.TestCase):
         )
         # Empty Author remains a genuine extra author; the sidecars do not.
         self.assertEqual([e["path"] for e in out["extra_authors"]], ["Empty Author"])
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class TestBulkQueryShape(unittest.TestCase):
@@ -778,3 +807,7 @@ class TestBulkQueryShape(unittest.TestCase):
         report = check_library_disk(self.db)
         self.assertEqual(report["malformed_formats"], [])
         self.assertEqual(report["extra_formats"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()

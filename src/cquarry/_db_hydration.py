@@ -9,6 +9,7 @@ import os
 import re
 import sqlite3
 import stat
+import unicodedata
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
@@ -1291,13 +1292,17 @@ class _HydrationMixin:
         The bulk shape of :meth:`get_formats`'s keys (Carrel's residue trio):
         a web frontend rendering a whole shelf of format badges takes one
         cache pass instead of one call per book. Values are the same native
-        uppercase lists the hydrated rows carry; the map is cached like
-        them (a long-lived holder's ``refresh()`` covers it)."""
+        uppercase format codes as the per-book API. The result is copied
+        from a cache, which ``refresh()`` clears."""
         if self._all_formats_cache is None:
             self._all_formats_cache = {
-                b["id"]: list(b["formats"]) for b in self.get_all_books()
+                b["id"]: [fmt.upper() for fmt in b["formats"]]
+                for b in self.get_all_books()
             }
-        return self._all_formats_cache
+        return {
+            book_id: list(formats)
+            for book_id, formats in self._all_formats_cache.items()
+        }
 
     def get_entities(self, kind: str) -> list[dict[str, Any]]:
         """Entity rows with secondary columns and book counts.
@@ -1460,7 +1465,7 @@ class _HydrationMixin:
         """
 
         def _norm(s: str) -> str:
-            return re.sub(r"[^\w]", "", s, flags=re.UNICODE).lower()
+            return re.sub(r"[^\w]", "", unicodedata.normalize("NFC", s)).lower()
 
         def title_key(raw: str) -> str:
             if fuzzy_title:
