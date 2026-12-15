@@ -25,7 +25,13 @@ from cquarry._write_paths import (
 )
 from cquarry._write_prefs import _unframe_conversion_blob
 from cquarry._write_tx import _normalize_pubdate
-from cquarry.helpers import author_to_author_sort, sniff_image_format, title_sort
+from cquarry.helpers import (
+    _book_directory,
+    _format_file_path,
+    author_to_author_sort,
+    sniff_image_format,
+    title_sort,
+)
 
 if TYPE_CHECKING:
     from cquarry.db import CalibreDB
@@ -34,6 +40,7 @@ if TYPE_CHECKING:
 @dataclass(frozen=True)
 class _FormatSwap:
     book_id: int
+    fmt: str
     target: Path
     source: Path
     size: int
@@ -307,6 +314,18 @@ class _BooksMixin:
             self._touch_book(book_id)
             return True
 
+    def _has_pending_format_swap(self, book_id: int, fmt: str | None = None) -> bool:
+        return any(
+            isinstance(change, _FormatSwap)
+            and change.book_id == book_id
+            and (
+                fmt is None
+                or fmt == change.fmt
+                or (change.original is not None and fmt == f"ORIGINAL_{change.fmt}")
+            )
+            for change in self._pending_file_changes
+        )
+
     def remove_format(self, book_id: int, fmt: str) -> bool:
         """Drop a format row from ``data``. Returns True when removed.
 
@@ -317,10 +336,15 @@ class _BooksMixin:
         self._ensure_fts_attached()
         with self._write_tx():
             self._require_book(book_id)
+            fmt = fmt.strip().upper()
+            if self._has_pending_format_swap(book_id, fmt):
+                raise ValueError(
+                    "Remove the format in a separate batch from its replacement"
+                )
             before = self.conn.total_changes
             self.conn.execute(
                 "DELETE FROM data WHERE book = ? AND upper(format) = upper(?)",
-                (book_id, fmt.strip()),
+                (book_id, fmt),
             )
             changed = self.conn.total_changes > before
             if changed:
@@ -449,15 +473,8 @@ class _BooksMixin:
             if row is None or directory is None:
                 raise ValueError(f"book {book_id} has no catalogued {fmt} file")
             name = row["name"]
-            if not name or Path(name).name != name:
-                raise ValueError(f"invalid catalogued format name: {name!r}")
-            library = Path(self.db_path).parent.resolve()
-            target = Path(directory).resolve() / f"{name}.{fmt.lower()}"
-            if (
-                not target.is_relative_to(library)
-                or target.is_symlink()
-                or not target.is_file()
-            ):
+            target = Path(_format_file_path(directory, name, fmt))
+            if not target.is_file():
                 raise ValueError(f"invalid catalogued format path: {target}")
             if replacement.samefile(target):
                 raise ValueError(f"replacement is the catalogued file: {target}")
@@ -477,7 +494,7 @@ class _BooksMixin:
                 ).fetchone()
                 is None
             ):
-                original = target.with_suffix(f".{original_fmt.lower()}")
+                original = Path(_format_file_path(directory, name, original_fmt))
                 self.add_format(book_id, original_fmt, name, target.stat().st_size)
             self.set_format(book_id, fmt, name, size)
             # Older libraries have no pages table or predate these columns.
@@ -493,7 +510,7 @@ class _BooksMixin:
                 )
             self._pending_file_changes.append(
                 _FormatSwap(
-                    book_id, target, replacement, size, expected_digest, original
+                    book_id, fmt, target, replacement, size, expected_digest, original
                 )
             )
         return True
@@ -517,11 +534,11 @@ class _BooksMixin:
                 "JOIN books b ON b.id = d.book WHERE b.path != '' "
                 "AND d.name != '' AND d.format != ''"
             ).fetchall():
-                path = os.path.join(
-                    os.path.dirname(self.db_path),
-                    *rel_path.split("/"),
-                    name + "." + fmt.lower(),
-                )
+                try:
+                    directory = _book_directory(os.path.dirname(self.db_path), rel_path)
+                    path = _format_file_path(directory, name, fmt)
+                except ValueError:
+                    continue
                 if not os.path.isfile(path):
                     continue
                 actual = os.path.getsize(path)
@@ -635,6 +652,24 @@ class _BooksMixin:
             self._touch_book(book_id)
             return True
 
+    def _require_original_format_layout(self, book_id: int, fmt: str) -> None:
+        if (
+            self._has_deferred_layout_work(book_id, fmt)
+            or self._has_pending_format_swap(book_id, fmt)
+            or any(
+                isinstance(change, _PathRepair)
+                and change.book_id == book_id
+                and (
+                    change.affects_format(fmt)
+                    or change.affects_format(f"ORIGINAL_{fmt}")
+                )
+                for change in self._pending_file_changes
+            )
+        ):
+            raise ValueError(
+                "Change the original format in a separate batch from file or layout changes"
+            )
+
     def save_original_format(self, book_id: int, fmt: str) -> bool:
         """Save a copy of the format as ``ORIGINAL_<FMT>`` (upstream
         cache.py:1581), overwriting any previously saved original.
@@ -657,6 +692,7 @@ class _BooksMixin:
         self._ensure_fts_attached()
         with self.batch():
             self._require_book(book_id)
+            self._require_original_format_layout(book_id, fmt)
             src = self.conn.execute(
                 "SELECT id, name, uncompressed_size FROM data "
                 "WHERE book = ? AND upper(format) = ?",
@@ -667,7 +703,7 @@ class _BooksMixin:
             book_dir = self._book_dir_path(book_id)
             if book_dir is None:
                 return False
-            src_path = os.path.join(book_dir, f"{src['name']}.{fmt.lower()}")
+            src_path = _format_file_path(book_dir, src["name"], fmt)
             if not os.path.isfile(src_path):
                 return False
             with open(src_path, "rb") as f:
@@ -681,22 +717,20 @@ class _BooksMixin:
                 self.add_format(book_id, nfmt, src["name"], len(data))
             else:
                 self.set_format(book_id, nfmt, src["name"], len(data))
-                old_stem = orig["name"]
+                old_path = _format_file_path(book_dir, orig["name"], nfmt)
                 old_name = src["name"]
 
                 def _sweep_old_stem(
-                    book_dir=book_dir, old_stem=old_stem, old_name=old_name, nfmt=nfmt
+                    old_path=old_path, changed=orig["name"] != old_name
                 ):
-                    if old_stem != old_name:
+                    if changed:
                         with contextlib.suppress(OSError):
-                            os.unlink(
-                                os.path.join(book_dir, f"{old_stem}.{nfmt.lower()}")
-                            )
+                            os.unlink(old_path)
 
                 self._pending_post_commit.append(
                     ("book_fs_op", (book_id, fmt, _sweep_old_stem))
                 )
-            dest = os.path.join(book_dir, f"{src['name']}.{nfmt.lower()}")
+            dest = _format_file_path(book_dir, src["name"], nfmt)
 
             def _place_copy(dest=dest, data=data):
                 _place_bytes(data, dest)
@@ -725,6 +759,7 @@ class _BooksMixin:
         self._ensure_fts_attached()
         with self.batch():
             self._require_book(book_id)
+            self._require_original_format_layout(book_id, fmt)
             orig = self.conn.execute(
                 "SELECT id, name FROM data WHERE book = ? AND upper(format) = ?",
                 (book_id, nfmt),
@@ -734,7 +769,7 @@ class _BooksMixin:
             book_dir = self._book_dir_path(book_id)
             if book_dir is None:
                 return False
-            orig_path = os.path.join(book_dir, f"{orig['name']}.{nfmt.lower()}")
+            orig_path = _format_file_path(book_dir, orig["name"], nfmt)
             if not os.path.isfile(orig_path):
                 return False
             with open(orig_path, "rb") as f:
@@ -754,7 +789,7 @@ class _BooksMixin:
             # unconditionally -- INSERT OR IGNORE dedupes when the row
             # change already queued it.
             self._mark_fts_dirty(book_id, fmt)
-            dest = os.path.join(book_dir, f"{dest_stem}.{fmt.lower()}")
+            dest = _format_file_path(book_dir, dest_stem, fmt)
 
             def _swap(dest=dest, data=data, orig_path=orig_path):
                 _place_bytes(data, dest)
@@ -1384,6 +1419,10 @@ class _BooksMixin:
         self._ensure_fts_attached()
         with self._write_tx(flush=True):
             self._require_book(book_id)
+            if self._has_pending_format_swap(book_id):
+                raise ValueError(
+                    "Remove the book in a separate batch from its format replacement"
+                )
             # Capture the directory before the cascade: the row (and its
             # path) must exist to resolve it, and the fs step only runs
             # after a commit anyway.

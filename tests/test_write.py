@@ -4403,6 +4403,40 @@ class TestOriginalFormat(unittest.TestCase):
         finally:
             fts.close()
 
+    def test_queued_replacement_refuses_format_removal(self):
+        from pathlib import Path
+
+        replacement = Path(self.temp_dir) / "replacement.epub"
+        replacement.write_bytes(b"replacement")
+        with (
+            WritableCalibreDB(self.db_path) as wdb,
+            self.assertRaisesRegex(ValueError, "separate batch"),
+            wdb.batch(),
+        ):
+            wdb.replace_format_file(1, "EPUB", replacement)
+            wdb.remove_format(1, "epub")
+        self.assertEqual(self.read_file("One - Zed A. Writer.epub"), b"ORIGINAL-BYTES")
+        self.assertEqual(self._data(), [("EPUB", 11, "One - Zed A. Writer")])
+
+    def test_original_verbs_refuse_a_queued_replacement(self):
+        from pathlib import Path
+
+        replacement = Path(self.temp_dir) / "replacement.epub"
+        replacement.write_bytes(b"replacement")
+        with WritableCalibreDB(self.db_path) as wdb:
+            for verb, fmt in (
+                (wdb.save_original_format, "EPUB"),
+                (wdb.restore_original_format, "ORIGINAL_EPUB"),
+            ):
+                with (
+                    self.subTest(verb=verb.__name__),
+                    self.assertRaisesRegex(ValueError, "separate batch"),
+                    wdb.batch(),
+                ):
+                    wdb.replace_format_file(1, "EPUB", replacement)
+                    verb(1, fmt)
+        self.assertEqual(self.read_file("One - Zed A. Writer.epub"), b"ORIGINAL-BYTES")
+
     def test_replace_format_keeps_the_name_and_saves_an_original(self):
         from pathlib import Path
 
@@ -7618,6 +7652,38 @@ class TestBatchPostCommitOrder(_Batch3Fixture):
         self.assertFalse(
             os.path.exists(os.path.join(self.temp_dir, "Alice", "Renamed Doomed (2)"))
         )
+
+    def test_original_format_after_rename_refuses_the_batch(self):
+        with (
+            self._wdb() as wdb,
+            self.assertRaisesRegex(ValueError, "separate batch"),
+            wdb.batch(),
+        ):
+            wdb.update_title(1, "New Title")
+            wdb.save_original_format(1, "EPUB")
+        self.assertEqual(
+            self._sql("SELECT title FROM books WHERE id = 1"), [("Old Title",)]
+        )
+        self.assertEqual(
+            self._sql("SELECT format FROM data WHERE book = 1"), [("EPUB",)]
+        )
+
+    def test_queued_replacement_refuses_book_removal(self):
+        from pathlib import Path
+
+        replacement = Path(self.temp_dir) / "replacement.epub"
+        replacement.write_bytes(b"replacement")
+        with (
+            self._wdb() as wdb,
+            self.assertRaisesRegex(ValueError, "separate batch"),
+            wdb.batch(),
+        ):
+            wdb.replace_format_file(1, "EPUB", replacement)
+            wdb.remove_book(1, delete_files="trash")
+        self.assertEqual(
+            self._sql("SELECT title FROM books WHERE id = 1"), [("Old Title",)]
+        )
+        self.assertFalse((Path(self.temp_dir) / ".caltrash").exists())
 
     def test_original_format_then_rename_keeps_files_in_final_dir(self):
         with self._wdb() as wdb:

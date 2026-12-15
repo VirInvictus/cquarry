@@ -1,3 +1,11 @@
+## v2.1.2 (2026-12-15): Keep book paths and queued format changes consistent
+
+- Validate catalogued book directories and format names before opening or
+  moving files. Pathless books have no cover, and bulk path indexes skip
+  invalid catalogue rows (#93, #97).
+- Reject conflicting format replacement, removal, and original-format work
+  in the same batch before rows or files can get out of sync (#94).
+
 ## v2.1.1 (2026-12-13): Keep JPEG cover dimensions within the first image
 
 - Read JPEG cover dimensions only from a frame in the first image and

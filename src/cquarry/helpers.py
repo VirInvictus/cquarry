@@ -1,5 +1,6 @@
 import functools
 import math
+import ntpath
 import os
 
 # The undefined-date sentinel pair every Calibre library carries for
@@ -305,6 +306,27 @@ def _contained_path(base: str, *parts: str) -> str:
     if not child.resolve().is_relative_to(root.resolve()):
         raise ValueError(f"Path is outside its directory: {child}")
     return os.fspath(child)
+
+
+def _book_directory(library: str, book_path: str) -> str:
+    """Resolve a catalogued book directory under its original library."""
+    parts = safe_data_relpath(book_path)
+    if parts is None or any(ntpath.splitdrive(p)[0] or "\x00" in p for p in parts):
+        raise ValueError(f"Invalid library book directory: {book_path!r}")
+    return _contained_path(library, *parts)
+
+
+def _format_file_path(directory: str, name: str, fmt: str) -> str:
+    """Resolve a format filename from separate, single-component fields."""
+    for part in (name, fmt):
+        if (
+            not isinstance(part, str)
+            or not part.strip()
+            or part in (".", "..")
+            or any(char in part for char in "/\\\x00:")
+        ):
+            raise ValueError(f"Invalid catalogued format path: {name!r}, {fmt!r}")
+    return _contained_path(directory, f"{name}.{fmt.lower()}")
 
 
 def _data_directory(library: str, book_path: str) -> str:

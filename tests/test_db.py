@@ -425,6 +425,24 @@ class TestSingleEntityAndPaths(TestCalibreDB):
             db.get_format_path(999, "EPUB")
         db.close()
 
+    def test_pathless_book_has_no_cover_or_format_index_entry(self):
+        self.conn.execute("UPDATE books SET path = '' WHERE id = 1")
+        self.conn.commit()
+        with CalibreDB(self.db_path) as db:
+            self.assertIsNone(db.get_cover_path(1, verify=False))
+            self.assertIsNone(db.read_backup(1))
+            self.assertNotIn(1, db.format_path_index().values())
+            with self.assertRaises(ValueError):
+                db.get_format_path(1, "EPUB", verify=False)
+
+    def test_empty_format_stem_is_not_indexed(self):
+        self.conn.execute("UPDATE data SET name = '' WHERE book = 1")
+        self.conn.commit()
+        with CalibreDB(self.db_path) as db:
+            self.assertNotIn(1, db.format_path_index().values())
+            with self.assertRaises(ValueError):
+                db.get_formats(1)
+
     def test_preferences_defaults_without_rows(self):
         db = CalibreDB(self.db_path)
         self.assertEqual(db.get_saved_searches(), {})

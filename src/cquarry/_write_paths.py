@@ -11,7 +11,12 @@ import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
-from cquarry.helpers import sniff_image_format
+from cquarry.helpers import (
+    _book_directory,
+    _contained_path,
+    _format_file_path,
+    sniff_image_format,
+)
 
 _PATH_LIMIT = 100
 
@@ -188,15 +193,9 @@ class _PathRepair:
     def install(
         self, cleanup: contextlib.ExitStack, undo: contextlib.ExitStack
     ) -> None:
-        old = self.root / self.old_rel if self.old_rel else None
-        new = self.root / self.new_rel
-        for directory in (old, new):
-            if directory is not None and (
-                not directory.resolve().is_relative_to(self.root)
-                or directory.is_symlink()
-                or directory.parent.is_symlink()
-            ):
-                raise ValueError(f"Invalid library book directory: {directory}")
+        root = os.fspath(self.root)
+        old = Path(_book_directory(root, self.old_rel)) if self.old_rel else None
+        new = Path(_book_directory(root, self.new_rel))
 
         if (
             old != new
@@ -221,13 +220,11 @@ class _PathRepair:
                 cleanup.callback(_remove_empty_directory, old.parent)
 
         for fmt, name in self.renames:
-            if any(not part or Path(part).name != part for part in (name, fmt)):
-                raise ValueError(f"Invalid catalogued format path: {name}.{fmt}")
-            source = new / f"{name}.{fmt.lower()}"
-            target = new / f"{self.new_stem}.{fmt.lower()}"
-            if source.is_symlink() or not source.is_file():
+            source = Path(_format_file_path(os.fspath(new), name, fmt))
+            target = Path(_format_file_path(os.fspath(new), self.new_stem, fmt))
+            if not source.is_file():
                 raise ValueError(f"Catalogued format is missing or invalid: {source}")
-            if target.is_symlink() or (target.exists() and not target.samefile(source)):
+            if target.exists() and not target.samefile(source):
                 raise ValueError(f"Format destination is already occupied: {target}")
             os.rename(source, target)
             undo.callback(os.rename, target, source)
@@ -290,6 +287,8 @@ class _PathsMixin:
             book_dir = self._book_dir_path(book_id)
             if book_dir is None:
                 raise ValueError(f"Book {book_id} has no path to place a cover in")
+            _contained_path(book_dir, "cover.jpg")
+            _contained_path(book_dir, "cover.png")
             self.conn.execute(
                 "UPDATE books SET has_cover = 1, last_modified = ? WHERE id = ?",
                 (self._now(), book_id),
@@ -298,9 +297,9 @@ class _PathsMixin:
 
             def _place(book_dir, data=data):
                 os.makedirs(book_dir, exist_ok=True)
-                _place_bytes(data, os.path.join(book_dir, "cover.jpg"))
+                _place_bytes(data, _contained_path(book_dir, "cover.jpg"))
                 with contextlib.suppress(OSError):
-                    os.unlink(os.path.join(book_dir, "cover.png"))
+                    os.unlink(_contained_path(book_dir, "cover.png"))
 
             self._pending_post_commit.append(("cover", (book_dir, _place)))
         return True
@@ -324,11 +323,13 @@ class _PathsMixin:
                 self._mark_dirty(book_id)
 
             if book_dir is not None:
+                _contained_path(book_dir, "cover.jpg")
+                _contained_path(book_dir, "cover.png")
 
                 def _remove(book_dir):
                     for name in ("cover.jpg", "cover.png"):
                         with contextlib.suppress(OSError):
-                            os.unlink(os.path.join(book_dir, name))
+                            os.unlink(_contained_path(book_dir, name))
 
                 self._pending_post_commit.append(("cover", (book_dir, _remove)))
         return changed
@@ -340,7 +341,7 @@ class _PathsMixin:
         ).fetchone()
         if row is None or not row["path"]:
             return None
-        return os.path.join(os.path.dirname(self.db_path), row["path"])
+        return _book_directory(os.path.dirname(self.db_path), row["path"])
 
     def update_path(self, book_id: int) -> bool:
         """Repair a book's directory and format names using its stored metadata.
@@ -438,7 +439,8 @@ class _PathsMixin:
                 (old_rel, new_rel, book_id),
             ).fetchone():
                 raise ValueError(f"Book directory is already occupied: {new_rel}")
-        # SQL first: in-transaction, so a failed pass rolls the rows back.
+        self._relayout_directories(old_rel, new_rel, renames, new_stem)
+        # Update the rows in the transaction, so a failed pass rolls them back.
         self.conn.execute("UPDATE books SET path = ? WHERE id = ?", (new_rel, book_id))
         if renames and self._dup_map is not None:
             # Issue #26 (review pass): this UPDATE rewrites other books'
@@ -484,9 +486,12 @@ class _PathsMixin:
                     or any(f.upper() == fmt for f, _ in renames)
                 ):
                     return True
-            elif kind == "book_fs_op" and op[0] == book_id:
-                if fmt is None or op[1] is None or op[1] == fmt:
-                    return True
+            elif (
+                kind == "book_fs_op"
+                and op[0] == book_id
+                and (fmt is None or op[1] is None or op[1] == fmt)
+            ):
+                return True
         return False
 
     def _retarget_repaired_covers(self) -> None:
@@ -526,7 +531,8 @@ class _PathsMixin:
                     self._apply_relayout(op)
                 elif kind == "cover":
                     book_dir, apply = op
-                    apply(book_dir)
+                    root = os.path.dirname(self.db_path)
+                    apply(_book_directory(root, os.path.relpath(book_dir, root)))
                 elif kind == "book_fs_op":
                     _book_id, _fmt, apply = op
                     apply()
@@ -536,6 +542,17 @@ class _PathsMixin:
         finally:
             del pending[:completed]
 
+    def _relayout_directories(
+        self, old_rel: str, new_rel: str, renames: list[tuple[str, str]], new_stem: str
+    ) -> tuple[str | None, str]:
+        root = os.path.dirname(self.db_path)
+        old_dir = _book_directory(root, old_rel) if old_rel else None
+        new_dir = _book_directory(root, new_rel)
+        for fmt, name in renames:
+            _format_file_path(old_dir or new_dir, name, fmt)
+            _format_file_path(old_dir or new_dir, new_stem, fmt)
+        return old_dir, new_dir
+
     def _apply_relayout(self, op: tuple) -> None:
         """The filesystem half of one re-lay: dir rename, file renames,
         emptied-parent removal. Best-effort like upstream (a missing source
@@ -544,8 +561,9 @@ class _PathsMixin:
         cannot be a live book's directory)."""
         _book_id, old_rel, new_rel, renames, new_stem = op
         root = os.path.dirname(self.db_path)
-        old_dir = os.path.join(root, *old_rel.split("/")) if old_rel else None
-        new_dir = os.path.join(root, *new_rel.split("/"))
+        old_dir, new_dir = self._relayout_directories(
+            old_rel, new_rel, renames, new_stem
+        )
         if old_dir and os.path.exists(old_dir):
             if os.path.exists(new_dir) and os.path.samefile(old_dir, new_dir):
                 # Same directory under a case-differing spelling
@@ -576,8 +594,8 @@ class _PathsMixin:
         # Format files ride the dir rename; rename them to the new stem.
         if renames and os.path.isdir(new_dir):
             for fmt, old_name in renames:
-                src = os.path.join(new_dir, old_name + "." + fmt.lower())
-                dest = os.path.join(new_dir, new_stem + "." + fmt.lower())
+                src = _format_file_path(new_dir, old_name, fmt)
+                dest = _format_file_path(new_dir, new_stem, fmt)
                 if src == dest or not os.path.exists(src):
                     continue
                 if os.path.isfile(dest) and not os.path.samefile(src, dest):
@@ -601,17 +619,17 @@ class _PathsMixin:
                 os.replace(src, dest)
 
     def _remove_book_dir(self, book_id: int, book_dir: str, mode: str) -> None:
+        root = os.path.dirname(self.db_path)
+        book_dir = _book_directory(root, os.path.relpath(book_dir, root))
         if not os.path.isdir(book_dir):
             # Idempotent: a retried flush (an earlier pass's flush failure
             # leaves its queue populated) must not move or rmtree a
             # directory that is already gone.
             return
         if mode == "trash":
-            trash_b = os.path.join(
-                os.path.dirname(self.db_path), self._TRASH_DIR_NAME, "b"
-            )
+            trash_b = _contained_path(root, self._TRASH_DIR_NAME, "b")
+            dest = _contained_path(trash_b, str(book_id))
             os.makedirs(trash_b, exist_ok=True)
-            dest = os.path.join(trash_b, str(book_id))
             if os.path.exists(dest):
                 shutil.rmtree(dest, ignore_errors=True)
             shutil.move(book_dir, dest)
