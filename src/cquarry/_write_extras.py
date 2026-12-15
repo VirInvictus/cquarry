@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import os
 import shutil
-import tempfile
 
+from cquarry._atomic_files import _atomic_output
 from cquarry.helpers import _contained_path, _data_directory, safe_data_relpath
 
 
@@ -56,21 +56,15 @@ class _ExtrasMixin:
         # Write through a temp file + atomic replace: opening dest directly
         # truncated an existing file whenever the source read or the write
         # failed part way (upstream 9.17's add_extra_file fix).
-        with tempfile.TemporaryDirectory(
-            dir=os.path.dirname(dest), prefix=".cquarry-extra-"
-        ) as staging:
-            tmp = os.path.join(staging, "payload")
+        with _atomic_output(dest) as tmp:
             with open(tmp, "wb") as stage:
                 if isinstance(data, (str, os.PathLike)):
                     with open(data, "rb") as source:
                         shutil.copyfileobj(source, stage)
                 else:
                     stage.write(data)
-                stage.flush()
-                os.fsync(stage.fileno())
             if isinstance(data, (str, os.PathLike)):
                 shutil.copystat(data, tmp)
-            os.replace(tmp, dest)
         return os.path.relpath(dest, data_dir).replace(os.sep, "/")
 
     def _book_data_dir(self, book_id: int) -> str | None:

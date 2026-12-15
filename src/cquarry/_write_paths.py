@@ -486,8 +486,8 @@ class _PathsMixin:
         library = os.path.dirname(self.db_path)
         moves = {
             os.path.normcase(
-                os.path.normpath(os.path.join(library, change.old_rel))
-            ): os.path.join(library, change.new_rel)
+                os.path.normpath(_book_directory(library, change.old_rel))
+            ): _book_directory(library, change.new_rel)
             for change in self._pending_file_changes
             if isinstance(change, _PathRepair)
             and change.old_rel

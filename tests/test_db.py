@@ -2143,6 +2143,32 @@ class TestFTSSidecar(unittest.TestCase):
         self.assertEqual(self.db.search_book_text("café au"), {2: {"EPUB"}})
         self.assertEqual(self.db.search_book_text("quick cafe"), {1: {"EPUB"}})
 
+    def test_search_book_text_uses_an_iterable_cursor(self):
+        from unittest.mock import patch
+
+        class Sidecar:
+            def execute(self, sql, params):
+                return iter(
+                    (
+                        {
+                            "book": 1,
+                            "format": "epub",
+                            "searchable_text": "a searchable passage",
+                        },
+                        {
+                            "book": 2,
+                            "format": "pdf",
+                            "searchable_text": "a searchable passage",
+                        },
+                    )
+                )
+
+        with (
+            CalibreDB(self.db_path) as db,
+            patch.object(db, "_fts_connect", return_value=Sidecar()),
+        ):
+            self.assertEqual(db.search_book_text("searchable", ids={1}), {1: {"EPUB"}})
+
     def test_search_book_text_filters(self):
         self.assertEqual(self.db.search_book_text("cafe", fmt="mobi"), {})
         self.assertEqual(self.db.search_book_text("cafe", ids={1}), {1: {"EPUB"}})

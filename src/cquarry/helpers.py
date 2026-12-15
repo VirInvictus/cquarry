@@ -10,9 +10,9 @@ SENTINEL_DATE_PREFIXES = ("0101-01-01", "0100-01-01")
 import re
 import struct
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 from urllib.parse import quote
 from warnings import deprecated
 
@@ -316,6 +316,10 @@ def _book_directory(library: str, book_path: str) -> str:
     return _contained_path(library, *parts)
 
 
+def _book_file(library: str, book_path: str, filename: str) -> str:
+    return _contained_path(_book_directory(library, book_path), filename)
+
+
 def _format_file_path(directory: str, name: str, fmt: str) -> str:
     """Resolve a format filename from separate, single-component fields."""
     for part in (name, fmt):
@@ -330,10 +334,7 @@ def _format_file_path(directory: str, name: str, fmt: str) -> str:
 
 
 def _data_directory(library: str, book_path: str) -> str:
-    parts = safe_data_relpath(book_path)
-    if parts is None:
-        raise ValueError(f"Unsafe book directory: {book_path!r}")
-    return _contained_path(library, *parts, "data")
+    return _book_file(library, book_path, "data")
 
 
 @deprecated(
@@ -355,82 +356,89 @@ _JPEG_SOF_MARKERS = frozenset(
 )
 
 
-def get_jpeg_size(filepath: str) -> tuple[int, int] | None:
-    """Return a JPEG's (width, height) by seeking through its segment markers.
+def _jpeg_size_from_stream(f: BinaryIO) -> tuple[int, int] | None:
+    """Read JPEG markers after the SOI signature."""
+    while True:
+        byte = f.read(1)
+        if not byte:
+            return None
+        if byte != b"\xff":
+            continue
+        # Skip any fill 0xff bytes to land on the marker code.
+        marker = f.read(1)
+        while marker == b"\xff":
+            marker = f.read(1)
+        if not marker:
+            return None
+        m = marker[0]
+        # The frame must precede the first scan, EOI or another image.
+        if m in (0xDA, 0xD9, 0xD8):
+            return None
+        if m == 0x01 or 0xD0 <= m <= 0xD7:
+            continue
+        seg = f.read(2)
+        if len(seg) < 2:
+            return None
+        length = struct.unpack(">H", seg)[0]
+        if length < 2:
+            return None
+        if m in _JPEG_SOF_MARKERS:
+            if length < 7:  # two length bytes plus precision, height and width
+                return None
+            payload = f.read(5)  # precision(1) + height(2) + width(2)
+            if len(payload) < 5:
+                return None
+            height, width = struct.unpack(">HH", payload[1:5])
+            return (width, height) if width and height else None
+        f.seek(length - 2, os.SEEK_CUR)
 
-    Reads only segment headers, so a large EXIF/ICC block ahead of the SOF (which
-    a fixed 1 KB header read would miss) no longer hides the dimensions.
-    """
+
+def _png_size_from_stream(f: BinaryIO) -> tuple[int, int] | None:
+    """Read the PNG IHDR after the signature."""
+    chunk = f.read(8)  # length(4) + type(4)
+    if chunk != b"\x00\x00\x00\x0dIHDR":
+        return None
+    wh = f.read(8)
+    if len(wh) < 8:
+        return None
+    width, height = struct.unpack(">II", wh)
+    return (width, height) if width and height else None
+
+
+def get_jpeg_size(filepath: str) -> tuple[int, int] | None:
+    """Return JPEG dimensions by reading only its segment headers."""
     try:
         with open(filepath, "rb") as f:
-            if f.read(2) != b"\xff\xd8":
-                return None
-            while True:
-                byte = f.read(1)
-                if not byte:
-                    return None
-                if byte != b"\xff":
-                    continue
-                # Skip any fill 0xff bytes to land on the marker code.
-                marker = f.read(1)
-                while marker == b"\xff":
-                    marker = f.read(1)
-                if not marker:
-                    return None
-                m = marker[0]
-                # The frame must precede the first scan, EOI or another image.
-                if m in (0xDA, 0xD9, 0xD8):
-                    return None
-                if m == 0x01 or 0xD0 <= m <= 0xD7:
-                    continue
-                seg = f.read(2)
-                if len(seg) < 2:
-                    return None
-                length = struct.unpack(">H", seg)[0]
-                if length < 2:
-                    return None
-                if m in _JPEG_SOF_MARKERS:
-                    if length < 7:  # two length bytes plus precision, height and width
-                        return None
-                    payload = f.read(5)  # precision(1) + height(2) + width(2)
-                    if len(payload) < 5:
-                        return None
-                    height, width = struct.unpack(">HH", payload[1:5])
-                    return (width, height) if width and height else None
-                f.seek(length - 2, os.SEEK_CUR)
+            if f.read(2) == b"\xff\xd8":
+                return _jpeg_size_from_stream(f)
     except Exception:
         return None
+    return None
 
 
 def get_png_size(filepath: str) -> tuple[int, int] | None:
     """Return a PNG's (width, height) from its IHDR chunk."""
     try:
         with open(filepath, "rb") as f:
-            if f.read(8) != b"\x89PNG\r\n\x1a\n":
-                return None
-            chunk = f.read(8)  # length(4) + type(4)
-            if chunk != b"\x00\x00\x00\x0dIHDR":
-                return None
-            wh = f.read(8)
-            if len(wh) < 8:
-                return None
-            width, height = struct.unpack(">II", wh)
-            return (width, height) if width and height else None
+            if f.read(8) == b"\x89PNG\r\n\x1a\n":
+                return _png_size_from_stream(f)
     except Exception:
         return None
+    return None
 
 
 def get_image_size(filepath: str) -> tuple[int, int] | None:
-    """Return (width, height) for a JPEG or PNG, sniffing the format by signature."""
+    """Read dimensions from the same stream used to identify a JPEG or PNG."""
     try:
         with open(filepath, "rb") as f:
             sig = f.read(8)
-    except OSError:
+            if sig.startswith(b"\xff\xd8"):
+                f.seek(2)
+                return _jpeg_size_from_stream(f)
+            if sig == b"\x89PNG\r\n\x1a\n":
+                return _png_size_from_stream(f)
+    except Exception:
         return None
-    if sig[:2] == b"\xff\xd8":
-        return get_jpeg_size(filepath)
-    if sig == b"\x89PNG\r\n\x1a\n":
-        return get_png_size(filepath)
     return None
 
 
@@ -501,6 +509,12 @@ def tags_to_tree(tags: list[str]) -> dict[str, Any]:
     return tree
 
 
+def _tag_prefixes(tag: str) -> Iterator[str]:
+    parts = [part for part in str(tag).split(".") if part]
+    for end in range(1, len(parts) + 1):
+        yield ".".join(parts[:end])
+
+
 def tag_rollup(counts: dict[str, int]) -> dict[str, int]:
     """Roll up leaf/partial dot-path counts into subtree totals.
 
@@ -515,9 +529,7 @@ def tag_rollup(counts: dict[str, int]) -> dict[str, int]:
     """
     out: dict[str, int] = {}
     for path, n in (counts or {}).items():
-        parts = [p for p in str(path).split(".") if p]
-        for i in range(1, len(parts) + 1):
-            key = ".".join(parts[:i])
+        for key in _tag_prefixes(path):
             out[key] = out.get(key, 0) + n
     return out
 

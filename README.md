@@ -153,14 +153,15 @@ The full per-method reference lives in [API.md](API.md). One line per module:
 
 ## Development
 
+Run the suite from the checkout with Python 3.14 or later.
+
 ```sh
-python -m pytest tests/           # full suite
-python -m pytest tests/ -v        # verbose
+PYTHONPATH=src python -m unittest discover -s tests
 ```
 
-Run with `PYTHONPATH=src` to exercise this checkout rather than any installed copy.
-
-Ten test modules: `test_db.py` (CalibreDB against fixture databases), `test_helpers.py` (utility functions), `test_search.py` (parser, matcher, and integration tests), `test_write.py` (opt-in write module with trigger-hazard fixtures), `test_integrity.py` (library integrity predicates), `test_analytics.py` (analytics derivations), `test_annotations.py` (EPUB CFI sort keys and ChapterGroup Markdown export), `test_config.py`, `test_coverage_fills.py`, and `test_version_sync.py` (the eight-carrier version guard).
+CI also runs `PYTHONPATH=src python -m pytest tests/ -q` on Python 3.15.
+The test suite checks the seven version files. The publish workflow also
+checks the release tag against the package version.
 
 See [spec.md](spec.md) for the full contract and [roadmap.md](roadmap.md) for planned work.
 

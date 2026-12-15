@@ -484,18 +484,17 @@ class _AnnotationsMixin:
             sql += " WHERE upper(format) = upper(?)"
             params = (fmt,)
         sql += " ORDER BY book, format"
-        try:
-            rows = conn.execute(sql, params).fetchall()
-        except sqlite3.OperationalError:
-            return {}
         q = _fold(query)
         out: dict[int, set[str]] = {}
-        for row in rows:
-            if ids is not None and row["book"] not in ids:
-                continue
-            text = row["searchable_text"]
-            if text and q in _fold(text):
-                out.setdefault(row["book"], set()).add(row["format"].upper())
+        try:
+            for row in conn.execute(sql, params):
+                if ids is not None and row["book"] not in ids:
+                    continue
+                text = row["searchable_text"]
+                if text and q in _fold(text):
+                    out.setdefault(row["book"], set()).add(row["format"].upper())
+        except sqlite3.OperationalError:
+            return {}
         return out
 
     def _annotations_text(self, book_id: int) -> str:

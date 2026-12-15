@@ -1,3 +1,14 @@
+## v2.1.5 (2026-12-15): Reduce search scans and reconcile the API guides
+
+- Reuse candidate sets for eligible virtual-library and saved-search
+  expressions. Stream book-text rows, fold identifier queries once, and
+  read cover headers through a single file handle (#107).
+- Reuse book path checks, atomic file staging, exact text matching,
+  date setters, and tag prefix logic across internal callers (#111).
+- Bring API signatures and search examples into line with the code.
+  Summarize shipped parity work in the roadmap and put the standard
+  library test command in the README (#109, #110).
+
 ## v2.1.4 (2026-12-15): Correct search and catalogue read edge cases
 
 - Keep custom series indices separate from real columns with a matching

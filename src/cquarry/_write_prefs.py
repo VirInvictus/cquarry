@@ -7,7 +7,6 @@ import json
 import math
 import os
 import time
-from datetime import datetime
 from typing import Any
 
 from cquarry._atomic_files import _atomic_output
@@ -68,33 +67,16 @@ class _PrefsMixin:
         rewrites this on every GUI close, so a cquarry-written copy is a
         snapshot, not an authority.
         """
-        prefs = {k: v for k, v in self._write_preferences_dump().items()}
+        prefs = self._write_preferences_dump()
         path = os.path.join(
             os.path.dirname(self.db_path), "metadata_db_prefs_backup.json"
         )
-
-        def _to_json(obj):
-            if isinstance(obj, set):
-                return {"__class__": "set", "__value__": tuple(obj)}
-            if isinstance(obj, datetime):
-                return {
-                    "__class__": "datetime.datetime",
-                    "__value__": obj.isoformat(),
-                }
-            if isinstance(obj, bytearray):
-                import base64
-
-                return {
-                    "__class__": "bytearray",
-                    "__value__": base64.standard_b64encode(bytes(obj)).decode("ascii"),
-                }
-            raise TypeError(repr(obj) + " is not JSON serializable")
 
         with (
             _atomic_output(path, preserve_mode=True) as payload,
             open(payload, "w", encoding="utf-8") as f,
         ):
-            json.dump(prefs, f, indent=2, default=_to_json)
+            json.dump(prefs, f, indent=2)
         return path
 
     def _write_preferences_dump(self) -> dict[str, Any]:

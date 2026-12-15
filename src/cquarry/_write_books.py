@@ -28,6 +28,7 @@ from cquarry._write_prefs import _unframe_conversion_blob
 from cquarry._write_tx import _normalize_pubdate
 from cquarry.helpers import (
     _book_directory,
+    _contained_path,
     _format_file_path,
     author_to_author_sort,
     sniff_image_format,
@@ -983,7 +984,7 @@ class _BooksMixin:
                 # belong to any live book; a leftover orphan from a crashed
                 # prior attempt is absorbed (and removed wholesale if this
                 # attempt fails).
-                book_dir = os.path.join(os.path.dirname(self.db_path), rel_path)
+                book_dir = _book_directory(os.path.dirname(self.db_path), rel_path)
                 os.makedirs(book_dir, exist_ok=True)
                 # Batch-scoped compensation: the outermost batch's failed
                 # exit removes every directory created inside the pass
@@ -992,9 +993,7 @@ class _BooksMixin:
                 self._batch_dirs.append(book_dir)
                 for fmt, src, ext, _size in fmt_entries:
                     stem = _construct_file_name(title, first_author, len(ext) + 1)
-                    placed = _place_stream(
-                        src, os.path.join(book_dir, f"{stem}.{ext.lower()}")
-                    )
+                    placed = _place_stream(src, _format_file_path(book_dir, stem, ext))
                     self.conn.execute(
                         "INSERT INTO data (book, format, uncompressed_size, name) "
                         "VALUES (?, ?, ?, ?)",
@@ -1018,7 +1017,7 @@ class _BooksMixin:
                 if cover_data is not None and cover_ext is not None:
                     # Always cover.jpg (upstream's COVER_FILE_NAME); the
                     # sniffed extension only validated the bytes (issue #10).
-                    _place_bytes(cover_data, os.path.join(book_dir, "cover.jpg"))
+                    _place_bytes(cover_data, _contained_path(book_dir, "cover.jpg"))
                     self.conn.execute(
                         "UPDATE books SET has_cover = 1 WHERE id = ?", (book_id,)
                     )
@@ -1197,7 +1196,12 @@ class _BooksMixin:
                 ).fetchone()
                 if not path or not path[0] or not name:
                     continue
-                existing = os.path.join(root, path[0], name + "." + fmt.lower())
+                try:
+                    existing = _format_file_path(
+                        _book_directory(root, path[0]), name, fmt
+                    )
+                except ValueError:
+                    continue
                 if os.path.isfile(existing) and filecmp.cmp(
                     src, existing, shallow=False
                 ):

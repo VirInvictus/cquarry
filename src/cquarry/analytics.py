@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 
 from cquarry.helpers import (
     SENTINEL_DATE_PREFIXES,
+    _tag_prefixes,
     calibre_rating_to_stars,
     normalize_author_display,
     unpipe_author,
@@ -127,9 +128,7 @@ def genre_distribution(db: CalibreDB) -> dict[str, float]:
             continue
         seen: set[str] = set()
         for tag in b["tags"]:
-            parts = [p for p in str(tag).split(".") if p]
-            for i in range(1, len(parts) + 1):
-                seen.add(".".join(parts[:i]))
+            seen.update(_tag_prefixes(tag))
         for key in seen:
             counts[key] = counts.get(key, 0) + 1
 

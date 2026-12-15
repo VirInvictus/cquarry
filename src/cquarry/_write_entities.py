@@ -1442,19 +1442,7 @@ class _EntitiesMixin:
         undefined-date sentinel, which Calibre and the search engine both
         treat as "no pubdate".
         """
-        new = _normalize_pubdate(value)
-        with self._write_tx():
-            self._require_book(book_id)
-            row = self.conn.execute(
-                "SELECT pubdate FROM books WHERE id = ?", (book_id,)
-            ).fetchone()
-            if _same_instant(row["pubdate"] if row else None, new):
-                return False
-            self.conn.execute(
-                "UPDATE books SET pubdate = ? WHERE id = ?", (new, book_id)
-            )
-            self._touch_book(book_id)
-            return True
+        return self._set_book_date_column(book_id, "pubdate", value)
 
     def set_author_sort(self, book_id: int, value: str) -> bool:
         """Override the book's ``author_sort`` string verbatim.
@@ -1485,16 +1473,21 @@ class _EntitiesMixin:
         an honest no-op). Note the search grammar's bare ``timestamp``
         location reads this column; Calibre sorts "recently added" by it.
         """
+        return self._set_book_date_column(book_id, "timestamp", value)
+
+    def _set_book_date_column(
+        self, book_id: int, column: str, value: str | date | datetime | None
+    ) -> bool:
         new = _normalize_pubdate(value)
         with self._write_tx():
             self._require_book(book_id)
             row = self.conn.execute(
-                "SELECT timestamp FROM books WHERE id = ?", (book_id,)
+                f"SELECT {column} FROM books WHERE id = ?", (book_id,)
             ).fetchone()
-            if _same_instant(row["timestamp"] if row else None, new):
+            if _same_instant(row[0] if row else None, new):
                 return False
             self.conn.execute(
-                "UPDATE books SET timestamp = ? WHERE id = ?", (new, book_id)
+                f"UPDATE books SET {column} = ? WHERE id = ?", (new, book_id)
             )
             self._touch_book(book_id)
             return True
