@@ -6,6 +6,7 @@ import json
 import math
 import re
 import sqlite3
+from collections.abc import Iterable
 from typing import Any, Literal
 
 from cquarry._write_tx import _normalize_pubdate, _normalize_ws
@@ -67,6 +68,146 @@ class _CustomColumnsMixin:
             f"#{meta['label']} has an empty enumeration (display.enum_values "
             "is missing or []); no value is writable"
         )
+
+    def _edit_custom_item(
+        self,
+        label: str,
+        old: str,
+        new: str | None,
+        scope: Iterable[int] | None,
+        split_multi: bool,
+        use_series_preference: bool,
+    ) -> int:
+        old = _normalize_ws(old)
+        if not old:
+            raise ValueError("Entity name must not be empty")
+        selected = set(scope) if scope is not None else None
+        with self.batch():
+            meta = self._custom_column_meta(label)
+            datatype = str(meta["datatype"]).lower()
+            if (
+                datatype not in {"text", "series", "enumeration"}
+                or not meta["editable"]
+            ):
+                raise ValueError(
+                    f"{label} must be an editable text, series, or enumeration column"
+                )
+            custom_id = int(meta["id"])
+            table = f"custom_column_{custom_id}"
+            links = f"books_custom_column_{custom_id}_link"
+            if not self._table_exists(links):
+                raise ValueError(f"{label} does not have normalized item storage")
+            source = self._resolve_entity_row(table, "value", old, columns="id, value")
+            if source is None:
+                if new is None:
+                    return 0
+                raise ValueError(f"No {label} row matching {old!r}")
+            source_id = source["id"]
+            linked = [
+                book_id
+                for (book_id,) in self.conn.execute(
+                    f"SELECT book FROM {links} WHERE value = ? ORDER BY book",
+                    (source_id,),
+                )
+            ]
+            books = [
+                book_id for book_id in linked if selected is None or book_id in selected
+            ]
+            if not books:
+                return 0
+            if new is None:
+                self.conn.executemany(
+                    f"DELETE FROM {links} WHERE book = ? AND value = ?",
+                    ((book_id, source_id) for book_id in books),
+                )
+                self._prune_entity_item(table, links, "value", source_id)
+                for book_id in books:
+                    self._touch_book(book_id)
+                return len(books)
+            parts = [new]
+            if split_multi and meta["is_multiple"] and datatype == "text":
+                separator = "&" if (meta.get("display") or {}).get("is_names") else ","
+                parts = new.split(separator)
+            values = list(
+                dict.fromkeys(value for part in parts if (value := _normalize_ws(part)))
+            )
+            if not values:
+                raise ValueError("Entity names must not be empty")
+            if datatype == "enumeration":
+                self._validate_enum(meta, values[0])
+            resolved = {
+                value: self._resolve_entity_row(table, "value", value)
+                for value in values
+            }
+            if len(values) == 1:
+                value = values[0]
+                target = resolved[value]
+                same = target is not None and target["id"] == source_id
+                if same and value == source["value"]:
+                    return 0
+                if len(books) == len(linked) and (target is None or same):
+                    self.conn.execute(
+                        f"UPDATE {table} SET value = ? WHERE id = ?", (value, source_id)
+                    )
+                    for book_id in books:
+                        self._touch_book(book_id)
+                    return len(books)
+                if same:
+                    raise ValueError(
+                        "A case-only rename of a shared item requires all linked books"
+                    )
+            targets: set[int] = set()
+            for value, row in resolved.items():
+                if row is None:
+                    # Another spelling in the same split may have just inserted this item.
+                    row = self._resolve_entity_row(table, "value", value)
+                target_id = (
+                    row["id"]
+                    if row is not None
+                    else self.conn.execute(
+                        f"INSERT INTO {table} (value) VALUES (?)", (value,)
+                    ).lastrowid
+                )
+                targets.add(target_id)
+            changed = 0
+            for book_id in books:
+                before = self.conn.total_changes
+                if meta["is_multiple"]:
+                    self.conn.executemany(
+                        f"INSERT OR IGNORE INTO {links}(book, value) VALUES (?, ?)",
+                        (
+                            (book_id, target)
+                            for target in targets
+                            if target != source_id
+                        ),
+                    )
+                    if source_id not in targets:
+                        self.conn.execute(
+                            f"DELETE FROM {links} WHERE book = ? AND value = ?",
+                            (book_id, source_id),
+                        )
+                else:
+                    self.conn.execute(
+                        f"UPDATE {links} SET value = ? WHERE book = ? AND value = ?",
+                        (next(iter(targets)), book_id, source_id),
+                    )
+                if self.conn.total_changes != before:
+                    self._touch_book(book_id)
+                    changed += 1
+            if (
+                datatype == "series"
+                and use_series_preference
+                and any(row is not None for row in resolved.values())
+            ):
+                self._renumber_series_items(
+                    links,
+                    "value",
+                    next(iter(targets)),
+                    books,
+                    self._series_write_preference(),
+                )
+            self._prune_entity_item(table, links, "value", source_id)
+            return changed
 
     def set_custom_column(
         self,

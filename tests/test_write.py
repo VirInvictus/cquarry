@@ -2670,6 +2670,122 @@ class TestAddBook(_WriteSideFixture, unittest.TestCase):
         with CalibreDB(self.db_path) as db:
             self.assertEqual(db.field(2, "#story_arc_index"), 8.0)
 
+    def test_scoped_custom_item_rename_split_and_remove(self):
+        with self._wdb() as wdb:
+            wdb.set_custom_column(1, "audience", ["Old", "Second"])
+            wdb.set_custom_column(2, "audience", ["Old"])
+            self.assertEqual(
+                wdb.rename_entity(
+                    "#Audience",
+                    "Old",
+                    "First, Second",
+                    restrict_to_book_ids=[1],
+                    split_multi=True,
+                ),
+                1,
+            )
+            self.assertEqual(
+                wdb.remove_entity_everywhere(
+                    "#audience", "Old", restrict_to_book_ids=[1]
+                ),
+                0,
+            )
+            self.assertEqual(
+                wdb.remove_entity_everywhere(
+                    "#audience", "Old", restrict_to_book_ids=[2]
+                ),
+                1,
+            )
+            wdb.set_tags(1, ["Literal"])
+            wdb.set_tags(2, ["Literal"])
+            self.assertEqual(
+                wdb.rename_entity(
+                    "tags",
+                    "Literal",
+                    "Alpha, Beta",
+                    restrict_to_book_ids=[1],
+                    split_multi=True,
+                ),
+                1,
+            )
+            self.assertEqual(
+                wdb.remove_entity_everywhere(
+                    "tags", "Literal", restrict_to_book_ids=[]
+                ),
+                0,
+            )
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(set(db.field(1, "#audience")), {"First", "Second"})
+            self.assertFalse(db.field(2, "#audience"))
+            self.assertEqual(set(db.field(1, "tags")), {"Alpha", "Beta"})
+            self.assertEqual(db.field(2, "tags"), ["Literal"])
+
+    def test_scoped_enum_rename_and_builtin_series_use_preference(self):
+        with self._wdb() as wdb:
+            wdb.set_custom_column(1, "status", "Read")
+            wdb.set_custom_column(2, "status", "Read")
+            with self.assertRaises(ValueError):
+                wdb.rename_entity("#status", "Read", None)
+            with self.assertRaisesRegex(ValueError, "enumeration"):
+                wdb.rename_entity("#status", "Read", "Unknown")
+            self.assertEqual(
+                wdb.rename_entity(
+                    "#status", "Read", "Reading", restrict_to_book_ids=[1]
+                ),
+                1,
+            )
+            with wdb.batch():
+                wdb.conn.execute(
+                    "CREATE TABLE IF NOT EXISTS preferences (id INTEGER PRIMARY KEY, key TEXT UNIQUE, val TEXT)"
+                )
+                wdb.conn.execute(
+                    "INSERT OR REPLACE INTO preferences (key, val) VALUES (?, ?)",
+                    ("series_index_auto_increment", json.dumps("no_change")),
+                )
+            wdb.set_series(1, "Source", 20)
+            wdb.set_series(2, "Target", 7)
+            wdb.rename_entity("series", "Source", "Target", use_series_preference=True)
+        self.assertEqual(
+            self._sql2("SELECT series_index FROM books ORDER BY id"), [(20.0,), (7.0,)]
+        )
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(db.field(1, "#status"), "Reading")
+            self.assertEqual(db.field(2, "#status"), "Read")
+
+    def test_custom_series_renames_use_preference_and_are_rollback_safe(self):
+        with self._wdb() as wdb:
+            wdb.create_custom_column("story_arc", "Arc", "series")
+            wdb.set_custom_column(1, "story_arc", "Origin", series_index=20)
+            wdb.set_custom_column(2, "story_arc", "Destination", series_index=3)
+            with wdb.batch():
+                wdb.conn.execute(
+                    "CREATE TABLE IF NOT EXISTS preferences (id INTEGER PRIMARY KEY, key TEXT UNIQUE, val TEXT)"
+                )
+                wdb.conn.execute(
+                    "INSERT OR REPLACE INTO preferences (key, val) VALUES (?, ?)",
+                    ("series_index_auto_increment", json.dumps("first_free")),
+                )
+            with self.assertRaisesRegex(RuntimeError, "abort"), wdb.batch():
+                wdb.rename_entity(
+                    "#story_arc", "Origin", "Destination", use_series_preference=True
+                )
+                raise RuntimeError("abort")
+            with CalibreDB(self.db_path) as db:
+                self.assertEqual(db.field(1, "#story_arc_index"), 20.0)
+            self.assertEqual(
+                wdb.rename_entity(
+                    "#story_arc",
+                    "Origin",
+                    "Destination",
+                    use_series_preference=True,
+                ),
+                1,
+            )
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(db.field(1, "#story_arc"), "Destination")
+            self.assertEqual(db.field(1, "#story_arc_index"), 1.0)
+            self.assertEqual(db.field(2, "#story_arc_index"), 3.0)
+
     def test_add_book_three_token_author_has_no_mid_comma(self):
         # Issue #11 (the phase-2 import's report): the flip's assembly
         # comma-joined every token ("Kemp, Paul, S.") where upstream
