@@ -666,7 +666,9 @@ class _EntitiesMixin:
         old: str,
         new: str,
         *,
-        restrict_to_book_ids: list[int] | None = None,
+        restrict_to_book_ids: Iterable[int] | None = None,
+        split_multi: bool = False,
+        use_series_preference: bool = False,
     ) -> int:
         """Rename an author, series, publisher, or tag, optionally within a scope.
 
@@ -694,11 +696,20 @@ class _EntitiesMixin:
         Raises ValueError for an unknown kind, an empty name, an
         unrepresentable partial rename, or when no row matches ``old``.
         """
+        if kind.startswith("#"):
+            new = new.strip() if isinstance(new, str) else ""
+            if not new:
+                raise ValueError("Entity names must not be empty")
+            return self._edit_custom_item(
+                kind, old, new, restrict_to_book_ids, split_multi, use_series_preference
+            )
         table, name_col, fk = self._entity_name_table(kind)
         old = old.strip() if isinstance(old, str) else ""
         new = new.strip() if isinstance(new, str) else ""
         if not old or not new:
             raise ValueError("Entity names must not be empty")
+        if split_multi and kind == "tags":
+            return self._split_tag_item(old, new, restrict_to_book_ids)
         affected: list[int] = []
 
         with self.batch():
@@ -729,6 +740,11 @@ class _EntitiesMixin:
                         f"AND id != ?",
                         (piped_new, row["id"]),
                     ).fetchone()
+            series_policy = (
+                self._series_write_preference()
+                if table == "series" and other is not None and use_series_preference
+                else None
+            )
             linked = [
                 r["book"]
                 for r in self.conn.execute(
@@ -761,8 +777,14 @@ class _EntitiesMixin:
                     row["id"],
                     survivor,
                     affected,
-                    renumber_series=table == "series" and other is not None,
+                    renumber_series=table == "series"
+                    and other is not None
+                    and not use_series_preference,
                 )
+                if table == "series" and other is not None and use_series_preference:
+                    self._renumber_series_items(
+                        "books_series_link", "series", survivor, affected, series_policy
+                    )
             elif other is not None:
                 survivor = other["id"]
                 # Drop links that would collide with the survivor's
@@ -777,7 +799,11 @@ class _EntitiesMixin:
                     (survivor, row["id"]),
                 )
                 self.conn.execute(f"DELETE FROM {table} WHERE id = ?", (row["id"],))
-                if table == "series":
+                if table == "series" and use_series_preference:
+                    self._renumber_series_items(
+                        "books_series_link", "series", survivor, affected, series_policy
+                    )
+                elif table == "series":
                     for book_id in affected:
                         # Next free index over the survivor's OTHER books
                         # (the moving book's stale index must not count).
@@ -851,7 +877,9 @@ class _EntitiesMixin:
                 )
                 next_index += 1
 
-    def remove_entity_everywhere(self, kind: str, name: str) -> int:
+    def remove_entity_everywhere(
+        self, kind: str, name: str, *, restrict_to_book_ids: Iterable[int] | None = None
+    ) -> int:
         """Remove an author, series, publisher, or tag from every book.
 
         Resolves ``name`` case-insensitively (authors also try the piped
@@ -863,9 +891,15 @@ class _EntitiesMixin:
         real libraries; 1.0 is the schema's no-series value); for authors
         the books' ``author_sort`` is recomputed from the remaining
         authors and the on-disk layout re-lays (fs after the commit).
-        Returns the number of affected books; a name matching no row is
-        an honest 0.
+        Pass ``restrict_to_book_ids`` to unlink only the selected books.
+        The item row is pruned after its final link is gone. Returns the
+        number of affected books.
         """
+        if kind.startswith("#"):
+            return self._edit_custom_item(
+                kind, name, None, restrict_to_book_ids, False, False
+            )
+        scope = set(restrict_to_book_ids) if restrict_to_book_ids is not None else None
         table, name_col, fk = self._entity_name_table(kind)
         name = name.strip() if isinstance(name, str) else ""
         if not name:
@@ -884,16 +918,20 @@ class _EntitiesMixin:
                     (row["id"],),
                 )
             ]
-            self.conn.execute(
-                f"DELETE FROM books_{table}_link WHERE {fk} = ?", (row["id"],)
+            if scope is not None:
+                affected = [book_id for book_id in affected if book_id in scope]
+                if not affected:
+                    return 0
+            self.conn.executemany(
+                f"DELETE FROM books_{table}_link WHERE {fk} = ? AND book = ?",
+                ((row["id"], book_id) for book_id in affected),
             )
-            if kind == "series" and affected:
-                self.conn.execute(
-                    f"UPDATE books SET series_index = 1.0 WHERE id IN "
-                    f"({','.join('?' * len(affected))})",
-                    affected,
+            if kind == "series":
+                self.conn.executemany(
+                    "UPDATE books SET series_index = 1.0 WHERE id = ?",
+                    ((book_id,) for book_id in affected),
                 )
-            self.conn.execute(f"DELETE FROM {table} WHERE id = ?", (row["id"],))
+            self._prune_entity_item(table, f"books_{table}_link", fk, row["id"])
             for book_id in affected:
                 if kind == "authors":
                     self._recompute_books_author_sort(book_id)
@@ -909,6 +947,83 @@ class _EntitiesMixin:
                         self._first_author_name(book_id),
                     )
         return len(affected)
+
+    def _prune_entity_item(self, table: str, links: str, fk: str, item_id: int) -> None:
+        self.conn.execute(
+            f"DELETE FROM {table} WHERE id = ? AND NOT EXISTS "
+            f"(SELECT 1 FROM {links} WHERE {fk} = ?)",
+            (item_id, item_id),
+        )
+
+    def _split_tag_item(self, old: str, new: str, scope: Iterable[int] | None) -> int:
+        names = list(
+            dict.fromkeys(part.strip() for part in new.split(",") if part.strip())
+        )
+        if not names:
+            raise ValueError("Split rename needs at least one tag")
+        if len(names) == 1:
+            return self.rename_entity("tags", old, names[0], restrict_to_book_ids=scope)
+        selected = set(scope) if scope is not None else None
+        with self.batch():
+            row = self._resolve_entity_row("tags", "name", old)
+            if row is None:
+                raise ValueError(f"No tags row matching {old!r}")
+            old_id = row["id"]
+            books = [
+                book_id
+                for (book_id,) in self.conn.execute(
+                    "SELECT book FROM books_tags_link WHERE tag = ?", (old_id,)
+                )
+                if selected is None or book_id in selected
+            ]
+            if not books:
+                return 0
+            targets = {
+                self._resolve_or_create("tags", "name", name, case_change=False)[0]
+                for name in names
+            }
+            changed = 0
+            for book_id in books:
+                before = self.conn.total_changes
+                self.conn.executemany(
+                    "INSERT OR IGNORE INTO books_tags_link(book, tag) VALUES (?, ?)",
+                    ((book_id, target) for target in targets if target != old_id),
+                )
+                if old_id not in targets:
+                    self.conn.execute(
+                        "DELETE FROM books_tags_link WHERE book = ? AND tag = ?",
+                        (book_id, old_id),
+                    )
+                if self.conn.total_changes != before:
+                    self._touch_book(book_id)
+                    changed += 1
+            self._prune_entity_item("tags", "books_tags_link", "tag", old_id)
+            return changed
+
+    def _renumber_series_items(
+        self, links: str, fk: str, target: int, books: list[int], policy: object
+    ) -> None:
+        if policy == "no_change":
+            return
+        changing = set(books)
+        if fk == "series":
+            sql = (
+                f"SELECT l.book, b.series_index FROM {links} l "
+                f"JOIN books b ON b.id = l.book WHERE l.{fk} = ?"
+            )
+            update = "UPDATE books SET series_index = ? WHERE id = ?"
+        else:
+            sql = f"SELECT book, extra FROM {links} WHERE {fk} = ?"
+            update = f"UPDATE {links} SET extra = ? WHERE book = ?"
+        indices = [
+            float(index)
+            for book_id, index in self.conn.execute(sql, (target,))
+            if book_id not in changing and isinstance(index, (int, float))
+        ]
+        for book_id in books:
+            index = _next_series_number(indices, policy)
+            self.conn.execute(update, (index, book_id))
+            indices.append(index)
 
     def set_author_sort_name(
         self, name: str, sort: str, *, update_books: bool = True
@@ -1123,6 +1238,18 @@ class _EntitiesMixin:
             )
         return self._ENTITY_NAME_TABLES[kind]
 
+    def _series_write_preference(self) -> object:
+        if self._table_exists("preferences"):
+            row = self.conn.execute(
+                "SELECT val FROM preferences WHERE key = 'series_index_auto_increment'"
+            ).fetchone()
+            if row is not None:
+                try:
+                    return json.loads(row["val"])
+                except ValueError, TypeError:
+                    pass
+        return "next"
+
     def _series_write_index(
         self,
         name: str,
@@ -1131,16 +1258,7 @@ class _EntitiesMixin:
         custom_id: int | None = None,
     ) -> float:
         """Read series numbering from the writer's current transaction."""
-        preference = "next"
-        if self._table_exists("preferences"):
-            row = self.conn.execute(
-                "SELECT val FROM preferences WHERE key = 'series_index_auto_increment'"
-            ).fetchone()
-            if row is not None:
-                try:
-                    preference = json.loads(row["val"])
-                except ValueError, TypeError:
-                    pass
+        preference = self._series_write_preference()
         if custom_id is None:
             sql = (
                 "SELECT l.book, b.series_index FROM books_series_link l "

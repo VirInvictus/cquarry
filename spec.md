@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 2.4.0
+**Version:** 2.5.0
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -175,6 +175,12 @@ the same rename or merge as a call without a restriction.
 
 
 **Composed reads (cquarry ≥ 1.8).** `get_book_dossier(book_id, *, include_comments=False)` is the composed deep fetch detail views previously hand-assembled: the standard `get_book()` row, `cover_path` (via `get_cover_path()` defaults; the row's `has_cover` distinguishes catalogued-but-missing), `formats`, `custom_columns` keyed `#label` as `{name, datatype, value}` (values exactly as the engine's `field()` yields; comments-typed columns stay raw HTML), `annotations`, `reading_positions`, `plugin_data`, `conversion_overrides`, and, only when flagged, `comments` as `{html, plain}` (plain via `strip_html`). `None` for unknown books. `format_path_index()` maps every catalogued format path to its book id in one `data ⋈ books` query built exactly like `get_format_path()` (keys `normcase(normpath())`, cached); `find_book_by_path(path)` reverses it, tolerant of relative spellings and redundant separators. `facet_counts(query)` / `facet_counts_for_ids(ids)` (cquarry ≥ 1.24) count per-value facets over a restricted result set (builtin browse fields plus custom columns by `#label`, ratings in stars), the restriction plumbing Phase 18's `get_categories` reuses. **`get_categories(book_ids=None, sort="name")` (cquarry ≥ 1.25, the restricted tag browser; expanded 1.32.0, issue #35).** The portable subset of upstream's `get_categories`: builtin browse fields, the `identifiers` category (one node per identifier key, ≥ 1.26), and custom columns under upstream's `is_category = normalized` rule (text/enumeration/series/rating only; ≥ 1.26; 1.25 over-included the direct-storage datatypes), nodes carrying `{id, name, sort, count, avg_rating, id_set, search_expression}` where the search expression reproduces the id set against the engine (values escaped; author nodes bucket in display form since 1.29.3, matching the unpiped search view; custom `series` columns compute language-aware `title_sort` keys and `display.is_names` columns compute `author_to_author_sort` keys since 1.32.0). `sort` accepts `"name"` (honoring `categories_using_hierarchy` with `.` -> `\t` ordering since 1.32.0; rating descending), `"popularity"` (count descending), or `"rating"` (average rating descending), raising `ValueError` otherwise. Composite categories stay gated by the §7 GPM boundary, and user categories/`search`/`news` (upstream GUI synthesizations) are outside the subset. Counts agree with `get_tag_browser_counts()` where they overlap; the named differences are stars-vs-internal-text on rating node names and the absence of zero-count unlinked entities (upstream's own rule). The Carrel residue trio (cquarry ≥ 1.24): `get_book_by_uuid(uuid)` (case-insensitive; `None` on miss), `get_all_formats()` (a cached `{book_id: [FMT]}` map), and `get_entity_book_ids(kind, name)` over authors/series/publishers/tags/languages, with tags resolving the engine's anchored subtree rule (`Foo` covers `Foo.*`), author names resolving in either storage spelling (>= 1.29.3, issue #23: the display comma form or the piped create shape), and unknown names an empty set.
+
+**Scoped item edits (≥ 2.5.0).** Builtin entities and editable normalized
+custom text, series, and enumeration items can be removed from a selected
+set of books. Remaining links preserve the shared item row. Renames retain
+literal input and return an affected-book count. Splitting multi-value
+names and preference-aware merge numbering are opt-in.
 
 ### 3.7 Integrity predicates (`integrity.py`, cquarry ≥ 1.8)
 

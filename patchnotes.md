@@ -1,3 +1,12 @@
+## v2.5.0 (2026-12-16): Extend scoped item edits to custom columns
+
+- Rename and remove items in editable normalized text, enumeration, and
+  series columns. Restrict removal to selected books and prune an item
+  after its final link is removed (#118).
+- Opt in to splitting tag and multi-text renames, or use the library's
+  series numbering preference when merging builtin or custom series.
+  Existing literal renames and affected-book counts remain compatible (#118).
+
 ## v2.4.0 (2026-12-16): Add atomic format imports and expand book creation
 
 - Add `add_format_file()` for atomic installs and replacements, with rollback
