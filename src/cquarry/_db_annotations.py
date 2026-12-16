@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
+import html as _html
 import json
+import mimetypes
 import os
 import re
 import sqlite3
@@ -11,7 +14,12 @@ from typing import Any
 
 from cquarry._db_snapshot import _open_ro_with_snapshot
 from cquarry.annotations import annotation_sort_key, annotations_to_markdown
-from cquarry.helpers import _contained_path
+from cquarry.helpers import (
+    _contained_path,
+    sniff_image_format,
+    strip_html,
+    unpipe_author,
+)
 from cquarry.search import _fold
 
 _NOTE_RESOURCE_HASH = re.compile(r"([A-Za-z0-9]+):([A-Fa-f0-9]{2,})")
@@ -19,6 +27,76 @@ _NOTE_RESOURCE_URI = re.compile(
     r"calres://([A-Za-z0-9]+)/([A-Fa-f0-9]{2,})"
     r"(?:\?placement=[A-Fa-f0-9]{8}(?:-[A-Fa-f0-9]{4}){3}-[A-Fa-f0-9]{12})?"
 )
+_CALRES_SPAN_RE = re.compile(r"""calres://[^\s"'<>]+""")
+_HTML_TAG_WITH_CALRES_RE = re.compile(
+    r"""(<[A-Za-z][^<>]*?)(["'])(calres://[^"'<>]+)(\2)([^<>]*?)(/?\s*>)""",
+    re.DOTALL,
+)
+_NOTE_BUILTIN_FIELDS = frozenset({"authors", "series", "publisher", "tags"})
+
+
+def _extract_folded_snippet(
+    text: str,
+    query: str,
+    *,
+    match_start: str = "",
+    match_end: str = "",
+    snippet_size: int = 32,
+) -> str | None:
+    """Return an excerpt around the first case/accent-folded match of ``query``.
+
+    Builds a parallel folded-character index map so diacritic differences
+    never slice off-by-one in the original string. ``snippet_size`` sets the
+    approximate word-window budget around the match (or character budget for
+    unspaced text).
+    """
+    needle = _fold(query)
+    if not needle or not text:
+        return None
+    folded_chars: list[str] = []
+    orig_positions: list[int] = []
+    for idx, ch in enumerate(text):
+        f = _fold(ch)
+        if not f:
+            continue
+        for fc in f:
+            folded_chars.append(fc)
+            orig_positions.append(idx)
+    folded = "".join(folded_chars)
+    pos = folded.find(needle)
+    if pos < 0:
+        return None
+    orig_start = orig_positions[pos]
+    end_pos = min(pos + len(needle) - 1, len(orig_positions) - 1)
+    orig_end = orig_positions[end_pos] + 1
+    while orig_end < len(text) and not _fold(text[orig_end]):
+        orig_end += 1
+
+    radius = max(16, int(snippet_size) * 4)
+    win_start = max(0, orig_start - radius)
+    win_end = min(len(text), orig_end + radius)
+    if win_start > 0:
+        sp = text.find(" ", win_start, orig_start)
+        if sp != -1:
+            win_start = sp + 1
+    if win_end < len(text):
+        sp = text.rfind(" ", orig_end, win_end)
+        if sp != -1:
+            win_end = sp
+
+    prefix = "..." if win_start > 0 else ""
+    suffix = "..." if win_end < len(text) else ""
+    matched = text[orig_start:orig_end]
+    snippet = (
+        prefix
+        + text[win_start:orig_start]
+        + match_start
+        + matched
+        + match_end
+        + text[orig_end:win_end]
+        + suffix
+    )
+    return re.sub(r"\s+", " ", snippet).strip()
 
 
 class _AnnotationsMixin:
@@ -53,12 +131,14 @@ class _AnnotationsMixin:
         Brandon's recorded 2026-12-01 reversal of the 2026-09-05 decline):
         one dict per note -- ``item`` (the entity's id in its own table),
         ``colname`` (which field the note documents, ``"authors"``,
-        ``"publisher"``, ...), ``doc`` (the Markdown source), ``ctime``,
+        ``"publisher"``, ...), ``doc`` (HTML stored by Calibre), ``ctime``,
         ``mtime`` -- ordered by item then colname. Scopes to one entity
         with ``item``/``colname``. Empty list when the sidecar is absent
-        or predates the notes tables; the Markdown renders through
-        :func:`helpers.strip_html` if a caller wants plain text (it is
-        CommonMark upstream).
+        or predates the notes tables; pass ``doc`` through
+        :func:`helpers.strip_html` (or call :meth:`export_note_text`) for
+        plain text. Writes to ``.calnotes/notes.db`` stay outside pure-stdlib
+        ``cquarry.write`` because ``notes_fts`` triggers invoke Calibre's
+        compiled C ``calibre`` FTS5 tokenizer.
         """
         conn = self._notes_connect()
         if conn is None:
@@ -135,6 +215,394 @@ class _AnnotationsMixin:
             }
             for row in rows
         ]
+
+    def field_supports_notes(self, field: str | None = None) -> bool | frozenset[str]:
+        """Return whether ``field`` supports entity notes, or the full supported set.
+
+        Mirrors Calibre ``cache.py:891``: builtin ``authors``, ``series``,
+        ``publisher``, and ``tags`` plus normalized ``text``, ``series``, and
+        ``enumeration`` custom columns keyed ``#label``.
+        """
+        supported = set(_NOTE_BUILTIN_FIELDS)
+        for col in self.get_custom_columns().values():
+            if col.get("normalized") and col.get("datatype") in (
+                "text",
+                "series",
+                "enumeration",
+            ):
+                supported.add("#" + str(col["label"]).lower())
+        frozen = frozenset(supported)
+        if field is None:
+            return frozen
+        return field.strip().lower() in frozen
+
+    def _note_entity_name_map(self, colname: str) -> dict[int, str]:
+        """Map entity item_id -> display name for one note-supporting column."""
+        key = colname.strip().lower()
+        table_map = {
+            "authors": ("authors", "name", True),
+            "series": ("series", "name", False),
+            "publisher": ("publishers", "name", False),
+            "tags": ("tags", "name", False),
+        }
+        if key in table_map:
+            table, col, unpipe = table_map[key]
+            try:
+                rows = self.conn.execute(f"SELECT id, {col} FROM {table}").fetchall()
+            except sqlite3.OperationalError:
+                return {}
+            return {
+                int(r[0]): (unpipe_author(str(r[1])) if unpipe else str(r[1]))
+                for r in rows
+            }
+        if key.startswith("#"):
+            cc = self.find_custom_column(key)
+            if cc is None or not cc.get("normalized"):
+                return {}
+            cid = int(cc["id"])
+            try:
+                rows = self.conn.execute(
+                    f"SELECT id, value FROM custom_column_{cid}"
+                ).fetchall()
+            except sqlite3.OperationalError:
+                return {}
+            return {int(r[0]): str(r[1]) for r in rows}
+        return {}
+
+    def list_entity_notes(self, colname: str | None = None) -> list[dict[str, Any]]:
+        """List entity notes with resolved display names, sorted by ``(colname, name)``.
+
+        Returns ``[{"colname", "item", "name", "ctime", "mtime"}]``. Author
+        names are unpiped to display form. An orphaned note whose entity row
+        was deleted reports ``name=None``.
+        """
+        conn = self._notes_connect()
+        if conn is None:
+            return []
+        sql = "SELECT item, colname, ctime, mtime FROM main.notes"
+        params: list[Any] = []
+        if colname is not None:
+            sql += " WHERE lower(colname) = ?"
+            params.append(str(colname).strip().lower())
+        rows = conn.execute(sql, params).fetchall()
+        name_maps: dict[str, dict[int, str]] = {}
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            col = str(row["colname"])
+            item_id = int(row["item"])
+            nmap = name_maps.get(col.lower())
+            if nmap is None:
+                nmap = name_maps[col.lower()] = self._note_entity_name_map(col)
+            out.append(
+                {
+                    "colname": col,
+                    "item": item_id,
+                    "name": nmap.get(item_id),
+                    "ctime": row["ctime"],
+                    "mtime": row["mtime"],
+                }
+            )
+        out.sort(
+            key=lambda e: (
+                e["colname"].lower(),
+                (e["name"] or "").lower(),
+                e["item"],
+            )
+        )
+        return out
+
+    def items_with_notes_in_book(
+        self, book_id: int
+    ) -> dict[str, list[tuple[int, str]]]:
+        """Return every entity linked to ``book_id`` that carries a note.
+
+        Returns ``{colname: [(item_id, display_name), ...]}`` omitting fields
+        with no noted entities. Empty dict when the book or notes DB is absent.
+        """
+        conn = self._notes_connect()
+        if conn is None:
+            return {}
+        exists = self.conn.execute(
+            "SELECT 1 FROM books WHERE id = ?", (int(book_id),)
+        ).fetchone()
+        if exists is None:
+            return {}
+        noted: dict[str, set[int]] = {}
+        for row in conn.execute("SELECT colname, item FROM main.notes"):
+            noted.setdefault(str(row["colname"]).lower(), set()).add(int(row["item"]))
+        if not noted:
+            return {}
+
+        out: dict[str, list[tuple[int, str]]] = {}
+        builtin_queries = (
+            (
+                "authors",
+                (
+                    "SELECT a.id, a.name FROM books_authors_link l "
+                    "JOIN authors a ON a.id = l.author WHERE l.book = ? ORDER BY l.id"
+                ),
+                True,
+            ),
+            (
+                "series",
+                (
+                    "SELECT s.id, s.name FROM books_series_link l "
+                    "JOIN series s ON s.id = l.series WHERE l.book = ? ORDER BY l.id"
+                ),
+                False,
+            ),
+            (
+                "publisher",
+                (
+                    "SELECT p.id, p.name FROM books_publishers_link l "
+                    "JOIN publishers p ON p.id = l.publisher WHERE l.book = ? ORDER BY l.id"
+                ),
+                False,
+            ),
+            (
+                "tags",
+                (
+                    "SELECT t.id, t.name FROM books_tags_link l "
+                    "JOIN tags t ON t.id = l.tag WHERE l.book = ? ORDER BY t.name"
+                ),
+                False,
+            ),
+        )
+        for colname, sql, unpipe in builtin_queries:
+            ids_with_notes = noted.get(colname)
+            if not ids_with_notes:
+                continue
+            try:
+                rows = self.conn.execute(sql, (int(book_id),)).fetchall()
+            except sqlite3.OperationalError:
+                continue
+            matches = [
+                (
+                    int(r[0]),
+                    unpipe_author(str(r[1])) if unpipe else str(r[1]),
+                )
+                for r in rows
+                if int(r[0]) in ids_with_notes
+            ]
+            if matches:
+                out[colname] = matches
+
+        for col in self.get_custom_columns().values():
+            if not col.get("normalized") or col.get("datatype") not in (
+                "text",
+                "series",
+                "enumeration",
+            ):
+                continue
+            key = "#" + str(col["label"]).lower()
+            ids_with_notes = noted.get(key)
+            if not ids_with_notes:
+                continue
+            cid = int(col["id"])
+            try:
+                rows = self.conn.execute(
+                    f"SELECT c.id, c.value FROM books_custom_column_{cid}_link l "
+                    f"JOIN custom_column_{cid} c ON c.id = l.value "
+                    f"WHERE l.book = ? ORDER BY c.value",
+                    (int(book_id),),
+                ).fetchall()
+            except sqlite3.OperationalError:
+                continue
+            matches = [
+                (int(r[0]), str(r[1])) for r in rows if int(r[0]) in ids_with_notes
+            ]
+            if matches:
+                out[key] = matches
+        return out
+
+    def _note_resource_metadata(
+        self, resource_path: str, algorithm: str, digest: str
+    ) -> tuple[str | None, str]:
+        """Return ``(filename_or_None, mime_type)`` for one resolved note resource."""
+        filename: str | None = None
+        meta_path = resource_path + ".metadata"
+        if os.path.isfile(meta_path):
+            try:
+                with open(meta_path, encoding="utf-8") as f:
+                    meta = json.load(f)
+                if isinstance(meta, dict) and isinstance(meta.get("name"), str):
+                    filename = meta["name"].strip() or None
+            except OSError, ValueError:
+                filename = None
+        if filename is None:
+            conn = self._notes_connect()
+            if conn is not None:
+                try:
+                    row = conn.execute(
+                        "SELECT name FROM main.resources WHERE hash = ? LIMIT 1",
+                        (f"{algorithm}:{digest}",),
+                    ).fetchone()
+                    if row and isinstance(row["name"], str) and row["name"].strip():
+                        filename = row["name"].strip()
+                except sqlite3.OperationalError:
+                    pass
+        mime: str | None = None
+        if filename:
+            mime, _ = mimetypes.guess_type(filename)
+        if not mime:
+            try:
+                with open(resource_path, "rb") as f:
+                    head = f.read(16)
+                fmt = sniff_image_format(head)
+                if fmt == "jpg":
+                    mime = "image/jpeg"
+                elif fmt == "png":
+                    mime = "image/png"
+            except OSError:
+                pass
+        return filename, (mime or "application/octet-stream")
+
+    def export_note_html(self, colname: str, item_id: int) -> str | None:
+        """Export one entity note's HTML with ``calres://`` attachments inlined.
+
+        Replaces ``calres://<alg>/<digest>`` URIs with self-contained
+        ``data:<mime>;base64,...`` URIs and adds ``data-filename`` from the
+        resource metadata sidecar when present. Malformed resource hashes and
+        out-of-root/linked resource paths raise ``ValueError`` via
+        :meth:`get_note_resource_path`. Returns None when the note is absent.
+        """
+        notes = self.get_entity_notes(item=int(item_id), colname=str(colname))
+        if not notes:
+            return None
+        doc = str(notes[0].get("doc") or "")
+
+        resolved_cache: dict[str, tuple[str, str | None] | None] = {}
+
+        def _resolve(uri: str) -> tuple[str, str | None] | None:
+            if uri in resolved_cache:
+                return resolved_cache[uri]
+            path = self.get_note_resource_path(uri)
+            if path is None:
+                resolved_cache[uri] = None
+                return None
+            match = _NOTE_RESOURCE_URI.fullmatch(uri)
+            assert match is not None
+            algorithm, digest = match.groups()
+            filename, mime = self._note_resource_metadata(path, algorithm, digest)
+            with open(path, "rb") as f:
+                b64 = base64.b64encode(f.read()).decode("ascii")
+            result = (f"data:{mime};base64,{b64}", filename)
+            resolved_cache[uri] = result
+            return result
+
+        # Validate every calres:// span up front so malformed/escaped hashes
+        # always raise even outside standard quoted attributes.
+        for span_match in _CALRES_SPAN_RE.finditer(doc):
+            _resolve(span_match.group(0))
+
+        def _replace_tag(match: re.Match[str]) -> str:
+            pre, quote, uri, _q2, post, close = match.groups()
+            entry = _resolve(uri)
+            if entry is None:
+                return match.group(0)
+            data_uri, filename = entry
+            extra = ""
+            if (
+                filename
+                and "data-filename=" not in pre.lower()
+                and "data-filename=" not in post.lower()
+            ):
+                extra = f' data-filename="{_html.escape(filename, quote=True)}"'
+            return f"{pre}{quote}{data_uri}{quote}{post}{extra}{close}"
+
+        rendered = _HTML_TAG_WITH_CALRES_RE.sub(_replace_tag, doc)
+
+        def _replace_bare(match: re.Match[str]) -> str:
+            uri = match.group(0)
+            entry = _resolve(uri)
+            return entry[0] if entry is not None else uri
+
+        return _CALRES_SPAN_RE.sub(_replace_bare, rendered)
+
+    def export_note_text(self, colname: str, item_id: int) -> str | None:
+        """Export one entity note as plain text via :func:`helpers.strip_html`."""
+        notes = self.get_entity_notes(item=int(item_id), colname=str(colname))
+        if not notes:
+            return None
+        return strip_html(notes[0].get("doc"))
+
+    def search_notes_text(
+        self,
+        query: str,
+        *,
+        colname: str | None = None,
+        snippets: bool = False,
+        match_start: str = "",
+        match_end: str = "",
+        snippet_size: int = 32,
+    ) -> list[dict[str, Any]]:
+        """Case- and accent-folded full-text scan over ``.calnotes/notes.db``.
+
+        Scans ``notes.searchable_text`` (falling back to stripped ``doc`` when
+        ``searchable_text`` is absent or empty), returning
+        ``[{"colname", "item", "name", "snippet"}]`` sorted by
+        ``(colname, name, item)``. Empty queries raise ``ValueError``.
+        """
+        needle = _fold((query or "").strip())
+        if not needle:
+            raise ValueError("Search query must not be empty")
+        conn = self._notes_connect()
+        if conn is None:
+            return []
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(notes)").fetchall()}
+        has_searchable = "searchable_text" in cols
+        select = (
+            "SELECT item, colname, searchable_text, doc FROM main.notes"
+            if has_searchable
+            else "SELECT item, colname, NULL AS searchable_text, doc FROM main.notes"
+        )
+        params: list[Any] = []
+        if colname is not None:
+            select += " WHERE lower(colname) = ?"
+            params.append(str(colname).strip().lower())
+        name_maps: dict[str, dict[int, str]] = {}
+        out: list[dict[str, Any]] = []
+        for row in conn.execute(select, params):
+            raw_text = row["searchable_text"]
+            text = (
+                str(raw_text)
+                if isinstance(raw_text, str) and raw_text.strip()
+                else strip_html(row["doc"])
+            )
+            if not text or needle not in _fold(text):
+                continue
+            col = str(row["colname"])
+            item_id = int(row["item"])
+            nmap = name_maps.get(col.lower())
+            if nmap is None:
+                nmap = name_maps[col.lower()] = self._note_entity_name_map(col)
+            snippet = (
+                _extract_folded_snippet(
+                    text,
+                    query.strip(),
+                    match_start=match_start,
+                    match_end=match_end,
+                    snippet_size=snippet_size,
+                )
+                if snippets
+                else None
+            )
+            out.append(
+                {
+                    "colname": col,
+                    "item": item_id,
+                    "name": nmap.get(item_id),
+                    "snippet": snippet,
+                }
+            )
+        out.sort(
+            key=lambda e: (
+                e["colname"].lower(),
+                (e["name"] or "").lower(),
+                e["item"],
+            )
+        )
+        return out
 
     def get_annotations(
         self, book_id: int | None = None, *, sort_by_cfi: bool = False

@@ -7,13 +7,16 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sqlite3
 import stat
 import unicodedata
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
+from xml.etree import ElementTree
 
+from cquarry._atomic_files import _atomic_output
 from cquarry.helpers import (
     SENTINEL_DATE_PREFIXES,
     _book_directory,
@@ -29,6 +32,203 @@ from cquarry.helpers import (
     unpipe_author,
 )
 from cquarry.search import _fold
+
+_TRASH_DIR_NAME = ".caltrash"
+_TRASH_CATEGORIES = ("b", "f")
+_TRASH_NON_FORMAT_FILES = frozenset(
+    {"metadata.opf", "metadata.json", "cover.jpg", "cover.png"}
+)
+
+
+def _trash_opf_summary(opf_path: str) -> tuple[str | None, str | None]:
+    """Read (title, author_display) from a trashed metadata.opf without raising."""
+    try:
+        root = ElementTree.parse(opf_path).getroot()
+    except ElementTree.ParseError, OSError:
+        return None, None
+    metadata = None
+    for el in root.iter():
+        if el.tag.rpartition("}")[2] == "metadata":
+            metadata = el
+            break
+    if metadata is None:
+        return None, None
+    title: str | None = None
+    authors: list[str] = []
+    seen_authors: set[str] = set()
+    for el in metadata:
+        local = el.tag.rpartition("}")[2]
+        if local == "title" and title is None:
+            txt = "".join(el.itertext()).strip()
+            if txt:
+                title = txt
+        elif local == "creator":
+            role = (
+                (
+                    el.get("role")
+                    or el.get("{http://www.idpf.org/2007/opf}role")
+                    or "aut"
+                )
+                .strip()
+                .lower()
+            )
+            if role not in ("aut", "author"):
+                continue
+            name = unpipe_author("".join(el.itertext()).strip())
+            if name and name.lower() not in seen_authors:
+                seen_authors.add(name.lower())
+                authors.append(name)
+    return title, (" & ".join(authors) if authors else None)
+
+
+def _trash_json_summary(json_path: str) -> tuple[str | None, str | None]:
+    """Read (title, author_display) from a trashed metadata.json without raising."""
+    try:
+        with open(json_path, encoding="utf-8") as f:
+            payload = json.load(f)
+    except OSError, ValueError:
+        return None, None
+    if not isinstance(payload, dict):
+        return None, None
+    raw_title = payload.get("title")
+    title = (
+        str(raw_title).strip()
+        if isinstance(raw_title, str) and raw_title.strip()
+        else None
+    )
+    raw_authors = payload.get("authors")
+    author: str | None = None
+    if isinstance(raw_authors, list):
+        cleaned = [
+            unpipe_author(str(a).strip())
+            for a in raw_authors
+            if isinstance(a, str) and a.strip()
+        ]
+        author = " & ".join(cleaned) if cleaned else None
+    elif isinstance(raw_authors, str) and raw_authors.strip():
+        author = unpipe_author(raw_authors.strip())
+    return title, author
+
+
+def _list_trash_entries(db_path: str, conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """Shared read-only inventory of ``.caltrash/b`` and ``.caltrash/f``.
+
+    Returns rich entries sorted newest-first (``-mtime``):
+    ``{category, book_id, mtime, files, title, author, formats, restorable}``.
+    """
+    trash_root = os.path.join(
+        os.path.dirname(os.path.abspath(db_path)), _TRASH_DIR_NAME
+    )
+    if not os.path.isdir(trash_root):
+        return []
+
+    live_books: dict[int, tuple[str | None, str | None]] = {}
+    try:
+        for row in conn.execute("SELECT id, title FROM books"):
+            live_books[int(row[0])] = (row[1], None)
+        authors_by_book: dict[int, list[str]] = {}
+        for row in conn.execute(
+            "SELECT bal.book, a.name FROM books_authors_link bal "
+            "JOIN authors a ON a.id = bal.author ORDER BY bal.id"
+        ):
+            authors_by_book.setdefault(int(row[0]), []).append(unpipe_author(row[1]))
+        for bid, (title, _) in list(live_books.items()):
+            alist = authors_by_book.get(bid)
+            live_books[bid] = (title, " & ".join(alist) if alist else None)
+    except sqlite3.OperationalError, sqlite3.ProgrammingError:
+        live_books = {}
+
+    out: list[dict[str, Any]] = []
+    for category, label in zip(_TRASH_CATEGORIES, ("book", "format")):
+        base = os.path.join(trash_root, category)
+        if not os.path.isdir(base):
+            continue
+        for name in sorted(os.listdir(base)):
+            entry_path = os.path.join(base, name)
+            if not os.path.isdir(entry_path) or os.path.islink(entry_path):
+                continue
+            try:
+                mtime = os.stat(entry_path).st_mtime
+            except OSError:
+                mtime = 0.0
+            files: list[str] = []
+            for _root, _dirs, names in os.walk(entry_path):
+                files.extend(names)
+            try:
+                top_files = [
+                    fn
+                    for fn in os.listdir(entry_path)
+                    if os.path.isfile(os.path.join(entry_path, fn))
+                ]
+            except OSError:
+                top_files = []
+
+            book_id: int | str = int(name) if name.isdigit() else name
+            title: str | None = None
+            author: str | None = None
+            formats: list[str] = []
+            if label == "book":
+                opf_path = os.path.join(entry_path, "metadata.opf")
+                if os.path.isfile(opf_path):
+                    title, author = _trash_opf_summary(opf_path)
+                if title is None and author is None:
+                    meta_json = os.path.join(entry_path, "metadata.json")
+                    if os.path.isfile(meta_json):
+                        title, author = _trash_json_summary(meta_json)
+                fmt_set: set[str] = set()
+                for fn in top_files:
+                    low = fn.lower()
+                    if low in _TRASH_NON_FORMAT_FILES:
+                        continue
+                    _stem, ext = os.path.splitext(fn)
+                    if ext and len(ext) > 1:
+                        fmt_set.add(ext[1:].upper())
+                formats = sorted(fmt_set)
+                restorable = (
+                    isinstance(book_id, int)
+                    and book_id not in live_books
+                    and os.path.isfile(opf_path)
+                )
+            else:
+                meta_json = os.path.join(entry_path, "metadata.json")
+                if os.path.isfile(meta_json):
+                    title, author = _trash_json_summary(meta_json)
+                if (
+                    isinstance(book_id, int)
+                    and book_id in live_books
+                    and (title is None or author is None)
+                ):
+                    live_title, live_author = live_books[book_id]
+                    if title is None:
+                        title = live_title
+                    if author is None:
+                        author = live_author
+                formats = sorted(
+                    {
+                        fn.upper()
+                        for fn in top_files
+                        if fn.lower() != "metadata.json" and fn.strip()
+                    }
+                )
+                restorable = (
+                    isinstance(book_id, int) and book_id in live_books and bool(formats)
+                )
+
+            out.append(
+                {
+                    "category": label,
+                    "book_id": book_id,
+                    "mtime": mtime,
+                    "files": sorted(files),
+                    "title": title,
+                    "author": author,
+                    "formats": formats,
+                    "restorable": restorable,
+                }
+            )
+    out.sort(key=lambda e: (-e["mtime"], e["category"], str(e["book_id"])))
+    return out
+
 
 _DUPLICATE_ARTICLE_RE = re.compile(r"^(the|a|an)\s+", re.IGNORECASE)
 
@@ -735,6 +935,7 @@ class _HydrationMixin:
         data_dir = self._book_data_dir(book_id)
         if data_dir is None:
             return []
+        data_dir_real = os.path.realpath(data_dir)
         out: list[dict[str, Any]] = []
         for dirpath, dirnames, filenames in os.walk(data_dir):
             dirnames[:] = [
@@ -752,6 +953,14 @@ class _HydrationMixin:
                     continue
                 if not stat.S_ISREG(st.st_mode):
                     continue
+                try:
+                    if (
+                        os.path.commonpath([data_dir_real, os.path.realpath(path)])
+                        != data_dir_real
+                    ):
+                        continue
+                except ValueError:
+                    continue
                 out.append(
                     {
                         "relpath": relpath,
@@ -762,6 +971,82 @@ class _HydrationMixin:
                 )
         out.sort(key=lambda entry: entry["relpath"])
         return out
+
+    def copy_data_file_to(
+        self,
+        book_id: int,
+        relpath: str,
+        dest: str | os.PathLike[str] | Any,
+        *,
+        replace: bool = False,
+    ) -> str | int:
+        """Stream one extra file from ``data/`` to a path or binary stream.
+
+        Reads in chunks via :func:`shutil.copyfileobj` without buffering the
+        whole file in memory. Rejects unsafe/linked paths and non-regular files.
+        When ``dest`` is a path-like object, raises :class:`FileExistsError`
+        if it exists and ``replace=False``, writes atomically, and returns its
+        absolute path. When ``dest`` is a writable binary stream, copies into
+        it and returns the number of bytes written.
+        """
+        path = self._resolve_data_file(book_id, relpath)
+        if path is None:
+            raise FileNotFoundError(f"Data file not found: {relpath!r}")
+        st = os.stat(path, follow_symlinks=False)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Data file is not a regular file: {relpath!r}")
+        if not isinstance(dest, (str, bytes, os.PathLike)) and callable(
+            getattr(dest, "write", None)
+        ):
+            total = 0
+            with open(path, "rb") as src_f:
+                while chunk := src_f.read(65536):
+                    dest.write(chunk)
+                    total += len(chunk)
+            return total
+        dest_path = os.path.abspath(os.path.expanduser(os.fspath(dest)))
+        if os.path.isdir(dest_path):
+            raise IsADirectoryError(f"Destination is a directory: {dest_path!r}")
+        if os.path.lexists(dest_path) and not replace:
+            raise FileExistsError(f"Destination already exists: {dest_path!r}")
+        parent = os.path.dirname(dest_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with (
+            _atomic_output(dest_path) as tmp,
+            open(path, "rb") as src_f,
+            open(tmp, "wb") as dst_f,
+        ):
+            shutil.copyfileobj(src_f, dst_f)
+        return dest_path
+
+    def list_trash(self) -> list[dict[str, Any]]:
+        """Read-only inventory of ``.caltrash`` sorted newest-first.
+
+        Returns one dict per entry: ``{category, book_id, mtime, files,
+        title, author, formats, restorable}``. ``restorable`` is True for a
+        trashed book whose id is not live and carries ``metadata.opf``, or for
+        a trashed format whose owning book still exists in ``books``.
+        """
+        return _list_trash_entries(self.db_path, self.conn)
+
+    def _format_size_groups(self) -> dict[tuple[str, int], list[int]]:
+        """Return ``{(FORMAT_UPPER, uncompressed_size): [book_ids]}`` for
+        size-prefiltered format-hash duplicate grouping."""
+        groups: dict[tuple[str, int], list[int]] = {}
+        try:
+            rows = self.conn.execute(
+                "SELECT book, upper(format) AS fmt, uncompressed_size FROM data"
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return groups
+        for row in rows:
+            fmt = row["fmt"]
+            size = row["uncompressed_size"]
+            if not fmt or not isinstance(size, int) or size <= 0:
+                continue
+            groups.setdefault((fmt, size), []).append(int(row["book"]))
+        return groups
 
     def get_data_file(self, book_id: int, relpath: str) -> bytes | None:
         """One extra file's bytes from the book's ``data/`` directory, or
@@ -805,7 +1090,11 @@ class _HydrationMixin:
         if data_dir is None:
             return None
         path = _contained_path(data_dir, *parts)
-        if not os.path.isfile(path):
+        try:
+            st = os.stat(path, follow_symlinks=False)
+        except OSError:
+            return None
+        if not stat.S_ISREG(st.st_mode):
             return None
         return path
 
@@ -904,45 +1193,92 @@ class _HydrationMixin:
         return out
 
     def export_rows(
-        self, *, ids: set[int] | None = None, include_custom: bool = True
+        self,
+        *,
+        ids: set[int] | None = None,
+        include_custom: bool = True,
+        include_comments: bool = False,
+        include_composites: bool = False,
+        include_paths: bool = False,
     ) -> list[dict[str, Any]]:
         """Flat one-dict-per-book rows for exporters and CSV writers.
 
         Composes the hydrated rows with every custom column flattened in as
         a ``#label`` key (values exactly as :meth:`field` yields; ``None``
-        when the book has no value, so the key set is uniform across rows;
-        composite columns omitted -- computed, not stored), so a frontend
-        needs no SQL of its own. ``rating`` stays the raw internal 0-10 row value and
-        ``pubdate`` the raw TEXT (sentinel included): conversion and
+        when the book has no value, so the key set is uniform across rows).
+        When ``include_custom=True``, custom series columns also emit
+        ``#<label>_index`` keys (unless an explicit ``<label>_index`` column
+        exists). Composite columns are included when ``include_composites=True``,
+        raw comments HTML under ``comments`` when ``include_comments=True``,
+        and resolved ``cover_path`` / ``format_paths`` when
+        ``include_paths=True``. ``rating`` stays the raw internal 0-10 row
+        value and ``pubdate`` the raw TEXT (sentinel included): conversion and
         formatting are the renderer's job. ``ids`` restricts the result;
         rows are ordered as ``get_all_books()`` orders them.
         """
-        # Resolve the column set once, over the cached schema mapping: the
-        # uncached per-book calls inside the loop were an N+1 (issue #21).
+        all_custom = list(self.get_custom_columns().values())
+        all_labels_lower = {(m.get("label") or "").lower() for m in all_custom}
         custom_cols = (
             [
                 meta
-                for meta in self.get_custom_columns().values()
+                for meta in all_custom
                 if (meta.get("datatype") or "").lower() != "composite"
             ]
             if include_custom
             else []
         )
+        composite_cols = (
+            [
+                meta
+                for meta in all_custom
+                if (meta.get("datatype") or "").lower() == "composite"
+            ]
+            if include_composites
+            else []
+        )
+        comments_map = self.get_comments() if include_comments else {}
         out: list[dict[str, Any]] = []
         for b in self.get_all_books():
             if ids is not None and b["id"] not in ids:
                 continue
+            bid = b["id"]
             row = dict(b)
+            if include_comments:
+                row["comments"] = comments_map.get(bid, "")
             if include_custom:
                 for meta in custom_cols:
-                    row["#" + (meta.get("label") or "")] = self.field(
-                        b["id"], "#" + (meta.get("label") or "")
-                    )
+                    label = meta.get("label") or ""
+                    row["#" + label] = self.field(bid, "#" + label)
+                    if (
+                        (meta.get("datatype") or "").lower() == "series"
+                        and f"{label.lower()}_index" not in all_labels_lower
+                    ):
+                        row[f"#{label}_index"] = self.field(bid, f"#{label}_index")
+            if include_composites:
+                for meta in composite_cols:
+                    label = meta.get("label") or ""
+                    row["#" + label] = self.field(bid, "#" + label)
+            if include_paths:
+                try:
+                    row["cover_path"] = self.get_cover_path(bid)
+                except ValueError:
+                    row["cover_path"] = None
+                try:
+                    row["format_paths"] = {
+                        fmt: info["path"] for fmt, info in self.get_formats(bid).items()
+                    }
+                except ValueError:
+                    row["format_paths"] = {}
             out.append(row)
         return out
 
     def get_book_dossier(
-        self, book_id: int, *, include_comments: bool = False
+        self,
+        book_id: int,
+        *,
+        include_comments: bool = False,
+        include_link_maps: bool = False,
+        include_user_categories: bool = False,
     ) -> dict[str, Any] | None:
         """The composed deep fetch frontends hand-assemble today.
 
@@ -955,7 +1291,9 @@ class _HydrationMixin:
         comments-typed columns stay raw HTML), ``annotations``,
         ``reading_positions``, ``plugin_data``, and ``conversion_overrides``.
         ``comments`` (``{html, plain}``, plain via :func:`strip_html`) is added
-        only when ``include_comments`` is set. Returns None for unknown books.
+        when ``include_comments`` is set, ``link_maps`` when
+        ``include_link_maps`` is set, and ``user_categories`` when
+        ``include_user_categories`` is set. Returns None for unknown books.
         """
         book = self.get_book(book_id)
         if book is None:
@@ -988,6 +1326,12 @@ class _HydrationMixin:
         if include_comments:
             html = self.get_comments(book_id).get(book_id, "")
             dossier["comments"] = {"html": html, "plain": strip_html(html)}
+        if include_link_maps:
+            dossier["link_maps"] = self.get_all_link_maps_for_book(book_id)
+        if include_user_categories:
+            dossier["user_categories"] = self.user_categories_for_books([book_id]).get(
+                book_id, {}
+            )
         return dossier
 
     def get_library_uuid(self) -> str | None:
@@ -1118,19 +1462,36 @@ class _HydrationMixin:
 
     _LIST_BOOKS_SORT_KEYS = (
         "sort",
+        "title_sort",
         "title",
+        "authors",
+        "author_sort",
+        "publisher",
+        "tags",
         "timestamp",
         "pubdate",
+        "last_modified",
         "rating",
-        "series_index",
-        "author_sort",
         "series",
+        "series_index",
+        "size",
+        "pages",
+        "formats",
+        "languages",
+        "uuid",
+        "cover",
+        "comments",
+        "identifiers",
         "id",
         "ids",
     )
 
     # Public API key -> hydrated-row field, where the two differ.
-    _ROW_KEY_ALIASES = {"sort": "title_sort"}
+    _ROW_KEY_ALIASES = {
+        "sort": "title_sort",
+        "authors": "author_sort",
+        "cover": "has_cover",
+    }
 
     def list_books(
         self,
@@ -1145,43 +1506,83 @@ class _HydrationMixin:
 
         The read-side answer to "page me this slice of the library": web
         frontends resolve a book-id set through the search engine, then page
-        it. Pure over get_all_books()'s cache — no SQL of its own.
+        it. Pure over get_all_books()'s cache — no SQL of its own (except lazy
+        comments or custom-column reads when sorting by those keys).
 
         ``ids`` restricts the listing (None = whole library; the listing's
         order comes from ``sort``). ``sort`` is one key or a sequence of
-        keys (primary first, one direction for all — author sort tie-breaks
-        on series name then series index); each is one of ``sort``
-        (Calibre's title-sort), ``title``, ``timestamp``, ``pubdate``,
-        ``rating``, ``series_index``, ``author_sort``, ``series``, ``id``;
-        Prefix a key with ``-`` for descending or ``+`` for ascending.
-        Unprefixed keys follow ``descending``. None and undefined publication
-        dates sort last regardless of direction. The special key
-        ``ids`` (since 1.21.0, requires ``ids``) replaces the sort instead
-        of naming one: the rows come back in the caller's id sequence, so
-        a frontend that carries its own ordering (relevance rank, shelf
-        order, download counts) keeps it; a duplicated id keeps its first
-        slot, ids absent from the library are skipped, ``descending``
-        reverses the sequence, and ``offset``/``limit`` slice after the
-        ordering (``limit=None`` runs to the end). Unknown keys raise
-        ValueError.
+        keys (primary first); builtin keys include ``sort``/``title_sort``,
+        ``title``, ``authors``/``author_sort``, ``publisher``, ``tags``,
+        ``timestamp``, ``pubdate``, ``last_modified``, ``rating``, ``series``,
+        ``series_index``, ``size``, ``pages``, ``formats``, ``languages``,
+        ``uuid``, ``cover``, ``comments``, ``identifiers``, and ``id``, plus
+        custom columns by ``#label`` and ``#<series>_index``. Sorting by
+        ``series`` (or a custom series column ``#label``) automatically inserts
+        ``series_index`` (or ``#label_index``) as a same-direction tie-breaker
+        immediately after it unless already specified. Prefix a key with ``-``
+        for descending or ``+`` for ascending. Unprefixed keys follow
+        ``descending``. None and undefined publication dates sort last
+        regardless of direction. The special key ``ids`` (since 1.21.0,
+        requires ``ids``) replaces the sort with the caller's id sequence.
+        Unknown keys raise ValueError.
         """
         keys = (sort,) if isinstance(sort, str) else tuple(sort)
         if not keys:
             raise ValueError("sort must name at least one key")
-        specs = []
+        custom_by_label = self._custom_by_label()
+        raw_specs: list[tuple[str, bool]] = []
         for criterion in keys:
             prefix = criterion[:1] if isinstance(criterion, str) else ""
             explicit_direction = prefix in ("+", "-")
             key = criterion[1:] if explicit_direction else criterion
+            reverse = prefix == "-" if explicit_direction else descending
+            if isinstance(key, str) and key.startswith("#"):
+                low_label = key[1:].lower()
+                is_known_custom = low_label in custom_by_label or (
+                    low_label.endswith("_index")
+                    and (base := custom_by_label.get(low_label[: -len("_index")]))
+                    is not None
+                    and base["datatype"] == "series"
+                )
+                if not is_known_custom:
+                    raise ValueError(
+                        f"Unknown sort key {criterion!r}. Available: "
+                        + ", ".join(self._LIST_BOOKS_SORT_KEYS)
+                        + "; custom columns by #label"
+                    )
+                raw_specs.append(("#" + low_label, reverse))
+                continue
             if key not in self._LIST_BOOKS_SORT_KEYS or (
                 key == "ids" and explicit_direction
             ):
                 raise ValueError(
                     f"Unknown sort key {criterion!r}. Available: "
                     + ", ".join(self._LIST_BOOKS_SORT_KEYS)
+                    + "; custom columns by #label"
                 )
-            reverse = prefix == "-" if explicit_direction else descending
-            specs.append((self._ROW_KEY_ALIASES.get(key, key), reverse))
+            raw_specs.append((self._ROW_KEY_ALIASES.get(key, key), reverse))
+
+        # Auto-insert series_index / #<series>_index immediately after series
+        # sorts unless already specified (Calibre Cache.multisort parity).
+        specified_keys = {k for k, _ in raw_specs}
+        specs: list[tuple[str, bool]] = []
+        for row_key, reverse in raw_specs:
+            specs.append((row_key, reverse))
+            if row_key == "series" and "series_index" not in specified_keys:
+                specs.append(("series_index", reverse))
+                specified_keys.add("series_index")
+            elif row_key.startswith("#"):
+                label = row_key[1:]
+                col = custom_by_label.get(label)
+                idx_key = f"#{label}_index"
+                if (
+                    col is not None
+                    and col["datatype"] == "series"
+                    and idx_key not in specified_keys
+                ):
+                    specs.append((idx_key, reverse))
+                    specified_keys.add(idx_key)
+
         if offset < 0:
             raise ValueError("offset must be >= 0")
         if limit is not None and limit < 0:
@@ -1205,11 +1606,38 @@ class _HydrationMixin:
         rows = [r for r in self.get_all_books() if wanted is None or r["id"] in wanted]
 
         def _sort_value(row: dict[str, Any], row_key: str) -> Any:
+            if row_key == "comments":
+                val = self.field(row["id"], "comments")
+                return val.lower() if isinstance(val, str) and val.strip() else None
+            if row_key.startswith("#"):
+                val = self.field(row["id"], row_key)
+                if val is None:
+                    return None
+                if isinstance(val, list):
+                    joined = ", ".join(str(x) for x in val if x is not None).strip()
+                    return joined.lower() if joined else None
+                if isinstance(val, str):
+                    if not val.strip() or val.startswith(SENTINEL_DATE_PREFIXES):
+                        return None
+                    return val.lower()
+                if isinstance(val, bool):
+                    return int(val)
+                return val
+            if row_key in ("tags", "formats", "languages"):
+                val = row.get(row_key) or []
+                return ", ".join(str(x) for x in val).lower() if val else None
+            if row_key == "identifiers":
+                idents = row.get("identifiers") or {}
+                if not idents:
+                    return None
+                return ", ".join(f"{k}:{v}" for k, v in sorted(idents.items())).lower()
+            if row_key == "has_cover":
+                return int(bool(row.get("has_cover")))
             val = row.get(row_key)
             # The undefined-date sentinel sorts as dateless (the search
             # engine already treats it that way), not as a real early date.
             if (
-                row_key == "pubdate"
+                row_key in ("pubdate", "timestamp", "last_modified")
                 and isinstance(val, str)
                 and val.startswith(SENTINEL_DATE_PREFIXES)
             ):

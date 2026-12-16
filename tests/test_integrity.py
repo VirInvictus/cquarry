@@ -809,5 +809,134 @@ class TestBulkQueryShape(unittest.TestCase):
         self.assertEqual(report["extra_formats"], [])
 
 
+class TestFindDuplicateGroups(unittest.TestCase):
+    """Issue #115: multi-key and size-prefiltered format-hash duplicate grouping
+    with deterministic canonical survivor ranking."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = self.tmp.name
+        self.db_path = os.path.join(self.root, "metadata.db")
+        con = sqlite3.connect(self.db_path)
+        con.executescript(
+            """
+            CREATE TABLE books (
+                id INTEGER PRIMARY KEY, title TEXT, sort TEXT, author_sort TEXT,
+                timestamp TEXT, pubdate TEXT, series_index REAL DEFAULT 1.0,
+                has_cover INTEGER DEFAULT 0, uuid TEXT, path TEXT, last_modified TEXT
+            );
+            CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT, sort TEXT, link TEXT DEFAULT '');
+            CREATE TABLE books_authors_link (id INTEGER PRIMARY KEY, book INTEGER, author INTEGER);
+            CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT, link TEXT DEFAULT '');
+            CREATE TABLE books_tags_link (id INTEGER PRIMARY KEY, book INTEGER, tag INTEGER);
+            CREATE TABLE series (id INTEGER PRIMARY KEY, name TEXT, sort TEXT, link TEXT DEFAULT '');
+            CREATE TABLE books_series_link (id INTEGER PRIMARY KEY, book INTEGER, series INTEGER);
+            CREATE TABLE publishers (id INTEGER PRIMARY KEY, name TEXT, sort TEXT, link TEXT DEFAULT '');
+            CREATE TABLE books_publishers_link (id INTEGER PRIMARY KEY, book INTEGER, publisher INTEGER);
+            CREATE TABLE ratings (id INTEGER PRIMARY KEY, rating INTEGER, link TEXT DEFAULT '');
+            CREATE TABLE books_ratings_link (id INTEGER PRIMARY KEY, book INTEGER, rating INTEGER);
+            CREATE TABLE languages (id INTEGER PRIMARY KEY, lang_code TEXT, link TEXT DEFAULT '');
+            CREATE TABLE books_languages_link (id INTEGER PRIMARY KEY, book INTEGER, lang_code INTEGER, item_order INTEGER DEFAULT 0);
+            CREATE TABLE data (id INTEGER PRIMARY KEY, book INTEGER, format TEXT, uncompressed_size INTEGER, name TEXT);
+            CREATE TABLE identifiers (id INTEGER PRIMARY KEY, book INTEGER, type TEXT, val TEXT);
+
+            INSERT INTO books VALUES
+                (1, 'The Hobbit', 'Hobbit, The', 'Tolkien, J.R.R.', '2024-01-01', '1937-09-21', 1.0, 0, 'u1', 'a/b1', '2024-01-01'),
+                (2, 'Hobbit: There and Back Again', 'Hobbit', 'Tolkien, J.R.R.', '2024-02-01', '1937-09-21', 1.0, 1, 'u2', 'a/b2', '2024-02-01'),
+                (3, 'Different Title', 'Different Title', 'Other, A.', '2024-03-01', '2020-01-01', 1.0, 0, 'u3', 'a/b3', '2024-03-01'),
+                (4, 'Orphaned Title', 'Orphaned Title', '', '2024-04-01', '0101-01-01', 1.0, 0, 'u4', 'a/b4', '2024-04-01'),
+                (5, 'Orphaned Title', 'Orphaned Title', '', '2024-05-01', '0101-01-01', 1.0, 1, 'u5', 'a/b5', '2024-05-01');
+            INSERT INTO authors VALUES (1, 'Tolkien| J.R.R.', 'Tolkien, J.R.R.', ''), (2, 'Other, A.', 'Other, A.', '');
+            INSERT INTO books_authors_link VALUES (1, 1, 1), (2, 2, 1), (3, 3, 2);
+            INSERT INTO tags VALUES (1, 'Fantasy', '');
+            INSERT INTO books_tags_link VALUES (1, 2, 1);
+            INSERT INTO ratings VALUES (1, 10, '');
+            INSERT INTO books_ratings_link VALUES (1, 2, 1);
+            INSERT INTO identifiers VALUES
+                (1, 1, 'isbn', '978-0-547-92822-7'),
+                (2, 2, 'isbn', '9780547928227');
+            """
+        )
+        # Create format files: books 1 & 3 share identical EPUB bytes; book 2 has unique size.
+        same_bytes = b"identical-epub-payload-123456"
+        unique_bytes = b"unique-size-payload"
+        for bid, fname, payload in (
+            (1, "b1", same_bytes),
+            (2, "b2", unique_bytes),
+            (3, "b3", same_bytes),
+        ):
+            d = os.path.join(self.root, "a", f"b{bid}")
+            os.makedirs(d, exist_ok=True)
+            with open(os.path.join(d, f"{fname}.epub"), "wb") as f:
+                f.write(payload)
+            con.execute(
+                "INSERT INTO data (book, format, uncompressed_size, name) VALUES (?, 'EPUB', ?, ?)",
+                (bid, len(payload), fname),
+            )
+        con.commit()
+        con.close()
+        self.db = CalibreDB(self.db_path)
+
+    def tearDown(self):
+        self.db.close()
+        self.tmp.cleanup()
+
+    def test_fuzzy_title_author_and_isbn_rank_richer_copy_canonical(self):
+        from cquarry.integrity import DuplicateGroup, find_duplicate_groups
+
+        groups = find_duplicate_groups(self.db, keys=("fuzzy_title_author", "isbn"))
+        self.assertEqual(len(groups), 2)
+        for g in groups:
+            self.assertIsInstance(g, DuplicateGroup)
+            self.assertEqual(g.canonical_id, 2)
+            self.assertEqual(g.book_ids, (2, 1))
+
+    def test_strict_controls_partial_title_author_keys(self):
+        from cquarry.integrity import find_duplicate_groups
+
+        self.assertEqual(
+            find_duplicate_groups(self.db, keys=("title_author",), strict=True),
+            [],
+        )
+        relaxed = find_duplicate_groups(self.db, keys=("title_author",), strict=False)
+        self.assertEqual(len(relaxed), 1)
+        self.assertEqual(relaxed[0].key, ("orphaned title", ""))
+        self.assertEqual(relaxed[0].canonical_id, 5)
+        self.assertEqual(relaxed[0].book_ids, (5, 4))
+
+    def test_format_hash_prefilters_by_size_and_supports_tiebreak(self):
+        from unittest import mock
+
+        from cquarry.integrity import find_duplicate_groups
+
+        hashed: list[tuple[int, str]] = []
+        orig = self.db.format_hash
+
+        def spy(book_id, fmt):
+            hashed.append((book_id, fmt))
+            return orig(book_id, fmt)
+
+        with mock.patch.object(self.db, "format_hash", side_effect=spy):
+            groups = find_duplicate_groups(
+                self.db, keys=("format_hash",), tiebreak=("-id",)
+            )
+        # Book 2 has a unique format size so it must never be hashed.
+        self.assertEqual(sorted(hashed), [(1, "EPUB"), (3, "EPUB")])
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0].rule, "format_hash")
+        self.assertEqual(groups[0].canonical_id, 3)
+        self.assertEqual(groups[0].book_ids, (3, 1))
+
+    def test_invalid_rule_or_tiebreak_raises(self):
+        from cquarry.integrity import find_duplicate_groups
+
+        with self.assertRaises(ValueError):
+            find_duplicate_groups(self.db, keys=())
+        with self.assertRaises(ValueError):
+            find_duplicate_groups(self.db, keys=("bogus",))
+        with self.assertRaises(ValueError):
+            find_duplicate_groups(self.db, tiebreak=("nope",))
+
+
 if __name__ == "__main__":
     unittest.main()

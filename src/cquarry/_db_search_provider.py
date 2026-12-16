@@ -111,6 +111,7 @@ class _SearchProviderMixin:
                 "editable": "editable" in cols,
                 "display": "display" in cols,
                 "normalized": "normalized" in cols,
+                "mark_for_delete": "mark_for_delete" in cols,
             }
         return self._cc_schema_cache
 
@@ -147,6 +148,8 @@ class _SearchProviderMixin:
             extra.append("normalized")
         if schema["display"]:
             extra.append("display")
+        if schema["mark_for_delete"]:
+            extra.append("mark_for_delete")
         select = "SELECT id, label, name, datatype, is_multiple"
         if extra:
             select += ", " + ", ".join(extra)
@@ -159,6 +162,7 @@ class _SearchProviderMixin:
             rec = dict(row)
             rec.setdefault("editable", True)
             rec.setdefault("normalized", False)
+            rec["mark_for_delete"] = bool(rec.get("mark_for_delete", False))
             raw_display = rec.pop("display", None) if schema["display"] else None
             decoded: Any = None
             if isinstance(raw_display, str) and raw_display.strip():

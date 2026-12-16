@@ -1,3 +1,26 @@
+## v2.3.0 (2026-12-15): Expand catalogue reads, notes export, trash inspection, and duplicate grouping
+
+- Expand `CalibreDB.list_books()` to all builtin sortable fields and `#label` /
+  `#<series>_index` custom columns with automatic series-index tie-breaking.
+  Add opt-in `include_comments`, `include_composites`, `include_paths`, and
+  custom series indices to `export_rows()`, optional `link_maps` /
+  `user_categories` to `get_book_dossier()`, `categories_hierarchy_separators`
+  and `include_composites` to `get_categories()`, and `mark_for_delete`
+  visibility in `get_custom_columns()` (#116).
+- Add `cquarry.integrity.DuplicateGroup` and `find_duplicate_groups()` for
+  configurable multi-key (`title_author`, `fuzzy_title_author`, `isbn`, and
+  size-prefiltered `format_hash`) clustering with deterministic canonical
+  survivor ranking (#115).
+- Expose read-only rich `CalibreDB.list_trash()` (with `title`, `author`,
+  `formats`, and `restorable`, sorted newest-first) and streaming
+  `copy_data_file_to()`. Enforce cross-platform filename validation on `data/`
+  writes and prune empty parent directories on rename and removal (#121).
+- Add entity-note discovery, HTML export, and full-text search
+  (`field_supports_notes()`, `list_entity_notes()`,
+  `items_with_notes_in_book()`, `export_note_html()` with `calres://` base64
+  inlining, `export_note_text()`, and `search_notes_text()`), and fix the
+  `notes.doc` HTML docstring (#122).
+
 ## v2.2.0 (2026-12-15): Add compiled search queries, virtual library CRUD, and deprecations
 
 - Add `CompiledQuery`, `SearchEngine.compile()`, `CalibreDB.compile_search()`,
