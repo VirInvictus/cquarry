@@ -49,10 +49,10 @@ def _annotation_datetime(raw: str) -> datetime:
     return stamp.astimezone(UTC)
 
 
-def _clean_annotation(raw: object) -> dict[str, Any]:
+def _clean_annotation(raw: object, *, allow_removed: bool = False) -> dict[str, Any]:
     if (
         not isinstance(raw, dict)
-        or raw.get("removed")
+        or (raw.get("removed") and not allow_removed)
         or raw.get("type") not in ("bookmark", "highlight")
     ):
         raise ValueError("Expected a live bookmark or highlight")
@@ -70,6 +70,9 @@ def _clean_annotation(raw: object) -> dict[str, Any]:
             timespec="microseconds" if stamp.microsecond % 1000 else "milliseconds"
         ).replace("+00:00", "Z"),
     }
+    if raw.get("removed"):
+        clean["removed"] = True
+        return clean
     for key in _ANNOTATION_TEXT_FIELDS[kind]:
         value = raw.get(key)
         if value is not None:

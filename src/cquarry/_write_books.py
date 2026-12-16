@@ -1725,7 +1725,12 @@ class _BooksMixin:
         # ATTACH must precede the transaction (see _ensure_fts_attached):
         # the dirtied_formats clears below join it.
         self._ensure_fts_attached()
-        with self._write_tx(flush=True):
+        with (
+            self.batch()
+            if delete_files == "trash" and not self._batch_depth
+            else contextlib.nullcontext(),
+            self._write_tx(flush=True),
+        ):
             self._require_book(book_id)
             if self._has_pending_format_swap(book_id):
                 raise ValueError(
@@ -1735,6 +1740,8 @@ class _BooksMixin:
             # path) must exist to resolve it, and the fs step only runs
             # after a commit anyway.
             book_dir = self._book_dir_path(book_id) if delete_files else None
+            if delete_files == "trash" and book_dir is not None:
+                self._queue_trash_opf(book_id, book_dir)
             # The book's formats, captured before the cascade drops the data
             # rows: each format's FTS queue entry must not outlive the book.
             book_fmts: list[str] = []

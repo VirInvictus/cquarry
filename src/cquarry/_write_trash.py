@@ -8,7 +8,6 @@ import re
 import shutil
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from xml.etree import ElementTree
 
 from cquarry._db_hydration import _list_trash_entries
 from cquarry._write_paths import (
@@ -23,6 +22,7 @@ from cquarry.helpers import (
     _format_file_path,
     title_sort,
 )
+from cquarry.opf import parse_opf
 
 _COLLISION_SUFFIX = re.compile(r"\.collision-[1-9]\d*$")
 
@@ -34,124 +34,10 @@ def _trash_format_code(fmt: str) -> str:
     return code
 
 
-def _opf_localname(tag: str) -> str:
-    """Local name of an ElementTree tag, namespaces stripped."""
-    return tag.rpartition("}")[2]
-
-
 def _read_trash_opf(opf_path: str) -> dict[str, Any]:
-    """Parse a Calibre sidecar ``metadata.opf`` into the core row fields.
-
-    Stdlib ElementTree over Calibre's own OPF, matching elements by local
-    name so namespaced and bare spellings both parse. Returns ``title``,
-    ``title_sort``, ``authors`` (deduplicated, order preserved),
-    ``author_sort``, ``tags``, ``identifiers`` (the uuid scheme becomes
-    ``uuid`` instead), ``comments``, ``publisher``, ``languages``,
-    ``pubdate``, ``timestamp``, ``series``, ``series_index``, and
-    ``rating`` (the raw 0-10 internal value). Per-author file-as sort keys,
-    custom-column values, and annotations in the OPF are deliberately not
-    returned: the restore path rebuilds the core row.
-    """
-    root = ElementTree.parse(opf_path).getroot()
-    metadata = None
-    for el in root.iter():
-        if _opf_localname(el.tag) == "metadata":
-            metadata = el
-            break
-    if metadata is None:
-        raise ValueError(f"No <metadata> element in {opf_path}")
-
-    def _text_of(localname: str) -> str | None:
-        for el in metadata:
-            if _opf_localname(el.tag) == localname:
-                text = "".join(el.itertext()).strip()
-                return text or None
-        return None
-
-    def _meta_content(name: str) -> str | None:
-        for el in metadata:
-            if _opf_localname(el.tag) == "meta" and el.get("name") == name:
-                content = (el.get("content") or "").strip()
-                return content or None
-        return None
-
-    def _float_or_none(raw: str | None) -> float | None:
-        if raw is None:
-            return None
-        try:
-            return float(raw)
-        except ValueError:
-            return None
-
-    out: dict[str, Any] = {
-        "title": _text_of("title"),
-        "title_sort": _meta_content("calibre:title_sort"),
-        "authors": [],
-        "author_sort": _meta_content("calibre:author_sort"),
-        "tags": [],
-        "identifiers": {},
-        "uuid": None,
-        "comments": _text_of("description"),
-        "publisher": _text_of("publisher"),
-        "languages": [],
-        "pubdate": _text_of("date"),
-        "timestamp": _meta_content("calibre:timestamp"),
-        "series": _meta_content("calibre:series"),
-        "series_index": _float_or_none(_meta_content("calibre:series_index")),
-        "rating": None,
-    }
-    seen_authors: set[str] = set()
-    for el in metadata:
-        if _opf_localname(el.tag) != "creator":
-            continue
-        # Real Calibre sidecars qualify the role in the OPF namespace
-        # (opf:role="edt"); ElementTree stores it under the Clark key,
-        # so the bare probe alone defaulted every creator to "aut" and
-        # promoted editors and translators to authors (issue #17). The
-        # identifier scheme resolves the same pair of spellings below.
-        role = (
-            (el.get("role") or el.get("{http://www.idpf.org/2007/opf}role") or "aut")
-            .strip()
-            .lower()
-        )
-        if role not in ("aut", "author"):
-            continue
-        name = "".join(el.itertext()).strip()
-        if name and name.lower() not in seen_authors:
-            seen_authors.add(name.lower())
-            out["authors"].append(name)
-    for el in metadata:
-        if _opf_localname(el.tag) != "subject":
-            continue
-        name = "".join(el.itertext()).strip()
-        if name:
-            out["tags"].append(name)
-    for el in metadata:
-        if _opf_localname(el.tag) != "identifier":
-            continue
-        scheme = (
-            el.get("scheme") or el.get("{http://www.idpf.org/2007/opf}scheme") or ""
-        ).strip()
-        value = "".join(el.itertext()).strip()
-        if not value:
-            continue
-        if scheme.lower() == "uuid":
-            out["uuid"] = value
-        elif scheme:
-            out["identifiers"][scheme.lower()] = value
-    for el in metadata:
-        if _opf_localname(el.tag) != "language":
-            continue
-        code = "".join(el.itertext()).strip()
-        if code:
-            out["languages"].append(code)
-    raw_rating = _meta_content("calibre:rating")
-    if raw_rating is not None:
-        try:
-            out["rating"] = int(float(raw_rating))
-        except ValueError:
-            pass
-    return out
+    """Read an OPF sidecar from disk."""
+    with open(opf_path, "rb") as stream:
+        return parse_opf(stream.read())
 
 
 class _TrashMixin:
@@ -412,9 +298,8 @@ class _TrashMixin:
         (deferred inside a :meth:`batch`), and the OPF-resync queue entry
         has Calibre regenerate a fresh sidecar on next start.
 
-        Custom-column values, annotations, and plugin data are NOT restored:
-        the sidecar OPF carries only the core metadata (annotation writes
-        are a recorded decline). Raises ValueError when the id is live, the
+        Matching custom columns and annotations are restored when the
+        OPF carries them. Raises ValueError when the id is live, the
         trash entry is missing, or the entry carries no ``metadata.opf``.
         """
         trash_dir = self._trash_entry_path("b", book_id)
@@ -525,6 +410,7 @@ class _TrashMixin:
                     (book_id, fmt, os.path.getsize(path), stem),
                 )
                 self._mark_fts_dirty(book_id, fmt)
+            self._apply_opf_extras(book_id, meta)
             cover = os.path.join(trash_dir, "cover.jpg")
             if not os.path.islink(cover) and os.path.isfile(cover):
                 self.conn.execute(

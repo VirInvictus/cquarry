@@ -49,6 +49,19 @@ class _AnnotationWritesMixin:
         else:
             annotations = [_clean_annotation(raw) for raw in annotations_or_collection]
             skipped = 0
+        return self._merge_annotation_rows(
+            book_id, fmt, user_type, user, annotations, skipped
+        )
+
+    def _merge_annotation_rows(
+        self,
+        book_id: int,
+        fmt: str,
+        user_type: str,
+        user: str,
+        annotations: list[dict[str, Any]],
+        skipped: int = 0,
+    ) -> dict[str, int]:
         pending = {}
         for annotation in annotations:
             kind = annotation["type"]
@@ -81,7 +94,9 @@ class _AnnotationWritesMixin:
                 epoch = stamp.timestamp()
                 if row is not None and epoch <= float(row["timestamp"]):
                     continue
-                if kind == "bookmark":
+                if annotation.get("removed"):
+                    text = ""
+                elif kind == "bookmark":
                     text = identity
                 else:
                     text = annotation.get("highlighted_text", "")

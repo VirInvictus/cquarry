@@ -1313,14 +1313,10 @@ class TestRemoveBook(unittest.TestCase):
             wdb.remove_book(1, delete_files="trash")
         with WritableCalibreDB(self.db_path) as wdb:
             wdb.move_book_from_trash(1)
-        # Book 2 was never removed; book 1 is back (its empty OPF restores
-        # the Unknown placeholder title, the documented behavior).
+        # Book 2 was never removed. The fresh sidecar replaces the stale, empty OPF.
         self.assertEqual(self._sql("SELECT COUNT(*) FROM books"), [(2,)])
         self.assertEqual(self._sql("SELECT id FROM books ORDER BY id"), [(1,), (2,)])
-        # The directory relays to the restored metadata's place: the empty
-        # OPF restores title Unknown and no authors, which lays out bare
-        # Unknown/ (no author nesting).
-        self.assertTrue(os.path.isdir(os.path.join(self.temp_dir, "Unknown")))
+        self.assertTrue(Path(self.temp_dir, "Shared Author", "Doomed (1)").is_dir())
         self.assertFalse(os.path.isdir(book_dir))
 
     def test_remove_book_is_irreversible_second_call_raises(self):
@@ -2785,6 +2781,94 @@ class TestAddBook(_WriteSideFixture, unittest.TestCase):
             self.assertEqual(db.field(1, "#story_arc"), "Destination")
             self.assertEqual(db.field(1, "#story_arc_index"), 1.0)
             self.assertEqual(db.field(2, "#story_arc_index"), 3.0)
+
+    def test_opf_backup_import_and_collision_free_export(self):
+        from cquarry.export import export_books, plan_export
+        from cquarry.opf import parse_opf
+
+        with self._wdb() as wdb:
+            wdb.create_custom_column("story_arc", "Arc", "series")
+            one = wdb.add_book("The Sample", ["Named Author"], tags=["Alpha"])
+            two = wdb.add_book("Another Book", ["Second Author"])
+            wdb.set_custom_column(one, "story_arc", "Cycle", series_index=4)
+            wdb.set_author_sort_name("Named Author", "Verbatim Author")
+            failed = Path(wdb._book_dir_path(two), "metadata.opf")
+            failed.mkdir()
+            report = wdb.backup_metadata([two, one])
+            self.assertEqual(report["written"], [one])
+            self.assertIn(two, report["failed"])
+            self.assertNotIn(
+                one,
+                {
+                    row["book"]
+                    for row in wdb.conn.execute("SELECT book FROM metadata_dirtied")
+                },
+            )
+            self.assertIn(
+                two,
+                {
+                    row["book"]
+                    for row in wdb.conn.execute("SELECT book FROM metadata_dirtied")
+                },
+            )
+            backup = Path(wdb._book_dir_path(one), "metadata.opf")
+            self.assertEqual(
+                parse_opf(backup.read_bytes())["author_sorts"],
+                {"Named Author": "Verbatim Author"},
+            )
+            self.assertTrue(wdb.set_metadata_from_opf(two, backup))
+        with tempfile.TemporaryDirectory() as output, CalibreDB(self.db_path) as db:
+            self.assertEqual(db.field(two, "#story_arc_index"), 4.0)
+            self.assertEqual(db.get_book(two)["tags"], ["Alpha"])
+            with self.assertRaises(FileExistsError):
+                export_books(db, [one, two], output, template="{title}")
+            self.assertEqual(list(Path(output).iterdir()), [])
+            with self.assertRaisesRegex(ValueError, "outside"):
+                plan_export(db, [one], self.temp_dir)
+            exported = export_books(db, [one], output)
+            self.assertEqual(len(exported), 1)
+            self.assertEqual(
+                parse_opf(exported[0].destination.read_bytes())["title"], "The Sample"
+            )
+
+    def test_trash_round_trip_keeps_changed_custom_metadata_and_annotations(self):
+        from cquarry.opf import parse_opf
+
+        with self._wdb() as wdb:
+            with wdb.batch():
+                wdb.conn.execute(
+                    "CREATE TABLE IF NOT EXISTS annotations (id INTEGER PRIMARY KEY, book INTEGER, format TEXT, user_type TEXT, user TEXT, timestamp REAL, annot_id TEXT, annot_type TEXT, annot_data TEXT, searchable_text TEXT)"
+                )
+                wdb.conn.execute(
+                    "CREATE TRIGGER test_delete_annotations AFTER DELETE ON books BEGIN DELETE FROM annotations WHERE book=OLD.id; END"
+                )
+            book_id = wdb.add_book(
+                "A Fresh Backup", ["Named Author"], formats=[self._epub()]
+            )
+            wdb.set_custom_column(book_id, "#status", "Read")
+            wdb.merge_annotations(
+                book_id,
+                "EPUB",
+                [
+                    {
+                        "type": "bookmark",
+                        "title": "Here",
+                        "timestamp": "2026-12-16T06:00:00Z",
+                    }
+                ],
+            )
+            wdb.backup_metadata([book_id])
+            wdb.set_custom_column(book_id, "#status", "Reading")
+            wdb.remove_book(book_id, delete_files="trash")
+            backup = Path(self.temp_dir, ".caltrash", "b", str(book_id), "metadata.opf")
+            self.assertEqual(
+                parse_opf(backup.read_bytes())["custom_columns"]["#status"]["#value#"],
+                "Reading",
+            )
+            wdb.move_book_from_trash(book_id)
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(db.field(book_id, "#status"), "Reading")
+            self.assertEqual(db.get_annotations(book_id)[0]["annot_id"], "Here")
 
     def test_add_book_three_token_author_has_no_mid_comma(self):
         # Issue #11 (the phase-2 import's report): the flip's assembly
@@ -5989,6 +6073,11 @@ class TestRestoreFromTrash(unittest.TestCase):
             )
             wdb.conn.commit()  # the raw INSERT opened an implicit transaction
             wdb.set_authors(3, ["Doomed Author"])
+            wdb.set_author_sort(3, "Author, Doomed")
+            with wdb.batch():
+                wdb.conn.execute(
+                    "UPDATE books SET uuid = ? WHERE id = 3", ("doomed-uuid-123",)
+                )
             wdb.add_tag(3, "Doomed Tag")
             wdb.set_publisher(3, "Doomed Pub")
             wdb.set_series(3, "Doomed Series", 2.0)
@@ -6212,6 +6301,7 @@ class TestRestoreFromTrash(unittest.TestCase):
             )
             wdb.conn.commit()  # the raw INSERT opened an implicit transaction
             wdb.set_authors(3, ["Real Author"])
+            book_dir = wdb._book_dir_path(3)
             wdb.remove_book(3, delete_files="trash")
         wdb = WritableCalibreDB(self.db_path)
         with self.assertRaises(OSError), wdb.batch():

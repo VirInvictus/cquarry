@@ -3,7 +3,7 @@
 The full per-method reference. The [README](README.md) keeps the hero, the
 quick-starts, and the search grammar; everything callable lives here.
 
-**Version:** 2.6.0
+**Version:** 2.7.0
 
 ## Public API
 
@@ -62,6 +62,7 @@ with CalibreDB("/path/to/metadata.db") as db:
 | `get_cover_path(book_id, verify=True)` | `str \| None` | Resolved cover image path, always `cover.jpg` (since 1.28.3: `cover.jpg` ONLY, matching upstream's `COVER_FILE_NAME`; the pre-1.28.3 `cover.png` fallback is gone -- upstream never displays a `cover.png`, issue #10, so a legacy png-only book resolves None, healable with one `set_cover` call) from the original DB location. With `verify` (default) returns None when no file exists on disk; with verification disabled, returns the `.jpg` path for a book with a valid directory even when the file is missing. Raises `ValueError` for unknown books. A pathless book returns `None` even with verification disabled. Invalid catalogue paths raise `ValueError`. |
 | `get_cover_bytes(book_id)` | `bytes \| None` | The cover image's raw bytes (since 1.25.0, upstream `Cache.cover()`'s bytestring mode; what web frontends serve and thumbnailers consume): same `cover.jpg`-only resolution and unknown-book `ValueError` as `get_cover_path()`. `None` when no cover file exists on disk, catalogued flag or not. |
 | `get_cover_last_modified(book_id)` | `datetime \| None` | The cover file's mtime as a timezone-aware UTC `datetime` (since 1.25.0, upstream `cover_last_modified`; the conditional-GET stamp a web frontend compares before re-serving bytes). `None` without a cover file; `ValueError` for unknown books. |
+| `book_to_opf(book_id, *, cover_href="cover.jpg", include_annotations=False)` | `str` | Render current catalogued metadata as Calibre OPF 2.0, including per-author sorts, custom-column definitions and values, links, and user categories. Add annotation envelopes with `include_annotations=True`. |
 | `read_backup(book_id)` | `bytes \| None` | Calibre's stored sidecar `metadata.opf` for the book (since 1.25.0, upstream `Cache.read_backup`): the backup Calibre's own thread writes after every metadata change, readable so a caller can diff Calibre's last write against the rows. Reads what Calibre wrote, never generates. `None` when the book has no directory or no backup file yet; `ValueError` for unknown books. |
 | `list_data_files(book_id)` | `list[dict[str, Any]]` | Every regular file contained under the book's `data/` directory (since 1.25.0): `[{relpath, path, size, mtime}]`, skipping non-regular files and out-of-root/linked entries. Sorted by `relpath`; empty list without a `data/` directory; `ValueError` for unknown books. |
 | `get_data_file(book_id, relpath)` | `bytes \| None` | One extra file's bytes (since 1.25.0), None when absent. Unsafe or linked paths raise `ValueError`. |
@@ -375,6 +376,8 @@ print(cquarry.__version__)  # the release version, e.g. "2.3.0"
 | `write_metadata_db_prefs_backup()` | `str` | Write a JSON preferences snapshot beside the library database and return its path. Calibre rewrites this sidecar on GUI exit. |
 | `merge_annotations(book_id, fmt, annotations_or_collection, *, user_type="local", user="viewer")` | `dict[str, int]` | Import into an existing book format and account. Newer timestamps win for each highlight UUID or bookmark title. Returns imported, unchanged, and skipped counts. |
 | `delete_annotations(annot_ids)` | `int` | Tombstone active IDs, clear indexed text, and queue device synchronization. Returns the count changed. |
+| `backup_metadata(book_ids=None, *, all_books=False)` | `dict` | Write OPFs for dirty, selected, or all books. Each successful per-book transaction clears its dirty entry. Returns written IDs, failures keyed by ID, and skipped IDs. |
+| `set_metadata_from_opf(book_id, opf_source, *, cover=None, allow_case_change=False)` | `bool` | Apply supplied fields and matching custom columns in one batch. Retain the destination UUID. Cover paths from a supplied OPF file must stay below its directory. |
 | `reindex_annotations(book_ids=None)` | `int` | Rebuild both annotation FTS5 indexes from the annotations table in one transaction. `book_ids` scopes the count returned. An empty list skips the rebuild and returns 0. Raises `ValueError` if either index is missing. |
 | `maintain(*, vacuum=True, analyze=True, integrity_check=False, include_fts=True)` | `dict[str, Any]` | Vacuum / analyze / integrity-check the library DB and its attached FTS sidecar (since 1.24.0, upstream `backend.py` `vacuum` plus the two statements calibredb users run by hand; the notes DB stays out of scope). Returns `{vacuumed, analyzed, fts_attached, integrity_check, fts_integrity_check}`; the check rows are `["ok"]` on a healthy file and `None` when not requested. Raises `RuntimeError` inside `batch()` or mid-transaction (VACUUM cannot run in a transaction). |
 | `set_preference(key, value, *, validate=False)` | `bool` | Typed upsert of one search-grammar preference row (since 1.24.0): `saved_searches`, `virtual_libraries`, `user_categories`, `grouped_search_terms` (each validated by key before anything lands), or `fts_enabled` (bool). Pass `validate=True` (since 2.2.0) to compile-check `virtual_libraries` or `saved_searches` expressions and reject syntax or cycle errors. Stored as one JSON row in Calibre's shape; an equal payload is an honest False. |
@@ -389,7 +392,7 @@ print(cquarry.__version__)  # the release version, e.g. "2.3.0"
 | `copy_format_from_trash(book_id, fmt, dest)` | `str` | Copy a trashed format file (stored under its bare extension in `.caltrash/f/<id>/`) out to `dest` (since 1.24.0); returns the absolute path. Pure filesystem; raises when the entry or file is missing. Accepts a string or an `os.PathLike[str]` destination. |
 | `copy_book_from_trash(book_id, dest)` | `str` | Copy a trashed book directory (OPF sidecar, covers, format files) out to `dest` (since 1.24.0); returns the absolute path. Pure filesystem; raises when the entry is missing. Accepts a string or an `os.PathLike[str]` destination. |
 | `move_format_from_trash(book_id, fmt)` | `bool` | Undelete one trashed format into its live book (since 1.24.0): re-registers the `data` row under the book's shared filename stem, places the file after the commit, queues FTS re-extraction, and removes the trash entry once only `metadata.json` remains. |
-| `move_book_from_trash(book_id)` | `None` | Undelete a whole trashed book (since 1.24.0): rebuilds the row from the entry's sidecar `metadata.opf` (title/title sort, authors with the OPF's `author_sort` verbatim, tags, identifiers, comments, publisher, languages, pubdate, timestamp, series, rating, preserved uuid), re-registers every other extension-bearing file, sets `has_cover` from a cover file, queues OPF resync + FTS re-extraction, and moves the directory back after the rows commit. The move lands at the book's COMMITTED `books.path` (since 1.29.5 it re-reads the path after the metadata setters run, issue #16). Creator roles resolve the bare and `opf:`-namespaced attribute spellings (since 1.29.4, issue #17: only `aut`/`author`/roleless creators become authors, never editors or translators). The id must NOT exist; custom columns/annotations/plugin data are not restored (the OPF carries none of them). |
+| `move_book_from_trash(book_id)` | `None` | Restore the original ID and the metadata from the entry's OPF, including matching custom values, annotations, sorts, and UUID. Register formats and move the directory after commit. |
 | `delete_trash_entry(book_id, category)` | `bool` | Remove one trash entry outright (since 1.24.0; `category` is `'b'` or `'f'`). Irreversible; honest `False` when absent. |
 | `set_series(book_id, name, index=None)` | `bool` | Assign/clear series + `series_index` (defaults 1.0 fresh, preserves on reassign). Clearing (`name=None`, or an empty/whitespace-only string since 1.29.2) deletes the link and resets `series_index` to 1.0 -- the column is NOT NULL in real libraries (`REAL NOT NULL DEFAULT 1.0`), so Calibre's no-series state is index 1.0 with no link row, never NULL. The name is normalized like upstream's `single_text` adapter (since 1.29.2): ends stripped, breaking-whitespace runs collapsed (the three non-breaking spaces preserved), an empty result clearing -- it never writes a ghost row with an empty name. Since 1.28.0 a name matching an existing row only by case re-cases the shared row and touches every linked book; indexes are untouched by a re-case, exactly like an in-place `rename_entity`. Since 1.29.4 (issue #19) resolution is exact-spelling first, so a table holding both case variants resolves the requested spelling's own row instead of colliding at the rename. |
 | `set_series_index(book_id, index)` | `bool` | Set the series index verbatim (since 1.23.0): updates `books.series_index` in place, the link row untouched -- no delete-and-reinsert. The book must already belong to a series (`set_series` assigns one); `None` raises. Honest no-op on an equal value. |
@@ -645,3 +648,17 @@ writes `@Name:true`); groups and real fields win over same-named categories; unk
 ### Documented deviations from Calibre
 
 See [spec.md §5](spec.md#5-documented-deviations-from-calibre) for the maintained list.
+
+
+## OPF and export
+
+`cquarry.opf.parse_opf(xml)` reads a Calibre OPF document supplied as
+bytes or a string. `cquarry.opf.metadata_to_opf(dossier, ...)` renders one.
+Both accept Calibre's custom-column payloads and annotation envelopes.
+
+`cquarry.export.plan_export(db, book_ids, destination, ...)` returns a
+tuple of `ExportFile` records and validates every destination before
+copying. `export_books()` applies that plan outside the library. Both
+support filename templates, a single-directory mode, format filtering,
+and independent switches for cover, OPF, and extra files. Existing files
+and conflicting targets raise.

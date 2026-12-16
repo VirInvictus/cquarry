@@ -70,6 +70,7 @@ Standing rules for any lane, unchanged by the reopen:
 | Atomic format installation and book metadata | Format import and trash, explicit automerge, tag and identifier replacement, series indices, and shared path building (#117) | 2026-12-16 | v2.4.0 |
 | Scoped item edits | Custom-column rename and removal, scoped unlinking, split renames, and series merge policies (#118) | 2026-12-16 | v2.5.0 |
 | Annotation collections | Scoped FTS and snippets, collection import/export, tombstones, and device scheduling (#120) | 2026-12-16 | v2.6.0 |
+| OPF and export | Native OPF exchange, metadata backups, fresh trash sidecars, and collision-checked export (#123) | 2026-12-16 | v2.7.0 |
 
 ## The parity program (defined 2026-09-29)
 
@@ -215,9 +216,9 @@ the queue. cquarry's half of every item is phased above.
   forms out of write scope (create-a-database DDL would be a real scope expansion);
   the O-lane covers them through calibredb `clone`/`restore_database` (CalibreQuarry
   Phase 20).
-- **OPF sidecar generation ("OPF-dump-now")**: duplicates Calibre's own backup thread;
-  `metadata_dirtied` already hands the job to Calibre, and the O-lane
-  (`run backup-metadata`) covers the headless form.
+- **OPF sidecar generation**: Brandon reopened headless OPF backup and exchange
+  on 2026-12-16. The native writer, trash sidecars, and export shipped in
+  v2.7.0. Calibre still owns its background backup daemon.
 - **Composite/GPM template evaluation**: spec §7 permanent non-goal (search, reads,
   and categories all reference the same boundary); **AMENDED 2026-12-01 (Brandon)**:
   §7 moves to the SCOPED cquarry.template commitment -- the minimal read-only subset
