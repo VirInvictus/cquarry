@@ -1,0 +1,399 @@
+"""Create, clone, and recover a local Calibre library on the opt-in write path."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import re
+import sqlite3
+import tempfile
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from cquarry._write_schema import initialize_schema
+from cquarry.db import CalibreDB
+from cquarry.helpers import _contained_path
+from cquarry.integrity import _looks_like_ebook_file
+from cquarry.opf import parse_opf
+
+_BACKUP_NAME = "metadata_db_prefs_backup.json"
+_BOOK_DIR = re.compile(r".+ \(([1-9]\d*)\)\Z")
+
+
+def _directory(path: str | os.PathLike[str]) -> Path:
+    return Path(path).expanduser().absolute()
+
+
+def _init_database(path: Path, prefs, custom_columns) -> None:
+    from cquarry.write import WritableCalibreDB, register_udfs
+
+    with contextlib.closing(sqlite3.connect(path)) as conn:
+        register_udfs(conn)
+        initialize_schema(conn)
+    with WritableCalibreDB(path) as writer, writer.batch():
+        for field in custom_columns:
+            writer.create_custom_column(
+                field["label"],
+                field["name"],
+                field["datatype"],
+                is_multiple=bool(field.get("is_multiple")),
+                editable=bool(field.get("editable", field.get("is_editable", True))),
+                display=field.get("display"),
+            )
+        for key, value in prefs.items():
+            writer._write_pref_json(key, value)
+
+
+def create_library(
+    dest_dir: str | os.PathLike[str],
+    *,
+    prefs: Mapping[str, Any] | None = None,
+    custom_columns: Sequence[Mapping[str, Any]] | None = None,
+    allow_nonempty: bool = False,
+) -> str:
+    """Create a Calibre v28 library, preserving any existing destination files."""
+    destination = _directory(dest_dir)
+    was_present = destination.exists()
+    destination.mkdir(parents=True, exist_ok=True)
+    try:
+        if destination.is_symlink() or destination.is_junction():
+            raise ValueError("Library destination cannot be a symlink or junction")
+        if not allow_nonempty and any(destination.iterdir()):
+            raise ValueError(f"Library destination is not empty: {destination}")
+        target = Path(_contained_path(os.fspath(destination), "metadata.db"))
+        backup = Path(_contained_path(os.fspath(destination), _BACKUP_NAME))
+        if target.exists() or backup.exists():
+            raise FileExistsError(f"Library metadata already exists in {destination}")
+        properties = dict(prefs or {})
+        columns = list(custom_columns or ())
+        with tempfile.TemporaryDirectory(
+            dir=destination, prefix=".cquarry-create-"
+        ) as tmp:
+            scratch = Path(tmp)
+            _init_database(scratch / "metadata.db", properties, columns)
+            field_metadata = {
+                "#" + column["label"]: {
+                    **column,
+                    "is_editable": column.get("editable", True),
+                }
+                for column in columns
+            }
+            backup_source = scratch / _BACKUP_NAME
+            backup_source.write_text(
+                json.dumps(
+                    {**properties, "field_metadata": field_metadata},
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            with contextlib.ExitStack() as undo:
+                os.link(backup_source, backup)
+                undo.callback(backup.unlink)
+                os.link(scratch / "metadata.db", target)
+                undo.pop_all()
+        return os.fspath(target)
+    except BaseException:
+        if not was_present:
+            with contextlib.suppress(OSError):
+                destination.rmdir()
+        raise
+
+
+def clone_library(
+    source: CalibreDB | str | os.PathLike[str],
+    dest_dir: str | os.PathLike[str],
+) -> str:
+    """Clone preferences and custom-column definitions into an empty library."""
+    if not isinstance(source, CalibreDB):
+        with CalibreDB(source) as reader:
+            return clone_library(reader, dest_dir)
+    source_dir = Path(source.db_path).parent.resolve()
+    destination = _directory(dest_dir).resolve()
+    if destination == source_dir or destination.is_relative_to(source_dir):
+        raise ValueError("Clone destination must be outside the source library")
+    prefs = {}
+    for key, raw in source.conn.execute("SELECT key, val FROM preferences"):
+        try:
+            prefs[key] = json.loads(raw)
+        except ValueError, TypeError:
+            prefs[key] = raw
+    prefs.pop("field_metadata", None)
+    columns = sorted(
+        (
+            col
+            for col in source.get_custom_columns().values()
+            if not col["mark_for_delete"]
+        ),
+        key=lambda col: col["id"],
+    )
+    return create_library(dest_dir, prefs=prefs, custom_columns=columns)
+
+
+@dataclass(frozen=True)
+class _RecoveredBook:
+    book_id: int
+    relpath: str
+    opf: bytes
+    metadata: dict
+    formats: tuple[tuple[str, str, int], ...]
+    cover: bool
+
+
+def _scan_books(library: Path) -> tuple[list[_RecoveredBook], list[dict]]:
+    found = {}
+    seen_ids = set()
+    errors = []
+    for author in sorted(library.iterdir()):
+        if (
+            author.name.startswith(".")
+            or author.is_symlink()
+            or author.is_junction()
+            or not author.is_dir()
+        ):
+            continue
+        try:
+            shelves = sorted(author.iterdir())
+        except OSError as error:
+            errors.append({"book_id": None, "path": author.name, "error": str(error)})
+            continue
+        for path in shelves:
+            match = _BOOK_DIR.fullmatch(path.name)
+            if (
+                not match
+                or path.is_symlink()
+                or path.is_junction()
+                or not path.is_dir()
+            ):
+                continue
+            book_id = int(match[1])
+            relpath = path.relative_to(library).as_posix()
+            if book_id in seen_ids:
+                previous = found.pop(book_id, None)
+                if previous is not None:
+                    errors.append(
+                        {
+                            "book_id": book_id,
+                            "path": previous.relpath,
+                            "error": "Duplicate book directory ID",
+                        }
+                    )
+                errors.append(
+                    {
+                        "book_id": book_id,
+                        "path": relpath,
+                        "error": "Duplicate book directory ID",
+                    }
+                )
+                continue
+            seen_ids.add(book_id)
+            try:
+                opf_path = Path(
+                    _contained_path(
+                        os.fspath(library), author.name, path.name, "metadata.opf"
+                    )
+                )
+                opf = opf_path.read_bytes()
+                meta = parse_opf(opf)
+                formats = {}
+                for candidate in sorted(
+                    path.iterdir(),
+                    key=lambda file: (".collision-" in file.stem, file.name),
+                ):
+                    if (
+                        candidate.is_symlink()
+                        or candidate.is_junction()
+                        or not candidate.is_file()
+                    ):
+                        continue
+                    if _looks_like_ebook_file(candidate.name):
+                        fmt = candidate.suffix[1:].upper()
+                        formats.setdefault(
+                            fmt, (fmt, candidate.stem, candidate.stat().st_size)
+                        )
+                cover = path / "cover.jpg"
+                found[book_id] = _RecoveredBook(
+                    book_id,
+                    relpath,
+                    opf,
+                    meta,
+                    tuple(formats.values()),
+                    not cover.is_symlink() and cover.is_file(),
+                )
+            except (OSError, ValueError) as error:
+                errors.append(
+                    {"book_id": book_id, "path": relpath, "error": str(error)}
+                )
+    return list(found.values()), errors
+
+
+def _recover_preferences(
+    library: Path, books: Sequence[_RecoveredBook], errors: list[dict]
+):
+    prefs = {}
+    try:
+        path = Path(_contained_path(os.fspath(library), _BACKUP_NAME))
+        if path.is_file():
+            value = json.loads(path.read_bytes())
+            if not isinstance(value, dict):
+                raise ValueError("Invalid preferences backup")
+            prefs = value
+    except (OSError, ValueError) as error:
+        errors.append({"book_id": None, "path": _BACKUP_NAME, "error": str(error)})
+    columns = {}
+    from_backup = prefs.pop("field_metadata", {})
+    if isinstance(from_backup, dict):
+        for label, data in from_backup.items():
+            if label.startswith("#") and isinstance(data, dict):
+                columns[label] = {**data, "label": label[1:]}
+    for book in books:
+        for label, data in book.metadata["custom_columns"].items():
+            existing = columns.get(label)
+            if existing and existing.get("datatype") != data.get("datatype"):
+                errors.append(
+                    {
+                        "book_id": None,
+                        "path": book.relpath,
+                        "error": f"Conflicting custom column type for {label}",
+                    }
+                )
+                continue
+            if existing is None:
+                columns[label] = {
+                    **data,
+                    "label": label[1:],
+                    "name": data.get("name") or label[1:],
+                }
+    return prefs, list(columns.values())
+
+
+def _restore_rows(
+    database: Path, books: Sequence[_RecoveredBook], errors: list[dict]
+) -> int:
+    from cquarry.write import WritableCalibreDB
+
+    restored = 0
+    with WritableCalibreDB(database) as writer:
+        for book in books:
+            try:
+                with writer.batch():
+                    writer.conn.execute(
+                        "INSERT INTO books (id, title, path, has_cover) VALUES (?, ?, ?, ?)",
+                        (
+                            book.book_id,
+                            book.metadata["title"] or "Unknown",
+                            "",
+                            book.cover,
+                        ),
+                    )
+                    for fmt, stem, size in book.formats:
+                        writer.conn.execute(
+                            "INSERT INTO data (book, format, name, uncompressed_size) VALUES (?, ?, ?, ?)",
+                            (book.book_id, fmt, stem, size),
+                        )
+                    writer.set_metadata_from_opf(
+                        book.book_id, book.opf, allow_case_change=False
+                    )
+                    writer.conn.execute(
+                        "UPDATE books SET path = ? WHERE id = ?",
+                        (book.relpath, book.book_id),
+                    )
+                    for fmt, stem, _ in book.formats:
+                        writer.conn.execute(
+                            "UPDATE data SET name = ? WHERE book = ? AND format = ?",
+                            (stem, book.book_id, fmt),
+                        )
+                    if book.metadata["uuid"]:
+                        writer.conn.execute(
+                            "UPDATE books SET uuid = ? WHERE id = ?",
+                            (book.metadata["uuid"], book.book_id),
+                        )
+                    writer._mark_dirty(book.book_id)
+                restored += 1
+            except (OSError, ValueError, TypeError, sqlite3.Error) as error:
+                errors.append(
+                    {"book_id": book.book_id, "path": book.relpath, "error": str(error)}
+                )
+        outcome = [row[0] for row in writer.conn.execute("PRAGMA integrity_check")]
+        if outcome != ["ok"]:
+            raise ValueError(f"Recovered catalogue failed integrity check: {outcome}")
+    return restored
+
+
+def _identity(path: Path) -> tuple[int, ...] | None:
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return None
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def restore_database(
+    library_dir: str | os.PathLike[str],
+    *,
+    dry_run: bool = False,
+) -> dict:
+    """Recover a catalogue from the on-disk OPFs. Close Calibre before applying."""
+    library = _directory(library_dir)
+    if not library.is_dir() or library.is_symlink() or library.is_junction():
+        raise ValueError(f"Invalid library directory: {library}")
+    books, errors = _scan_books(library)
+    prefs, custom = _recover_preferences(library, books, errors)
+    result = {
+        "dry_run": dry_run,
+        "recoverable": len(books),
+        "restored": 0,
+        "failed": sum(error["book_id"] is not None for error in errors),
+        "errors": errors,
+        "pre_restore_path": None,
+        "custom_columns": [field["label"] for field in custom],
+    }
+    if dry_run or not books:
+        return result
+    source = Path(_contained_path(os.fspath(library), "metadata.db"))
+    backup = Path(_contained_path(os.fspath(library), "metadata_pre_restore.db"))
+    if backup.exists():
+        raise FileExistsError(
+            f"Preserve the existing recovery backup before continuing: {backup}"
+        )
+    journals = [Path(str(source) + suffix) for suffix in ("-wal", "-shm", "-journal")]
+    if any(os.path.lexists(journal) for journal in journals):
+        raise ValueError(
+            "Close Calibre and clear active SQLite journals before restoring"
+        )
+    original = _identity(source)
+    with tempfile.TemporaryDirectory(dir=library, prefix=".cquarry-restore-") as tmp:
+        database = Path(tmp, "metadata.db")
+        _init_database(database, prefs, custom)
+        if original is not None:
+            # Retain the previous identity when the old catalogue can still report it.
+            with contextlib.suppress(sqlite3.Error):
+                with contextlib.closing(
+                    sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)
+                ) as conn:
+                    row = conn.execute("SELECT uuid FROM library_id LIMIT 1").fetchone()
+                if row is not None:
+                    with contextlib.closing(sqlite3.connect(database)) as conn, conn:
+                        conn.execute("UPDATE library_id SET uuid = ?", (row[0],))
+        restored = _restore_rows(database, books, errors)
+        result["restored"] = restored
+        result["failed"] = sum(error["book_id"] is not None for error in errors)
+        if not restored:
+            return result
+        if any(os.path.lexists(journal) for journal in journals) or (
+            _identity(source) != original
+        ):
+            raise ValueError("Library catalogue changed during recovery")
+        with contextlib.ExitStack() as undo:
+            if original is not None:
+                os.link(source, backup)
+                undo.callback(backup.unlink)
+                result["pre_restore_path"] = os.fspath(backup)
+                os.replace(database, source)
+            else:
+                os.link(database, source)
+            undo.pop_all()
+    return result

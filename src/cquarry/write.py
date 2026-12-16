@@ -43,6 +43,7 @@ from cquarry._write_books import _BooksMixin, _FormatSwap
 from cquarry._write_custom_columns import _CustomColumnsMixin
 from cquarry._write_entities import _EntitiesMixin
 from cquarry._write_extras import _ExtrasMixin
+from cquarry._write_library import clone_library, create_library, restore_database
 from cquarry._write_opf import _OpfWrite, _OpfWritesMixin
 from cquarry._write_paths import _ascii_filename, _PathRepair, _PathsMixin
 from cquarry._write_prefs import _PrefsMixin
@@ -54,7 +55,10 @@ __all__ = [
     "WritableCalibreDB",
     "_ascii_filename",
     "_read_trash_opf",
+    "clone_library",
+    "create_library",
     "register_udfs",
+    "restore_database",
     "title_sort",
     "uuid4",
 ]

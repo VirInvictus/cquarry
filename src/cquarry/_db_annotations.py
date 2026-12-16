@@ -1008,13 +1008,33 @@ class _AnnotationsMixin:
             return []
         return [dict(r) for r in rows]
 
+    def fts_indexing_progress(self) -> tuple[int, int]:
+        """Return the dirty-format count and the catalogue format count."""
+        conn = self._fts_connect()
+        if conn is None:
+            return (0, 0)
+        try:
+            remaining = conn.execute("SELECT COUNT(*) FROM dirtied_formats").fetchone()[
+                0
+            ]
+            total = self.conn.execute("SELECT COUNT(*) FROM data").fetchone()[0]
+        except sqlite3.OperationalError as error:
+            if "no such table" not in str(error).lower():
+                raise
+            return (0, 0)
+        return remaining, total
+
     def search_book_text(
         self,
         query: str,
         *,
         fmt: str | None = None,
         ids: set[int] | None = None,
-    ) -> dict[int, set[str]]:
+        snippets: bool = False,
+        match_start: str = "",
+        match_end: str = "",
+        snippet_size: int = 64,
+    ) -> dict[int, set[str]] | dict[int, dict[str, str]]:
         """Python-side content search over the sidecar's extracted text.
 
         Case- and accent-folded substring match (the search engine's default
@@ -1025,10 +1045,13 @@ class _AnnotationsMixin:
         composition). An empty query raises ValueError. The scan is linear
         over the sidecar's rows -- the FTS5 index is unqueryable outside
         Calibre (custom tokenizer), so this read IS the content index here.
-        Empty dict when the sidecar is absent.
+        With snippets, each matching format maps to an excerpt containing
+        the marked match. The result is empty when the sidecar is absent.
         """
         if not query:
             raise ValueError("query must not be empty")
+        if snippets and snippet_size <= 0:
+            raise ValueError("snippet_size must be positive")
         conn = self._fts_connect()
         if conn is None:
             return {}
@@ -1040,16 +1063,30 @@ class _AnnotationsMixin:
         sql += " ORDER BY book, format"
         q = _fold(query)
         out: dict[int, set[str]] = {}
+        excerpts: dict[int, dict[str, str]] = {}
         try:
             for row in conn.execute(sql, params):
                 if ids is not None and row["book"] not in ids:
                     continue
                 text = row["searchable_text"]
                 if text and q in _fold(text):
-                    out.setdefault(row["book"], set()).add(row["format"].upper())
+                    if snippets:
+                        excerpt = _extract_folded_snippet(
+                            text,
+                            query,
+                            match_start=match_start,
+                            match_end=match_end,
+                            snippet_size=snippet_size,
+                        )
+                        if excerpt is not None:
+                            excerpts.setdefault(row["book"], {})[
+                                row["format"].upper()
+                            ] = excerpt
+                    else:
+                        out.setdefault(row["book"], set()).add(row["format"].upper())
         except sqlite3.OperationalError:
             return {}
-        return out
+        return excerpts if snippets else out
 
     def _annotations_text(self, book_id: int) -> str:
         """Concatenated annotation searchable text for one book (cached).

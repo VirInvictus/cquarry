@@ -155,6 +155,10 @@ The full per-method reference lives in [API.md](API.md). One line per module:
 | `cquarry.template` | Scoped minimal read-only composite/template evaluator (`{field}`, `{field:format}`, `ifempty`/`strcat`/`list_union`/`switch`), also wired into composite custom-column searches. |
 | `cquarry.config` | Saved database-path configuration (`~/.config/cquarry/config.json`). |
 
+The opt-in write module also exposes `create_library()`, `clone_library()`,
+and `restore_database()`. Preview recovery with `dry_run=True` before
+rebuilding a catalogue from its OPFs.
+
 ## Development
 
 Run the suite from the checkout with Python 3.14 or later.

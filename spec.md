@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 2.7.0
+**Version:** 2.8.0
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -17,7 +17,7 @@ Provide a single, canonical Calibre database and search evaluation engine for th
 
 These are invariants. Violating any of them is a spec breach.
 
-- **No external dependencies.** The package runs on the Python 3.14+ standard library. The disk check's ignore patterns match exact names and extensions (issue #12).
+- **No external dependencies.** The package runs on the Python 3.14+ standard library. The disk check defaults to exact name and extension ignores. The opt-in parity mode adds glob-based name matching (issue #124).
 - **Read-only by design.** The read path (`CalibreDB`) never writes to `metadata.db`: it opens the database with `?mode=ro` and issues only `SELECT` statements. The lock-escape path snapshots the database to a temp file through sqlite's backup API rather than attempting a write lock. Write access exists only in the separate, explicitly opt-in `cquarry.write` module (§3.6), which is never reachable through the read-only `CalibreDB` class and must be imported on purpose.
 - **Search parity.** `SearchEngine` must behave like Calibre's native search bar. This includes implicit AND evaluation, hierarchical tag anchoring, identifier keypair routing, date math with precision levels, custom column type dispatch, saved-search interpolation, multi-valued count operators, language canonicalization, and virtual library cross-reference recursion detection. Documented deviations (see §5) are acceptable only when they are dependency-bound (ICU, the `regex` module), GUI-state-bound, or correctness-bound -- the deviation fixes an upstream defect (a mis-lex that silently degrades a valid query, a precision loss, an error-contract leak) -- and the dependency- and GUI-state-bound classes must not change the result set for queries a user would plausibly write. A correctness-bound deviation changes results only by being more faithful to the query the user actually wrote (§5.10, §5.16, §5.19); it is recorded with the upstream defect it repairs.
 - **No silent data loss.** The lock-escape snapshot takes one consistent copy through the backup API (WAL content folded in; since 1.23). A snapshot torn mid-checkpoint can silently read stale data, and (issue #25, since 1.29.9) a raw main-file copy can read UNCOMMITTED rows -- a rollback-journal writer that spills dirty pages before its commit leaves the copied B-tree structurally valid but mixed, so the pre-1.29.9 leash fallback to the raw file trio is REMOVED: a writer holding the lock past `SNAPSHOT_LEASH` now raises an actionable `OperationalError` (release the lock or raise the leash) and the failed snapshot's temp artifacts are cleaned up on the spot; committed copies clean their temp files on `close()` and on context manager exit.
@@ -196,6 +196,14 @@ sidecars for selected or dirty books, and captures a fresh sidecar before
 trashing a book. The file journal restores the previous sidecar if the
 catalogue commit fails. Export preflights all output paths, refuses
 existing targets, and copies only outside the source library.
+
+**Native library lifecycle (≥ 2.8.0).** Creation, cloning, and recovery
+live in the opt-in write module. A v28 library is staged before publishing
+its catalogue. Restoration scans OPFs without writing in preview mode.
+Applying it stages and validates a separate catalogue, preserves the
+previous file, and replaces the catalogue atomically. Book folders remain
+where the scan found them. The reader observes indexing progress and
+extracts snippets from plain text rows without loading Calibre's tokenizer.
 
 ### 3.7 Integrity predicates (`integrity.py`, cquarry ≥ 1.8)
 

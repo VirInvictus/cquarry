@@ -71,6 +71,7 @@ Standing rules for any lane, unchanged by the reopen:
 | Scoped item edits | Custom-column rename and removal, scoped unlinking, split renames, and series merge policies (#118) | 2026-12-16 | v2.5.0 |
 | Annotation collections | Scoped FTS and snippets, collection import/export, tombstones, and device scheduling (#120) | 2026-12-16 | v2.6.0 |
 | OPF and export | Native OPF exchange, metadata backups, fresh trash sidecars, and collision-checked export (#123) | 2026-12-16 | v2.7.0 |
+| Native library lifecycle | v28 creation and cloning, OPF recovery, twelve disk checks, and FTS progress and excerpts (#124) | 2026-12-16 | v2.8.0 |
 
 ## The parity program (defined 2026-09-29)
 
@@ -212,10 +213,9 @@ the queue. cquarry's half of every item is phased above.
 - **Annotation and reading-position writers**: declined 2026-09-15.
   Brandon reopened highlight and bookmark import and removal on 2026-12-16.
   Those writes shipped in v2.6.0. Reading-position writes remain declined.
-- **Library clone / `restore_database` / dump-and-restore / `export_library`**: native
-  forms out of write scope (create-a-database DDL would be a real scope expansion);
-  the O-lane covers them through calibredb `clone`/`restore_database` (CalibreQuarry
-  Phase 20).
+- **Native library clone and restoration**: Brandon reopened creation,
+  clone, and OPF recovery on 2026-12-16. They shipped in v2.8.0.
+  Dump-and-restore and whole-library export remain orchestrated.
 - **OPF sidecar generation**: Brandon reopened headless OPF backup and exchange
   on 2026-12-16. The native writer, trash sidecars, and export shipped in
   v2.7.0. Calibre still owns its background backup daemon.
