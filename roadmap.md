@@ -66,6 +66,7 @@ Standing rules for any lane, unchanged by the reopen:
 | Catalogue reads | Corrected search, annotations, templates, catalogue reads, and test discovery (#91, #98–#103, #106) | 2026-12-15 | v2.1.4 |
 | Search performance and documentation | Reduced repeated library work and consolidated path, file and reference logic (#107, #109–#111) | 2026-12-15 | v2.1.5 |
 | Compiled queries and VL parity | Exposed `CompiledQuery`, single-entry virtual-library CRUD with UI-preference sync, and deprecated `custom_column_links()` and `calibre_rating_to_stars()` (#112, #113, #119) | 2026-12-15 | v2.2.0 |
+| Read, notes, trash, and duplicate parity | Expanded `list_books()`, `export_rows()`, `get_categories()`, read-only rich `list_trash()`, streaming `copy_data_file_to()`, notes discovery/search/HTML export, and multi-key `find_duplicate_groups()` (#115, #116, #121, #122) | 2026-12-15 | v2.3.0 |
 
 ## The parity program (defined 2026-09-29)
 

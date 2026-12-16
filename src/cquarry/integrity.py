@@ -24,28 +24,35 @@ import contextlib
 import os
 import re
 import uuid
+from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from cquarry._db_hydration import _duplicate_title_key
 from cquarry.helpers import (
     SENTINEL_DATE_PREFIXES,
     _book_directory,
     _book_file,
     detect_series_gaps,
     get_image_size,
+    isbn_normalize,
     normalize_author_display,
     unpipe_author,
 )
+from cquarry.search import _fold
 
 if TYPE_CHECKING:
     from cquarry.db import CalibreDB
 
 __all__ = [
+    "DuplicateGroup",
     "check_library_disk",
     "find_authorless",
     "find_bad_language_codes",
     "find_coverless",
     "find_deprecated_formats",
     "find_duplicate_books",
+    "find_duplicate_groups",
     "find_failed_text_extraction",
     "find_formatless",
     "find_identifierless",
@@ -216,6 +223,263 @@ def find_duplicate_books(
         key = (title, primary.strip().lower())
         groups.setdefault(key, []).append(b["id"])
     return {k: sorted(v) for k, v in groups.items() if len(v) > 1}
+
+
+@dataclass(frozen=True)
+class DuplicateGroup:
+    """One ranked cluster of duplicate books detected by :func:`find_duplicate_groups`."""
+
+    rule: str
+    key: tuple[str, ...]
+    book_ids: tuple[int, ...]
+    canonical_id: int
+
+
+_DUPLICATE_GROUP_RULES = (
+    "title_author",
+    "fuzzy_title_author",
+    "isbn",
+    "format_hash",
+)
+_TIEBREAK_FIELDS = frozenset(
+    {
+        "completeness",
+        "has_cover",
+        "formats",
+        "format_count",
+        "rating",
+        "size",
+        "pages",
+        "id",
+        "title",
+        "timestamp",
+        "pubdate",
+    }
+)
+_TIEBREAK_DEFAULT_DESC = frozenset(
+    {"completeness", "has_cover", "formats", "format_count", "rating", "size", "pages"}
+)
+
+
+def _completeness_score(book: dict[str, Any]) -> tuple[int, int, int, int, int]:
+    """Metadata completeness vector (higher is better) for default survivor ranking."""
+    has_cover = int(bool(book.get("has_cover")))
+    format_count = len(book.get("formats") or ())
+    pubdate = book.get("pubdate") or ""
+    has_pubdate = bool(
+        isinstance(pubdate, str)
+        and pubdate.strip()
+        and not pubdate.startswith(SENTINEL_DATE_PREFIXES)
+    )
+    core_populated = sum(
+        (
+            bool((book.get("title") or "").strip()),
+            bool(book.get("authors")),
+            bool((book.get("series") or "").strip()),
+            bool((book.get("publisher") or "").strip()),
+            bool(book.get("tags")),
+            bool(book.get("languages")),
+            has_pubdate,
+            bool(book.get("rating")),
+        )
+    )
+    ident_count = len(book.get("identifiers") or {})
+    has_rating = int(bool(book.get("rating")))
+    return (has_cover, format_count, core_populated, ident_count, has_rating)
+
+
+def _rank_duplicate_ids(
+    ids: list[int],
+    by_id: dict[int, dict[str, Any]],
+    tiebreak: Sequence[str] | None,
+) -> tuple[int, ...]:
+    unique_ids = sorted(set(ids))
+    if not tiebreak:
+        unique_ids.sort(
+            key=lambda bid: (
+                tuple(-x for x in _completeness_score(by_id[bid])),
+                bid,
+            )
+        )
+        return tuple(unique_ids)
+
+    specs: list[tuple[str, bool]] = []
+    for raw in tiebreak:
+        if not isinstance(raw, str) or not raw.strip():
+            raise ValueError(f"Invalid tiebreak criterion: {raw!r}")
+        token = raw.strip()
+        prefix = token[:1]
+        if prefix in ("+", "-"):
+            field = token[1:].lower()
+            desc = prefix == "-"
+        else:
+            field = token.lower()
+            desc = field in _TIEBREAK_DEFAULT_DESC
+        if field not in _TIEBREAK_FIELDS:
+            raise ValueError(
+                f"Unknown tiebreak field {raw!r}. Available: "
+                + ", ".join(sorted(_TIEBREAK_FIELDS))
+            )
+        specs.append((field, desc))
+
+    ranked = list(unique_ids)
+    # Final deterministic tie-breaker: lowest book ID wins.
+    ranked.sort()
+
+    def _val(book: dict[str, Any], field: str) -> Any:
+        if field == "completeness":
+            return _completeness_score(book)
+        if field == "has_cover":
+            return int(bool(book.get("has_cover")))
+        if field in ("formats", "format_count"):
+            return len(book.get("formats") or ())
+        if field == "rating":
+            r = book.get("rating")
+            return r if r else None
+        if field == "size":
+            return book.get("size")
+        if field == "pages":
+            return book.get("pages")
+        if field == "id":
+            return book["id"]
+        if field == "title":
+            t = (book.get("title") or "").strip().lower()
+            return t or None
+        if field in ("timestamp", "pubdate"):
+            v = book.get(field)
+            if (
+                not isinstance(v, str)
+                or not v.strip()
+                or v.startswith(SENTINEL_DATE_PREFIXES)
+            ):
+                return None
+            return v
+        return None
+
+    for field, desc in reversed(specs):
+        present = []
+        missing = []
+        for bid in ranked:
+            v = _val(by_id[bid], field)
+            if v is None:
+                missing.append(bid)
+            else:
+                present.append((v, bid))
+        present.sort(key=lambda item: item[0], reverse=desc)
+        ranked = [bid for _, bid in present] + missing
+    return tuple(ranked)
+
+
+def find_duplicate_groups(
+    db: CalibreDB,
+    *,
+    keys: Sequence[str] = ("title_author",),
+    strict: bool = True,
+    tiebreak: Sequence[str] | None = None,
+) -> list[DuplicateGroup]:
+    """Group duplicate books by configurable keys and rank a canonical survivor.
+
+    Supported ``keys``:
+      - ``"title_author"``: exact lowercased ``(title, primary_author)``
+      - ``"fuzzy_title_author"``: article/subtitle-scrubbed title + folded first author
+      - ``"isbn"``: normalized ISBN identifier
+      - ``"format_hash"``: size-prefiltered SHA-256 content hash via ``db.format_hash()``
+
+    With ``strict=True`` (default), multi-part keys require every component to
+    be populated; with ``strict=False``, partial title/author keys are allowed
+    when at least one component is non-empty. Each returned :class:`DuplicateGroup`
+    orders ``book_ids`` best-first (defaulting to metadata completeness, then
+    lowest ``id``) with ``canonical_id == book_ids[0]``.
+    """
+    rule_list = [keys] if isinstance(keys, str) else list(keys)
+    if not rule_list:
+        raise ValueError("keys must contain at least one duplicate rule")
+    seen_rules: list[str] = []
+    for rule in rule_list:
+        if rule not in _DUPLICATE_GROUP_RULES:
+            raise ValueError(
+                f"Unknown duplicate rule {rule!r}. Available: "
+                + ", ".join(_DUPLICATE_GROUP_RULES)
+            )
+        if rule not in seen_rules:
+            seen_rules.append(rule)
+
+    # Validate tiebreak upfront even if zero groups are found.
+    books = _books(db)
+    by_id = {b["id"]: b for b in books}
+    if tiebreak is not None:
+        _rank_duplicate_ids([], by_id, tiebreak)
+
+    out: list[DuplicateGroup] = []
+    for rule in seen_rules:
+        buckets: dict[tuple[str, ...], list[int]] = {}
+        if rule == "title_author":
+            for b in books:
+                title = (b["title"] or "").strip().lower()
+                authors = b["authors"] or []
+                primary = (
+                    normalize_author_display(
+                        [unpipe_author(a) for a in authors], primary_only=True
+                    )
+                    .strip()
+                    .lower()
+                    if authors
+                    else ""
+                )
+                if strict:
+                    if not title or not primary:
+                        continue
+                elif not title and not primary:
+                    continue
+                buckets.setdefault((title, primary), []).append(b["id"])
+        elif rule == "fuzzy_title_author":
+            for b in books:
+                title_key = _duplicate_title_key(b["title"] or "")
+                authors = b["authors"] or []
+                author_key = _fold(unpipe_author(authors[0])) if authors else ""
+                if strict:
+                    if not title_key or not author_key:
+                        continue
+                elif not title_key and not author_key:
+                    continue
+                buckets.setdefault((title_key, author_key), []).append(b["id"])
+        elif rule == "isbn":
+            for b in books:
+                raw_isbn = (b.get("identifiers") or {}).get("isbn")
+                norm = isbn_normalize(raw_isbn) if raw_isbn else ""
+                if not norm:
+                    continue
+                buckets.setdefault((norm,), []).append(b["id"])
+        elif rule == "format_hash":
+            # Pre-filter by (FORMAT_UPPER, uncompressed_size) so SHA-256 reads
+            # touch only size-colliding format files across distinct books.
+            for (fmt, _size), candidate_books in db._format_size_groups().items():
+                distinct = sorted(set(candidate_books))
+                if len(distinct) < 2:
+                    continue
+                for bid in distinct:
+                    if bid not in by_id:
+                        continue
+                    try:
+                        digest = db.format_hash(bid, fmt)
+                    except FileNotFoundError, OSError, ValueError:
+                        continue
+                    buckets.setdefault((fmt, digest), []).append(bid)
+
+        for key in sorted(buckets):
+            member_ids = sorted(set(buckets[key]))
+            if len(member_ids) < 2:
+                continue
+            ranked = _rank_duplicate_ids(member_ids, by_id, tiebreak)
+            out.append(
+                DuplicateGroup(
+                    rule=rule,
+                    key=key,
+                    book_ids=ranked,
+                    canonical_id=ranked[0],
+                )
+            )
+    return out
 
 
 def find_identifierless(db: CalibreDB) -> list[int]:

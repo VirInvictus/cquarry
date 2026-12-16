@@ -372,6 +372,8 @@ class _CategoriesMixin:
         self,
         book_ids: Sequence[int] | None = None,
         sort: str = "name",
+        *,
+        include_composites: bool = False,
     ) -> dict[str, list[dict[str, Any]]]:
         """The tag browser over a restricted result set (upstream
         ``Cache.get_categories`` -> ``categories.get_categories``, the
@@ -438,6 +440,12 @@ class _CategoriesMixin:
             if isinstance(raw_hier, (list, tuple, set, frozenset))
             else frozenset()
         )
+        raw_seps = self.get_preference("categories_hierarchy_separators")
+        hier_separators: dict[str, str] = {}
+        if isinstance(raw_seps, dict):
+            for k, v in raw_seps.items():
+                if isinstance(v, str) and v:
+                    hier_separators[str(k)] = v
         raw_articles = self.get_preference("per_language_title_sort_articles")
         ts_articles = raw_articles if isinstance(raw_articles, dict) else None
         raw_order = self.get_preference("title_series_sorting")
@@ -492,10 +500,12 @@ class _CategoriesMixin:
             elif is_rating:
                 nodes.sort(key=lambda n: -float(n["name"]))
             elif category in hierarchical_categories:
-                # Upstream categories.py:216-237: treat '.' as '\t' so
-                # 'foo.bar' sorts ahead of 'foo a.bar' ('\t' < ' ' < '.').
+                # Upstream categories.py:216-237: treat the category's
+                # hierarchy separator (default '.') as '\t' so 'foo.bar' sorts
+                # ahead of 'foo a.bar' ('\t' < ' ' < '.').
+                sep = hier_separators.get(category, ".")
                 nodes.sort(
-                    key=lambda n: (n["sort"] or n["name"]).replace(".", "\t").lower()
+                    key=lambda n: (n["sort"] or n["name"]).replace(sep, "\t").lower()
                 )
             else:
                 nodes.sort(key=lambda n: (n["sort"] or n["name"]).lower())
@@ -605,6 +615,42 @@ class _CategoriesMixin:
         # raw stored values made engine-unparseable node expressions.
         for col in self.get_custom_columns().values():
             datatype = col["datatype"]
+            if datatype == "composite":
+                if not include_composites:
+                    continue
+                display = col.get("display") or {}
+                if not display.get("make_category"):
+                    continue
+                tpl = display.get("composite_template") or ""
+                if (
+                    not isinstance(tpl, str)
+                    or not tpl.strip()
+                    or tpl.lstrip().lower().startswith(("program:", "python:"))
+                ):
+                    continue
+                location = "#" + col["label"]
+                is_names = bool(display.get("is_names"))
+                buckets: dict[str, set[int]] = {}
+                for b in restricted:
+                    value = self._custom_value(b["id"], location)
+                    if not value:
+                        continue
+                    for one in value if isinstance(value, (list, tuple)) else [value]:
+                        sval = str(one).strip()
+                        if sval:
+                            buckets.setdefault(sval, set()).add(b["id"])
+                nodes = [
+                    _node(
+                        None,
+                        sval,
+                        author_to_author_sort(sval) if is_names else sval,
+                        ids,
+                        f'{location}:="{_escape(sval)}"',
+                    )
+                    for sval, ids in buckets.items()
+                ]
+                out[location] = _sort_nodes(location, nodes)
+                continue
             if not col["normalized"]:
                 continue
             location = "#" + col["label"]

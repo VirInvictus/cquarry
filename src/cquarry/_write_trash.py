@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from xml.etree import ElementTree
 
+from cquarry._db_hydration import _list_trash_entries
 from cquarry._write_paths import (
     _construct_file_name,
     _construct_path_name,
@@ -180,31 +181,12 @@ class _TrashMixin:
         return out
 
     def list_trash(self) -> list[dict[str, Any]]:
-        """Inventory the library's trash: one dict per entry.
+        """Inventory the library's trash: one dict per entry, newest-first.
 
-        ``{category: "book" | "format", book_id, mtime, files}`` sorted by
-        category then id -- the read that makes
-        :meth:`expire_trash`/:meth:`empty_trash` reviewable before they
-        run. Upstream's trash layout (``.caltrash/b/<id>/`` for books,
-        ``.caltrash/f/<id>/`` for formats); a missing trash dir is an
-        empty list."""
-        out: list[dict[str, Any]] = []
-        for category, label in zip(self._TRASH_CATEGORIES, ("book", "format")):
-            base = os.path.join(self._trash_root(), category)
-            for name, mtime in self._trash_entries(category):
-                files: list[str] = []
-                path = os.path.join(base, name)
-                for root, _dirs, names in os.walk(path):
-                    files.extend(names)
-                out.append(
-                    {
-                        "category": label,
-                        "book_id": int(name) if name.isdigit() else name,
-                        "mtime": mtime,
-                        "files": sorted(files),
-                    }
-                )
-        return out
+        ``{category: "book" | "format", book_id, mtime, files, title, author,
+        formats, restorable}`` shared with read-only :meth:`CalibreDB.list_trash`.
+        """
+        return _list_trash_entries(self.db_path, self.conn)
 
     def empty_trash(self) -> int:
         """Permanently delete everything in the library's trash.

@@ -9,6 +9,30 @@ from cquarry._atomic_files import _atomic_output
 from cquarry.helpers import _contained_path, _data_directory, safe_data_relpath
 
 
+def _prune_empty_data_parents(data_dir: str, file_path: str) -> None:
+    """Remove empty parent directories strictly below ``data_dir``."""
+    root_real = os.path.realpath(data_dir)
+    cur = os.path.dirname(os.path.abspath(file_path))
+    while True:
+        cur_real = os.path.realpath(cur)
+        if cur_real == root_real:
+            break
+        try:
+            common = os.path.commonpath([root_real, cur_real])
+        except ValueError:
+            break
+        if common != root_real:
+            break
+        try:
+            os.rmdir(cur)
+        except OSError:
+            break
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+
+
 class _ExtrasMixin:
     def add_data_file(
         self,
@@ -33,7 +57,7 @@ class _ExtrasMixin:
         ValueError -- the same guard the read side applies -- and a book
         with no on-disk directory raises too.
         """
-        parts = safe_data_relpath(relpath)
+        parts = safe_data_relpath(relpath, strict=True)
         if parts is None:
             raise ValueError(f"Unsafe data-file path: {relpath!r}")
         data_dir = self._book_data_dir(book_id)
@@ -87,7 +111,7 @@ class _ExtrasMixin:
         (the shared guard).
         """
         src_parts = safe_data_relpath(relpath)
-        dst_parts = safe_data_relpath(new_relpath)
+        dst_parts = safe_data_relpath(new_relpath, strict=True)
         if src_parts is None:
             raise ValueError(f"Unsafe data-file path: {relpath!r}")
         if dst_parts is None:
@@ -105,6 +129,7 @@ class _ExtrasMixin:
             raise ValueError(f"Data-file destination is a directory: {new_relpath!r}")
         os.makedirs(os.path.dirname(dest), exist_ok=True)
         os.replace(src, dest)
+        _prune_empty_data_parents(data_dir, src)
         return True
 
     def remove_data_files(
@@ -120,7 +145,7 @@ class _ExtrasMixin:
         paths: dict[str, str] = {}
         data_dir = self._book_data_dir(book_id)
         for relpath in relpaths:
-            parts = safe_data_relpath(relpath)
+            parts = safe_data_relpath(relpath, strict=True)
             if parts is None:
                 raise ValueError(f"Unsafe data-file path: {relpath!r}")
             if data_dir is None:
@@ -130,6 +155,8 @@ class _ExtrasMixin:
         for relpath, path in paths.items():
             try:
                 os.remove(path)
+                if data_dir is not None:
+                    _prune_empty_data_parents(data_dir, path)
                 results[relpath] = None
             except OSError as e:
                 results[relpath] = e

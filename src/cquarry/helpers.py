@@ -278,11 +278,27 @@ def title_sort(
     return stripped
 
 
-def safe_data_relpath(relpath: str) -> list[str] | None:
+_DATA_UNSAFE_CHARS = frozenset('<>:"|?*')
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {
+        "con",
+        "prn",
+        "aux",
+        "nul",
+        *(f"com{i}" for i in range(1, 10)),
+        *(f"lpt{i}" for i in range(1, 10)),
+    }
+)
+
+
+def safe_data_relpath(relpath: str, *, strict: bool = False) -> list[str] | None:
     """Split a ``data/`` relpath into components, returning None when unsafe.
 
     Absolute spellings, empty components, ``.``, and ``..`` all refuse:
-    shared by both ``CalibreDB`` and ``WritableCalibreDB``.
+    shared by both ``CalibreDB`` and ``WritableCalibreDB``. When
+    ``strict=True`` (used by write verbs), also rejects cross-platform unsafe
+    characters (``<>:"|?*`` and ASCII control characters), trailing dots or
+    spaces on path components, and Windows reserved device names.
     """
     if not isinstance(relpath, str) or not relpath.strip():
         return None
@@ -292,6 +308,15 @@ def safe_data_relpath(relpath: str) -> list[str] | None:
     parts = list(normalized.split("/"))
     if any(p in ("", ".", "..") for p in parts):
         return None
+    if strict:
+        for part in parts:
+            if any(ch in _DATA_UNSAFE_CHARS or ord(ch) < 32 for ch in part):
+                return None
+            if part.endswith((".", " ")):
+                return None
+            stem = part.split(".", 1)[0].strip().lower()
+            if stem in _WINDOWS_RESERVED_NAMES:
+                return None
     return parts
 
 

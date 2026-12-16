@@ -9302,5 +9302,60 @@ class TestVirtualLibraryCrudAndValidation(unittest.TestCase):
             )
 
 
+class TestDataFilesValidationAndPruning(unittest.TestCase):
+    """Issue #121: strict filename validation on data/ writes and empty-parent pruning."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = self.tmp.name
+        self.db_path = os.path.join(self.root, "metadata.db")
+        con = sqlite3.connect(self.db_path)
+        con.executescript(_WRITE_SCHEMA)
+        con.execute(
+            "INSERT INTO books (id, title, sort, author_sort, timestamp, pubdate, "
+            "series_index, has_cover, uuid, path, last_modified) "
+            "VALUES (1, 'Book', 'Book', 'Author', '2024-01-01', '2024-01-01', 1.0, 0, 'u1', 'Author/Book (1)', '2024-01-01')"
+        )
+        con.commit()
+        con.close()
+        os.makedirs(os.path.join(self.root, "Author", "Book (1)"), exist_ok=True)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_add_and_rename_reject_cross_platform_unsafe_filenames(self):
+        bad_names = [
+            "bad<name>.txt",
+            "a:b.txt",
+            "traildot.",
+            "trailspace ",
+            "CON",
+            "sub/nul.txt",
+            "com1.bin",
+            "ctrl\x07.txt",
+        ]
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.add_data_file(1, "ok.txt", b"ok")
+            for bad in bad_names:
+                with self.subTest(bad=bad):
+                    with self.assertRaises(ValueError):
+                        wdb.add_data_file(1, bad, b"x")
+                    with self.assertRaises(ValueError):
+                        wdb.rename_data_file(1, "ok.txt", bad)
+
+    def test_rename_and_remove_prune_empty_parents_below_data_dir(self):
+        data_dir = os.path.join(self.root, "Author", "Book (1)", "data")
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.add_data_file(1, "a/b/c/file.txt", b"hello")
+            self.assertTrue(wdb.rename_data_file(1, "a/b/c/file.txt", "top/file.txt"))
+            self.assertFalse(os.path.exists(os.path.join(data_dir, "a")))
+            self.assertTrue(os.path.isdir(data_dir))
+
+            res = wdb.remove_data_files(1, ["top/file.txt"])
+            self.assertIsNone(res["top/file.txt"])
+            self.assertFalse(os.path.exists(os.path.join(data_dir, "top")))
+            self.assertTrue(os.path.isdir(data_dir))
+
+
 if __name__ == "__main__":
     unittest.main()

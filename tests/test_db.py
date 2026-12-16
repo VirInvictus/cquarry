@@ -5951,5 +5951,341 @@ class TestCompileSearchAndVLCounts(unittest.TestCase):
         self.assertEqual(list(visible.keys()), ["WithComments", "SciFi", "Broken"])
 
 
+class TestBatch2ReadParity(unittest.TestCase):
+    """Issues #116, #121, #122: expanded list_books/export_rows/get_categories,
+    read-only rich list_trash + streaming copy_data_file_to, and notes parity."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = self.tmp.name
+        self.db_path = os.path.join(self.root, "metadata.db")
+        con = sqlite3.connect(self.db_path)
+        con.executescript(
+            """
+            CREATE TABLE books (
+                id INTEGER PRIMARY KEY, title TEXT, sort TEXT, author_sort TEXT,
+                timestamp TEXT, pubdate TEXT, series_index REAL DEFAULT 1.0,
+                has_cover INTEGER DEFAULT 0, uuid TEXT, path TEXT, last_modified TEXT
+            );
+            CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT, sort TEXT, link TEXT DEFAULT '');
+            CREATE TABLE books_authors_link (id INTEGER PRIMARY KEY, book INTEGER, author INTEGER);
+            CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT, link TEXT DEFAULT '');
+            CREATE TABLE books_tags_link (id INTEGER PRIMARY KEY, book INTEGER, tag INTEGER);
+            CREATE TABLE series (id INTEGER PRIMARY KEY, name TEXT, sort TEXT, link TEXT DEFAULT '');
+            CREATE TABLE books_series_link (id INTEGER PRIMARY KEY, book INTEGER, series INTEGER);
+            CREATE TABLE publishers (id INTEGER PRIMARY KEY, name TEXT, sort TEXT, link TEXT DEFAULT '');
+            CREATE TABLE books_publishers_link (id INTEGER PRIMARY KEY, book INTEGER, publisher INTEGER);
+            CREATE TABLE ratings (id INTEGER PRIMARY KEY, rating INTEGER, link TEXT DEFAULT '');
+            CREATE TABLE books_ratings_link (id INTEGER PRIMARY KEY, book INTEGER, rating INTEGER);
+            CREATE TABLE languages (id INTEGER PRIMARY KEY, lang_code TEXT, link TEXT DEFAULT '');
+            CREATE TABLE books_languages_link (id INTEGER PRIMARY KEY, book INTEGER, lang_code INTEGER, item_order INTEGER DEFAULT 0);
+            CREATE TABLE data (id INTEGER PRIMARY KEY, book INTEGER, format TEXT, uncompressed_size INTEGER, name TEXT);
+            CREATE TABLE comments (id INTEGER PRIMARY KEY, book INTEGER, text TEXT);
+            CREATE TABLE identifiers (id INTEGER PRIMARY KEY, book INTEGER, type TEXT, val TEXT);
+            CREATE TABLE books_pages_link (book INTEGER PRIMARY KEY, pages INTEGER, algorithm INTEGER, format TEXT, format_size INTEGER, timestamp TEXT, needs_scan INTEGER);
+            CREATE TABLE custom_columns (
+                id INTEGER PRIMARY KEY, label TEXT, name TEXT, datatype TEXT,
+                is_multiple INTEGER, editable INTEGER, display TEXT, normalized INTEGER,
+                mark_for_delete INTEGER DEFAULT 0
+            );
+            CREATE TABLE custom_column_1 (id INTEGER PRIMARY KEY, value TEXT, link TEXT DEFAULT '');
+            CREATE TABLE books_custom_column_1_link (id INTEGER PRIMARY KEY, book INTEGER, value INTEGER, extra REAL);
+            CREATE TABLE custom_column_2 (id INTEGER PRIMARY KEY, value TEXT, link TEXT DEFAULT '');
+            CREATE TABLE books_custom_column_2_link (id INTEGER PRIMARY KEY, book INTEGER, value INTEGER);
+            CREATE TABLE preferences (id INTEGER PRIMARY KEY, key TEXT UNIQUE, val TEXT);
+
+            INSERT INTO books VALUES
+                (1, 'Book Two', 'Book Two', 'Herbert, Frank', '2024-02-01', '1969-01-01', 2.0, 1, 'u-2', 'Author/Book Two (1)', '2024-02-02'),
+                (2, 'Book One', 'Book One', 'Herbert, Frank', '2024-01-01', '1965-01-01', 1.0, 0, 'u-1', 'Author/Book One (2)', '2024-01-02'),
+                (3, 'Standalone', 'Standalone', 'Leckie, Ann', '2024-03-01', '2013-01-01', 1.0, 1, 'u-3', 'Author/Standalone (3)', '2024-03-02');
+            INSERT INTO authors VALUES (1, 'Herbert, Frank', 'Herbert, Frank', 'https://herbert.example'), (2, 'Leckie| Ann', 'Leckie, Ann', '');
+            INSERT INTO books_authors_link VALUES (1, 1, 1), (2, 2, 1), (3, 3, 2);
+            INSERT INTO series VALUES (1, 'Dune', 'Dune', '');
+            INSERT INTO books_series_link VALUES (1, 1, 1), (2, 2, 1);
+            INSERT INTO publishers VALUES (1, 'Chilton', 'Chilton', ''), (2, 'Orbit', 'Orbit', '');
+            INSERT INTO books_publishers_link VALUES (1, 1, 1), (2, 2, 1), (3, 3, 2);
+            INSERT INTO tags VALUES (1, 'SciFi', ''), (2, 'Classic', '');
+            INSERT INTO books_tags_link VALUES (1, 1, 1), (2, 2, 2), (3, 3, 1);
+            INSERT INTO languages VALUES (1, 'eng', ''), (2, 'fra', '');
+            INSERT INTO books_languages_link VALUES (1, 1, 2, 0), (2, 2, 1, 0), (3, 3, 1, 0);
+            INSERT INTO data VALUES
+                (1, 1, 'EPUB', 2000, 'Book Two'),
+                (2, 2, 'PDF', 500, 'Book One'),
+                (3, 3, 'AZW3', 1000, 'Standalone');
+            INSERT INTO comments VALUES (1, 1, '<p>Zebra comment</p>'), (2, 2, '<p>Alpha comment</p>');
+            INSERT INTO identifiers VALUES (1, 1, 'isbn', '222'), (2, 2, 'isbn', '111');
+            INSERT INTO books_pages_link VALUES (1, 300, 0, 'EPUB', 2000, '2024-01-01', 0), (2, 100, 0, 'PDF', 500, '2024-01-01', 0);
+
+            INSERT INTO custom_columns VALUES
+                (1, 'saga', 'Saga', 'series', 0, 1, '{}', 1, 0),
+                (2, 'genre', 'Genre', 'text', 0, 1, '{}', 1, 1),
+                (3, 'shelf', 'Shelf', 'composite', 0, 1, '{"composite_template": "{publisher}", "make_category": true}', 0, 0),
+                (4, 'rawprog', 'RawProg', 'composite', 0, 1, '{"composite_template": "program: title()", "make_category": true}', 0, 0);
+            INSERT INTO custom_column_1 VALUES (1, 'Cycle', '');
+            INSERT INTO books_custom_column_1_link VALUES (1, 1, 1, 3.0), (2, 2, 1, 1.0);
+            INSERT INTO custom_column_2 VALUES (1, 'Sci/Space', ''), (2, 'Sci A/Space', '');
+            INSERT INTO books_custom_column_2_link VALUES (1, 1, 1), (2, 2, 2);
+            """
+        )
+        con.execute(
+            "INSERT INTO preferences (key, val) VALUES ('categories_using_hierarchy', ?)",
+            (json.dumps(["#genre"]),),
+        )
+        con.execute(
+            "INSERT INTO preferences (key, val) VALUES ('categories_hierarchy_separators', ?)",
+            (json.dumps({"#genre": "/"}),),
+        )
+        con.execute(
+            "INSERT INTO preferences (key, val) VALUES ('user_categories', ?)",
+            (json.dumps({"Favs": [["SciFi", "tags", 0]]}),),
+        )
+        con.commit()
+        con.close()
+
+        # On-disk cover, format, and data file for book 1.
+        b1_dir = os.path.join(self.root, "Author", "Book Two (1)")
+        os.makedirs(os.path.join(b1_dir, "data", "extras"), exist_ok=True)
+        with open(os.path.join(b1_dir, "cover.jpg"), "wb") as f:
+            f.write(b"\xff\xd8\xff\xe0dummy")
+        with open(os.path.join(b1_dir, "Book Two.epub"), "wb") as f:
+            f.write(b"epub")
+        with open(os.path.join(b1_dir, "data", "extras", "map.bin"), "wb") as f:
+            f.write(b"0123456789abcdef")
+
+        self.db = CalibreDB(self.db_path)
+
+    def tearDown(self):
+        self.db.close()
+        self.tmp.cleanup()
+
+    def test_list_books_expanded_keys_custom_columns_and_series_tiebreak(self):
+        # Auto tie-break series -> series_index (book 2 is Dune [1], book 1 is Dune [2]).
+        self.assertEqual(
+            [b["id"] for b in self.db.list_books(sort="series")], [2, 1, 3]
+        )
+        self.assertEqual(
+            [b["id"] for b in self.db.list_books(sort="-series")], [1, 2, 3]
+        )
+        # Explicit series_index direction overrides auto tie-break.
+        self.assertEqual(
+            [b["id"] for b in self.db.list_books(sort=("series", "-series_index"))],
+            [1, 2, 3],
+        )
+        # Custom series column auto tie-breaks by #saga_index.
+        self.assertEqual([b["id"] for b in self.db.list_books(sort="#saga")], [2, 1, 3])
+        self.assertEqual(
+            [b["id"] for b in self.db.list_books(sort="-#saga_index")], [1, 2, 3]
+        )
+        # Builtin sort keys.
+        self.assertEqual([b["id"] for b in self.db.list_books(sort="size")], [2, 3, 1])
+        self.assertEqual([b["id"] for b in self.db.list_books(sort="pages")], [2, 1, 3])
+        self.assertEqual(
+            [b["id"] for b in self.db.list_books(sort="publisher")], [2, 1, 3]
+        )
+        self.assertEqual([b["id"] for b in self.db.list_books(sort="tags")], [2, 1, 3])
+        self.assertEqual(
+            [b["id"] for b in self.db.list_books(sort="formats")], [3, 1, 2]
+        )
+        self.assertEqual(
+            [b["id"] for b in self.db.list_books(sort="languages")], [2, 3, 1]
+        )
+        self.assertEqual(
+            [b["id"] for b in self.db.list_books(sort="last_modified")], [2, 1, 3]
+        )
+        self.assertEqual(
+            [b["id"] for b in self.db.list_books(sort="comments")], [2, 1, 3]
+        )
+        self.assertEqual(
+            [b["id"] for b in self.db.list_books(sort="identifiers")], [2, 1, 3]
+        )
+        self.assertEqual([b["id"] for b in self.db.list_books(sort="cover")], [2, 1, 3])
+        self.assertEqual(
+            [b["id"] for b in self.db.list_books(sort=("authors", "title_sort"))],
+            [2, 1, 3],
+        )
+        self.assertEqual([b["id"] for b in self.db.list_books(sort="uuid")], [2, 1, 3])
+        with self.assertRaises(ValueError):
+            self.db.list_books(sort="#nonexistent")
+
+    def test_export_rows_rich_flags_and_dossier_and_custom_mark_for_delete(self):
+        default_rows = {r["id"]: r for r in self.db.export_rows()}
+        self.assertNotIn("comments", default_rows[1])
+        self.assertNotIn("#shelf", default_rows[1])
+        self.assertNotIn("cover_path", default_rows[1])
+        self.assertEqual(default_rows[1]["#saga_index"], 3.0)
+        self.assertIsNone(default_rows[3]["#saga_index"])
+
+        rich = {
+            r["id"]: r
+            for r in self.db.export_rows(
+                include_comments=True,
+                include_composites=True,
+                include_paths=True,
+            )
+        }
+        self.assertEqual(rich[1]["comments"], "<p>Zebra comment</p>")
+        self.assertEqual(rich[1]["#shelf"], "Chilton")
+        self.assertTrue(rich[1]["cover_path"].endswith("cover.jpg"))
+        self.assertIn("EPUB", rich[1]["format_paths"])
+
+        dossier = self.db.get_book_dossier(
+            1, include_link_maps=True, include_user_categories=True
+        )
+        self.assertEqual(
+            dossier["link_maps"]["authors"],
+            {"Herbert, Frank": "https://herbert.example"},
+        )
+        self.assertEqual(dossier["user_categories"], {"Favs": [["SciFi", "tags"]]})
+
+        cols = self.db.get_custom_columns()
+        self.assertFalse(cols["Saga"]["mark_for_delete"])
+        self.assertTrue(cols["Genre"]["mark_for_delete"])
+
+    def test_get_categories_hierarchy_separators_and_composites(self):
+        cats = self.db.get_categories()
+        self.assertNotIn("#shelf", cats)
+        # '/' maps to '\t' (< ' '), so "Sci/Space" sorts ahead of "Sci A/Space".
+        self.assertEqual(
+            [n["name"] for n in cats["#genre"]], ["Sci/Space", "Sci A/Space"]
+        )
+        with_comp = self.db.get_categories(include_composites=True)
+        self.assertEqual([n["name"] for n in with_comp["#shelf"]], ["Chilton", "Orbit"])
+        self.assertNotIn("#rawprog", with_comp)
+
+    def test_read_only_rich_list_trash_and_streaming_copy_data_file_to(self):
+        import io
+
+        # Populate .caltrash with one book entry (older) and two format entries (newer).
+        b_dir = os.path.join(self.root, ".caltrash", "b", "99")
+        os.makedirs(b_dir, exist_ok=True)
+        with open(os.path.join(b_dir, "metadata.opf"), "w", encoding="utf-8") as f:
+            f.write(
+                '<package xmlns:dc="http://purl.org/dc/elements/1.1/" '
+                'xmlns:opf="http://www.idpf.org/2007/opf"><metadata>'
+                "<dc:title>Lost World</dc:title>"
+                '<dc:creator opf:role="aut">Doyle, Arthur Conan</dc:creator>'
+                "</metadata></package>"
+            )
+        with open(os.path.join(b_dir, "Lost World.epub"), "wb") as f:
+            f.write(b"epub")
+        os.utime(b_dir, (1000, 1000))
+
+        f_live = os.path.join(self.root, ".caltrash", "f", "1")
+        os.makedirs(f_live, exist_ok=True)
+        with open(os.path.join(f_live, "mobi"), "wb") as f:
+            f.write(b"mobi")
+        os.utime(f_live, (3000, 3000))
+
+        f_gone = os.path.join(self.root, ".caltrash", "f", "777")
+        os.makedirs(f_gone, exist_ok=True)
+        with open(os.path.join(f_gone, "epub"), "wb") as f:
+            f.write(b"epub")
+        with open(os.path.join(f_gone, "metadata.json"), "w", encoding="utf-8") as f:
+            json.dump({"title": "Vanished", "authors": ["Ghost"]}, f)
+        os.utime(f_gone, (2000, 2000))
+
+        entries = self.db.list_trash()
+        self.assertEqual([e["book_id"] for e in entries], [1, 777, 99])
+        by_id = {e["book_id"]: e for e in entries}
+        self.assertEqual(by_id[99]["title"], "Lost World")
+        self.assertEqual(by_id[99]["author"], "Doyle, Arthur Conan")
+        self.assertEqual(by_id[99]["formats"], ["EPUB"])
+        self.assertTrue(by_id[99]["restorable"])
+        self.assertEqual(by_id[1]["title"], "Book Two")
+        self.assertEqual(by_id[1]["formats"], ["MOBI"])
+        self.assertTrue(by_id[1]["restorable"])
+        self.assertEqual(by_id[777]["title"], "Vanished")
+        self.assertFalse(by_id[777]["restorable"])
+
+        # Streaming copy_data_file_to: path and binary stream.
+        out_path = os.path.join(self.root, "copied.bin")
+        written_path = self.db.copy_data_file_to(1, "extras/map.bin", out_path)
+        self.assertEqual(written_path, out_path)
+        with open(out_path, "rb") as f:
+            self.assertEqual(f.read(), b"0123456789abcdef")
+        with self.assertRaises(FileExistsError):
+            self.db.copy_data_file_to(1, "extras/map.bin", out_path, replace=False)
+        self.db.copy_data_file_to(1, "extras/map.bin", out_path, replace=True)
+
+        buf = io.BytesIO()
+        nbytes = self.db.copy_data_file_to(1, "extras/map.bin", buf)
+        self.assertEqual(nbytes, 16)
+        self.assertEqual(buf.getvalue(), b"0123456789abcdef")
+        with self.assertRaises(FileNotFoundError):
+            self.db.copy_data_file_to(1, "extras/missing.bin", buf)
+
+    def test_notes_read_search_export_parity(self):
+        # Build synthetic .calnotes/notes.db + resources.
+        notes_dir = os.path.join(self.root, ".calnotes")
+        res_dir = os.path.join(notes_dir, "resources", "ab")
+        os.makedirs(res_dir, exist_ok=True)
+        res_file = os.path.join(res_dir, "xxh64-abcdef1234")
+        png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+        with open(res_file, "wb") as f:
+            f.write(png_bytes)
+        with open(res_file + ".metadata", "w", encoding="utf-8") as f:
+            json.dump({"name": "portrait.png"}, f)
+
+        notes_db = os.path.join(notes_dir, "notes.db")
+        nc = sqlite3.connect(notes_db)
+        nc.executescript(
+            """
+            CREATE TABLE notes (
+                id INTEGER PRIMARY KEY, item INTEGER, colname TEXT,
+                doc TEXT, searchable_text TEXT, ctime REAL, mtime REAL
+            );
+            CREATE TABLE resources (hash TEXT PRIMARY KEY, name TEXT);
+            CREATE TABLE notes_resources_link (note INTEGER, resource TEXT);
+            INSERT INTO notes VALUES
+                (1, 2, 'authors', '<p>Café bio <img src="calres://xxh64/abcdef1234?placement=12345678-1234-1234-1234-123456789abc"></p>', 'Café bio about Ancillary', 100.0, 200.0),
+                (2, 1, '#saga', '<p>Saga overview</p>', 'Saga overview', 100.0, 200.0),
+                (3, 999, 'tags', '<p>Orphan note</p>', 'Orphan note', 100.0, 200.0),
+                (4, 1, 'authors', '<p>Bad <img src="calres://bad/../../etc/passwd"></p>', 'Bad', 100.0, 200.0);
+            INSERT INTO resources VALUES ('xxh64:abcdef1234', 'portrait.png');
+            INSERT INTO notes_resources_link VALUES (1, 'xxh64:abcdef1234');
+            """
+        )
+        nc.commit()
+        nc.close()
+        self.db.refresh()
+
+        supported = self.db.field_supports_notes()
+        self.assertIn("authors", supported)
+        self.assertIn("#saga", supported)
+        self.assertIn("#genre", supported)
+        self.assertNotIn("#shelf", supported)
+        self.assertTrue(self.db.field_supports_notes("#saga"))
+        self.assertFalse(self.db.field_supports_notes("#shelf"))
+
+        listed = self.db.list_entity_notes()
+        by_key = {(e["colname"], e["item"]): e["name"] for e in listed}
+        self.assertEqual(by_key[("authors", 2)], "Leckie, Ann")
+        self.assertEqual(by_key[("#saga", 1)], "Cycle")
+        self.assertIsNone(by_key[("tags", 999)])
+
+        in_book3 = self.db.items_with_notes_in_book(3)
+        self.assertEqual(in_book3, {"authors": [(2, "Leckie, Ann")]})
+        in_book1 = self.db.items_with_notes_in_book(1)
+        self.assertEqual(
+            in_book1, {"authors": [(1, "Herbert, Frank")], "#saga": [(1, "Cycle")]}
+        )
+
+        exported = self.db.export_note_html("authors", 2)
+        self.assertIn("data:image/png;base64,", exported)
+        self.assertIn('data-filename="portrait.png"', exported)
+        self.assertEqual(self.db.export_note_text("authors", 2), "Café bio")
+        with self.assertRaises(ValueError):
+            self.db.export_note_html("authors", 1)
+
+        hits = self.db.search_notes_text(
+            "cafe", snippets=True, match_start="[", match_end="]"
+        )
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["name"], "Leckie, Ann")
+        self.assertIn("[Café]", hits[0]["snippet"])
+        with self.assertRaises(ValueError):
+            self.db.search_notes_text("   ")
+
+
 if __name__ == "__main__":
     unittest.main()
