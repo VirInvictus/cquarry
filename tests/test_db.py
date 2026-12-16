@@ -3478,6 +3478,28 @@ class TestAnnotationConveniences(unittest.TestCase):
         rows = self.db.get_annotations_filtered(kind="highlight", book_id=1)
         self.assertEqual([r["annot_id"] for r in rows], ["a1", "a2"])
 
+    def test_exports_preserve_legacy_annotation_override(self):
+        class RestrictedReader(CalibreDB):
+            def get_annotations(self, book_id=None, *, sort_by_cfi=False):
+                return [
+                    row
+                    for row in super().get_annotations(book_id, sort_by_cfi=sort_by_cfi)
+                    if row["book"] == 1
+                ]
+
+        reader = RestrictedReader(self.db_path)
+        self.addCleanup(reader.close)
+        self.assertIn("Chapter 2", reader.export_annotations_markdown())
+        self.assertEqual(
+            [
+                row["annot_id"]
+                for row in reader.get_annotations_filtered(include_removed=True)
+            ],
+            ["a1", "a2", "a3"],
+        )
+        collection = reader.export_annotations_collection()
+        self.assertEqual({row["book_id"] for row in collection["annotations"]}, {1})
+
     def test_removed_skeletons_hidden_by_default(self):
         rows = self.db.get_annotations_filtered(book_id=2)
         self.assertEqual(rows, [])

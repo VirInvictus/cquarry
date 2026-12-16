@@ -731,8 +731,10 @@ def check_library_disk(
             )
         )
         for path, book_id in sorted(format_index.items()):
+            row = row_by_id.get(book_id)
+            if row is None:
+                continue
             name = os.path.basename(path)
-            row = row_by_id[book_id]
             if (
                 not os.path.isfile(path)
                 and not ignored(name)

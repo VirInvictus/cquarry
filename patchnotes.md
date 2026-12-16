@@ -1,3 +1,11 @@
+## v2.9.1 (2026-12-16): Keep annotation reads and disk checks compatible with scoped catalogues
+
+- Keep annotation exports and filtered reads compatible with reader overrides
+  that use the existing signature when no explicit book ID subset is
+  provided (#137).
+- Skip formats outside the catalogue view when checking for missing files
+  in Calibre parity mode (#137).
+
 ## v2.9.0 (2026-12-16): Preview batch writes with structured change plans
 
 - Preview metadata and deferred file operations through
