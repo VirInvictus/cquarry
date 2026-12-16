@@ -1334,6 +1334,60 @@ class _HydrationMixin:
             )
         return dossier
 
+    def book_to_opf(
+        self,
+        book_id: int,
+        *,
+        cover_href: str | None = "cover.jpg",
+        include_annotations: bool = False,
+    ) -> str:
+        """Render the book's Calibre-compatible OPF without writing files."""
+        from cquarry.opf import metadata_to_opf
+
+        book = self.get_book(book_id, include_comments=True)
+        if book is None:
+            raise ValueError(f"No book with id {book_id}")
+        definitions = {
+            "#" + col["label"]: col for col in self.get_custom_columns().values()
+        }
+        custom = {}
+        for label, col in definitions.items():
+            if col.get("mark_for_delete") or col["datatype"] == "composite":
+                continue
+            if col["datatype"] == "comments":
+                value = self._custom_comments_value_one(book_id, col)
+            else:
+                value = self.field(book_id, label)
+            extra = None
+            if col["datatype"] == "series":
+                link_table = f"books_custom_column_{int(col['id'])}_link"
+                row = self.conn.execute(
+                    f"SELECT extra FROM {link_table} WHERE book = ?", (book_id,)
+                ).fetchone()
+                extra = row["extra"] if row else None
+            custom[label] = {"value": value, "extra": extra}
+        bundled_annotations = None
+        if include_annotations:
+            bundled_annotations = [
+                {
+                    "format": row["format"],
+                    "user_type": row["user_type"],
+                    "user": row["user"],
+                    "annotation": row["annot_data"],
+                }
+                for row in self.get_annotations(book_id)
+                if isinstance(row["annot_data"], dict)
+                and row["annot_type"] in ("highlight", "bookmark")
+            ]
+        return metadata_to_opf(
+            {"book": book, "custom_columns": custom},
+            custom_column_defs={label: definitions[label] for label in custom},
+            cover_href=cover_href,
+            link_maps=self.get_all_link_maps_for_book(book_id),
+            user_categories=self.user_categories_for_books([book_id]).get(book_id),
+            annotations=bundled_annotations,
+        )
+
     def get_library_uuid(self) -> str | None:
         """The library's identity UUID from the ``library_id`` table.
 

@@ -85,6 +85,10 @@ with CalibreDB("~/Calibre Library/metadata.db") as db:
     print(dossier["comments"]["plain"])  # comments HTML, already stripped
 ```
 
+Use `book_to_opf()` to render current metadata. The `cquarry.export`
+module plans and copies files to an export directory outside the library,
+checking all destination collisions before copying.
+
 Writes live behind an explicit opt-in import. Close Calibre and back up the library (including book files, not just `metadata.db`) before using writable APIs:
 
 ```python

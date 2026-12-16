@@ -43,6 +43,7 @@ from cquarry._write_books import _BooksMixin, _FormatSwap
 from cquarry._write_custom_columns import _CustomColumnsMixin
 from cquarry._write_entities import _EntitiesMixin
 from cquarry._write_extras import _ExtrasMixin
+from cquarry._write_opf import _OpfWrite, _OpfWritesMixin
 from cquarry._write_paths import _ascii_filename, _PathRepair, _PathsMixin
 from cquarry._write_prefs import _PrefsMixin
 from cquarry._write_trash import _read_trash_opf, _TrashMixin
@@ -69,6 +70,7 @@ class WritableCalibreDB(
     _BooksMixin,
     _PrefsMixin,
     _AnnotationWritesMixin,
+    _OpfWritesMixin,
 ):
     """Explicitly opt-in read/write handle for metadata.db.
 
@@ -123,7 +125,7 @@ class WritableCalibreDB(
         # flushed in a fixed removals->relayouts->fs_ops order that broke
         # causal chains mixing renames with covers/removals.
         self._pending_post_commit: list[tuple[str, Any]] = []
-        self._pending_file_changes: list[_FormatSwap | _PathRepair] = []
+        self._pending_file_changes: list[_FormatSwap | _PathRepair | _OpfWrite] = []
         # full-text-search.db attach state: None = not tried yet, True =
         # attached as fts_db, False = absent or unusable for this
         # connection. Tried lazily before the first format write (SQLite

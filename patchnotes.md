@@ -1,3 +1,13 @@
+## v2.7.0 (2026-12-16): Add OPF round-trips, metadata backup, and safe export
+
+- Read and generate Calibre OPF 2.0 metadata, including custom columns,
+  sort keys, links, and annotations. Apply an OPF through the opt-in
+  writer and write fresh backups one book at a time (#123).
+- Write a fresh OPF when trashing a book. Restore matching custom values
+  and annotations from it alongside the catalogued metadata and files (#123).
+- Plan exports before copying. Refuse destination collisions and targets
+  inside the library. Export formats, covers, OPF sidecars, and data files (#123).
+
 ## v2.6.0 (2026-12-16): Add annotation collection import, search, and export
 
 - Scope annotation reads and FTS search by book, type, and user. Request

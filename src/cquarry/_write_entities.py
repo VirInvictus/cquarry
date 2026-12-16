@@ -519,7 +519,9 @@ class _EntitiesMixin:
                 f"INSERT INTO {table} ({name_col}, sort) VALUES (?, ?)",
                 (name.replace(",", "|"), author_to_author_sort(name)),
             )
-        elif self._HAS_SORT.get(table, False):
+        elif self._HAS_SORT.get(table, False) and "sort" in {
+            row["name"] for row in self.conn.execute(f"PRAGMA table_info({table})")
+        }:
             cur = self.conn.execute(
                 f"INSERT INTO {table} ({name_col}, sort) VALUES (?, ?)",
                 (name, name),
