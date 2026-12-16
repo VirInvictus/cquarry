@@ -20,6 +20,12 @@ The canonical SQLite database layer and search grammar engine for Calibre; every
 - `get_entity_notes()` opens `.calnotes/notes.db` read-only. `search_annotations()` and `annotation_search_count()` query the annotation indexes. Rebuilding those indexes belongs to `WritableCalibreDB.reindex_annotations()`.
 - Entity-note resources use validated hashes or `calres://` URIs and paths contained inside the library. Use `batch()` for new transaction code and keep terminal styling in the frontend.
 
+## Library interchange and previews
+
+- `cquarry.opf` renders and parses OPF metadata, and `cquarry.export` plans outside-library copies with collision checks. The writer installs backups and fresh trash OPFs through its file journal.
+- `cquarry.write` owns annotation import and tombstones, native v28 creation and cloning, and OPF-backed recovery. Test lifecycle changes on disposable libraries.
+- `WritableCalibreDB.dry_run()` uses an in-memory catalogue and reports deferred file operations. Keep eager filesystem verbs outside the preview and never commit the preview transaction.
+
 ## Testing
 Run with the source tree on the path so you exercise this repo, not a stale installed copy:
 ```sh

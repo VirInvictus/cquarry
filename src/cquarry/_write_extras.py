@@ -93,6 +93,7 @@ class _ExtrasMixin:
 
     def _book_data_dir(self, book_id: int) -> str | None:
         """The book's ``data/`` path, even before the directory exists."""
+        self._require_live_writer()
         brow = self.conn.execute(
             "SELECT path FROM books WHERE id = ?", (book_id,)
         ).fetchone()

@@ -159,6 +159,10 @@ The opt-in write module also exposes `create_library()`, `clone_library()`,
 and `restore_database()`. Preview recovery with `dry_run=True` before
 rebuilding a catalogue from its OPFs.
 
+Use `WritableCalibreDB.dry_run()` to preview a batch of metadata edits
+and deferred file operations. The returned plan includes typed changes
+and the books affected through shared entities.
+
 ## Development
 
 Run the suite from the checkout with Python 3.14 or later.

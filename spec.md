@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 2.8.0
+**Version:** 2.9.0
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -204,6 +204,13 @@ Applying it stages and validates a separate catalogue, preserves the
 previous file, and replaces the catalogue atomically. Book folders remain
 where the scan found them. The reader observes indexing progress and
 extracts snippets from plain text rows without loading Calibre's tokenizer.
+
+**Batch write previews (≥ 2.9.0).** Preview supported writers against an
+in-memory copy of the checkpointed catalogue. Ordinary setters and
+SQLite triggers produce the proposed changes, and the preview transaction
+always rolls back. The plan describes changed fields, shared-entity
+effects, configuration changes, and deferred file operations. The preview
+requires a stable, checkpointed source and an idle writer.
 
 ### 3.7 Integrity predicates (`integrity.py`, cquarry ≥ 1.8)
 

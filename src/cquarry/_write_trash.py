@@ -82,6 +82,7 @@ class _TrashMixin:
         irreversible half of ``remove_book(delete_files="trash")`` --
         call :meth:`list_trash` first if review is wanted. Returns the
         number of trash entries removed."""
+        self._require_live_writer()
         root = self._trash_root()
         count = len(self._trash_entries("b")) + len(self._trash_entries("f"))
         existed = os.path.isdir(root)
@@ -100,6 +101,7 @@ class _TrashMixin:
         ``<= 0`` expires everything (that is :meth:`empty_trash`'s job,
         but honored here for parity). Returns the number of entries
         removed."""
+        self._require_live_writer()
         if older_than is None:
             age = float(self._TRASH_DEFAULT_EXPIRY_SECONDS)
         elif isinstance(older_than, timedelta):
@@ -156,6 +158,7 @@ class _TrashMixin:
         bare extension (``.caltrash/f/<book_id>/<fmt>``), so ``fmt`` is
         case-insensitive. Raises ValueError when the entry or the format
         file is missing."""
+        self._require_live_writer()
         fmt = _trash_format_code(fmt)
         src = _contained_path(self._trash_entry_path("f", book_id), fmt.lower())
         if not os.path.isfile(src):
@@ -175,6 +178,7 @@ class _TrashMixin:
         (OPF sidecar, covers, format files) is copied to ``dest`` (created
         when missing, merged over an existing directory) and returned as an
         absolute path. Raises ValueError when the trash entry is missing."""
+        self._require_live_writer()
         src = self._trash_entry_path("b", book_id)
         if not os.path.isdir(src):
             raise ValueError(f"Book {book_id} is not in the trash")
@@ -201,6 +205,7 @@ class _TrashMixin:
         first if review is wanted. A missing entry is an honest False, and a
         library with no trash at all stays untouched (no tree is
         materialized)."""
+        self._require_live_writer()
         path = self._trash_entry_path(category, book_id)
         if not os.path.isdir(path):
             return False

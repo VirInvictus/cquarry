@@ -1,3 +1,12 @@
+## v2.9.0 (2026-12-16): Preview batch writes with structured change plans
+
+- Preview metadata and deferred file operations through
+  `WritableCalibreDB.dry_run()`. Run ordinary setters against an in-memory
+  SQLite snapshot and roll the preview back on exit (#114).
+- Report scalar changes, set deltas, indirectly affected books, preference
+  and custom-column changes, and the deferred file operations. Preview
+  scopes reject eager filesystem verbs and uncheckpointed WAL frames (#114).
+
 ## v2.8.0 (2026-12-16): Add native library creation, recovery, and diagnostics
 
 - Create Calibre v28 catalogues, clone an empty library with copied

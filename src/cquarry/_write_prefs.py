@@ -178,6 +178,7 @@ class _PrefsMixin:
         rewrites this on every GUI close, so a cquarry-written copy is a
         snapshot, not an authority.
         """
+        self._require_live_writer()
         prefs = self._write_preferences_dump()
         path = os.path.join(
             os.path.dirname(self.db_path), "metadata_db_prefs_backup.json"
