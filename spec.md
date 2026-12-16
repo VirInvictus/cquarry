@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 2.5.0
+**Version:** 2.6.0
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -181,6 +181,14 @@ custom text, series, and enumeration items can be removed from a selected
 set of books. Remaining links preserve the shared item row. Renames retain
 literal input and return an affected-book count. Splitting multi-value
 names and preference-aware merge numbering are opt-in.
+
+**Annotation content (≥ 2.6.0).** The reader supports book-scoped collection
+and Markdown export, plus filtered annotation search and FTS5 snippets.
+Only the opt-in writer imports or tombstones highlights and bookmarks.
+It matches by UUID or bookmark title within one book, format, and user.
+The newest timestamp wins, native SQLite triggers update both indexes,
+and changes queue `annotations_dirtied`. Reading positions retain their
+existing read-only interface.
 
 ### 3.7 Integrity predicates (`integrity.py`, cquarry ≥ 1.8)
 

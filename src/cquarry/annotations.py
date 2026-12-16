@@ -31,7 +31,127 @@ __all__ = [
     "render_bookmark_as_text",
     "render_highlight_as_text",
     "sort_annotations",
+    "validate_annotation_collection",
 ]
+
+_COLLECTION_TYPE = "calibre_annotation_collection"
+_ANNOTATION_ID_FIELDS = {"bookmark": "title", "highlight": "uuid"}
+_ANNOTATION_TEXT_FIELDS = {
+    "bookmark": ("pos", "pos_type"),
+    "highlight": ("highlighted_text", "notes", "start_cfi", "end_cfi", "spine_name"),
+}
+
+
+def _annotation_datetime(raw: str) -> datetime:
+    stamp = datetime.fromisoformat(raw)
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=UTC)
+    return stamp.astimezone(UTC)
+
+
+def _clean_annotation(raw: object) -> dict[str, Any]:
+    if (
+        not isinstance(raw, dict)
+        or raw.get("removed")
+        or raw.get("type") not in ("bookmark", "highlight")
+    ):
+        raise ValueError("Expected a live bookmark or highlight")
+    kind = raw["type"]
+    identity = _ANNOTATION_ID_FIELDS[kind]
+    if not isinstance(raw.get(identity), str) or not raw[identity]:
+        raise ValueError(f"Missing annotation {identity}")
+    if not isinstance(raw.get("timestamp"), str):
+        raise TypeError("Expected an annotation timestamp string")
+    stamp = _annotation_datetime(raw["timestamp"])
+    clean = {
+        "type": kind,
+        identity: raw[identity],
+        "timestamp": stamp.isoformat(
+            timespec="microseconds" if stamp.microsecond % 1000 else "milliseconds"
+        ).replace("+00:00", "Z"),
+    }
+    for key in _ANNOTATION_TEXT_FIELDS[kind]:
+        value = raw.get(key)
+        if value is not None:
+            if not isinstance(value, str):
+                raise ValueError(f"Invalid annotation field: {key}")
+            clean[key] = value
+    if kind == "highlight":
+        spine = raw.get("spine_index")
+        if spine is not None:
+            if type(spine) is not int or spine < 0:
+                raise ValueError("Invalid spine index")
+            clean["spine_index"] = spine
+        style = raw.get("style")
+        if style is not None:
+            if not isinstance(style, dict) or any(
+                not isinstance(key, str) or not isinstance(value, str)
+                for key, value in style.items()
+            ):
+                raise ValueError("Invalid annotation style")
+            clean["style"] = dict(style)
+        chapters = raw.get("toc_family_titles")
+        if chapters is not None:
+            if not isinstance(chapters, list) or any(
+                not isinstance(title, str) for title in chapters
+            ):
+                raise ValueError("Invalid annotation chapter titles")
+            clean["toc_family_titles"] = list(chapters)
+    return clean
+
+
+def validate_annotation_collection(
+    data: object, fmt: str
+) -> tuple[list[dict[str, Any]], int]:
+    """Return validated annotations for one format and the count skipped.
+
+    A Calibre v1 import collection describes a single source book and
+    supplies annotations from at most one user for the selected format.
+    Source book IDs and user names never select the destination.
+    """
+    if (
+        not isinstance(data, dict)
+        or data.get("type") != _COLLECTION_TYPE
+        or type(data.get("version")) is not int
+        or data["version"] != 1
+        or not isinstance(data.get("annotations"), list)
+    ):
+        raise ValueError("Expected a Calibre v1 annotation collection")
+    result = []
+    users = set()
+    book_ids = set()
+    skipped = 0
+    for position, raw in enumerate(data["annotations"], 1):
+        try:
+            annotation = _clean_annotation(raw)
+            book_id = raw.get("book_id")
+            if type(book_id) is not int or book_id <= 0:
+                raise ValueError("Missing or invalid source book ID")
+            book_ids.add(book_id)
+            if len(book_ids) > 1:
+                raise ValueError("The collection contains more than one source book")
+            source_format = raw.get("format")
+            if not isinstance(source_format, str) or not source_format:
+                raise ValueError("Missing or invalid annotation format")
+            user_type, user = raw.get("user_type"), raw.get("user")
+            if (user_type, user) != (None, None) and (
+                user_type not in ("local", "web")
+                or not isinstance(user, str)
+                or not user
+            ):
+                raise ValueError("Invalid annotation user")
+            if source_format.upper() != fmt.upper():
+                skipped += 1
+                continue
+            if user_type is not None:
+                users.add((user_type, user))
+            result.append(annotation)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ValueError(f"Invalid annotation {position}: {error}") from error
+    if len(users) > 1:
+        raise ValueError("The collection contains annotations from multiple users")
+    return result, skipped
+
 
 type CFISortKey = tuple[tuple[int, ...], tuple[float, tuple[float, ...], int]]
 

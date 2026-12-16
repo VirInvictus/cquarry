@@ -38,6 +38,7 @@ import os
 import sqlite3
 from typing import Any, Self
 
+from cquarry._write_annotations import _AnnotationWritesMixin
 from cquarry._write_books import _BooksMixin, _FormatSwap
 from cquarry._write_custom_columns import _CustomColumnsMixin
 from cquarry._write_entities import _EntitiesMixin
@@ -67,6 +68,7 @@ class WritableCalibreDB(
     _ExtrasMixin,
     _BooksMixin,
     _PrefsMixin,
+    _AnnotationWritesMixin,
 ):
     """Explicitly opt-in read/write handle for metadata.db.
 

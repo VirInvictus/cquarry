@@ -69,6 +69,7 @@ Standing rules for any lane, unchanged by the reopen:
 | Read, notes, trash, and duplicate parity | Expanded `list_books()`, `export_rows()`, `get_categories()`, read-only rich `list_trash()`, streaming `copy_data_file_to()`, notes discovery/search/HTML export, and multi-key `find_duplicate_groups()` (#115, #116, #121, #122) | 2026-12-15 | v2.3.0 |
 | Atomic format installation and book metadata | Format import and trash, explicit automerge, tag and identifier replacement, series indices, and shared path building (#117) | 2026-12-16 | v2.4.0 |
 | Scoped item edits | Custom-column rename and removal, scoped unlinking, split renames, and series merge policies (#118) | 2026-12-16 | v2.5.0 |
+| Annotation collections | Scoped FTS and snippets, collection import/export, tombstones, and device scheduling (#120) | 2026-12-16 | v2.6.0 |
 
 ## The parity program (defined 2026-09-29)
 
@@ -86,7 +87,7 @@ headless tools, so any Calibre work can be automated without opening the GUI. La
   FTS5 MATCH through the custom tokenizer, the `meta` and `tag_browser_filtered_*` views,
   GUI-state fields, the OPF backup daemon thread, in-process plugin execution, the
   MTP/wireless device stack, the GUI-only editors/viewers (ebook-edit, ebook-viewer),
-  annotation-content writes, composite-column computation (rides the GPM boundary below).
+  composite-column computation (rides the GPM boundary below).
 - **D (declined).** Excluded by a recorded decline (the Declined section below and the
   per-repo ledgers); each carries its reason, reversal needs a new decision.
 
@@ -166,10 +167,6 @@ the known deviations.
 
 ## Deferred on consumer demand (unchanged)
 
-- [ ] **`annotations_dirtied` maintenance on annotation writes** (Phase 6 residue). The
-  mechanism rides the ecosystem's first annotation writer; none exists, and annotation
-  writers are declined (see below), so this moves only if that decline is reversed.
-  Size XS.
 - [ ] **Write-side banned-labels policy** (Phase 12 residue; the datatype-dispatch half
   shipped in 1.15.0). A cquarry-original API with no upstream anchor. Trigger: a
   consumer brings a concrete label policy (CalibreQuarry's lane). Size S.
@@ -211,9 +208,9 @@ the queue. cquarry's half of every item is phased above.
 - **`embed_metadata` into format files**: stdlib-violating (needs per-format metadata
   writers); a frontend concern that shells to `ebook-meta`/`calibredb` where needed
   (O-lane).
-- **Annotation and reading-position writers**: "consumer, not curation" (the REPORT-12
-  extraction, recorded 2026-09-15). The deferred `annotations_dirtied` maintenance is
-  linked to this decline.
+- **Annotation and reading-position writers**: declined 2026-09-15.
+  Brandon reopened highlight and bookmark import and removal on 2026-12-16.
+  Those writes shipped in v2.6.0. Reading-position writes remain declined.
 - **Library clone / `restore_database` / dump-and-restore / `export_library`**: native
   forms out of write scope (create-a-database DDL would be a real scope expansion);
   the O-lane covers them through calibredb `clone`/`restore_database` (CalibreQuarry

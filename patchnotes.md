@@ -1,3 +1,12 @@
+## v2.6.0 (2026-12-16): Add annotation collection import, search, and export
+
+- Scope annotation reads and FTS search by book, type, and user. Request
+  snippets with optional match markers and export multiple books as
+  Markdown, plain text, or Calibre v1 collection JSON (#120).
+- Import highlights and bookmarks through the opt-in writer. Merge by
+  UUID or title using the newer timestamp, and tombstone removed
+  annotations so the search indexes and device sync queue stay current (#120).
+
 ## v2.5.0 (2026-12-16): Extend scoped item edits to custom columns
 
 - Rename and remove items in editable normalized text, enumeration, and
