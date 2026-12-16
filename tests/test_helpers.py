@@ -131,10 +131,10 @@ class TestDbUri(unittest.TestCase):
 
 class TestRatings(unittest.TestCase):
     def test_internal_to_stars(self):
-        self.assertIsNone(calibre_rating_to_stars(None))
-        self.assertIsNone(calibre_rating_to_stars(0))
-        self.assertEqual(calibre_rating_to_stars(10), 5.0)
-        self.assertEqual(calibre_rating_to_stars(5), 2.5)
+        self.assertIsNone(normalize_rating(None))
+        self.assertIsNone(normalize_rating(0))
+        self.assertEqual(normalize_rating(10), 5.0)
+        self.assertEqual(normalize_rating(5), 2.5)
 
     def test_half_star_is_visually_distinct(self):
         # The 2.5 half must not render identically to 2.0 (the old bug).
@@ -337,9 +337,11 @@ class TestTagTree(unittest.TestCase):
 
 
 class TestNormalizeRatingAlias(unittest.TestCase):
-    def test_alias_matches_canonical(self):
-        self.assertIs(normalize_rating, calibre_rating_to_stars)
+    def test_deprecated_alias_matches_canonical(self):
         self.assertEqual(normalize_rating(8), 4.0)
+        for raw, expected in ((None, None), (0, None), (10, 5.0), (5, 2.5)):
+            with self.assertWarnsRegex(DeprecationWarning, "normalize_rating"):
+                self.assertEqual(calibre_rating_to_stars(raw), expected)
 
 
 class TestUnpipeAuthor(unittest.TestCase):

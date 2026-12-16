@@ -14,7 +14,7 @@ from typing import Any
 from cquarry._db_search_provider import _is_names_column
 from cquarry.helpers import (
     author_to_author_sort,
-    calibre_rating_to_stars,
+    normalize_rating,
     title_sort,
     unpipe_author,
 )
@@ -93,7 +93,7 @@ class _CategoriesMixin:
                 elif location == "rating":
                     # Stars, exactly as the engine's field() yields them;
                     # the hydrated row stores the internal 0-10 value.
-                    value = calibre_rating_to_stars(b.get("rating"))
+                    value = normalize_rating(b.get("rating"))
                 else:
                     value = b.get(location)
                 if value is None or value == "":
@@ -589,7 +589,7 @@ class _CategoriesMixin:
         # (upstream merges same-star tags too), descending.
         star_buckets: dict[float, set[int]] = {}
         for b in restricted:
-            stars = calibre_rating_to_stars(b["rating"])
+            stars = normalize_rating(b["rating"])
             if stars is not None:
                 star_buckets.setdefault(stars, set()).add(b["id"])
         rating_nodes = [
@@ -637,7 +637,7 @@ class _CategoriesMixin:
             if datatype == "rating":
                 converted: dict[float, set[int]] = {}
                 for value, ids in buckets.items():
-                    stars = calibre_rating_to_stars(int(value))
+                    stars = normalize_rating(int(value))
                     if stars is not None:
                         converted.setdefault(stars, set()).update(ids)
                 nodes = [

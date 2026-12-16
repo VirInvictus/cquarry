@@ -40,7 +40,7 @@ python -m pip install cquarry
 - **Context manager.** `CalibreDB` supports `with` statements for automatic cleanup of snapshot files.
 - **Zero dependencies.** Pure Python 3.14+ stdlib (`sqlite3`, `re`, `json`, `unicodedata`).
 
-The package includes inline types for static analysis. The old ANSI styling helpers and `transaction()` alias are deprecated. Use frontend styling and `WritableCalibreDB.batch()`.
+The package includes inline types for static analysis. `compile_search()` returns a frozen `CompiledQuery` for upfront validation, field introspection, and candidate-scoped evaluation without hydrating book rows, and `WritableCalibreDB` provides single-entry virtual-library CRUD (`virtual_library_add`/`rename`/`delete`). The old ANSI styling helpers, `transaction()`, `custom_column_links()`, and `calibre_rating_to_stars()` are deprecated; use frontend styling, `batch()`, `get_all_link_maps_for_book()`, and `normalize_rating()`.
 
 ## Usage
 

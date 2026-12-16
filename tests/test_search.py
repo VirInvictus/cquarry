@@ -1981,5 +1981,123 @@ class TestFoldAsciiParity(unittest.TestCase):
         self.assertEqual(_fold("Straße"), "strasse")
 
 
+class TestCompiledQuery(unittest.TestCase):
+    """Issue #113: CompiledQuery upfront validation, introspection, and
+    candidate-scoped evaluation."""
+
+    def test_compile_introspection_and_frozen_fields(self):
+        eng = _engine()
+        q = eng.compile('author:Martin and rating:>=4 and vl:"Fantasy"')
+        self.assertEqual(q.expression, 'author:Martin and rating:>=4 and vl:"Fantasy"')
+        self.assertEqual(q.locations, frozenset({"authors", "rating", "vl", "tags"}))
+        self.assertEqual(q.vl_refs, frozenset({"Fantasy"}))
+        self.assertEqual(q.saved_search_refs, frozenset())
+        self.assertFalse(q.uses_all)
+        self.assertFalse(q.uses_lazy_fields)
+        with self.assertRaises(AttributeError):
+            q.expression = "other"  # type: ignore[misc]
+
+    def test_compile_detects_all_and_lazy_fields(self):
+        eng = _engine()
+        q_all = eng.compile("Thrones")
+        self.assertTrue(q_all.uses_all)
+        self.assertTrue(q_all.uses_lazy_fields)
+        self.assertEqual(q_all.locations, frozenset({"all"}))
+
+        q_comments = eng.compile("comments:winter")
+        self.assertFalse(q_comments.uses_all)
+        self.assertTrue(q_comments.uses_lazy_fields)
+
+        q_annot = eng.compile("annotations:quote")
+        self.assertTrue(q_annot.uses_lazy_fields)
+
+        q_saved = eng.compile('search:"Nested"')
+        self.assertEqual(q_saved.saved_search_refs, frozenset({"Nested", "HF"}))
+        self.assertIn("search", q_saved.locations)
+        self.assertIn("tags", q_saved.locations)
+        self.assertIn("authors", q_saved.locations)
+
+    def test_compile_does_not_call_all_ids_or_field(self):
+        class _GuardedProvider(_FakeProvider):
+            def all_ids(self):
+                raise AssertionError("compile() must not call all_ids()")
+
+            def field(self, book_id, location):
+                raise AssertionError("compile() must not call field()")
+
+        eng = SearchEngine(_GuardedProvider())
+        q = eng.compile("tags:Fic.Fantasy and rating:>=4 and not title:Dune")
+        self.assertEqual(q.locations, frozenset({"tags", "rating", "title"}))
+
+    def test_compile_validates_operands_regex_and_references_upfront(self):
+        class _BoolProvider(_FakeProvider):
+            def custom_locations(self):
+                return {"#read": DT_BOOL}
+
+        eng = SearchEngine(_BoolProvider())
+        bad_queries = [
+            "tags:(unclosed",
+            'title:~"[unclosed"',
+            'all:~"[unclosed"',
+            'identifiers:~"[bad:val"',
+            'identifiers:"isbn:~[bad"',
+            "rating:notanumber",
+            "tags:#>notanumber",
+            "pubdate:notadate",
+            "cover:yes",
+            "#read:maybe",
+            "template:{title}",
+            'vl:"DoesNotExist"',
+            'search:"DoesNotExist"',
+            "tags:NonExistent and rating:bogus",
+        ]
+        for expr in bad_queries:
+            with self.subTest(expr=expr), self.assertRaises(ParseException):
+                eng.compile(expr)
+
+    def test_compile_detects_vl_and_saved_search_cycles(self):
+        class _CyclicProvider(_FakeProvider):
+            def vl_expression(self, name):
+                return {"a": 'vl:"B"', "b": 'vl:"A"'}.get(name.lower())
+
+            def saved_search(self, name):
+                return {"s1": 'search:"s2"', "s2": 'search:"s1"'}.get(name.lower())
+
+        eng = SearchEngine(_CyclicProvider())
+        with self.assertRaises(ParseException):
+            eng.compile('vl:"A"')
+        with self.assertRaises(ParseException):
+            eng.compile('search:"s1"')
+
+    def test_candidate_scoped_evaluation_matches_intersection(self):
+        eng = _engine()
+        subsets = [set(), {1}, {2, 3}, {1, 3, 4}, {1, 2, 999}]
+        queries = [
+            "",
+            "tags:Fic.Fantasy",
+            "not tags:Fic.Fantasy",
+            "tags:Fic and not rating:>=5",
+            'vl:"Fantasy" or title:Dune',
+            'search:"Nested" and not title:Mistborn',
+            "identifiers:isbn:false",
+        ]
+        for expr in queries:
+            full = eng.search(expr)
+            compiled = eng.compile(expr)
+            self.assertEqual(compiled.evaluate(), full, expr)
+            for subset in subsets:
+                expected = full & subset
+                self.assertEqual(
+                    compiled.evaluate(candidates=subset),
+                    expected,
+                    f"{expr!r} on {subset!r}",
+                )
+                self.assertEqual(
+                    eng.search(expr, candidates=subset),
+                    expected,
+                    f"search({expr!r}, candidates={subset!r})",
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -32,7 +32,7 @@ from typing import Any
 
 from cquarry.helpers import (
     SENTINEL_DATE_PREFIXES,
-    calibre_rating_to_stars,
+    normalize_rating,
     unpipe_author,
 )
 
@@ -69,7 +69,7 @@ def evaluate_template(
             return custom.get(name)
         value = row.get(name)
         if name == "rating" and isinstance(value, (int, float)):
-            return calibre_rating_to_stars(value)
+            return normalize_rating(value)
         if name == "authors":
             if isinstance(value, (list, tuple)):
                 return [

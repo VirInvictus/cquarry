@@ -65,6 +65,7 @@ Standing rules for any lane, unchanged by the reopen:
 | Metadata and atomic writes | Preserved sort keys, validated metadata, and staged file replacements (#92, #95, #96, #104, #105, #108) | 2026-12-15 | v2.1.3 |
 | Catalogue reads | Corrected search, annotations, templates, catalogue reads, and test discovery (#91, #98–#103, #106) | 2026-12-15 | v2.1.4 |
 | Search performance and documentation | Reduced repeated library work and consolidated path, file and reference logic (#107, #109–#111) | 2026-12-15 | v2.1.5 |
+| Compiled queries and VL parity | Exposed `CompiledQuery`, single-entry virtual-library CRUD with UI-preference sync, and deprecated `custom_column_links()` and `calibre_rating_to_stars()` (#112, #113, #119) | 2026-12-15 | v2.2.0 |
 
 ## The parity program (defined 2026-09-29)
 
@@ -156,6 +157,9 @@ the known deviations.
 - `cquarry.helpers.color()` and its ANSI constants, and the
   `WritableCalibreDB.transaction()` alias, were deprecated in v2.1.0
   on 2026-12-12. Removal is reserved for a future major release (#73).
+- `CalibreDB.custom_column_links()` and `cquarry.helpers.calibre_rating_to_stars()`
+  were deprecated in v2.2.0 on 2026-12-15 (use `get_all_link_maps_for_book()`
+  and `normalize_rating()`). Removal is reserved for v3.0 (#112).
 
 ## Deferred on consumer demand (unchanged)
 

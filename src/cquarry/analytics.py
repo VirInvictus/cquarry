@@ -20,8 +20,8 @@ from typing import TYPE_CHECKING, Any
 from cquarry.helpers import (
     SENTINEL_DATE_PREFIXES,
     _tag_prefixes,
-    calibre_rating_to_stars,
     normalize_author_display,
+    normalize_rating,
     unpipe_author,
 )
 
@@ -80,7 +80,7 @@ def author_stats(db: CalibreDB) -> list[dict[str, Any]]:
         )
         ad = data.setdefault(author, {"count": 0, "ratings": [], "formats": set()})
         ad["count"] += 1
-        stars = calibre_rating_to_stars(b["rating"])
+        stars = normalize_rating(b["rating"])
         if stars is not None:
             ad["ratings"].append(stars)
         if b["formats"]:
@@ -173,7 +173,7 @@ def rating_distribution(db: CalibreDB) -> dict[float | str, int]:
     """
     out: dict[float | str, int] = {}
     for b in db.get_all_books():
-        stars = calibre_rating_to_stars(b["rating"])
+        stars = normalize_rating(b["rating"])
         key: float | str = stars if stars is not None else "unrated"
         out[key] = out.get(key, 0) + 1
     floats = sorted(k for k in out if isinstance(k, float))
