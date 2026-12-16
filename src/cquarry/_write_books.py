@@ -13,16 +13,16 @@ import tempfile
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from cquarry._write_entities import _clean_identifier
 from cquarry._write_paths import (
     _construct_file_name,
-    _construct_path_name,
     _PathRepair,
     _place_bytes,
     _place_stream,
     _reject_extension_name,
+    _remove_empty_directory,
 )
 from cquarry._write_prefs import _unframe_conversion_blob
 from cquarry._write_tx import _normalize_pubdate
@@ -31,9 +31,10 @@ from cquarry.helpers import (
     _contained_path,
     _format_file_path,
     author_to_author_sort,
+    construct_book_path,
     sniff_image_format,
-    title_sort,
 )
+from cquarry.helpers import title_sort as _title_sort
 
 if TYPE_CHECKING:
     from cquarry.db import CalibreDB
@@ -48,9 +49,24 @@ class _FormatSwap:
     size: int
     expected_digest: str | None
     original: Path | None
+    library: Path
+    create: bool = False
 
     def install(self, cleanup: contextlib.ExitStack, undo: contextlib.ExitStack):
-        if self.target.is_symlink() or not self.target.is_file():
+        _contained_path(
+            os.fspath(self.library), *self.target.relative_to(self.library).parts
+        )
+        if self.create:
+            if self.target.exists():
+                raise ValueError(f"An untracked format already exists: {self.target}")
+            for parent in reversed(self.target.parent.parents):
+                if parent.is_relative_to(self.library) and not parent.exists():
+                    parent.mkdir()
+                    cleanup.callback(_remove_empty_directory, parent)
+            if not self.target.parent.exists():
+                self.target.parent.mkdir()
+                cleanup.callback(_remove_empty_directory, self.target.parent)
+        elif not self.target.is_file():
             raise ValueError(
                 f"the catalogued format is no longer a regular file: {self.target}"
             )
@@ -75,9 +91,15 @@ class _FormatSwap:
             raise ValueError(
                 f"the replacement changed size after planning: {self.source}"
             )
-        shutil.copymode(self.target, staged)
+        if not self.create:
+            shutil.copymode(self.target, staged)
         with staged.open("rb") as stream:
             os.fsync(stream.fileno())
+
+        if self.create:
+            os.link(staged, self.target)
+            undo.callback(self.target.unlink)
+            return
 
         backup = directory / "original"
         try:
@@ -328,21 +350,127 @@ class _BooksMixin:
             for change in self._pending_file_changes
         )
 
-    def remove_format(self, book_id: int, fmt: str) -> bool:
+    def add_format_file(
+        self,
+        book_id: int,
+        fmt: str,
+        source: str | os.PathLike[str],
+        *,
+        replace: bool = True,
+        preserve_original: bool = False,
+        expected_digest: str | None = None,
+    ) -> bool:
+        """Atomically install or replace a format and queue page and FTS work.
+
+        Refuse untracked files at the destination. Keep the source available
+        until the enclosing batch ends. An expected digest describes the
+        existing file, so it is accepted for replacements only.
+        """
+        fmt = fmt.strip().upper()
+        if not fmt or not fmt.replace("_", "").isalnum() or fmt.startswith("ORIGINAL_"):
+            raise ValueError(f"Invalid format: {fmt!r}")
+        self._ensure_fts_attached()
+        with (
+            self.batch() if not self._batch_depth else contextlib.nullcontext(),
+            self._write_tx(),
+        ):
+            self._require_book(book_id)
+            existing = self.conn.execute(
+                "SELECT name FROM data WHERE book = ? AND upper(format) = ?",
+                (book_id, fmt),
+            ).fetchone()
+            if existing is not None:
+                if not replace:
+                    raise ValueError(f"Book {book_id} already has a {fmt} format")
+                return self.replace_format_file(
+                    book_id,
+                    fmt,
+                    source,
+                    preserve_original=preserve_original,
+                    expected_digest=expected_digest,
+                )
+            if expected_digest is not None:
+                raise ValueError("expected_digest requires an existing format")
+            if self._has_deferred_layout_work(book_id, fmt) or any(
+                isinstance(change, _PathRepair) and change.book_id == book_id
+                for change in self._pending_file_changes
+            ):
+                raise ValueError(
+                    "Add the format in a separate batch from file layout work"
+                )
+            source_path = Path(source).resolve(strict=True)
+            if not source_path.is_file() or not (size := source_path.stat().st_size):
+                raise ValueError(f"Source must be a nonempty regular file: {source}")
+            library = Path(self.db_path).parent
+            book = self.conn.execute(
+                "SELECT path, title FROM books WHERE id = ?", (book_id,)
+            ).fetchone()
+            author = self._first_author_name(book_id)
+            relpath = book["path"]
+            if not relpath:
+                relpath = construct_book_path(book["title"], [author], book_id)
+                directory = _book_directory(os.fspath(library), relpath)
+                if os.path.exists(directory):
+                    raise ValueError(f"Book directory already exists: {directory}")
+                self.conn.execute(
+                    "UPDATE books SET path = ? WHERE id = ?", (relpath, book_id)
+                )
+            else:
+                directory = _book_directory(os.fspath(library), relpath)
+            stem = self.conn.execute(
+                "SELECT name FROM data WHERE book = ? AND name != '' ORDER BY id LIMIT 1",
+                (book_id,),
+            ).fetchone()
+            name = (
+                stem["name"]
+                if stem
+                else _construct_file_name(book["title"], author, len(fmt) + 1)
+            )
+            file_path = Path(_format_file_path(directory, name, fmt))
+            if file_path.exists():
+                raise ValueError(f"An untracked format already exists: {file_path}")
+            self.add_format(book_id, fmt, name, size)
+            self._pending_file_changes.append(
+                _FormatSwap(
+                    book_id,
+                    fmt,
+                    file_path,
+                    source_path,
+                    size,
+                    None,
+                    None,
+                    library,
+                    create=True,
+                )
+            )
+        return True
+
+    def remove_format(
+        self,
+        book_id: int,
+        fmt: str,
+        *,
+        delete_files: Literal["trash", "permanent"] | None = None,
+    ) -> bool:
         """Drop a format row from ``data``. Returns True when removed.
 
         The FTS sidecar's queue entry for the pair is cleared too (when the
         sidecar exists), so Calibre never re-extracts a vanished file; the
         stale ``books_text`` row is Calibre's own to clean (see
-        :meth:`_clear_fts_dirty`)."""
+        :meth:`_clear_fts_dirty`). With ``delete_files``, queue a trash move
+        or permanent deletion of the file after the database commits."""
+        if delete_files not in (None, "trash", "permanent"):
+            raise ValueError("delete_files must be None, 'trash', or 'permanent'")
         self._ensure_fts_attached()
-        with self._write_tx():
+        with self._write_tx(flush=delete_files is not None):
             self._require_book(book_id)
             fmt = fmt.strip().upper()
             if self._has_pending_format_swap(book_id, fmt):
                 raise ValueError(
                     "Remove the format in a separate batch from its replacement"
                 )
+            if delete_files is not None:
+                self._queue_format_removal(book_id, fmt, trash=delete_files == "trash")
             before = self.conn.total_changes
             self.conn.execute(
                 "DELETE FROM data WHERE book = ? AND upper(format) = upper(?)",
@@ -362,6 +490,53 @@ class _BooksMixin:
                     )
                 self._touch_book(book_id)
             return changed
+
+    def _queue_format_removal(self, book_id: int, fmt: str, *, trash: bool) -> None:
+        row = self.conn.execute(
+            "SELECT b.path, d.name FROM data d JOIN books b ON b.id = d.book "
+            "WHERE d.book = ? AND upper(d.format) = ?",
+            (book_id, fmt),
+        ).fetchone()
+        if row is None or not row["path"]:
+            return
+        if self._has_deferred_layout_work(book_id, fmt) or any(
+            isinstance(change, _PathRepair)
+            and change.book_id == book_id
+            and change.affects_format(fmt)
+            for change in self._pending_file_changes
+        ):
+            raise ValueError(
+                "Remove the format in a separate batch from file layout work"
+            )
+        library = os.path.dirname(self.db_path)
+        relpath, name = row["path"], row["name"]
+        source = _format_file_path(_book_directory(library, relpath), name, fmt)
+        if not os.path.lexists(source):
+            return
+        if not os.path.isfile(source):
+            raise ValueError(f"Format is not a regular file: {source}")
+        if trash:
+            destination = _contained_path(
+                self._trash_entry_path("f", book_id), fmt.lower()
+            )
+            if os.path.exists(destination):
+                raise ValueError(
+                    f"The trash already contains a {fmt} file for book {book_id}"
+                )
+
+        def remove():
+            current = _format_file_path(_book_directory(library, relpath), name, fmt)
+            if not os.path.isfile(current):
+                return
+            if trash:
+                directory = self._trash_entry_path("f", book_id)
+                target = _contained_path(directory, fmt.lower())
+                os.makedirs(directory, exist_ok=True)
+                if not os.path.exists(target) or not os.path.samefile(current, target):
+                    os.link(current, target)
+            os.unlink(current)
+
+        self._pending_post_commit.append(("book_fs_op", (book_id, fmt, remove)))
 
     def set_format(self, book_id: int, fmt: str, name: str, size: int) -> bool:
         """Sanctioned replace of one format row, remove+add in one
@@ -393,6 +568,10 @@ class _BooksMixin:
         self._ensure_fts_attached()
         with self._write_tx():
             self._require_book(book_id)
+            if self._has_pending_format_swap(book_id, fmt):
+                raise ValueError(
+                    "Change the format row in a separate batch from its file swap"
+                )
             old = self.conn.execute(
                 "SELECT id, name, uncompressed_size FROM data "
                 "WHERE book = ? AND upper(format) = ?",
@@ -512,7 +691,14 @@ class _BooksMixin:
                 )
             self._pending_file_changes.append(
                 _FormatSwap(
-                    book_id, fmt, target, replacement, size, expected_digest, original
+                    book_id,
+                    fmt,
+                    target,
+                    replacement,
+                    size,
+                    expected_digest,
+                    original,
+                    Path(self.db_path).parent,
                 )
             )
         return True
@@ -815,6 +1001,19 @@ class _BooksMixin:
         language: str | None = None,
         pubdate: str | date | datetime | None = None,
         publisher: str | None = None,
+        tags: list[str] | None = None,
+        series: str | None = None,
+        series_index: float | Literal["auto"] | None = None,
+        rating: float | None = None,
+        comments: str | None = None,
+        languages: list[str] | None = None,
+        author_sort: str | None = None,
+        title_sort: str | None = None,
+        timestamp: str | date | datetime | None = None,
+        automerge: Literal[
+            "disabled", "ignore", "overwrite", "new_record"
+        ] = "disabled",
+        merge_into: int | None = None,
         apply_defaults: bool = True,
         dry_run: bool = False,
     ) -> int | dict[str, Any]:
@@ -843,8 +1042,12 @@ class _BooksMixin:
         search engine's map, ``English`` -> ``eng``; unknown names pass
         through verbatim, exactly like ``set_languages``), ``pubdate``, and
         a ``publisher``.
-        No tags, series, ratings, comments, or custom columns at creation:
-        phase 2 clears/sets those itself and phase 3 curates. An empty or
+        Optional metadata is applied using the normal setters. Explicit
+        tags override the library's new-book tags. Sort keys supplied by the
+        caller are stored verbatim. An enabled automerge policy uses an
+        existing match supplied as ``merge_into``; ``new_record`` creates a new
+        book when a format conflicts. Reused books receive formats only.
+        An empty or
         blank title becomes ``Unknown`` (Calibre parity); an EMPTY author
         list is legal and leaves the book with no author links, exactly
         what ``find_authorless`` expects (the path component falls back to
@@ -869,7 +1072,7 @@ class _BooksMixin:
             ):
                 cleaned_authors.append(cleaned)
         first_author = cleaned_authors[0] if cleaned_authors else ""
-        author_sort = " & ".join(
+        computed_author_sort = " & ".join(
             sort for _name, sort, _new in self._author_sort_keys(cleaned_authors)
         )
 
@@ -922,20 +1125,76 @@ class _BooksMixin:
                 )
             clean_identifiers[id_type] = clean_value
 
-        clean_language: str | None = None
-        if language is not None:
-            from .search import canonical_language
+        from .search import canonical_language
 
-            clean_language = canonical_language(str(language).strip())
-
+        if language is not None and languages is not None:
+            raise ValueError("Provide language or languages")
+        clean_languages = (
+            list(
+                dict.fromkeys(
+                    canonical_language(code.strip())
+                    for code in languages
+                    if code.strip()
+                )
+            )
+            if languages is not None
+            else [canonical_language(str(language).strip())]
+            if language is not None
+            else []
+        )
+        clean_language = clean_languages[0] if clean_languages else None
+        if series_index is not None and not (series and series.strip()):
+            raise ValueError("series_index requires a series")
         clean_publisher = (publisher or "").strip() or None
         pubdate_text = _normalize_pubdate(pubdate)
 
+        if automerge not in ("disabled", "ignore", "overwrite", "new_record"):
+            raise ValueError(f"Unknown automerge policy: {automerge!r}")
+        if automerge == "disabled" and merge_into is not None:
+            raise ValueError("merge_into requires an enabled automerge policy")
+        if automerge != "disabled":
+            if merge_into is None:
+                raise ValueError(
+                    "Automerge requires a matching book ID from the caller"
+                )
+            self._ensure_fts_attached()
+            with self.batch() if not dry_run else contextlib.nullcontext():
+                self._require_book(merge_into)
+                registered = {
+                    row["format"].upper()
+                    for row in self.conn.execute(
+                        "SELECT format FROM data WHERE book = ?", (merge_into,)
+                    )
+                }
+                if automerge != "new_record" or not registered.intersection(seen_fmts):
+                    selected = [
+                        (fmt, src)
+                        for fmt, src, _, _ in fmt_entries
+                        if fmt not in registered or automerge == "overwrite"
+                    ]
+                    if dry_run:
+                        return {
+                            "dry_run": True,
+                            "merge_into": merge_into,
+                            "automerge": automerge,
+                            "formats": [
+                                {
+                                    "format": fmt,
+                                    "source": src,
+                                    "replaces": fmt in registered,
+                                }
+                                for fmt, src in selected
+                            ],
+                        }
+                    for fmt, src in selected:
+                        self.add_format_file(merge_into, fmt, src)
+                    return merge_into
+
         if dry_run:
-            return self._add_book_plan(
+            plan = self._add_book_plan(
                 title,
                 cleaned_authors,
-                author_sort,
+                computed_author_sort,
                 first_author,
                 fmt_entries,
                 cover_ext,
@@ -944,6 +1203,33 @@ class _BooksMixin:
                 clean_publisher,
                 pubdate_text,
             )
+            row = plan["books_row"]
+            if author_sort is not None:
+                row["author_sort"] = author_sort
+            if title_sort is not None:
+                row["sort"] = title_sort
+            if series:
+                row["series_index"] = (
+                    self._series_write_index(series.strip())
+                    if series_index == "auto"
+                    else float(series_index)
+                    if series_index is not None
+                    else 1.0
+                )
+            for name, value in (
+                ("tags", list(tags) if tags is not None else None),
+                ("series", series),
+                ("rating", rating),
+                ("comments", comments),
+                ("languages", clean_languages if languages is not None else None),
+                (
+                    "timestamp",
+                    _normalize_pubdate(timestamp) if timestamp is not None else None,
+                ),
+            ):
+                if value is not None:
+                    plan[name] = value
+            return plan
 
         book_dir: str | None = None
         # Attach before the batch opens so the seeded formats can be queued
@@ -957,22 +1243,22 @@ class _BooksMixin:
                 cur = self.conn.execute(
                     "INSERT INTO books (title, series_index, author_sort) "
                     "VALUES (?, ?, ?)",
-                    (title, 1.0, author_sort),
+                    (title, 1.0, computed_author_sort),
                 )
                 book_id = cur.lastrowid
                 ts_order, ts_articles = self._title_sort_prefs()
-                computed_sort = title_sort(
+                computed_sort = _title_sort(
                     title,
                     order=ts_order,
                     lang=clean_language,
                     articles=ts_articles,
                 )
-                if computed_sort != title_sort(title):
+                if computed_sort != _title_sort(title):
                     self.conn.execute(
                         "UPDATE books SET sort = ? WHERE id = ?",
                         (computed_sort, book_id),
                     )
-                rel_path = _construct_path_name(book_id, title, first_author)
+                rel_path = construct_book_path(title, cleaned_authors, book_id)
                 self.conn.execute(
                     "UPDATE books SET path = ? WHERE id = ?", (rel_path, book_id)
                 )
@@ -1027,12 +1313,26 @@ class _BooksMixin:
                     self.set_authors(book_id, cleaned_authors)
                 if clean_publisher:
                     self.set_publisher(book_id, clean_publisher)
-                if clean_language:
-                    self.set_languages(book_id, clean_language)
+                if clean_languages:
+                    self.set_languages(book_id, clean_languages)
                 if clean_identifiers:
                     self.set_identifiers(book_id, clean_identifiers)
                 if apply_defaults:
-                    self._apply_add_book_defaults(book_id)
+                    self._apply_add_book_defaults(book_id, include_tags=tags is None)
+                if tags is not None:
+                    self.set_tags(book_id, tags)
+                if series is not None:
+                    self.set_series(book_id, series, series_index)
+                if rating is not None:
+                    self.set_rating(book_id, rating)
+                if comments is not None:
+                    self.set_comments(book_id, comments)
+                if author_sort is not None:
+                    self.set_author_sort(book_id, author_sort)
+                if title_sort is not None:
+                    self.set_title_sort(book_id, title_sort)
+                if timestamp is not None:
+                    self.set_timestamp(book_id, timestamp)
                 self._touch_book(book_id)
                 # Issue #26: this verb's own writes are now accounted for;
                 # the drift net must not count them as unhooked mutations.
@@ -1045,28 +1345,31 @@ class _BooksMixin:
                 shutil.rmtree(book_dir, ignore_errors=True)
             raise
 
-    def _apply_add_book_defaults(self, book_id: int) -> None:
+    def _apply_add_book_defaults(
+        self, book_id: int, *, include_tags: bool = True
+    ) -> None:
         """Apply library import defaults inside ``add_book``'s batch (issue #35):
         ``preferences.new_book_tags`` and every editable custom column's
         ``display.default_value``. Minimal fixtures lacking ``preferences`` or
         ``custom_columns`` degrade cleanly."""
         # 1. new_book_tags preference (upstream cache.py:_add_newbook_tag).
-        try:
-            pref_row = self.conn.execute(
-                "SELECT val FROM preferences WHERE key = 'new_book_tags'"
-            ).fetchone()
-        except sqlite3.OperationalError:
-            pref_row = None
-        if pref_row and pref_row["val"]:
+        if include_tags:
             try:
-                raw_tags = json.loads(pref_row["val"])
-            except ValueError, TypeError:
-                raw_tags = None
-            if isinstance(raw_tags, list):
-                for tag in raw_tags:
-                    if isinstance(tag, str) and tag.strip():
-                        with contextlib.suppress(sqlite3.OperationalError):
-                            self.add_tag(book_id, tag.strip())
+                pref_row = self.conn.execute(
+                    "SELECT val FROM preferences WHERE key = 'new_book_tags'"
+                ).fetchone()
+            except sqlite3.OperationalError:
+                pref_row = None
+            if pref_row and pref_row["val"]:
+                try:
+                    raw_tags = json.loads(pref_row["val"])
+                except ValueError, TypeError:
+                    raw_tags = None
+                if isinstance(raw_tags, list):
+                    for tag in raw_tags:
+                        if isinstance(tag, str) and tag.strip():
+                            with contextlib.suppress(sqlite3.OperationalError):
+                                self.add_tag(book_id, tag.strip())
 
         # 2. Custom-column display.default_value (upstream
         #    cache.py:_add_default_custom_column_values).
@@ -1365,13 +1668,13 @@ class _BooksMixin:
             "predicted_id": predicted_id,
             "books_row": {
                 "title": title,
-                "sort": title_sort(
+                "sort": _title_sort(
                     title, order=ts_order, lang=language, articles=ts_articles
                 ),
                 "author_sort": author_sort,
                 "series_index": 1.0,
                 "pubdate": pubdate_text,
-                "path": _construct_path_name(predicted_id, title, first_author),
+                "path": construct_book_path(title, authors, predicted_id),
             },
             "authors": [
                 {"name": name, "sort": sort, "new": is_new}

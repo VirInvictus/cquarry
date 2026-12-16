@@ -15,6 +15,7 @@ import time
 import unittest
 from contextlib import closing
 from datetime import UTC, datetime, timedelta, timezone
+from pathlib import Path
 
 from cquarry.db import CalibreDB
 from cquarry.write import WritableCalibreDB, _read_trash_opf, register_udfs, title_sort
@@ -2503,6 +2504,171 @@ class TestAddBook(_WriteSideFixture, unittest.TestCase):
         )
         # Queued for OPF regeneration like every other write.
         self.assertEqual(self._sql2("SELECT book FROM metadata_dirtied"), [(3,)])
+
+    def test_add_book_expanded_metadata_and_preview(self):
+        from cquarry.helpers import construct_book_path
+
+        kwargs = {
+            "tags": ["Reference", "Physics"],
+            "series": "Library",
+            "series_index": "auto",
+            "rating": 4,
+            "comments": "<p>Example</p>",
+            "languages": ["French", "English"],
+            "author_sort": "Custom author key",
+            "title_sort": "Custom title key",
+            "timestamp": "2026-12-15",
+        }
+        with self._wdb() as wdb:
+            wdb.set_series(1, "Library", 4.0)
+            preview = wdb.add_book("Café", ["Writer| Zed"], dry_run=True, **kwargs)
+            self.assertEqual(preview["books_row"]["series_index"], 5.0)
+            self.assertEqual(preview["books_row"]["sort"], "Custom title key")
+            self.assertEqual(preview["books_row"]["author_sort"], "Custom author key")
+            self.assertFalse(Path(self.temp_dir, preview["books_row"]["path"]).exists())
+            book_id = wdb.add_book("Café", ["Writer| Zed"], **kwargs)
+            self.assertEqual(book_id, preview["predicted_id"])
+            self.assertFalse(wdb.set_tags(book_id, ["Physics", "Reference"]))
+            wdb.set_identifiers(book_id, {"isbn": "123", "doi": "test"})
+            self.assertEqual(
+                wdb.set_identifiers(book_id, {"isbn": "123"}, replace=True), 1
+            )
+        self.assertEqual(
+            self._sql2(
+                "SELECT sort, author_sort, series_index, path FROM books WHERE id = 3"
+            ),
+            [
+                (
+                    "Custom title key",
+                    "Custom author key",
+                    5.0,
+                    construct_book_path("Café", ["Writer| Zed"], 3),
+                )
+            ],
+        )
+        self.assertEqual(
+            self._sql2("SELECT type, val FROM identifiers"), [("isbn", "123")]
+        )
+        self.assertEqual(
+            self._sql2("SELECT text FROM comments WHERE book = 3"),
+            [("<p>Example</p>",)],
+        )
+
+    def test_add_format_file_pathless_rollback_then_trash_round_trip(self):
+        source = self._epub(b"fresh format")
+        with self._wdb() as wdb:
+            with self.assertRaisesRegex(RuntimeError, "abort"), wdb.batch():
+                wdb.add_format_file(1, "epub", source)
+                raise RuntimeError("abort")
+            self.assertFalse(wdb._book_dir_path(1))
+            self.assertEqual(self._sql2("SELECT book FROM data"), [])
+            self.assertTrue(wdb.add_format_file(1, "epub", source))
+            with self.assertRaisesRegex(ValueError, "already has"):
+                wdb.add_format_file(1, "epub", source, replace=False)
+            self.assertTrue(wdb.remove_format(1, "epub", delete_files="trash"))
+            self.assertEqual(
+                Path(self.temp_dir, ".caltrash", "f", "1", "epub").read_bytes(),
+                b"fresh format",
+            )
+            self.assertTrue(wdb.move_format_from_trash(1, "epub"))
+            directory = Path(wdb._book_dir_path(1))
+            self.assertEqual(
+                next(directory.glob("*.epub")).read_bytes(), b"fresh format"
+            )
+            self.assertTrue(wdb.remove_format(1, "epub", delete_files="permanent"))
+            self.assertEqual(list(directory.glob("*.epub")), [])
+
+    def test_add_format_file_rolls_back_earlier_install_on_staging_failure(self):
+        epub = self._epub(b"first")
+        pdf = Path(self.temp_dir, "source.pdf")
+        pdf.write_bytes(b"second")
+        with self._wdb() as wdb:
+            with self.assertRaisesRegex(ValueError, "changed size"), wdb.batch():
+                wdb.add_format_file(1, "EPUB", epub)
+                wdb.add_format_file(1, "PDF", pdf)
+                directory = Path(wdb._book_dir_path(1))
+                pdf.write_bytes(b"modified before commit")
+            self.assertIsNone(wdb._book_dir_path(1))
+            self.assertEqual(self._sql2("SELECT format FROM data"), [])
+            self.assertFalse(directory.exists())
+
+    def test_add_book_merges_formats_with_explicit_target(self):
+        epub = self._epub(b"first")
+        pdf = Path(self.temp_dir, "source.pdf")
+        pdf.write_bytes(b"second")
+        with self._wdb() as wdb:
+            target = wdb.add_book("Title", ["An Author"], formats=[epub])
+            preview = wdb.add_book(
+                "Title",
+                ["An Author"],
+                formats=[pdf],
+                automerge="ignore",
+                merge_into=target,
+                dry_run=True,
+            )
+            self.assertEqual(preview["formats"][0]["format"], "PDF")
+            self.assertEqual(
+                wdb.add_book(
+                    "Title",
+                    ["An Author"],
+                    formats=[pdf],
+                    automerge="ignore",
+                    merge_into=target,
+                ),
+                target,
+            )
+            pdf.write_bytes(b"replacement")
+            self.assertEqual(
+                wdb.add_book(
+                    "Title",
+                    ["An Author"],
+                    formats=[pdf],
+                    automerge="overwrite",
+                    merge_into=target,
+                ),
+                target,
+            )
+            self.assertEqual(
+                next(Path(wdb._book_dir_path(target)).glob("*.pdf")).read_bytes(),
+                b"replacement",
+            )
+            pdf.write_bytes(b"distinct copy")
+            edition = wdb.add_book(
+                "Title",
+                ["An Author"],
+                formats=[pdf],
+                automerge="new_record",
+                merge_into=target,
+            )
+            self.assertNotEqual(edition, target)
+
+    def test_custom_series_auto_index_and_strict_column_options(self):
+        with self._wdb() as wdb:
+            with self.assertRaisesRegex(ValueError, "reserved"):
+                wdb.create_custom_column(
+                    "shelf_index", "Shelf index", "int", strict=True
+                )
+            wdb.create_custom_column("shelf_index", "Shelf index", "int")
+            wdb.create_custom_column("story_arc", "Arc", "series")
+            wdb.set_custom_column(1, "story_arc", "Drama", series_index=7)
+            wdb.set_custom_column(2, "story_arc", "Drama", series_index="auto")
+            self.assertEqual(
+                wdb.add_custom_column_values(
+                    1, "audience", "Adult, General", split=True
+                ),
+                2,
+            )
+            wdb.set_tags(1, ["One", "Two"])
+            wdb.set_tags(2, ["One"])
+            self.assertTrue(wdb.set_tags(1, ["Two"]))
+        self.assertEqual(
+            self._sql2(
+                "SELECT l.book, t.name FROM books_tags_link l JOIN tags t ON t.id = l.tag ORDER BY l.book"
+            ),
+            [(1, "Two"), (2, "One")],
+        )
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(db.field(2, "#story_arc_index"), 8.0)
 
     def test_add_book_three_token_author_has_no_mid_comma(self):
         # Issue #11 (the phase-2 import's report): the flip's assembly

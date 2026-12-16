@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import math
 import re
 import sqlite3
 from collections import Counter
@@ -13,6 +12,7 @@ from typing import Any
 
 from cquarry._db_search_provider import _is_names_column
 from cquarry.helpers import (
+    _next_series_number,
     author_to_author_sort,
     normalize_rating,
     title_sort,
@@ -231,27 +231,6 @@ class _CategoriesMixin:
         """
         pref = self.get_preference("series_index_auto_increment", "next")
 
-        def _next_from(indices: list[float]) -> float:
-            if isinstance(pref, (int, float)) and not isinstance(pref, bool):
-                return float(pref)
-            occupied = {index for index in indices if math.isfinite(index)}
-            if not occupied:
-                return 1.0
-            if pref == "next":
-                return float(math.floor(max(occupied))) + 1
-            if pref in ("first_free", "next_free"):
-                index = 1 if pref == "first_free" else math.ceil(min(occupied))
-                while index in occupied:
-                    index += 1
-                return float(index)
-            if pref == "last_free":
-                largest = max(occupied)
-                for index in range(math.floor(largest), 0, -1):
-                    if index not in occupied:
-                        return float(index)
-                return float(math.floor(largest) + 1)
-            return 1.0
-
         if field == "series":
             index_map = {
                 b["id"]: b["series_index"]
@@ -282,7 +261,7 @@ class _CategoriesMixin:
             }
         if current_indices:
             return index_map
-        return _next_from(list(index_map.values()))
+        return _next_series_number(list(index_map.values()), pref)
 
     def get_tag_browser_counts(self) -> dict[str, list[dict[str, Any]]]:
         """Calibre's own tag-browser rollups from the ``tag_browser_*`` views.

@@ -6,7 +6,7 @@ import json
 import math
 import re
 import sqlite3
-from typing import Any
+from typing import Any, Literal
 
 from cquarry._write_tx import _normalize_pubdate, _normalize_ws
 from cquarry.search import BOOL_FALSE_WORDS, BOOL_TRUE_WORDS
@@ -68,7 +68,14 @@ class _CustomColumnsMixin:
             "is missing or []); no value is writable"
         )
 
-    def set_custom_column(self, book_id: int, label: str, value: Any) -> bool:
+    def set_custom_column(
+        self,
+        book_id: int,
+        label: str,
+        value: Any,
+        *,
+        series_index: float | Literal["auto"] | None = None,
+    ) -> bool:
         """Write one custom-column value (or clear with ``value=None``).
 
         Storage follows the column's physical layout, detected by whether the
@@ -89,6 +96,8 @@ class _CustomColumnsMixin:
         # the table names as a number, never as raw SQL text.
         cid = int(meta["id"])
         datatype = str(meta["datatype"]).lower()
+        if series_index is not None and (datatype != "series" or not value):
+            raise ValueError("series_index requires a nonempty custom series")
         if datatype == "composite":
             raise ValueError(
                 f"#{label} is a composite column; Calibre computes it and it "
@@ -116,6 +125,17 @@ class _CustomColumnsMixin:
                 )
             else:
                 changed = self._write_pattern_b(meta, value_table, book_id, value)
+            if series_index is not None:
+                if series_index == "auto":
+                    series_index = self._series_write_index(
+                        _normalize_ws(str(value)), exclude_book=book_id, custom_id=cid
+                    )
+                changed = (
+                    self._store_custom_series_index(
+                        book_id, label, link_table, series_index
+                    )
+                    or changed
+                )
             if changed:
                 self._touch_book(book_id)
             return changed
@@ -338,7 +358,12 @@ class _CustomColumnsMixin:
         return True
 
     def add_custom_column_values(
-        self, book_id: int, label: str, values: list[str] | tuple[str, ...]
+        self,
+        book_id: int,
+        label: str,
+        values: list[str] | tuple[str, ...] | str,
+        *,
+        split: bool = False,
     ) -> int:
         """Append values to a multi-valued custom column. Returns how many
         links were added.
@@ -378,6 +403,9 @@ class _CustomColumnsMixin:
                 f"#{label}: {datatype!r} columns are not append targets; use "
                 "set_custom_column"
             )
+        if split and isinstance(values, str):
+            separator = "&" if (meta.get("display") or {}).get("is_names") else ","
+            values = values.split(separator)
         if isinstance(values, str) or not isinstance(values, (list, tuple)):
             raise TypeError(
                 "values must be a list of strings; a bare string is "
@@ -461,26 +489,33 @@ class _CustomColumnsMixin:
                 raise ValueError(f"{label!r} is not a series column")
             cid = int(meta["id"])
             link_table = f"books_custom_column_{cid}_link"
-            row = self.conn.execute(
-                f"SELECT value, extra FROM {link_table} WHERE book = ?",
-                (book_id,),
-            ).fetchone()
-            if row is None:
-                raise ValueError(
-                    f"Book {book_id} has no series in {label!r} "
-                    "(set_custom_column assigns one first)"
-                )
-            new = round(float(index), 2) if index is not None else 1.0
-            if not math.isfinite(new):
-                raise ValueError("Series index must be finite")
-            if row["extra"] is not None and float(row["extra"]) == new:
-                return False
-            self.conn.execute(
-                f"UPDATE {link_table} SET extra = ? WHERE book = ? AND value = ?",
-                (new, book_id, row["value"]),
+            if self._store_custom_series_index(book_id, label, link_table, index):
+                self._touch_book(book_id)
+                return True
+            return False
+
+    def _store_custom_series_index(
+        self, book_id: int, label: str, link_table: str, index: float | None
+    ) -> bool:
+        row = self.conn.execute(
+            f"SELECT value, extra FROM {link_table} WHERE book = ?",
+            (book_id,),
+        ).fetchone()
+        if row is None:
+            raise ValueError(
+                f"Book {book_id} has no series in {label!r} "
+                "(set_custom_column assigns one first)"
             )
-            self._touch_book(book_id)
-            return True
+        new = round(float(index), 2) if index is not None else 1.0
+        if not math.isfinite(new):
+            raise ValueError("Series index must be finite")
+        if row["extra"] is not None and float(row["extra"]) == new:
+            return False
+        self.conn.execute(
+            f"UPDATE {link_table} SET extra = ? WHERE book = ? AND value = ?",
+            (new, book_id, row["value"]),
+        )
+        return True
 
     # Upstream library/custom_columns.py CUSTOM_DATA_TYPES; the storage
     # mapping is create_custom_column's (backend.py:1384).
@@ -527,6 +562,7 @@ class _CustomColumnsMixin:
         is_multiple: bool = False,
         editable: bool = True,
         display: dict[str, Any] | None = None,
+        strict: bool = False,
     ) -> int:
         """Create a custom column and return its column number.
 
@@ -562,6 +598,8 @@ class _CustomColumnsMixin:
                 "The label must contain only lower case letters, digits "
                 "and underscores, and start with a letter"
             )
+        if strict and label.endswith("_index"):
+            raise ValueError("Custom column labels ending in '_index' are reserved")
         datatype = (datatype or "").strip().lower()
         if datatype not in self._CUSTOM_DATA_TYPES:
             raise ValueError(f"{datatype!r} is not a supported data type")
