@@ -10,10 +10,15 @@ import mimetypes
 import os
 import re
 import sqlite3
+from collections.abc import Iterable
 from typing import Any
 
 from cquarry._db_snapshot import _open_ro_with_snapshot
-from cquarry.annotations import annotation_sort_key, annotations_to_markdown
+from cquarry.annotations import (
+    _COLLECTION_TYPE,
+    annotation_sort_key,
+    annotations_to_markdown,
+)
 from cquarry.helpers import (
     _contained_path,
     sniff_image_format,
@@ -33,6 +38,20 @@ _HTML_TAG_WITH_CALRES_RE = re.compile(
     re.DOTALL,
 )
 _NOTE_BUILTIN_FIELDS = frozenset({"authors", "series", "publisher", "tags"})
+
+
+def _annotation_scope(
+    book_id: int | None, book_ids: Iterable[int] | None, column: str
+) -> tuple[list[str], list[Any]]:
+    conditions: list[str] = []
+    params: list[Any] = []
+    if book_id is not None:
+        conditions.append(f"{column} = ?")
+        params.append(book_id)
+    if book_ids is not None:
+        conditions.append(f"{column} IN (SELECT value FROM json_each(?))")
+        params.append(json.dumps([int(value) for value in book_ids]))
+    return conditions, params
 
 
 def _extract_folded_snippet(
@@ -605,7 +624,11 @@ class _AnnotationsMixin:
         return out
 
     def get_annotations(
-        self, book_id: int | None = None, *, sort_by_cfi: bool = False
+        self,
+        book_id: int | None = None,
+        *,
+        sort_by_cfi: bool = False,
+        book_ids: Iterable[int] | None = None,
     ) -> list[dict[str, Any]]:
         """Extract e-reader highlights, bookmarks and notes.
 
@@ -623,10 +646,9 @@ class _AnnotationsMixin:
             "SELECT id, book, format, user_type, user, timestamp, annot_id, "
             "annot_type, annot_data FROM annotations"
         )
-        params: tuple = ()
-        if book_id is not None:
-            sql += " WHERE book = ?"
-            params = (book_id,)
+        conditions, params = _annotation_scope(book_id, book_ids, "book")
+        if conditions:
+            sql += " WHERE " + " AND ".join(conditions)
         sql += " ORDER BY book, timestamp, id"
         try:
             cur.execute(sql, params)
@@ -652,32 +674,96 @@ class _AnnotationsMixin:
 
     def export_annotations_markdown(
         self,
-        book_id: int,
+        book_id: int | None = None,
         *,
+        book_ids: Iterable[int] | None = None,
         as_markdown: bool = True,
         link_prefix: str | None = None,
         include_removed: bool = False,
         user_type: str | None = None,
         user: str | None = None,
     ) -> str:
-        """Render a book's highlights and bookmarks as chapter-grouped
-        Markdown or plain text in EPUB CFI reading order (issue #35;
-        upstream ``calibre.db.annotations.ChapterGroup``).
-        """
-        rows = self.get_annotations(book_id, sort_by_cfi=True)
-        filtered = [
-            r
-            for r in rows
-            if (user_type is None or r.get("user_type") == user_type)
-            and (user is None or r.get("user") == user)
-        ]
-        return annotations_to_markdown(
-            filtered,
-            as_markdown=as_markdown,
-            link_prefix=link_prefix,
-            sort_by_cfi=False,
-            include_removed=include_removed,
+        """Render annotations in chapter and CFI order, grouped by book."""
+        rows = self._export_annotation_rows(
+            book_id, book_ids, user_type, user, include_removed
         )
+        if book_id is not None:
+            return annotations_to_markdown(
+                rows,
+                as_markdown=as_markdown,
+                link_prefix=link_prefix,
+                sort_by_cfi=False,
+                include_removed=include_removed,
+            )
+        grouped = {}
+        for row in rows:
+            grouped.setdefault(row["book"], []).append(row)
+        titles = dict(
+            self.conn.execute(
+                "SELECT id, title FROM books WHERE id IN (SELECT value FROM json_each(?))",
+                (json.dumps(list(grouped)),),
+            )
+        )
+        sections = []
+        for group, book_rows in grouped.items():
+            title = titles.get(group) or f"Book {group}"
+            label = " ".join(title.split())
+            body = annotations_to_markdown(
+                book_rows,
+                as_markdown=as_markdown,
+                link_prefix=link_prefix,
+                sort_by_cfi=False,
+                include_removed=include_removed,
+            ).strip()
+            if body:
+                prefix = "# " if as_markdown else ""
+                sections.append(f"{prefix}{label}\n\n{body}")
+        return "\n\n".join(sections) + ("\n" if sections else "")
+
+    def _export_annotation_rows(
+        self,
+        book_id: int | None,
+        book_ids: Iterable[int] | None,
+        user_type: str | None,
+        user: str | None,
+        include_removed: bool,
+    ) -> list[dict[str, Any]]:
+        return [
+            row
+            for row in self.get_annotations(
+                book_id, sort_by_cfi=True, book_ids=book_ids
+            )
+            if (user_type is None or row["user_type"] == user_type)
+            and (user is None or row["user"] == user)
+            and isinstance(row["annot_data"], dict)
+            and (include_removed or not row["annot_data"].get("removed"))
+        ]
+
+    def export_annotations_collection(
+        self,
+        *,
+        book_ids: Iterable[int] | None = None,
+        user_type: str | None = None,
+        user: str | None = None,
+        annotation_type: str | None = None,
+    ) -> dict[str, Any]:
+        """Return the Calibre v1 JSON collection shape for active annotations."""
+        result = []
+        for row in self._export_annotation_rows(None, book_ids, user_type, user, False):
+            if annotation_type is not None and row["annot_type"] != annotation_type:
+                continue
+            if row["annot_type"] not in ("bookmark", "highlight"):
+                continue
+            result.append(
+                dict(
+                    row["annot_data"],
+                    book_id=row["book"],
+                    format=row["format"],
+                    user_type=row["user_type"],
+                    user=row["user"],
+                )
+            )
+        return {"type": _COLLECTION_TYPE, "version": 1, "annotations": result}
 
     def get_last_read_positions(
         self,
@@ -1001,6 +1087,15 @@ class _AnnotationsMixin:
         book_id: int | None = None,
         stemmed: bool = True,
         limit: int | None = None,
+        book_ids: Iterable[int] | None = None,
+        user_type: str | None = None,
+        user: str | None = None,
+        annotation_type: str | None = None,
+        ignore_removed: bool = True,
+        include_snippets: bool = False,
+        highlight_start: str = "",
+        highlight_end: str = "",
+        snippet_size: int = 32,
     ) -> list[dict[str, Any]]:
         """FTS5 annotation search over ``annotations_fts`` /
         ``annotations_fts_stemmed`` (issue #35; Brandon's recorded
@@ -1022,16 +1117,35 @@ class _AnnotationsMixin:
         if not (query or "").strip():
             return []
         table = "annotations_fts_stemmed" if stemmed else "annotations_fts"
-        sql = (
-            f"SELECT a.id, a.book, a.format, a.user_type, a.user,"
-            f" a.timestamp, a.annot_id, a.annot_type, a.annot_data, rank"
-            f" FROM {table} f JOIN annotations a ON a.id = f.rowid"
+        select = (
+            "SELECT a.id, a.book, a.format, a.user_type, a.user,"
+            " a.timestamp, a.annot_id, a.annot_type, a.annot_data, rank"
         )
-        params: list[Any] = [query]
-        sql += f" WHERE {table} MATCH ?"
-        if book_id is not None:
-            sql += " AND a.book = ?"
-            params.append(int(book_id))
+        params: list[Any] = []
+        if include_snippets:
+            if not 1 <= snippet_size <= 64:
+                raise ValueError("snippet_size must be from 1 to 64")
+            select += f", snippet({table}, 0, ?, ?, '…', ?) AS snippet"
+            params.extend((highlight_start, highlight_end, snippet_size))
+        sql = f"{select} FROM {table} f JOIN annotations a ON a.id = f.rowid WHERE {table} MATCH ?"
+        params.append(query)
+        conditions, scope_params = _annotation_scope(book_id, book_ids, "a.book")
+        params.extend(scope_params)
+        for name, value in (
+            ("user_type", user_type),
+            ("user", user),
+            ("annot_type", annotation_type),
+        ):
+            if value is not None:
+                conditions.append(f"a.{name} = ?")
+                params.append(value)
+        if ignore_removed:
+            conditions.append(
+                "CASE WHEN json_valid(a.annot_data) THEN "
+                "COALESCE(json_extract(a.annot_data, '$.removed'), 0) = 0 ELSE 1 END"
+            )
+        if conditions:
+            sql += " AND " + " AND ".join(conditions)
         sql += " ORDER BY rank"
         if limit is not None:
             sql += " LIMIT ?"
@@ -1042,7 +1156,11 @@ class _AnnotationsMixin:
             if "no such table" in str(e).lower():
                 return []  # schema predates the FTS tables
             raise
-        return [dict(r) for r in rows]
+        results = [dict(row) for row in rows]
+        if include_snippets:
+            for row in results:
+                row["snippet"] = (row["snippet"] or "").replace("\x1f", " ")
+        return results
 
     def annotation_search_count(
         self, query: str, *, book_id: int | None = None, stemmed: bool = True
@@ -1112,11 +1230,14 @@ class _AnnotationsMixin:
         self,
         *,
         book_id: int | None = None,
+        book_ids: Iterable[int] | None = None,
         user_type: str | None = None,
         user: str | None = None,
         kind: str | None = None,
+        annotation_type: str | None = None,
         style: dict[str, str] | None = None,
         include_removed: bool = False,
+        ignore_removed: bool | None = None,
         limit: int | None = None,
     ) -> list[dict[str, Any]]:
         """The annotation conveniences in one read (upstream
@@ -1139,7 +1260,13 @@ class _AnnotationsMixin:
         """
         if limit is not None and limit <= 0:
             return []
-        rows = self.get_annotations(book_id)
+        if annotation_type is not None:
+            if kind is not None and kind != annotation_type:
+                raise ValueError("kind and annotation_type disagree")
+            kind = annotation_type
+        if ignore_removed is not None:
+            include_removed = not ignore_removed
+        rows = self.get_annotations(book_id, book_ids=book_ids)
         out: list[dict[str, Any]] = []
         for row in rows:
             if user_type is not None and row.get("user_type") != user_type:

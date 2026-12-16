@@ -4814,6 +4814,71 @@ class TestAnnotationsFts(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.temp_dir)
 
+    def test_collection_merge_search_and_tombstone(self):
+        from contextlib import closing
+
+        from cquarry.write import WritableCalibreDB
+
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.executescript("""
+                INSERT INTO books VALUES (1, 'One'), (2, 'Two');
+                CREATE TABLE data (book INTEGER, format TEXT);
+                INSERT INTO data VALUES (1, 'EPUB'), (2, 'EPUB');
+                CREATE TABLE annotations_dirtied (id INTEGER PRIMARY KEY, book INTEGER UNIQUE);
+                CREATE TRIGGER fts_test_update AFTER UPDATE ON annotations BEGIN
+                    INSERT INTO annotations_fts(annotations_fts, rowid, searchable_text)
+                        VALUES ('delete', OLD.id, OLD.searchable_text);
+                    INSERT INTO annotations_fts_stemmed(annotations_fts_stemmed, rowid, searchable_text)
+                        VALUES ('delete', OLD.id, OLD.searchable_text);
+                    INSERT INTO annotations_fts(rowid, searchable_text) VALUES (NEW.id, NEW.searchable_text);
+                    INSERT INTO annotations_fts_stemmed(rowid, searchable_text) VALUES (NEW.id, NEW.searchable_text);
+                END;
+            """)
+        sample = {
+            "type": "highlight",
+            "uuid": "roundtrip",
+            "timestamp": "2026-12-15T15:03:12.123456+00:00",
+            "highlighted_text": "Rare quartz",
+            "notes": "A second occurrence",
+        }
+        with WritableCalibreDB(self.db_path) as wdb:
+            self.assertEqual(wdb.merge_annotations(1, "epub", [sample])["imported"], 1)
+            self.assertEqual(wdb.merge_annotations(1, "EPUB", [sample])["unchanged"], 1)
+            with self.assertRaisesRegex(RuntimeError, "abort"), wdb.batch():
+                wdb.merge_annotations(2, "EPUB", [sample])
+                raise RuntimeError("abort")
+        with CalibreDB(self.db_path) as db:
+            results = db.search_annotations(
+                "quartz",
+                book_ids=[1, 2],
+                annotation_type="highlight",
+                user="viewer",
+                include_snippets=True,
+                highlight_start="[",
+                highlight_end="]",
+            )
+            self.assertEqual(len(results), 1)
+            self.assertIn("[quartz]", results[0]["snippet"])
+            self.assertEqual(db.get_annotations_dirtied_books(), [1])
+            self.assertIn(
+                "Rare quartz", db.export_annotations_markdown(book_ids=[1, 2])
+            )
+            collection = db.export_annotations_collection(book_ids=[1], user="viewer")
+            self.assertEqual(collection["annotations"][0]["uuid"], "roundtrip")
+        with WritableCalibreDB(self.db_path) as wdb:
+            self.assertEqual(
+                wdb.merge_annotations(2, "EPUB", collection)["imported"], 1
+            )
+            self.assertEqual(wdb.delete_annotations([results[0]["id"]]), 1)
+            self.assertEqual(wdb.delete_annotations([results[0]["id"]]), 0)
+            self.assertEqual(wdb.merge_annotations(1, "EPUB", [sample])["unchanged"], 1)
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(db.search_annotations("quartz", book_ids=[1]), [])
+            self.assertEqual(
+                len(db.get_annotations_filtered(book_ids=[2], user="viewer")), 1
+            )
+            self.assertEqual(len(db.search_annotations("quartz", book_ids=[2])), 1)
+
     def test_search_matches_and_ranks(self):
         db = CalibreDB(self.db_path)
         try:
