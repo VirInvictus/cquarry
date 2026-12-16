@@ -2312,14 +2312,18 @@ class TestCustomSeriesIndex(unittest.TestCase):
         self.assertEqual(self.db.search("#foo_index:X"), {1})
 
     def test_custom_column_links(self):
-        self.assertEqual(
-            self.db.custom_column_links("#mys"), {1: "https://example.com/1"}
-        )
+        with self.assertWarnsRegex(DeprecationWarning, "get_all_link_maps_for_book"):
+            self.assertEqual(
+                self.db.custom_column_links("#mys"), {1: "https://example.com/1"}
+            )
         # Empty-string and NULL links are both absent; direct-storage
         # columns have no links at all.
-        self.assertEqual(self.db.custom_column_links("#foo_index"), {})
+        with self.assertWarns(DeprecationWarning):
+            self.assertEqual(self.db.custom_column_links("#foo_index"), {})
         # Unknown column: empty, never an error.
-        self.assertEqual(self.db.custom_column_links("#nope"), {})
+        with self.assertWarns(DeprecationWarning):
+            self.assertEqual(self.db.custom_column_links("#nope"), {})
+        self.assertFalse(hasattr(self.db, "_custom_link_cache"))
 
     def test_ancient_link_table_without_extra_degrades(self):
         conn = sqlite3.connect(self.db_path)
@@ -4545,10 +4549,25 @@ class TestPerValueLinkMaps(_ReadSide1293):
 
     def test_custom_column_links_contract_untouched(self):
         with CalibreDB(self.db_path) as db:
-            # The frozen {book_id: url} seam keeps its collapsed shape.
-            self.assertEqual(
-                db.custom_column_links("Topics"), {1: "https://physics.example"}
+            # The frozen {book_id: url} seam keeps its collapsed shape while
+            # warning about deprecation; load_custom_column no longer probes
+            # custom_column_N's schema for links.
+            seen_sql: list[str] = []
+            db.conn.set_trace_callback(seen_sql.append)
+            try:
+                db.load_custom_column("Topics")
+            finally:
+                db.conn.set_trace_callback(None)
+            self.assertFalse(
+                any("PRAGMA table_info(custom_column_" in q for q in seen_sql),
+                seen_sql,
             )
+            with self.assertWarnsRegex(
+                DeprecationWarning, "get_all_link_maps_for_book"
+            ):
+                self.assertEqual(
+                    db.custom_column_links("Topics"), {1: "https://physics.example"}
+                )
 
     def test_builtin_link_fields_still_mapped(self):
         with CalibreDB(self.db_path) as db:
@@ -5819,6 +5838,117 @@ class TestDecompositionIsolation(unittest.TestCase):
             check=False,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
+
+
+class TestCompileSearchAndVLCounts(unittest.TestCase):
+    """Issues #113 & #119: compile_search() zero-hydration introspection and
+    list_virtual_libraries_with_counts() tolerance of broken VL expressions."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self.tmp.name, "metadata.db")
+        con = sqlite3.connect(self.db_path)
+        con.executescript(
+            """
+            CREATE TABLE books (
+                id INTEGER PRIMARY KEY, title TEXT, sort TEXT, author_sort TEXT,
+                timestamp TEXT, pubdate TEXT, series_index REAL DEFAULT 1.0,
+                has_cover INTEGER DEFAULT 0, uuid TEXT, path TEXT, last_modified TEXT
+            );
+            CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT, sort TEXT, link TEXT DEFAULT '');
+            CREATE TABLE books_authors_link (id INTEGER PRIMARY KEY, book INTEGER, author INTEGER);
+            CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT, link TEXT DEFAULT '');
+            CREATE TABLE books_tags_link (id INTEGER PRIMARY KEY, book INTEGER, tag INTEGER);
+            CREATE TABLE series (id INTEGER PRIMARY KEY, name TEXT, sort TEXT, link TEXT DEFAULT '');
+            CREATE TABLE books_series_link (id INTEGER PRIMARY KEY, book INTEGER, series INTEGER);
+            CREATE TABLE publishers (id INTEGER PRIMARY KEY, name TEXT, sort TEXT, link TEXT DEFAULT '');
+            CREATE TABLE books_publishers_link (id INTEGER PRIMARY KEY, book INTEGER, publisher INTEGER);
+            CREATE TABLE ratings (id INTEGER PRIMARY KEY, rating INTEGER, link TEXT DEFAULT '');
+            CREATE TABLE books_ratings_link (id INTEGER PRIMARY KEY, book INTEGER, rating INTEGER);
+            CREATE TABLE languages (id INTEGER PRIMARY KEY, lang_code TEXT, link TEXT DEFAULT '');
+            CREATE TABLE books_languages_link (id INTEGER PRIMARY KEY, book INTEGER, lang_code INTEGER, item_order INTEGER DEFAULT 0);
+            CREATE TABLE data (id INTEGER PRIMARY KEY, book INTEGER, format TEXT, uncompressed_size INTEGER, name TEXT);
+            CREATE TABLE comments (id INTEGER PRIMARY KEY, book INTEGER, text TEXT);
+            CREATE TABLE identifiers (id INTEGER PRIMARY KEY, book INTEGER, type TEXT, val TEXT);
+            CREATE TABLE custom_columns (
+                id INTEGER PRIMARY KEY, label TEXT, name TEXT, datatype TEXT,
+                is_multiple INTEGER, editable INTEGER, display TEXT, normalized INTEGER
+            );
+            CREATE TABLE preferences (id INTEGER PRIMARY KEY, key TEXT UNIQUE, val TEXT);
+
+            INSERT INTO books VALUES
+                (1, 'Dune', 'Dune', 'Herbert, Frank', '2024-01-01', '1965-08-01', 1.0, 1, 'u1', 'a/1', '2024-01-01'),
+                (2, 'Ancillary Justice', 'Ancillary Justice', 'Leckie, Ann', '2024-02-01', '2013-10-01', 1.0, 1, 'u2', 'a/2', '2024-02-01'),
+                (3, 'The Hobbit', 'Hobbit, The', 'Tolkien, J.R.R.', '2024-03-01', '1937-09-21', 1.0, 0, 'u3', 'a/3', '2024-03-01');
+            INSERT INTO tags VALUES (1, 'SciFi', ''), (2, 'Fantasy', '');
+            INSERT INTO books_tags_link VALUES (1, 1, 1), (2, 2, 1), (3, 3, 2);
+            INSERT INTO comments VALUES (1, 1, '<p>Arrakis desert</p>');
+            INSERT INTO custom_columns VALUES
+                (1, 'summary', 'Summary', 'composite', 0, 1, '{"composite_template": "{title}"}', 0),
+                (2, 'notes', 'Notes', 'comments', 0, 1, '{}', 0);
+            """
+        )
+        con.execute(
+            "INSERT INTO preferences (key, val) VALUES (?, ?)",
+            (
+                "virtual_libraries",
+                json.dumps(
+                    {
+                        "SciFi": "tags:SciFi",
+                        "Broken": 'vl:"Missing"',
+                        "HiddenWing": "tags:Fantasy",
+                        "WithComments": "comments:Arrakis",
+                    }
+                ),
+            ),
+        )
+        con.execute(
+            "INSERT INTO preferences (key, val) VALUES (?, ?)",
+            ("virt_libs_order", json.dumps({"WithComments": 0, "SciFi": 1})),
+        )
+        con.execute(
+            "INSERT INTO preferences (key, val) VALUES (?, ?)",
+            ("virt_libs_hidden", json.dumps(["HiddenWing"])),
+        )
+        con.commit()
+        con.close()
+        self.db = CalibreDB(self.db_path)
+
+    def tearDown(self):
+        self.db.close()
+        self.tmp.cleanup()
+
+    def test_compile_search_does_not_hydrate_books(self):
+        compiled = self.db.compile_search('tags:SciFi and not vl:"HiddenWing"')
+        self.assertIsNone(self.db._books_cache)
+        self.assertIsNone(self.db._all_ids_cache)
+        self.assertEqual(compiled.locations, frozenset({"tags", "vl"}))
+        self.assertEqual(compiled.vl_refs, frozenset({"HiddenWing"}))
+        self.assertFalse(compiled.uses_all)
+        self.assertFalse(compiled.uses_lazy_fields)
+        self.assertEqual(compiled.evaluate(), {1, 2})
+        self.assertEqual(compiled.evaluate(candidates={2, 3}), {2})
+        self.assertEqual(self.db.search("tags:SciFi", candidates={2, 3}), {2})
+
+    def test_compile_search_detects_lazy_custom_and_vl_fields(self):
+        self.assertTrue(self.db.compile_search("#summary:Dune").uses_lazy_fields)
+        self.assertTrue(self.db.compile_search("#notes:foo").uses_lazy_fields)
+        self.assertTrue(self.db.compile_search('vl:"WithComments"').uses_lazy_fields)
+        self.assertIsNone(self.db._books_cache)
+
+    def test_list_virtual_libraries_with_counts_sidebar_order_and_broken_vl(self):
+        counts = self.db.list_virtual_libraries_with_counts()
+        self.assertEqual(
+            list(counts.keys()),
+            ["WithComments", "SciFi", "Broken", "HiddenWing"],
+        )
+        self.assertEqual(counts["WithComments"], ("comments:Arrakis", 1))
+        self.assertEqual(counts["SciFi"], ("tags:SciFi", 2))
+        self.assertEqual(counts["Broken"], ('vl:"Missing"', None))
+        self.assertEqual(counts["HiddenWing"], ("tags:Fantasy", 1))
+        visible = self.db.list_virtual_libraries_with_counts(include_hidden=False)
+        self.assertNotIn("HiddenWing", visible)
+        self.assertEqual(list(visible.keys()), ["WithComments", "SciFi", "Broken"])
 
 
 if __name__ == "__main__":

@@ -1,3 +1,21 @@
+## v2.2.0 (2026-12-15): Add compiled search queries, virtual library CRUD, and deprecations
+
+- Add `CompiledQuery`, `SearchEngine.compile()`, `CalibreDB.compile_search()`,
+  and candidate-scoped `search(..., candidates=...)` so callers can validate
+  syntax, inspect referenced and lazy fields, and evaluate subsets without
+  hydrating book rows. Add opt-in `validate=True` to `set_preference()` and
+  `saved_search_add()` (#113).
+- Add single-entry virtual library writers (`virtual_library_add()`,
+  `virtual_library_rename()`, `virtual_library_delete()`, and atomic
+  `virtual_libraries_delete()`) enforcing the `*`-prefix guard, upfront
+  syntax/cycle validation, and synchronized updates to
+  `virtual_lib_on_startup`, `virt_libs_order`, and `virt_libs_hidden`. Add
+  read-only `CalibreDB.list_virtual_libraries_with_counts()` (#119).
+- Deprecate lossy `CalibreDB.custom_column_links()` and duplicate
+  `helpers.calibre_rating_to_stars()` for v3.0 removal, migrate internal
+  callers to `normalize_rating()`, and drop the link `PRAGMA` probe from
+  `load_custom_column()` (#112).
+
 ## v2.1.5 (2026-12-15): Reduce search scans and reconcile the API guides
 
 - Reuse candidate sets for eligible virtual-library and saved-search

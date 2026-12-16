@@ -6,10 +6,121 @@ import io
 import json
 import math
 import os
+import sqlite3
 import time
+from collections.abc import Iterable
 from typing import Any
 
 from cquarry._atomic_files import _atomic_output
+from cquarry._db_search_provider import _canonical_pref_name
+from cquarry.search import (
+    DT_BOOL,
+    DT_DATE,
+    DT_FLOAT,
+    DT_INT,
+    DT_RATING,
+    DT_TEXT,
+    DT_TEXT_MULTI,
+    SearchEngine,
+)
+
+_WRITE_CUSTOM_DT_MAP = {
+    "text": DT_TEXT,
+    "comments": DT_TEXT,
+    "enumeration": DT_TEXT,
+    "series": DT_TEXT,
+    "composite": DT_TEXT,
+    "int": DT_INT,
+    "float": DT_FLOAT,
+    "rating": DT_RATING,
+    "bool": DT_BOOL,
+    "datetime": DT_DATE,
+}
+
+
+class _WriteValidationProvider:
+    """In-transaction MetadataProvider for static search-expression validation.
+
+    Reads ``custom_columns`` and ``preferences`` directly from the active write
+    connection (with optional candidate overrides for ``virtual_libraries`` or
+    ``saved_searches``) without opening a second connection or hydrating books.
+    """
+
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        vls_override: dict[str, str] | None = None,
+        ss_override: dict[str, str] | None = None,
+    ) -> None:
+        self._conn = conn
+        self._vls_override = vls_override
+        self._ss_override = ss_override
+
+    def _pref_dict(self, key: str) -> dict[str, Any]:
+        try:
+            row = self._conn.execute(
+                "SELECT val FROM preferences WHERE key = ?", (key,)
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return {}
+        if row is None or not isinstance(row[0], str) or not row[0].strip():
+            return {}
+        try:
+            decoded = json.loads(row[0])
+        except json.JSONDecodeError:
+            return {}
+        return decoded if isinstance(decoded, dict) else {}
+
+    def all_ids(self) -> set[int]:
+        return set()
+
+    def field(self, book_id: int, location: str) -> Any:
+        return None
+
+    def vl_expression(self, name: str) -> str | None:
+        entries = (
+            self._vls_override
+            if self._vls_override is not None
+            else self._pref_dict("virtual_libraries")
+        )
+        key = _canonical_pref_name(name, entries)
+        return entries[key] if key is not None else None
+
+    def saved_search(self, name: str) -> str | None:
+        entries = (
+            self._ss_override
+            if self._ss_override is not None
+            else self._pref_dict("saved_searches")
+        )
+        key = _canonical_pref_name(name, entries)
+        return entries[key] if key is not None else None
+
+    def custom_locations(self) -> dict[str, str]:
+        try:
+            rows = self._conn.execute(
+                "SELECT label, datatype, is_multiple FROM custom_columns"
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return {}
+        by_label = {str(r[0]).lower(): (r[1], bool(r[2])) for r in rows}
+        out: dict[str, str] = {}
+        for label, (dt, is_multi) in by_label.items():
+            engine_dt = _WRITE_CUSTOM_DT_MAP.get(dt)
+            if engine_dt is None:
+                continue
+            if dt in ("text", "composite") and is_multi:
+                engine_dt = DT_TEXT_MULTI
+            out["#" + label] = engine_dt
+            if dt == "series" and label + "_index" not in by_label:
+                out["#" + label + "_index"] = DT_FLOAT
+        return out
+
+    def grouped_search_terms(self) -> dict[str, list[str]]:
+        return self._pref_dict("grouped_search_terms")
+
+    def user_categories(self) -> dict[str, list[Any]]:
+        return self._pref_dict("user_categories")
 
 
 def _unframe_conversion_blob(blob: bytes) -> bytes:
@@ -401,7 +512,20 @@ class _PrefsMixin:
             )
         return json.dumps(value)
 
-    def set_preference(self, key: str, value: Any) -> bool:
+    def _validate_search_expression(
+        self,
+        expression: str,
+        *,
+        vls_override: dict[str, str] | None = None,
+        ss_override: dict[str, str] | None = None,
+        initial_seen: frozenset[str] = frozenset(),
+    ) -> None:
+        provider = _WriteValidationProvider(
+            self.conn, vls_override=vls_override, ss_override=ss_override
+        )
+        SearchEngine(provider)._compile_with_seen(expression, initial_seen)
+
+    def set_preference(self, key: str, value: Any, *, validate: bool = False) -> bool:
         """Typed upsert of one search-grammar preference row (1.24).
 
         The keys are the GUI-state rows cquarry already reads and the
@@ -413,10 +537,15 @@ class _PrefsMixin:
         queue on its next start). Each payload is validated by key BEFORE
         anything is written -- a typo'd dict must not become GUI-visible
         state -- and the whole payload is stored as one JSON row, exactly
-        the shape Calibre reads. Returns True when the stored JSON changed;
-        the callers that mutate one entry inside a map are
-        :meth:`saved_search_add` / :meth:`saved_search_delete` /
-        :meth:`saved_search_rename`.
+        the shape Calibre reads. When ``validate=True`` on ``virtual_libraries``
+        or ``saved_searches``, each expression is statically compiled against
+        the in-transaction schema and candidate preference map, raising
+        :class:`cquarry.search.ParseException` on syntax, operand, or cycle
+        errors. Returns True when the stored JSON changed; the callers that
+        mutate one entry inside a map are :meth:`saved_search_add` /
+        :meth:`saved_search_delete` / :meth:`saved_search_rename` and
+        :meth:`virtual_library_add` / :meth:`virtual_library_rename` /
+        :meth:`virtual_library_delete` / :meth:`virtual_libraries_delete`.
         """
         if key not in self._TYPED_PREFERENCE_KEYS:
             raise ValueError(
@@ -425,6 +554,23 @@ class _PrefsMixin:
             )
         payload = self._validate_preference(key, value)
         with self._write_tx():
+            if validate and key == "virtual_libraries":
+                for name, expr in value.items():
+                    seen = frozenset({"vl:" + name.strip().strip('"').strip().lower()})
+                    self._validate_search_expression(
+                        expr, vls_override=value, initial_seen=seen
+                    )
+            elif validate and key == "saved_searches":
+                for name, expr in value.items():
+                    seen = frozenset(
+                        {
+                            "ss:"
+                            + name.strip().removeprefix("=").strip().strip('"').lower()
+                        }
+                    )
+                    self._validate_search_expression(
+                        expr, ss_override=value, initial_seen=seen
+                    )
             row = self.conn.execute(
                 "SELECT val FROM preferences WHERE key = ?", (key,)
             ).fetchone()
@@ -448,12 +594,265 @@ class _PrefsMixin:
             return {}
         return decoded if isinstance(decoded, dict) else {}
 
-    def saved_search_add(self, name: str, expression: str) -> bool:
+    def _read_pref_raw(self, key: str) -> tuple[bool, Any]:
+        row = self.conn.execute(
+            "SELECT val FROM preferences WHERE key = ?", (key,)
+        ).fetchone()
+        if row is None:
+            return False, None
+        raw = row["val"]
+        if isinstance(raw, str) and raw.strip():
+            try:
+                return True, json.loads(raw)
+            except json.JSONDecodeError:
+                return True, raw
+        return True, raw
+
+    def _write_pref_json(self, key: str, value: Any) -> None:
+        self.conn.execute(
+            "INSERT OR REPLACE INTO preferences(key, val) VALUES (?, ?)",
+            (key, json.dumps(value)),
+        )
+
+    def _sync_vl_ui_prefs(
+        self,
+        *,
+        rename: tuple[str, str] | None = None,
+        removed: set[str] | None = None,
+    ) -> None:
+        """Update ``virtual_lib_on_startup``, ``virt_libs_order``, and
+        ``virt_libs_hidden`` inside the current transaction after a VL rename
+        or deletion."""
+        removed_lower = {r.lower() for r in (removed or set())}
+        old_lower = rename[0].lower() if rename is not None else None
+        new_name = rename[1] if rename is not None else None
+
+        exists, startup = self._read_pref_raw("virtual_lib_on_startup")
+        if exists and isinstance(startup, str) and startup:
+            if old_lower is not None and startup.lower() == old_lower:
+                self._write_pref_json("virtual_lib_on_startup", new_name)
+            elif startup.lower() in removed_lower:
+                self._write_pref_json("virtual_lib_on_startup", "")
+
+        exists, order = self._read_pref_raw("virt_libs_order")
+        if exists:
+            if isinstance(order, dict):
+                if old_lower is not None and new_name is not None:
+                    updated_order: dict[str, Any] = {}
+                    changed = False
+                    for k, v in order.items():
+                        if str(k).lower() == old_lower:
+                            updated_order[new_name] = v
+                            changed = True
+                        else:
+                            updated_order[k] = v
+                    if changed:
+                        self._write_pref_json("virt_libs_order", updated_order)
+                elif removed_lower:
+                    filtered_order = {
+                        k: v
+                        for k, v in order.items()
+                        if str(k).lower() not in removed_lower
+                    }
+                    if len(filtered_order) != len(order):
+                        self._write_pref_json("virt_libs_order", filtered_order)
+            elif isinstance(order, list):
+                if old_lower is not None and new_name is not None:
+                    updated_list = [
+                        new_name if str(x).lower() == old_lower else x for x in order
+                    ]
+                    if updated_list != order:
+                        self._write_pref_json("virt_libs_order", updated_list)
+                elif removed_lower:
+                    filtered_list = [
+                        x for x in order if str(x).lower() not in removed_lower
+                    ]
+                    if len(filtered_list) != len(order):
+                        self._write_pref_json("virt_libs_order", filtered_list)
+
+        exists, hidden = self._read_pref_raw("virt_libs_hidden")
+        if exists and isinstance(hidden, list):
+            if old_lower is not None and new_name is not None:
+                updated_hidden = [
+                    new_name if str(x).lower() == old_lower else x for x in hidden
+                ]
+                if updated_hidden != hidden:
+                    self._write_pref_json("virt_libs_hidden", updated_hidden)
+            elif removed_lower:
+                filtered_hidden = [
+                    x for x in hidden if str(x).lower() not in removed_lower
+                ]
+                if len(filtered_hidden) != len(hidden):
+                    self._write_pref_json("virt_libs_hidden", filtered_hidden)
+
+    def virtual_library_add(
+        self,
+        name: str,
+        expression: str,
+        *,
+        replace: bool = False,
+        validate: bool = True,
+    ) -> bool:
+        """Add (or with ``replace=True``, overwrite) one virtual library.
+
+        Rejects empty names/expressions and names starting with ``*``
+        (reserved for temporary GUI virtual libraries). When ``validate=True``
+        (default), statically compiles ``expression`` against the candidate
+        virtual-library table and rejects syntax, operand, or cycle errors
+        before writing. Returns True when the stored preferences changed.
+        """
+        name = (name or "").strip()
+        expression = (expression or "").strip()
+        if not name:
+            raise ValueError("Virtual library name must not be empty")
+        if name.startswith("*"):
+            raise ValueError("Virtual library name must not start with '*'")
+        if not expression:
+            raise ValueError("Virtual library expression must not be empty")
+        with self._write_tx():
+            vls = self._read_pref_map("virtual_libraries")
+            existing = next(
+                (k for k in vls if k == name),
+                next((k for k in vls if k.lower() == name.lower()), None),
+            )
+            if existing is not None and not replace:
+                raise ValueError(
+                    f"Virtual library {existing!r} already exists; "
+                    "pass replace=True to overwrite it"
+                )
+            if existing is not None:
+                updated = {
+                    (name if k == existing else k): (expression if k == existing else v)
+                    for k, v in vls.items()
+                }
+            else:
+                updated = dict(vls)
+                updated[name] = expression
+            if validate:
+                seen = frozenset({"vl:" + name.strip().strip('"').strip().lower()})
+                self._validate_search_expression(
+                    expression, vls_override=updated, initial_seen=seen
+                )
+            if existing == name and vls.get(name) == expression:
+                return False
+            self._write_pref_json("virtual_libraries", updated)
+            if existing is not None and existing != name:
+                self._sync_vl_ui_prefs(rename=(existing, name))
+            return True
+
+    def virtual_library_rename(self, old_name: str, new_name: str) -> bool:
+        """Rename one virtual library, preserving order and syncing UI prefs.
+
+        Resolves ``old_name`` exact-first then case-insensitively. Rejects
+        empty names, ``*``-prefixed targets, and collisions with another
+        existing virtual library. Updates ``virtual_lib_on_startup``,
+        ``virt_libs_order``, and ``virt_libs_hidden`` in the same transaction.
+        """
+        old_name = (old_name or "").strip()
+        new_name = (new_name or "").strip()
+        if not old_name or not new_name:
+            raise ValueError("Virtual library names must not be empty")
+        if new_name.startswith("*"):
+            raise ValueError("Virtual library name must not start with '*'")
+        with self._write_tx():
+            vls = self._read_pref_map("virtual_libraries")
+            if old_name in vls:
+                stored = old_name
+            else:
+                stored = next(
+                    (n for n in vls if n.lower() == old_name.lower()),
+                    None,
+                )
+                if stored is None:
+                    raise ValueError(f"No virtual library named {old_name!r}")
+            if stored == new_name:
+                return False
+            collision = next(
+                (n for n in vls if n != stored and n.lower() == new_name.lower()),
+                None,
+            )
+            if collision is not None:
+                raise ValueError(
+                    f"A virtual library named {collision!r} already exists; "
+                    "renaming would overwrite it"
+                )
+            updated = {(new_name if k == stored else k): v for k, v in vls.items()}
+            self._write_pref_json("virtual_libraries", updated)
+            self._sync_vl_ui_prefs(rename=(stored, new_name))
+            return True
+
+    def virtual_library_delete(self, name: str) -> bool:
+        """Delete one virtual library and clean up startup/UI preferences.
+
+        Resolves exact-first then case-insensitively. Returns True when a
+        virtual library was removed, False when absent.
+        """
+        name = (name or "").strip()
+        if not name:
+            raise ValueError("Virtual library name must not be empty")
+        with self._write_tx():
+            vls = self._read_pref_map("virtual_libraries")
+            stored = (
+                name
+                if name in vls
+                else next((n for n in vls if n.lower() == name.lower()), None)
+            )
+            if stored is None:
+                return False
+            del vls[stored]
+            self._write_pref_json("virtual_libraries", vls)
+            self._sync_vl_ui_prefs(removed={stored})
+            return True
+
+    def virtual_libraries_delete(self, names: Iterable[str]) -> int:
+        """Delete one or more virtual libraries atomically.
+
+        Mirrors ``calibredb virtual_libraries remove``: fails loudly with
+        ``ValueError`` if any requested name is missing before modifying
+        preferences, removes all requested entries in one transaction, and
+        cleans ``virtual_lib_on_startup``, ``virt_libs_order``, and
+        ``virt_libs_hidden``. Returns the number of libraries deleted.
+        """
+        raw_names = [((n or "").strip()) for n in names]
+        if not raw_names:
+            raise ValueError("At least one virtual library name is required")
+        if any(not n for n in raw_names):
+            raise ValueError("Virtual library names must not be empty")
+        with self._write_tx():
+            vls = self._read_pref_map("virtual_libraries")
+            resolved: list[str] = []
+            missing: list[str] = []
+            for req in raw_names:
+                stored = (
+                    req
+                    if req in vls
+                    else next((n for n in vls if n.lower() == req.lower()), None)
+                )
+                if stored is None:
+                    missing.append(req)
+                elif stored not in resolved:
+                    resolved.append(stored)
+            if missing:
+                raise ValueError(
+                    "Unknown virtual libraries: " + ", ".join(repr(m) for m in missing)
+                )
+            for stored in resolved:
+                del vls[stored]
+            self._write_pref_json("virtual_libraries", vls)
+            self._sync_vl_ui_prefs(removed=set(resolved))
+            return len(resolved)
+
+    def saved_search_add(
+        self, name: str, expression: str, *, validate: bool = False
+    ) -> bool:
         """Add (or replace) one saved search. Returns True when changed.
 
         The calibredb ``saved_searches`` parity verb over the typed
         preference writer: an upsert on the name, the expression stored
-        stripped like upstream. An identical re-add is an honest False."""
+        stripped like upstream. When ``validate=True``, statically compiles
+        ``expression`` against the candidate saved-search table (catching
+        syntax, operand, and cycle errors) before writing. An identical
+        re-add is an honest False."""
         name = (name or "").strip()
         expression = (expression or "").strip()
         if not name:
@@ -462,12 +861,20 @@ class _PrefsMixin:
             raise ValueError("Saved search expression must not be empty")
         with self._write_tx():
             searches = self._read_pref_map("saved_searches")
+            updated = dict(searches)
+            updated[name] = expression
+            if validate:
+                seen = frozenset(
+                    {"ss:" + name.strip().removeprefix("=").strip().strip('"').lower()}
+                )
+                self._validate_search_expression(
+                    expression, ss_override=updated, initial_seen=seen
+                )
             if searches.get(name) == expression:
                 return False
-            searches[name] = expression
             self.conn.execute(
                 "INSERT OR REPLACE INTO preferences(key, val) VALUES (?, ?)",
-                ("saved_searches", json.dumps(searches)),
+                ("saved_searches", json.dumps(updated)),
             )
             return True
 

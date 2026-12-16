@@ -91,7 +91,6 @@ class CalibreDB(
         self._custom_cols_cache: dict[str, dict[str, Any]] | None = None
         self._custom_val_cache: dict[str, dict[int, Any]] = {}
         self._custom_series_indices: dict[str, dict[int, float]] = {}
-        self._custom_link_cache: dict[str, dict[int, str]] = {}
         self._composite_rows_cache: dict[int, dict[str, Any]] | None = None
         self._composite_eval_stack: set[tuple[int, str]] = set()
         self._comments_cache: dict[int, str] | None = None

@@ -59,6 +59,8 @@ Deliberate, documented deviations from Calibre (dependency-bound):
 import functools
 import re
 import unicodedata
+from collections.abc import Iterable
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import Any, Protocol
 
@@ -230,6 +232,41 @@ _LANG_MAP: dict[str, str] = {
 
 class ParseException(Exception):
     """Raised for malformed search expressions."""
+
+
+@dataclass(frozen=True)
+class CompiledQuery:
+    """Compiled, introspectable Calibre search expression.
+
+    Created by :meth:`SearchEngine.compile` or :meth:`CalibreDB.compile_search`
+    without hydrating book rows. Call :meth:`evaluate` to run the compiled tree
+    against the full library or a caller-supplied candidate ID subset.
+    """
+
+    expression: str
+    locations: frozenset[str]
+    vl_refs: frozenset[str]
+    saved_search_refs: frozenset[str]
+    uses_all: bool
+    uses_lazy_fields: bool
+    _engine: SearchEngine = field(repr=False, compare=False)
+    _tree: Any = field(repr=False, compare=False)
+
+    def evaluate(self, candidates: Iterable[int] | None = None) -> set[int]:
+        """Evaluate this query against all books or a candidate ID subset."""
+        all_ids = self._engine.provider.all_ids()
+        if candidates is None:
+            cand = set(all_ids)
+        else:
+            cand = set(candidates) & all_ids
+        if self._tree is None or not cand:
+            return cand if self._tree is None else set()
+        try:
+            return self._engine._evaluate(self._tree, cand, set())
+        except RuntimeError as e:
+            raise ParseException(
+                f"Failed to parse query, recursion limit reached: {self.expression!r}"
+            ) from e
 
 
 class MetadataProvider(Protocol):
@@ -946,6 +983,12 @@ class SearchEngine:
                 ]
                 if parsed:
                     self._user_cats[str(name).lower()] = parsed
+        lazy = getattr(provider, "lazy_locations", None)
+        self._lazy_locations: frozenset[str] = (
+            frozenset(str(loc).lower() for loc in lazy())
+            if callable(lazy)
+            else frozenset({"comments", "annotations"})
+        )
         self.locations = (
             set(_BUILTIN_DATATYPES)
             | set(_ALIASES)
@@ -955,7 +998,218 @@ class SearchEngine:
             | {f"@{name}" for name in self._user_cats}
         )
 
-    def search(self, expr: str) -> set[int]:
+    def compile(self, expr: str) -> CompiledQuery:
+        """Parse and statically validate a search expression without hydrating books."""
+        return self._compile_with_seen(expr, frozenset())
+
+    def _compile_with_seen(
+        self, expr: str, initial_seen: frozenset[str]
+    ) -> CompiledQuery:
+        cleaned = (expr or "").strip()
+        if not cleaned:
+            return CompiledQuery(
+                expression="",
+                locations=frozenset(),
+                vl_refs=frozenset(),
+                saved_search_refs=frozenset(),
+                uses_all=False,
+                uses_lazy_fields=False,
+                _engine=self,
+                _tree=None,
+            )
+        try:
+            tree = _Parser(self.locations).parse(cleaned)
+            locs: set[str] = set()
+            vl_refs: set[str] = set()
+            ss_refs: set[str] = set()
+            uses_all = False
+            uses_lazy = False
+
+            def _validate(
+                node: Any, seen: frozenset[str], *, allow_groups: bool = True
+            ) -> None:
+                nonlocal uses_all, uses_lazy
+                op = node[0]
+                if op in ("and", "or"):
+                    _validate(node[1], seen, allow_groups=allow_groups)
+                    _validate(node[2], seen, allow_groups=allow_groups)
+                    return
+                if op == "not":
+                    _validate(node[1], seen, allow_groups=allow_groups)
+                    return
+                _, raw_loc, raw_query = node
+                original = raw_loc.lower().strip()
+                canonical = self._canonical(raw_loc)
+                if not (raw_query or "").strip():
+                    locs.add(original if original.startswith("@") else canonical)
+                    return
+
+                if canonical == "vl":
+                    locs.add("vl")
+                    vl_name = raw_query.strip().strip('"').strip()
+                    key = "vl:" + vl_name.lower()
+                    if key in seen:
+                        raise ParseException(
+                            f"Recursive virtual library reference: {raw_query!r}"
+                        )
+                    sub_expr = self.provider.vl_expression(raw_query)
+                    if sub_expr is not None and not isinstance(sub_expr, str):
+                        raise ParseException(
+                            f"Invalid virtual library expression: {raw_query!r}"
+                        )
+                    if not sub_expr:
+                        raise ParseException(f"Unknown virtual library: {raw_query!r}")
+                    vl_refs.add(vl_name)
+                    if sub_expr.strip():
+                        sub_tree = _Parser(self.locations).parse(sub_expr.strip())
+                        _validate(sub_tree, seen | {key}, allow_groups=True)
+                    return
+
+                if canonical == "search":
+                    locs.add("search")
+                    ss_name = raw_query.strip().removeprefix("=").strip().strip('"')
+                    key = "ss:" + ss_name.lower()
+                    if key in seen:
+                        raise ParseException(
+                            f"Recursive saved search reference: {ss_name!r}"
+                        )
+                    sub_expr = self.provider.saved_search(ss_name)
+                    if sub_expr is None:
+                        raise ParseException(f"Unknown saved search: {ss_name!r}")
+                    if not isinstance(sub_expr, str):
+                        raise ParseException(
+                            f"Invalid saved search expression: {ss_name!r}"
+                        )
+                    ss_refs.add(ss_name)
+                    sub_tree = _Parser(self.locations).parse(sub_expr.strip())
+                    _validate(sub_tree, seen | {key}, allow_groups=True)
+                    return
+
+                if canonical == "template":
+                    raise ParseException(
+                        "Template searches (template:) are not supported: they "
+                        "require Calibre's template engine (out of scope)"
+                    )
+
+                if canonical == "all":
+                    locs.add("all")
+                    uses_all = True
+                    uses_lazy = True
+                    kind, q = _matchkind(raw_query)
+                    if kind == REGEXP:
+                        _compiled_regex(q)
+                    return
+
+                datatype = self._datatype(canonical)
+                if datatype is None:
+                    group_key = original.removeprefix("@")
+                    members = self._grouped.get(group_key)
+                    if members is None:
+                        if original.startswith("@") and len(original) > 1:
+                            locs.add(original)
+                            cat_name = original[1:]
+                            q_body = raw_query
+                            check_subcats = q_body.startswith(".")
+                            for ucat_key, ucat_members in self._user_cats.items():
+                                if ucat_key == cat_name or (
+                                    check_subcats
+                                    and ucat_key.startswith(cat_name + ".")
+                                ):
+                                    for _, member_loc in ucat_members:
+                                        if member_loc in self._lazy_locations:
+                                            uses_lazy = True
+                        else:
+                            locs.add(canonical)
+                        return
+                    if not allow_groups:
+                        raise ParseException(
+                            f"Recursive query group detected: {group_key}"
+                        )
+                    invert = raw_query.strip().lower() == "false"
+                    member_query = "true" if invert else raw_query
+                    for member in members:
+                        _validate(
+                            ["token", member, member_query],
+                            seen,
+                            allow_groups=False,
+                        )
+                    return
+
+                locs.add(canonical)
+                if canonical in self._lazy_locations:
+                    uses_lazy = True
+
+                if (
+                    len(raw_query) > 1
+                    and raw_query[0] == "#"
+                    and raw_query[1] in "=<>!"
+                    and datatype in (DT_TEXT_MULTI, DT_HIER, DT_IDENTIFIERS)
+                ):
+                    _count_predicate(raw_query)
+                    return
+
+                if datatype == DT_IDENTIFIERS:
+                    q_ident = "=isbn:" + raw_query if original == "isbn" else raw_query
+                    if ":" in q_ident:
+                        keyq_raw, _, valq_raw = q_ident.partition(":")
+                        keyq_kind, keyq = _matchkind(keyq_raw.strip())
+                        if keyq_kind == REGEXP:
+                            _compiled_regex(keyq)
+                    else:
+                        valq_raw = q_ident
+                    valq_kind, valq = _matchkind(valq_raw.strip())
+                    if valq_kind == REGEXP:
+                        _compiled_regex(valq)
+                    return
+
+                if datatype == DT_BOOL:
+                    ql = raw_query.lower().strip()
+                    if canonical == "cover":
+                        if ql not in ("true", "false"):
+                            _num_predicate(ql, DT_INT)
+                        return
+                    if ql not in BOOL_TRUE_WORDS and ql not in BOOL_FALSE_WORDS:
+                        raise ParseException(f'Invalid boolean query "{ql}"')
+                    return
+
+                if datatype in (DT_RATING, DT_INT, DT_FLOAT):
+                    _num_predicate(raw_query.lower().strip(), datatype)
+                    return
+
+                if datatype == DT_DATE:
+                    ql = raw_query.lower().strip()
+                    if ql not in ("true", "false"):
+                        _DateQuery(ql)
+                    return
+
+                q_text = (
+                    _canonical_languages(raw_query)
+                    if canonical == "languages"
+                    else raw_query
+                )
+                kind, q = _matchkind(q_text)
+                if kind == REGEXP:
+                    _compiled_regex(q)
+
+            _validate(tree, initial_seen, allow_groups=True)
+        except RuntimeError as e:
+            raise ParseException(
+                f"Failed to parse query, recursion limit reached: {cleaned!r}"
+            ) from e
+        return CompiledQuery(
+            expression=cleaned,
+            locations=frozenset(locs),
+            vl_refs=frozenset(vl_refs),
+            saved_search_refs=frozenset(ss_refs),
+            uses_all=uses_all,
+            uses_lazy_fields=uses_lazy,
+            _engine=self,
+            _tree=tree,
+        )
+
+    def search(self, expr: str, *, candidates: Iterable[int] | None = None) -> set[int]:
+        if candidates is not None:
+            return self.compile(expr).evaluate(candidates)
         expr = (expr or "").strip()
         all_ids = self.provider.all_ids()
         if not expr:

@@ -7,11 +7,12 @@ import os
 import re
 import sqlite3
 import sys
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from datetime import datetime
 from typing import Any
+from warnings import deprecated
 
-from cquarry.helpers import calibre_rating_to_stars, unpipe_author
+from cquarry.helpers import normalize_rating, unpipe_author
 from cquarry.search import (
     DT_BOOL,
     DT_DATE,
@@ -20,6 +21,7 @@ from cquarry.search import (
     DT_RATING,
     DT_TEXT,
     DT_TEXT_MULTI,
+    CompiledQuery,
     ParseException,
     SearchEngine,
 )
@@ -229,42 +231,23 @@ class _SearchProviderMixin:
         try:
             if has_link:
                 # Series custom columns carry the book's index in the link
-                # table's `extra` float, and normalized value tables may
-                # carry a `link` URL column (both optional on old schemas;
-                # PRAGMA-probed so ancient layouts degrade to NULLs instead
-                # of erroring). The index feeds the `#label_index` search
-                # location; the links are exposed via custom_column_links().
+                # table's `extra` float (optional on old schemas; PRAGMA-probed
+                # so ancient layouts degrade to NULLs instead of erroring).
                 link_cols = {
                     r[1] for r in self.conn.execute(f"PRAGMA table_info({link_table})")
                 }
-                value_cols = {
-                    r[1]
-                    for r in self.conn.execute(
-                        f"PRAGMA table_info(custom_column_{cid})"
-                    )
-                }
                 extra_expr = "l.extra" if "extra" in link_cols else "NULL"
-                link_expr = "c.link" if "link" in value_cols else "NULL"
                 cur.execute(f"""
-                    SELECT l.book, c.value, {extra_expr} AS extra, {link_expr} AS clink
+                    SELECT l.book, c.value, {extra_expr} AS extra
                     FROM {link_table} l
                     JOIN custom_column_{cid} c ON c.id = l.value
                 """)
                 grouped: dict[int, list] = {}
                 index_map: dict[int, Any] = {}
-                link_map: dict[int, str] = {}
                 for row in cur.fetchall():
                     grouped.setdefault(row["book"], []).append(row["value"])
                     if row["extra"] is not None:
                         index_map[row["book"]] = row["extra"]
-                    if row["clink"]:
-                        link_map[row["book"]] = row["clink"]
-                # Every normalized column's link map is stashed, not just
-                # series: custom_column_links() promises text/enumeration/
-                # series/rating, and the value-table `link` column exists on
-                # all of them (the stash used to be series-only, answering
-                # empty for the other three).
-                self._custom_link_cache["#" + col["label"]] = link_map
                 if col["datatype"] == "series":
                     self._custom_series_indices[col["label"].lower()] = index_map
                 if col["is_multiple"]:
@@ -403,6 +386,27 @@ class _SearchProviderMixin:
             (n for n in names if include_hidden or n.lower() not in hidden),
             key=_sort_key,
         )
+
+    def list_virtual_libraries_with_counts(
+        self, *, include_hidden: bool = True
+    ) -> dict[str, tuple[str, int | None]]:
+        """Return ``{name: (expression, count_or_None)}`` in sidebar order.
+
+        Mirrors ``calibredb virtual_libraries list``: an unparseable or cyclic
+        virtual library expression reports ``count=None`` instead of aborting
+        the listing. Hidden libraries are included by default; pass
+        ``include_hidden=False`` to filter them out.
+        """
+        vls = self.get_virtual_libraries()
+        out: dict[str, tuple[str, int | None]] = {}
+        for name in self.ordered_virtual_library_names(include_hidden=include_hidden):
+            expr = vls[name]
+            try:
+                count: int | None = len(self.resolve_vl(name))
+            except ParseException, ValueError:
+                count = None
+            out[name] = (expr, count)
+        return out
 
     def _composite_row(self, book_id: int) -> dict[str, Any] | None:
         if self._composite_rows_cache is None:
@@ -558,14 +562,28 @@ class _SearchProviderMixin:
         """
         return self.get_user_categories()
 
+    def lazy_locations(self) -> frozenset[str]:
+        """MetadataProvider hook: locations requiring lazy table/template reads."""
+        lazy = {"comments", "annotations"}
+        for label, col in self._custom_by_label().items():
+            if col["datatype"] in ("comments", "composite"):
+                lazy.add("#" + label)
+        return frozenset(lazy)
+
     def _engine(self) -> SearchEngine:
         if self._search_engine is None:
             self._search_engine = SearchEngine(self)
         return self._search_engine
 
-    def search(self, query: str) -> set[int]:
+    def compile_search(self, query: str) -> CompiledQuery:
+        """Compile and statically validate a search expression without hydrating books."""
+        return self._engine().compile(query)
+
+    def search(
+        self, query: str, *, candidates: Iterable[int] | None = None
+    ) -> set[int]:
         """Resolve an arbitrary Calibre search expression to a set of book IDs."""
-        return self._engine().search(query)
+        return self._engine().search(query, candidates=candidates)
 
     def resolve_vl(self, vl_name: str) -> set[int]:
         """Resolve a virtual library name to a set of book IDs.
@@ -824,7 +842,7 @@ class _SearchProviderMixin:
                 "tags": b["tags"],
                 "formats": b["formats"],
                 "languages": b["languages"],
-                "rating": calibre_rating_to_stars(b["rating"]),
+                "rating": normalize_rating(b["rating"]),
                 "series_index": index,
                 "size": b.get("size"),
                 "id": b["id"],
@@ -875,24 +893,48 @@ class _SearchProviderMixin:
             }
         return self._custom_label_cache
 
+    @deprecated(
+        "CalibreDB.custom_column_links() is deprecated. Use get_all_link_maps_for_book()."
+    )
     def custom_column_links(self, col_name: str) -> dict[int, str]:
-        """The normalized value table's `link` column: ``{book_id: url}``.
+        """Deprecated: the normalized value table's ``link`` column as ``{book_id: url}``.
 
-        Upstream added a per-value `link` (schema_upgrades.py:836) but no
-        Calibre UI populates it, so this is a faithful, rarely-populated
-        read. Normalized columns only (text/enumeration/series/rating); the
-        map fills as a side effect of :meth:`load_custom_column` and is
-        empty until that runs (or when the schema predates the column, or
-        nothing carries a link). Column addressed as in
-        :meth:`find_custom_column`.
+        Lossy for multi-valued columns (retains one arbitrary URL per book).
+        Use :meth:`get_all_link_maps_for_book` for accurate per-value links.
         """
         col = self.find_custom_column(col_name)
-        if col is None:
+        if col is None or col["datatype"] == "composite":
             return {}
-        token = "#" + col["label"]
-        if token not in self._custom_link_cache:
-            self.load_custom_column(col["name"])
-        return self._custom_link_cache.get(token, {})
+        cid = int(col["id"])
+        link_table = f"books_custom_column_{cid}_link"
+        cur = self.conn.cursor()
+        try:
+            has_link = bool(
+                cur.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                    (link_table,),
+                ).fetchone()
+            )
+            if not has_link:
+                return {}
+            value_cols = {
+                r[1]
+                for r in self.conn.execute(f"PRAGMA table_info(custom_column_{cid})")
+            }
+            if "link" not in value_cols:
+                return {}
+            cur.execute(
+                f"SELECT l.book, c.link AS clink "
+                f"FROM {link_table} l "
+                f"JOIN custom_column_{cid} c ON c.id = l.value"
+            )
+            out: dict[int, str] = {}
+            for row in cur.fetchall():
+                if row["clink"]:
+                    out[row["book"]] = row["clink"]
+            return out
+        except sqlite3.OperationalError:
+            return {}
 
     def _custom_comments_value_one(self, book_id: int, col: dict[str, Any]) -> Any:
         """One book's comments-column value WITHOUT the sweep-shape bulk
@@ -1006,5 +1048,5 @@ class _SearchProviderMixin:
             # Calibre stores custom ratings on the same 0-10 internal scale
             # as the builtin rating; surface stars so both compare alike in
             # the engine (the writer's star input mirrors set_rating).
-            return calibre_rating_to_stars(int(val))
+            return normalize_rating(int(val))
         return val

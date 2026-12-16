@@ -456,17 +456,19 @@ def sniff_image_format(data: bytes) -> str | None:
     return None
 
 
-def calibre_rating_to_stars(rating: int | None) -> float | None:
+def normalize_rating(rating: int | None) -> float | None:
     """Convert Calibre's internal rating (0-10) to stars (0-5)."""
     if rating is None or rating == 0:
         return None
     return rating / CALIBRE_RATING_SCALE
 
 
-# Canonical name for the rating conversion: renderers (Hermitage's Insights)
-# import this spelling. calibre_rating_to_stars stays as the historical and
-# in-repo alias (db.py/analytics.py were seeded with it); the two are identical.
-normalize_rating = calibre_rating_to_stars
+@deprecated(
+    "cquarry.helpers.calibre_rating_to_stars() is deprecated. Use normalize_rating()."
+)
+def calibre_rating_to_stars(rating: int | None) -> float | None:
+    """Deprecated alias for :func:`normalize_rating`."""
+    return normalize_rating(rating)
 
 
 def strip_html(html: str | None) -> str:

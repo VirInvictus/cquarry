@@ -9126,5 +9126,181 @@ class TestAddBookDefaultsAndLanguageSort(unittest.TestCase):
             self.assertEqual(db.field(bid, "#editors"), ["Leckie, Ann", "Palmer, Ada"])
 
 
+class TestVirtualLibraryCrudAndValidation(unittest.TestCase):
+    """Issues #113 & #119: single-entry VL CRUD, startup/UI pref sync,
+    *-prefix guard, and opt-in preference validation."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self.tmp.name, "metadata.db")
+        con = sqlite3.connect(self.db_path)
+        con.executescript(_WRITE_SCHEMA)
+        con.commit()
+        con.close()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _pref(self, key: str):
+        con = sqlite3.connect(self.db_path)
+        row = con.execute(
+            "SELECT val FROM preferences WHERE key = ?", (key,)
+        ).fetchone()
+        con.close()
+        return json.loads(row[0]) if row else None
+
+    def test_virtual_library_add_guards_validation_and_replace(self):
+        from cquarry.search import ParseException
+
+        with WritableCalibreDB(self.db_path) as wdb:
+            with self.assertRaises(ValueError):
+                wdb.virtual_library_add("", "tags:SciFi")
+            with self.assertRaises(ValueError):
+                wdb.virtual_library_add("*Temp", "tags:SciFi")
+            with self.assertRaises(ValueError):
+                wdb.virtual_library_add("SciFi", "   ")
+            with self.assertRaises(ParseException):
+                wdb.virtual_library_add("Broken", "rating:notanumber")
+            with self.assertRaises(ParseException):
+                wdb.virtual_library_add("Loop", 'vl:"Loop"')
+
+            self.assertTrue(wdb.virtual_library_add("SciFi", " tags:SciFi "))
+            self.assertEqual(self._pref("virtual_libraries"), {"SciFi": "tags:SciFi"})
+
+            with self.assertRaises(ValueError):
+                wdb.virtual_library_add("SciFi", "tags:Other")
+            with self.assertRaises(ValueError):
+                wdb.virtual_library_add("scifi", "tags:Other")
+
+            self.assertFalse(
+                wdb.virtual_library_add("SciFi", "tags:SciFi", replace=True)
+            )
+            self.assertTrue(
+                wdb.virtual_library_add(
+                    "SciFi", "tags:SciFi and rating:>=4", replace=True
+                )
+            )
+            # Mutual cycle caught before commit.
+            self.assertTrue(wdb.virtual_library_add("Sub", 'vl:"SciFi"'))
+            with self.assertRaises(ParseException):
+                wdb.virtual_library_add("SciFi", 'vl:"Sub"', replace=True)
+            # validate=False permits legacy/unsupported expressions.
+            self.assertTrue(
+                wdb.virtual_library_add("Legacy", "template:{title}", validate=False)
+            )
+
+    def test_virtual_library_rename_and_delete_sync_ui_prefs(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.virtual_library_add("Alpha", "tags:A")
+            wdb.virtual_library_add("Beta", "tags:B")
+            wdb.virtual_library_add("Gamma", "tags:C")
+            wdb.conn.execute(
+                "INSERT OR REPLACE INTO preferences(key, val) VALUES (?, ?)",
+                ("virtual_lib_on_startup", json.dumps("Beta")),
+            )
+            wdb.conn.execute(
+                "INSERT OR REPLACE INTO preferences(key, val) VALUES (?, ?)",
+                ("virt_libs_order", json.dumps({"Alpha": 0, "Beta": 1, "Gamma": 2})),
+            )
+            wdb.conn.execute(
+                "INSERT OR REPLACE INTO preferences(key, val) VALUES (?, ?)",
+                ("virt_libs_hidden", json.dumps(["Beta", "Gamma"])),
+            )
+            wdb.conn.commit()
+
+            with self.assertRaises(ValueError):
+                wdb.virtual_library_rename("Beta", "*Bad")
+            with self.assertRaises(ValueError):
+                wdb.virtual_library_rename("Beta", "alpha")
+            with self.assertRaises(ValueError):
+                wdb.virtual_library_rename("Missing", "Delta")
+            self.assertFalse(wdb.virtual_library_rename("beta", "Beta"))
+
+            self.assertTrue(wdb.virtual_library_rename("beta", "Beta Renamed"))
+            vls = self._pref("virtual_libraries")
+            self.assertEqual(list(vls.keys()), ["Alpha", "Beta Renamed", "Gamma"])
+            self.assertEqual(self._pref("virtual_lib_on_startup"), "Beta Renamed")
+            self.assertEqual(
+                list(self._pref("virt_libs_order").keys()),
+                ["Alpha", "Beta Renamed", "Gamma"],
+            )
+            self.assertEqual(self._pref("virt_libs_hidden"), ["Beta Renamed", "Gamma"])
+
+            # Single delete: honest False when missing, cleans prefs when found.
+            self.assertFalse(wdb.virtual_library_delete("NoSuch"))
+            self.assertTrue(wdb.virtual_library_delete("beta renamed"))
+            self.assertEqual(self._pref("virtual_lib_on_startup"), "")
+            self.assertNotIn("Beta Renamed", self._pref("virt_libs_order"))
+            self.assertEqual(self._pref("virt_libs_hidden"), ["Gamma"])
+
+            # Multi-delete: fails loudly if any name is absent, leaving DB intact.
+            with self.assertRaises(ValueError):
+                wdb.virtual_libraries_delete(["Alpha", "Missing"])
+            self.assertEqual(
+                list(self._pref("virtual_libraries").keys()), ["Alpha", "Gamma"]
+            )
+            self.assertEqual(wdb.virtual_libraries_delete(["alpha", "Gamma"]), 2)
+            self.assertEqual(self._pref("virtual_libraries"), {})
+            self.assertEqual(self._pref("virt_libs_order"), {})
+            self.assertEqual(self._pref("virt_libs_hidden"), [])
+
+    def test_virtual_library_list_order_sync_and_batch_rollback(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.virtual_library_add("One", "tags:One")
+            wdb.conn.execute(
+                "INSERT OR REPLACE INTO preferences(key, val) VALUES (?, ?)",
+                ("virt_libs_order", json.dumps(["One"])),
+            )
+            wdb.conn.commit()
+            wdb.virtual_library_rename("One", "First")
+            self.assertEqual(self._pref("virt_libs_order"), ["First"])
+
+            with self.assertRaises(RuntimeError), wdb.batch():
+                wdb.virtual_library_add("Temp", "tags:Temp")
+                wdb.virtual_library_delete("First")
+                raise RuntimeError("abort")
+            self.assertEqual(self._pref("virtual_libraries"), {"First": "tags:One"})
+            self.assertEqual(self._pref("virt_libs_order"), ["First"])
+
+    def test_preference_validation_opt_in_on_set_preference_and_saved_search_add(self):
+        from cquarry.search import ParseException
+
+        with WritableCalibreDB(self.db_path) as wdb:
+            # Default validate=False preserves legacy tolerance.
+            self.assertTrue(
+                wdb.set_preference("virtual_libraries", {"Legacy": "template:{title}"})
+            )
+            self.assertTrue(wdb.saved_search_add("LegacySS", "template:{title}"))
+
+            # validate=True rejects broken syntax and cycles without mutating.
+            with self.assertRaises(ParseException):
+                wdb.set_preference(
+                    "virtual_libraries",
+                    {"A": 'vl:"B"', "B": 'vl:"A"'},
+                    validate=True,
+                )
+            with self.assertRaises(ParseException):
+                wdb.set_preference(
+                    "saved_searches",
+                    {"Bad": "rating:nope"},
+                    validate=True,
+                )
+            with self.assertRaises(ParseException):
+                wdb.saved_search_add("SelfLoop", 'search:"SelfLoop"', validate=True)
+
+            self.assertTrue(
+                wdb.saved_search_add(
+                    "GoodSS", "tags:SciFi and rating:>=4", validate=True
+                )
+            )
+            self.assertTrue(
+                wdb.set_preference(
+                    "virtual_libraries",
+                    {"Base": "tags:SciFi", "Top": 'vl:"Base" and rating:>=4'},
+                    validate=True,
+                )
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
