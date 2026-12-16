@@ -3,7 +3,7 @@
 The full per-method reference. The [README](README.md) keeps the hero, the
 quick-starts, and the search grammar; everything callable lives here.
 
-**Version:** 2.8.0
+**Version:** 2.9.0
 
 ## Public API
 
@@ -428,6 +428,7 @@ print(cquarry.__version__)  # the release version, e.g. "2.3.0"
 | `set_has_cover(book_id, has_cover)` | `bool` | Toggle the catalogued flag. |
 | `add_book(title, authors, *, formats=None, cover=None, identifiers=None, language=None, pubdate=None, publisher=None, tags=None, series=None, series_index=None, rating=None, comments=None, languages=None, author_sort=None, title_sort=None, timestamp=None, automerge="disabled", merge_into=None, apply_defaults=True, dry_run=False)` | `int \| dict` | Create a book and copy seed files atomically. Supply `language` or `languages`. Pass `series_index="auto"` to use the numbering preference. Explicit tags override new-book tag defaults. Enabled automerge requires an explicit matching book ID and installs missing formats. Overwrite mode replaces conflicts. New-record mode creates a distinct edition on conflict. Byte-identical seeds raise. A preview returns the proposed row and files, or the format changes for an existing book. |
 | `remove_book(book_id, delete_files=None)` | `None` | Full book removal: custom columns (both patterns) + all dirtied queues cleaned (metadata, annotations, and the FTS sidecar's `dirtied_formats` for the book's formats when the sidecar exists; since 1.20.1), cascade trigger fires, orphaned entities pruned. Irreversible (the rows). `delete_files` extends the removal to the book's on-disk directory (since 1.17.0): `"trash"` moves it into the library-local `.caltrash/b/<id>/` (upstream's own layout, recoverable by hand), `"permanent"` deletes it outright, `None` leaves the files for the caller. File removal lands only after the rows COMMIT -- inside a `batch()` it defers to the outermost commit, so a rollback never leaves resurrected rows fileless. |
+| `dry_run()` | `ContextManager` | Yield `(preview, plan)`. Use the restricted writer for metadata, entity, custom-column, preference, and deferred cover, path and format operations. A successful exit fills the plan and rolls back the snapshot. |
 | `batch()` | `ContextManager` | Defer commits across a multi-book, multi-field pass. Explicit context manager that batches writes into one transaction. Since 1.20.1 the batch state (tracked directories, poison flag) resets even when a post-commit flush raises, so a flush failure never leaves a later failed exit deleting committed books' directories; a queued removal retried by a later flush skips directories that are already gone. Since 1.29.5 (issue #18) every setter that drives `_begin`/`_commit` (the state setters) runs in its own SAVEPOINT: a failure the caller catches discards exactly that call's partial writes and the pass continues, while the batch-wrapped composite verbs (renames, covers, formats, trash moves, add_book, copy_book_from_library, create_custom_column) keep whole-verb atomicity -- a caught failure there still poisons the pass (nested-batch poisoning unchanged). Since 1.29.7 (issues #24, #28) a savepoint rollback also discards the fs ops its setter queued (the queue watermark; earlier clean setters' entries stay), a REJECTED outermost commit compensates like a failed pass -- SQL rolled back, queue dropped, add_book's directories removed, re-raised; an async exception after a landed commit propagates untouched, retry tail intact -- so a caught commit failure can neither be published by a later context exit nor strand copied files, and the savepoint stack clears on every outermost exit. The deferred filesystem work flushes in causal FIFO order (issue #16: a cover queued before a same-batch rename rides the rename's move; a removal after it trashes the renamed directory; a retried flush re-runs idempotently). |
 | `transaction()` | `ContextManager` | Deprecated alias for `batch()` as of 2.1.0. Use `batch()`. |
 
@@ -666,3 +667,24 @@ copying. `export_books()` applies that plan outside the library. Both
 support filename templates, a single-directory mode, format filtering,
 and independent switches for cover, OPF, and extra files. Existing files
 and conflicting targets raise.
+
+
+## Batch change plans
+
+```python
+with WritableCalibreDB(path) as writer:
+    with writer.dry_run() as (preview, plan):
+        preview.set_tags(42, ["Audited"])
+    print(plan.books[42]["tags"])
+```
+
+`ChangePlan.books` maps IDs to `FieldDiff(old, new)` or
+`SetDiff(added, removed, old_order, new_order)`. Preferences and
+custom-column definitions have their own maps. `file_ops` describes
+planned paths in execution order. `cascade_book_ids` lists changed books
+outside the directly addressed book IDs.
+
+Start the preview outside a transaction with a fully checkpointed
+catalogue. Use the yielded writer for edits. Book creation, trash
+restoration, maintenance, and immediate filesystem operations require the
+ordinary writer.

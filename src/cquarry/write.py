@@ -47,11 +47,22 @@ from cquarry._write_library import clone_library, create_library, restore_databa
 from cquarry._write_opf import _OpfWrite, _OpfWritesMixin
 from cquarry._write_paths import _ascii_filename, _PathRepair, _PathsMixin
 from cquarry._write_prefs import _PrefsMixin
+from cquarry._write_preview import (
+    ChangePlan,
+    FieldDiff,
+    FileOperation,
+    SetDiff,
+    _dry_run,
+)
 from cquarry._write_trash import _read_trash_opf, _TrashMixin
 from cquarry._write_tx import _TxMixin, register_udfs, uuid4
 from cquarry.helpers import title_sort
 
 __all__ = [
+    "ChangePlan",
+    "FieldDiff",
+    "FileOperation",
+    "SetDiff",
     "WritableCalibreDB",
     "_ascii_filename",
     "_read_trash_opf",
@@ -108,6 +119,11 @@ class WritableCalibreDB(
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA busy_timeout = 30000")
         register_udfs(self.conn)
+        self._init_write_state()
+
+    def _init_write_state(self) -> None:
+        self._dry_run_active = False
+        self._preview_touched: set[int] | None = None
         self._dirtied_supported: bool | None = None
         self._batch_depth = 0
         # Directories created by add_book inside the current outermost
@@ -164,6 +180,15 @@ class WritableCalibreDB(
         # The sqlite_master existence cache (1.31.0, issue #36); see
         # _table_exists.
         self._table_cache: set[str] = set()
+
+    def dry_run(self):
+        """Yield an isolated writer and a ChangePlan filled on successful exit.
+
+        Use only the yielded writer for the proposed edits. Its metadata
+        works through the normal setters; nothing reaches the source
+        catalogue or executes deferred file work.
+        """
+        return _dry_run(self)
 
     # -- lifecycle --
 

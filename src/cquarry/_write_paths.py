@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from cquarry._atomic_files import _atomic_output
+from cquarry._write_preview import FileOperation, _QueuedFileOperation
 from cquarry.helpers import (
     _PATH_LIMIT,
     _ascii_filename,
@@ -211,7 +212,10 @@ class _PathsMixin:
                 with contextlib.suppress(OSError):
                     os.unlink(_contained_path(book_dir, "cover.png"))
 
-            self._pending_post_commit.append(("cover", (book_dir, _place)))
+            operation = _QueuedFileOperation(
+                _place, FileOperation("write_cover", book_id)
+            )
+            self._pending_post_commit.append(("cover", (book_dir, operation)))
         return True
 
     def remove_cover(self, book_id: int) -> bool:
@@ -241,7 +245,10 @@ class _PathsMixin:
                         with contextlib.suppress(OSError):
                             os.unlink(_contained_path(book_dir, name))
 
-                self._pending_post_commit.append(("cover", (book_dir, _remove)))
+                operation = _QueuedFileOperation(
+                    _remove, FileOperation("delete_cover", book_id)
+                )
+                self._pending_post_commit.append(("cover", (book_dir, operation)))
         return changed
 
     def _book_dir_path(self, book_id: int) -> str | None:

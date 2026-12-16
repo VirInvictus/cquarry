@@ -1,0 +1,112 @@
+"""Batch previews use real setters without touching source bytes."""
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from cquarry.write import FieldDiff, SetDiff, WritableCalibreDB, create_library
+
+
+class TestWritePreview(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.db_path = create_library(
+            self.root / "library",
+            custom_columns=[
+                {
+                    "label": "audience",
+                    "name": "Audience",
+                    "datatype": "text",
+                    "is_multiple": True,
+                }
+            ],
+        )
+        self.seed = self.root / "seed.epub"
+        self.seed.write_bytes(b"First version")
+        with WritableCalibreDB(self.db_path) as writer:
+            self.one = writer.add_book(
+                "First", ["Author"], tags=["Old"], formats=[self.seed]
+            )
+            self.two = writer.add_book("Second", ["Author"], tags=["Old"])
+            writer.set_custom_column(self.one, "audience", ["A"])
+
+    def _snapshot(self):
+        return {
+            path.relative_to(self.root): path.read_bytes()
+            for path in self.root.rglob("*")
+            if path.is_file()
+        }
+
+    def test_metadata_and_file_operations_are_observed_then_rolled_back(self):
+        before = self._snapshot()
+        with WritableCalibreDB(self.db_path) as writer:
+            with writer.dry_run() as (preview, plan):
+                preview.update_title(self.one, "Changed")
+                preview.set_custom_column(self.one, "audience", ["A", "B"])
+                preview.set_preference("virtual_libraries", {"All": "all:true"})
+                preview.add_tag(self.one, "OLD")
+                self.assertEqual(self._snapshot(), before)
+            self.assertEqual(
+                plan.books[self.one]["title"], FieldDiff("First", "Changed")
+            )
+            self.assertEqual(
+                plan.books[self.one]["#audience"],
+                SetDiff(("B",), (), ("A",), ("A", "B")),
+            )
+            self.assertEqual(plan.books[self.two]["tags"].added, ("OLD",))
+            self.assertEqual(plan.cascade_book_ids, (self.two,))
+            self.assertEqual(
+                plan.preferences["virtual_libraries"].new, {"All": "all:true"}
+            )
+            self.assertEqual(
+                [op.action for op in plan.file_ops], ["move_book", "rename_format"]
+            )
+            self.assertTrue(plan.file_ops[0].destination.endswith("Author/Changed (1)"))
+            self.assertEqual(self._snapshot(), before)
+            writer.update_title(self.one, "Applied")
+        self.assertTrue(
+            Path(self.db_path).parent.joinpath("Author", "Applied (1)").is_dir()
+        )
+
+    def test_rejects_eager_writes_and_recovers_after_user_exception(self):
+        before = self._snapshot()
+        with WritableCalibreDB(self.db_path) as writer:
+            with (
+                self.assertRaisesRegex(KeyboardInterrupt, "preview stopped"),
+                writer.dry_run() as (preview, plan),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "unavailable"):
+                    preview.add_book("Denied", ["Author"])
+                with self.assertRaisesRegex(RuntimeError, "yielded"):
+                    writer.write_metadata_db_prefs_backup()
+                preview.remove_format(self.one, "EPUB", delete_files="trash")
+                raise KeyboardInterrupt("preview stopped")
+            self.assertFalse(plan.books)
+            self.assertEqual(self._snapshot(), before)
+            with writer.dry_run() as (preview, plan):
+                preview.remove_format(self.one, "EPUB", delete_files="trash")
+            (op,) = plan.file_ops
+            self.assertEqual(op.action, "trash_format")
+            self.assertTrue(op.destination.endswith(".caltrash/f/1/epub"))
+            self.assertEqual(plan.books[self.one]["formats"].removed, ("EPUB",))
+            self.assertEqual(self._snapshot(), before)
+            with self.assertRaisesRegex(RuntimeError, "ended"):
+                preview.set_rating(self.one, 2)
+
+    def test_refuses_uncheckpointed_wal_without_touching_it(self):
+        with WritableCalibreDB(self.db_path) as writer:
+            mode = writer.conn.execute("PRAGMA journal_mode = WAL").fetchone()[0]
+            if mode.lower() != "wal":
+                self.skipTest("SQLite does not support WAL in this fixture")
+            writer.conn.execute("PRAGMA wal_autocheckpoint = 0")
+            writer.set_comments(self.one, "Uncheckpointed")
+            before = self._snapshot()
+            with self.assertRaisesRegex(RuntimeError, "Checkpoint"), writer.dry_run():
+                self.fail("The preview accepted uncheckpointed WAL frames")
+            self.assertEqual(self._snapshot(), before)
+            writer.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+            before = self._snapshot()
+            with writer.dry_run() as (preview, plan):
+                preview.set_comments(self.one, "Planned")
+            self.assertEqual(plan.books[self.one]["comments"].old, "Uncheckpointed")
+            self.assertEqual(self._snapshot(), before)

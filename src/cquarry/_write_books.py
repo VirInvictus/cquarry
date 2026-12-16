@@ -25,6 +25,7 @@ from cquarry._write_paths import (
     _remove_empty_directory,
 )
 from cquarry._write_prefs import _unframe_conversion_blob
+from cquarry._write_preview import FileOperation, _QueuedFileOperation
 from cquarry._write_tx import _normalize_pubdate
 from cquarry.helpers import (
     _book_directory,
@@ -150,6 +151,7 @@ class _BooksMixin:
         unreadable) marks this connection FTS-unavailable -- dirtying is
         best-effort and degrades to a no-op, never blocks a format write.
         """
+        self._require_live_writer()
         if self._fts_state is None:
             path = os.path.join(os.path.dirname(self.db_path), "full-text-search.db")
             if not os.path.exists(path):
@@ -536,7 +538,17 @@ class _BooksMixin:
                     os.link(current, target)
             os.unlink(current)
 
-        self._pending_post_commit.append(("book_fs_op", (book_id, fmt, remove)))
+        operation = _QueuedFileOperation(
+            remove,
+            FileOperation(
+                "trash_format" if trash else "delete_format",
+                book_id,
+                source,
+                destination if trash else None,
+                fmt,
+            ),
+        )
+        self._pending_post_commit.append(("book_fs_op", (book_id, fmt, operation)))
 
     def set_format(self, book_id: int, fmt: str, name: str, size: int) -> bool:
         """Sanctioned replace of one format row, remove+add in one
@@ -915,17 +927,26 @@ class _BooksMixin:
                         with contextlib.suppress(OSError):
                             os.unlink(old_path)
 
-                self._pending_post_commit.append(
-                    ("book_fs_op", (book_id, fmt, _sweep_old_stem))
-                )
+                if orig["name"] != old_name:
+                    operation = _QueuedFileOperation(
+                        _sweep_old_stem,
+                        FileOperation(
+                            "delete_format", book_id, source=old_path, format=nfmt
+                        ),
+                    )
+                    self._pending_post_commit.append(
+                        ("book_fs_op", (book_id, fmt, operation))
+                    )
             dest = _format_file_path(book_dir, src["name"], nfmt)
 
             def _place_copy(dest=dest, data=data):
                 _place_bytes(data, dest)
 
-            self._pending_post_commit.append(
-                ("book_fs_op", (book_id, fmt, _place_copy))
+            operation = _QueuedFileOperation(
+                _place_copy,
+                FileOperation("save_original", book_id, src_path, dest, fmt),
             )
+            self._pending_post_commit.append(("book_fs_op", (book_id, fmt, operation)))
         return True
 
     def restore_original_format(self, book_id: int, original_fmt: str) -> bool:
@@ -984,7 +1005,10 @@ class _BooksMixin:
                 with contextlib.suppress(OSError):
                     os.unlink(orig_path)
 
-            self._pending_post_commit.append(("book_fs_op", (book_id, fmt, _swap)))
+            operation = _QueuedFileOperation(
+                _swap, FileOperation("restore_original", book_id, orig_path, dest, fmt)
+            )
+            self._pending_post_commit.append(("book_fs_op", (book_id, fmt, operation)))
             # The ORIGINAL row and its FTS queue entry do not survive a
             # restore (remove_format clears the queue entry).
             self.remove_format(book_id, nfmt)

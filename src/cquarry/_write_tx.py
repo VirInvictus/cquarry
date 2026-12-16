@@ -120,6 +120,10 @@ def _normalize_ws(value: str) -> str:
 
 
 class _TxMixin:
+    def _require_live_writer(self) -> None:
+        if self._dry_run_active:
+            raise RuntimeError("Use the yielded writer inside dry_run()")
+
     def _begin(self) -> None:
         """BEGIN IMMEDIATE unless inside a batch() — the batch opened it.
 
@@ -127,6 +131,7 @@ class _TxMixin:
         #18): a failure the caller catches rolls back to the savepoint, so
         the setter's partial writes never ride the batch's commit, while a
         clean setter releases it and the pass continues."""
+        self._require_live_writer()
         if self._batch_depth:
             if not self.conn.in_transaction:
                 # A raw commit mid-pass killed the batch transaction (the
@@ -168,6 +173,7 @@ class _TxMixin:
         registry without touching the directories; adds made OUTSIDE any
         batch never register, so a later failed batch cannot touch them.
         """
+        self._require_live_writer()
         self._batch_depth += 1
         ok = False
         try:
@@ -302,6 +308,7 @@ class _TxMixin:
         transaction, and maintenance is a standalone pass by definition) or
         when the connection is otherwise mid-transaction (commit first).
         """
+        self._require_live_writer()
         if self._batch_depth:
             raise RuntimeError(
                 "maintain() runs its own transaction boundary; "
@@ -426,6 +433,8 @@ class _TxMixin:
         skipped on schemas predating the table (existence check cached per
         connection).
         """
+        if self._preview_touched is not None:
+            self._preview_touched.add(book_id)
         if self._dirtied_supported is None:
             row = self.conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' "
