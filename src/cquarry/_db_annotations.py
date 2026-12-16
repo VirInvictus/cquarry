@@ -728,11 +728,14 @@ class _AnnotationsMixin:
         user: str | None,
         include_removed: bool,
     ) -> list[dict[str, Any]]:
+        rows = (
+            self.get_annotations(book_id, sort_by_cfi=True)
+            if book_ids is None
+            else self.get_annotations(book_id, sort_by_cfi=True, book_ids=book_ids)
+        )
         return [
             row
-            for row in self.get_annotations(
-                book_id, sort_by_cfi=True, book_ids=book_ids
-            )
+            for row in rows
             if (user_type is None or row["user_type"] == user_type)
             and (user is None or row["user"] == user)
             and isinstance(row["annot_data"], dict)
@@ -1303,7 +1306,11 @@ class _AnnotationsMixin:
             kind = annotation_type
         if ignore_removed is not None:
             include_removed = not ignore_removed
-        rows = self.get_annotations(book_id, book_ids=book_ids)
+        rows = (
+            self.get_annotations(book_id)
+            if book_ids is None
+            else self.get_annotations(book_id, book_ids=book_ids)
+        )
         out: list[dict[str, Any]] = []
         for row in rows:
             if user_type is not None and row.get("user_type") != user_type:

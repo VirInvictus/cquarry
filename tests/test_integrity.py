@@ -503,6 +503,23 @@ class TestCheckLibraryDisk(unittest.TestCase):
         self.assertIn(2, [entry["book_id"] for entry in out["malformed_paths"]])
         self.assertNotIn(2, [entry["book_id"] for entry in out["extra_titles"]])
 
+    def test_parity_missing_formats_respect_the_catalogue_view(self):
+        from contextlib import closing
+        from unittest.mock import patch
+
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute(
+                "INSERT INTO data (book, format, uncompressed_size, name)"
+                " VALUES (2, 'EPUB', 10, 'Bare - Bare Author')"
+            )
+        os.unlink(
+            os.path.join(self.temp_dir, "Kept Author/Kept (1)/Kept - Kept Author.epub")
+        )
+        rows = [row for row in self.db.get_all_books() if row["id"] == 1]
+        with patch.object(self.db, "get_all_books", return_value=rows):
+            out = check_library_disk(self.db, parity=True)
+        self.assertEqual([entry["book_id"] for entry in out["missing_formats"]], [1])
+
     def test_unreadable_root_reports_the_os_error(self):
         from unittest.mock import patch
 
