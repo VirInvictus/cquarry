@@ -26,6 +26,7 @@ import re
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from typing import TYPE_CHECKING, Any
 
 from cquarry._db_hydration import _duplicate_title_key
@@ -644,6 +645,7 @@ def check_library_disk(
     *,
     name_ignores: set[str] | list[str] | tuple[str, ...] = (),
     extension_ignores: set[str] | list[str] | tuple[str, ...] = (),
+    parity: bool = False,
 ) -> dict[str, list[dict[str, Any]]]:
     """The extra-side disk checks of upstream's ``check_library`` (1.24).
 
@@ -674,7 +676,10 @@ def check_library_disk(
     (``"jpg"`` or ``".jpg"``) are skipped during the walk, upstream's
     fnmatch shape narrowed to the common case. POSIX case sensitivity is
     assumed (the ecosystem's target; upstream branches on
-    ``is_case_sensitive``)."""
+    ``is_case_sensitive``).
+    With ``parity=True``, return all twelve Calibre categories and apply
+    case-sensitive glob matching to ignored names.
+    """
     root = os.path.dirname(os.path.abspath(db.db_path))
     rows = db.get_all_books()
     row_by_id = {b["id"]: b for b in rows}
@@ -683,7 +688,8 @@ def check_library_disk(
     # the index builds each path exactly as get_format_path does, so the
     # basenames grouped per book are the catalogued `name.ext` strings.
     catalogued_by_book: dict[int, set[str]] = {}
-    for indexed_path, indexed_book in db.format_path_index().items():
+    format_index = db.format_path_index()
+    for indexed_path, indexed_book in format_index.items():
         basename = os.path.basename(indexed_path)
         if basename.startswith("."):
             # check_library_disk's own old comprehension skipped falsy
@@ -692,6 +698,14 @@ def check_library_disk(
             continue
         catalogued_by_book.setdefault(indexed_book, set()).add(basename)
     ignores = frozenset(name_ignores)
+
+    def ignored(name: str) -> bool:
+        return (
+            any(fnmatchcase(name, pattern) for pattern in ignores)
+            if parity
+            else name in ignores
+        )
+
     ext_ignores = {"." + str(e).lower().lstrip(".") for e in extension_ignores}
     out: dict[str, list[dict[str, Any]]] = {
         key: []
@@ -706,6 +720,42 @@ def check_library_disk(
             "failed_folders",
         )
     }
+    if parity:
+        out.update(
+            (key, [])
+            for key in (
+                "invalid_authors",
+                "invalid_titles",
+                "missing_formats",
+                "missing_covers",
+            )
+        )
+        for path, book_id in sorted(format_index.items()):
+            name = os.path.basename(path)
+            row = row_by_id[book_id]
+            if (
+                not os.path.isfile(path)
+                and not ignored(name)
+                and os.path.splitext(name)[1].lower() not in ext_ignores
+            ):
+                out["missing_formats"].append(
+                    {
+                        "book_id": book_id,
+                        "title_dir": os.path.basename(row["path"]),
+                        "path": os.path.relpath(path, root),
+                    }
+                )
+        for row in rows:
+            if row["has_cover"] and row["path"] and not ignored("cover.jpg"):
+                cover = _cover_path_for(db, row["path"])
+                if cover is None or not os.path.isfile(cover):
+                    out["missing_covers"].append(
+                        {
+                            "book_id": row["id"],
+                            "title_dir": os.path.basename(row["path"]),
+                            "path": row["path"] + "/cover.jpg",
+                        }
+                    )
     book_dirs: list[tuple[str, str, int, dict[str, Any]]] = []
 
     try:
@@ -717,7 +767,21 @@ def check_library_disk(
         return out
 
     for auth_dir in author_dirs:
-        if auth_dir in ignores or auth_dir in _TOP_LEVEL_IGNORES:
+        if (
+            ignored(auth_dir)
+            or auth_dir in _TOP_LEVEL_IGNORES
+            or (
+                parity
+                and auth_dir
+                in (
+                    "metadata.db-journal",
+                    "metadata.db-wal",
+                    "metadata.db-shm",
+                    "full-text-search.db-wal",
+                    "full-text-search.db-shm",
+                )
+            )
+        ):
             continue
         try:
             auth_path = _book_directory(root, auth_dir)
@@ -732,11 +796,15 @@ def check_library_disk(
             )
             continue
         if not os.path.isdir(auth_path):
-            continue  # a stray file at the root is nobody's book
+            if parity:
+                out["invalid_authors"].append(
+                    {"book_id": 0, "title_dir": auth_dir, "path": auth_dir}
+                )
+            continue
         found_titles = False
         try:
             for title_dir in sorted(os.listdir(auth_path)):
-                if title_dir in ignores:
+                if ignored(title_dir):
                     continue
                 rel = auth_dir + "/" + title_dir
                 try:
@@ -753,7 +821,8 @@ def check_library_disk(
                     continue
                 m = _BOOK_DIR_ID_RE.fullmatch(title_dir)
                 if m is None or not os.path.isdir(title_path):
-                    out["extra_titles"].append(
+                    category = "invalid_titles" if parity else "extra_titles"
+                    out[category].append(
                         {
                             "book_id": 0,
                             "title_dir": title_dir,
@@ -806,7 +875,7 @@ def check_library_disk(
             filenames = {
                 f
                 for f in os.listdir(book_path)
-                if f not in ignores
+                if not ignored(f)
                 and (
                     os.path.splitext(f)[1].lower() not in ext_ignores
                     or f in ("cover.jpg", "cover.png")

@@ -1,3 +1,13 @@
+## v2.8.0 (2026-12-16): Add native library creation, recovery, and diagnostics
+
+- Create Calibre v28 catalogues, clone an empty library with copied
+  preferences and custom columns, and recover book rows from OPF sidecars.
+  Recovery has a read-only preview and keeps the previous database before
+  replacing it with an integrity-checked rebuild (#124).
+- Opt in to all twelve disk check categories and glob-based name ignores.
+  Read full-text indexing progress and request matching excerpts from
+  extracted book text (#124).
+
 ## v2.7.0 (2026-12-16): Add OPF round-trips, metadata backup, and safe export
 
 - Read and generate Calibre OPF 2.0 metadata, including custom columns,
