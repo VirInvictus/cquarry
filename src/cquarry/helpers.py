@@ -10,6 +10,7 @@ SENTINEL_DATE_PREFIXES = ("0101-01-01", "0100-01-01")
 import re
 import struct
 import sys
+import unicodedata
 from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -289,6 +290,91 @@ _WINDOWS_RESERVED_NAMES = frozenset(
         *(f"lpt{i}" for i in range(1, 10)),
     }
 )
+
+
+_PATH_LIMIT = 100
+
+
+_BOOK_ID_PATH_TEMPLATE = " ({})"  # backend.py BOOK_ID_PATH_TEMPLATE
+
+
+# backend.py BOOK_ID_PATH_TEMPLATE
+
+
+# backend.py: upstream's union of Windows/macOS/Linux-illegal characters
+# plus control characters (calibre/__init__.py _filename_sanitize_unicode).
+_FILENAME_ILLEGAL = frozenset('\\|?*<>":+/') | {chr(i) for i in range(32)}
+
+
+def _ascii_filename(text: str, substitute: str = "_") -> str:
+    """Sanitize one path component the way upstream's ``ascii_filename`` +
+    ``sanitize_file_name`` chain does, with NFKD diacritic decomposition
+    before ASCII encoding (issue #35: ``Le Carré`` -> ``Le Carre`` rather
+    than ``Le Carr_``)."""
+    decomposed = unicodedata.normalize("NFKD", text)
+    stripped = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    one = stripped.encode("ascii", "replace").decode("ascii").replace("?", substitute)
+    one = "".join(substitute if ch in _FILENAME_ILLEGAL else ch for ch in one)
+    one = re.sub(r"\s", " ", one).strip()
+    bname, ext = os.path.splitext(one)
+    one = re.sub(r"^\.+$", "_", bname)
+    one = one.replace("..", substitute)
+    one += ext
+    # Windows dislikes components ending in a period or space, and Unix
+    # hides leading periods; upstream applies both guards unconditionally.
+    if one and one[-1] in (".", " "):
+        one = one[:-1] + substitute
+    if one.startswith("."):
+        one = substitute + one[1:]
+    return one
+
+
+def _construct_path_name(book_id: int, title: str, author: str) -> str:
+    """The relative ``Author/Title (id)`` directory (backend.py parity)."""
+    id_part = _BOOK_ID_PATH_TEMPLATE.format(book_id)
+    limit = _PATH_LIMIT - (len(id_part) // 2) - 2
+    author = _ascii_filename(author)[:limit]
+    title = _ascii_filename(title.lstrip())[:limit].rstrip()
+    if not title:
+        title = "Unknown"[:limit]
+    while author and author[-1] in (" ", "."):
+        author = author[:-1]
+    if not author:
+        author = _ascii_filename("Unknown")
+    if author.lower() in _WINDOWS_RESERVED_NAMES:
+        author += "w"
+    return f"{author}/{title}{id_part}"
+
+
+def construct_book_path(title: str, authors: Sequence[str], book_id: int) -> str:
+    """Return the writer's relative Author/Title (id) directory."""
+    author = next(
+        (name.strip().replace("|", ",") for name in authors if name.strip()), ""
+    )
+    return _construct_path_name(book_id, title, author)
+
+
+def _next_series_number(indices: list[float], pref: object) -> float:
+    """Apply Calibre's series numbering policy to the occupied indices."""
+    if isinstance(pref, (int, float)) and not isinstance(pref, bool):
+        return float(pref)
+    occupied = {index for index in indices if math.isfinite(index)}
+    if not occupied:
+        return 1.0
+    if pref == "next":
+        return float(math.floor(max(occupied))) + 1
+    if pref in ("first_free", "next_free"):
+        index = 1 if pref == "first_free" else math.ceil(min(occupied))
+        while index in occupied:
+            index += 1
+        return float(index)
+    if pref == "last_free":
+        largest = max(occupied)
+        for index in range(math.floor(largest), 0, -1):
+            if index not in occupied:
+                return float(index)
+        return float(math.floor(largest) + 1)
+    return 1.0
 
 
 def safe_data_relpath(relpath: str, *, strict: bool = False) -> list[str] | None:

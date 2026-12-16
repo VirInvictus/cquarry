@@ -1,3 +1,15 @@
+## v2.4.0 (2026-12-16): Add atomic format imports and expand book creation
+
+- Add `add_format_file()` for atomic installs and replacements, with rollback
+  across the catalogue and its files. Extend `remove_format()` with opt-in
+  trash and permanent file removal (#117).
+- Extend `add_book()` and its preview with metadata and automatic series
+  numbering. An explicit automerge target lets callers add or replace
+  formats on an existing book, or create a distinct record on conflict (#117).
+- Add `set_tags()`, identifier replacement, automatic custom-series
+  numbering, opt-in delimited appends and strict custom labels, and the
+  shared `construct_book_path()` helper (#117).
+
 ## v2.3.0 (2026-12-15): Expand catalogue reads, notes export, trash inspection, and duplicate grouping
 
 - Expand `CalibreDB.list_books()` to all builtin sortable fields and `#label` /

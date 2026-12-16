@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import math
 import sqlite3
+from collections.abc import Iterable
 from datetime import date, datetime
+from typing import Literal
 
 from cquarry._write_tx import _normalize_pubdate, _normalize_ws, _same_instant
-from cquarry.helpers import author_to_author_sort, title_sort
+from cquarry.helpers import _next_series_number, author_to_author_sort, title_sort
 
 
 def _clean_identifier(id_type: str, value: str | None) -> tuple[str, str | None]:
@@ -148,6 +151,39 @@ class _EntitiesMixin:
                 self._touch_book(book_id)
             return changed or recased
 
+    def set_tags(self, book_id: int, tags: Iterable[str]) -> bool:
+        """Replace a book's tags. A case-only change follows add_tag()."""
+        if isinstance(tags, str):
+            raise TypeError("tags must be an iterable of tag names, not a string")
+        wanted: dict[str, str] = {}
+        for raw_tag in tags:
+            tag = raw_tag.strip()
+            if not tag:
+                raise ValueError("Tag must not be empty")
+            wanted.setdefault(tag.lower(), tag)
+        with self.batch():
+            self._require_book(book_id)
+            changed = False
+            for tag in wanted.values():
+                changed = self.add_tag(book_id, tag) or changed
+            kept = set(wanted.values())
+            obsolete = [
+                (book_id, row["id"])
+                for row in self.conn.execute(
+                    "SELECT t.id, t.name FROM tags t JOIN books_tags_link l "
+                    "ON l.tag = t.id WHERE l.book = ?",
+                    (book_id,),
+                ).fetchall()
+                if row["name"] not in kept
+            ]
+            if obsolete:
+                self.conn.executemany(
+                    "DELETE FROM books_tags_link WHERE book = ? AND tag = ?", obsolete
+                )
+                self._prune_orphans("tags")
+                self._touch_book(book_id)
+            return changed or bool(obsolete)
+
     def remove_tag(self, book_id: int, tag: str) -> bool:
         """Detach a tag from a book. Returns True if a link was removed.
 
@@ -245,13 +281,24 @@ class _EntitiesMixin:
             self._touch_book(book_id)
         return changed
 
-    def set_identifiers(self, book_id: int, pairs: dict[str, str | None]) -> int:
-        """Atomically upsert identifiers. Returns how many entries changed."""
-        if not pairs:
+    def set_identifiers(
+        self, book_id: int, pairs: dict[str, str | None], *, replace: bool = False
+    ) -> int:
+        """Atomically apply identifiers and optionally delete omitted types."""
+        if not pairs and not replace:
             return 0
         cleaned = [_clean_identifier(id_type, val) for id_type, val in pairs.items()]
         with self._write_tx():
             self._require_book(book_id)
+            if replace:
+                supplied = {id_type for id_type, _ in cleaned}
+                cleaned.extend(
+                    (row["type"], None)
+                    for row in self.conn.execute(
+                        "SELECT type FROM identifiers WHERE book = ?", (book_id,)
+                    ).fetchall()
+                    if row["type"] not in supplied
+                )
             return sum(
                 self._set_clean_identifier(book_id, id_type, val)
                 for id_type, val in cleaned
@@ -1076,8 +1123,48 @@ class _EntitiesMixin:
             )
         return self._ENTITY_NAME_TABLES[kind]
 
+    def _series_write_index(
+        self,
+        name: str,
+        *,
+        exclude_book: int | None = None,
+        custom_id: int | None = None,
+    ) -> float:
+        """Read series numbering from the writer's current transaction."""
+        preference = "next"
+        if self._table_exists("preferences"):
+            row = self.conn.execute(
+                "SELECT val FROM preferences WHERE key = 'series_index_auto_increment'"
+            ).fetchone()
+            if row is not None:
+                try:
+                    preference = json.loads(row["val"])
+                except ValueError, TypeError:
+                    pass
+        if custom_id is None:
+            sql = (
+                "SELECT l.book, b.series_index FROM books_series_link l "
+                "JOIN series s ON s.id = l.series JOIN books b ON b.id = l.book "
+                "WHERE s.name = ? COLLATE NOCASE"
+            )
+        else:
+            sql = (
+                f"SELECT l.book, l.extra FROM books_custom_column_{custom_id}_link l "
+                f"JOIN custom_column_{custom_id} s ON s.id = l.value "
+                "WHERE s.value = ? COLLATE NOCASE"
+            )
+        indices = [
+            float(value)
+            for book_id, value in self.conn.execute(sql, (name,))
+            if book_id != exclude_book and isinstance(value, (float, int))
+        ]
+        return _next_series_number(indices, preference)
+
     def set_series(
-        self, book_id: int, name: str | None, index: float | None = None
+        self,
+        book_id: int,
+        name: str | None,
+        index: float | Literal["auto"] | None = None,
     ) -> bool:
         """Assign (or clear, with ``name=None`` or an empty/whitespace-only
         string) the book's series.
@@ -1137,7 +1224,11 @@ class _EntitiesMixin:
             for other in recased:
                 self._touch_book(other)
             if index is not None:
-                new_index = float(index)
+                new_index = (
+                    self._series_write_index(name, exclude_book=book_id)
+                    if index == "auto"
+                    else float(index)
+                )
                 if not math.isfinite(new_index):
                     raise ValueError("Series index must be finite")
             elif old is not None and old["series"] == sid:
