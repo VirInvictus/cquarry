@@ -928,6 +928,61 @@ class _HydrationMixin:
         except OSError:
             return None
 
+    def backup_path_index(
+        self, book_ids: Sequence[int] | None = None
+    ) -> dict[int, str]:
+        """Map book id to its stored sidecar ``metadata.opf`` path, one
+        ``books`` query (issue #152): ``{book_id: absolute path}``.
+
+        The bulk half of :meth:`read_backup`: the index answers where each
+        sidecar lives and the caller streams the file reads, so a
+        whole-library audit (CalibreQuarry's sidecar-drift lane) pays one
+        catalogue query instead of one per book and never holds every
+        sidecar's bytes at once. Every path rides the containment rules the
+        per-book reader rides (``_book_file``: the library root at the
+        original DB location, a safe book directory, ``metadata.opf``), and
+        a book is absent from the result, never an error, when its
+        catalogued path is empty (the per-book reader's ``None``),
+        unresolvable (where the per-book reader raises for its own book's
+        invalid row, as :meth:`get_formats_bulk` records for its own
+        rows), or has no sidecar file yet; unknown book IDs are absent
+        too, all because a bulk pass answers with every present sidecar
+        instead of failing a whole selection over one row. Existence is
+        stat-gated (``os.path.isfile``, the readable-file answer
+        :meth:`read_backup` itself delivers), so the mapped paths are
+        exactly the ones the per-book reader reads bytes from.
+
+        ``book_ids=None`` means the whole library; a sequence scopes the
+        result, and an empty sequence answers ``{}``. One SQL read feeds
+        every call shape, cached like :meth:`format_path_index` (the
+        database is read-only and the connection short-lived); the
+        file-side stats ride the cache build, not the query count.
+        ``refresh()`` clears the cache, and a sidecar written after the
+        cache was built stays unmapped until the next ``refresh()``.
+        """
+        if self._backup_path_index is None:
+            root = os.path.dirname(os.path.abspath(self.db_path))
+            built: dict[int, str] = {}
+            for row in self.conn.execute("SELECT id, path FROM books"):
+                book_path = row["path"]
+                if not book_path:
+                    continue  # nowhere to look, the empty-path rule
+                try:
+                    opf = _book_file(root, book_path, "metadata.opf")
+                except ValueError:
+                    continue  # unresolvable catalogued path
+                if os.path.isfile(opf):
+                    built[row["id"]] = opf
+            self._backup_path_index = built
+        if book_ids is None:
+            return dict(self._backup_path_index)
+        wanted = set(book_ids)
+        return {
+            book: path
+            for book, path in self._backup_path_index.items()
+            if book in wanted
+        }
+
     def get_size_stats(self) -> dict[str, int]:
         """File sizes in bytes for metadata, full text, and entity notes.
 
