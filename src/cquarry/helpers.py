@@ -406,6 +406,37 @@ def safe_data_relpath(relpath: str, *, strict: bool = False) -> list[str] | None
     return parts
 
 
+def is_safe_book_path(path: object) -> bool:
+    """True when ``path`` is a relative path that stays inside the folder it
+    is joined to on every platform (upstream's ``is_safe_book_path``,
+    Calibre 9.21 ``tables.py``): no absolute or drive spellings, no ``\\0``,
+    and no empty, ``.`` or ``..`` components under either separator. A
+    catalogued ``books.path`` failing this can only come from a damaged or
+    malicious metadata.db (#143)."""
+    if (
+        not isinstance(path, str)
+        or not path
+        or "\x00" in path
+        or path[0] in "/\\"
+        or ntpath.splitdrive(path)[0]
+    ):
+        return False
+    return not any(
+        part in ("", ".", "..") for part in path.replace("\\", "/").split("/")
+    )
+
+
+def is_safe_file_name(name: object) -> bool:
+    """True when ``name`` is a single path component on every platform
+    (upstream's ``is_safe_file_name``)."""
+    return (
+        isinstance(name, str)
+        and is_safe_book_path(name)
+        and "/" not in name
+        and "\\" not in name
+    )
+
+
 def _contained_path(base: str, *parts: str) -> str:
     """Join validated components without following links beneath the base."""
     root = Path(base).absolute()

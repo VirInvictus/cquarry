@@ -22,6 +22,7 @@ from cquarry._write_paths import (
     _place_bytes,
     _place_stream,
     _reject_extension_name,
+    _reject_unsafe_format_parts,
     _remove_empty_directory,
 )
 from cquarry._write_prefs import _unframe_conversion_blob
@@ -319,6 +320,7 @@ class _BooksMixin:
         if not fmt or not name:
             raise ValueError("Format and name must not be empty")
         _reject_extension_name(fmt, name)
+        _reject_unsafe_format_parts(fmt, name)
         if size < 0:
             raise ValueError(f"Format size must not be negative, got {size}")
         # ATTACH must precede the transaction (see _ensure_fts_attached).
@@ -573,6 +575,7 @@ class _BooksMixin:
         if not fmt or not name:
             raise ValueError("Format and name must not be empty")
         _reject_extension_name(fmt, name)
+        _reject_unsafe_format_parts(fmt, name)
         if size < 0:
             raise ValueError(f"Format size must not be negative, got {size}")
         size = int(size)  # uncompressed_size stores integers, like add_format

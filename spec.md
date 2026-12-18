@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 2.10.0
+**Version:** 2.10.1
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -290,6 +290,33 @@ These are permanent, dependency- or GUI-bound limitations, not bugs.
     partial rename keeps native series indices unless an explicit index
     accompanies the new series name. cquarry appends the selected books
     after the existing maximum in the destination series.
+
+23. **Catalogue-path guard semantics** (dated 2026-12-18, issue #143,
+    mirroring upstream 9.21's 934dbc1af3). Catalogue values that would
+    resolve outside the library folder (`books.path`, `data.format`,
+    `data.name` from a damaged or hostile metadata.db) are guarded on
+    every surface, with cquarry's own strictness split. Where values
+    enter the shared cache, cquarry matches upstream's ignore semantics:
+    `get_all_books()` and `get_book()` blank an unsafe `books.path` (the
+    book reads as pathless, upstream's `PathTable` shape) and skip a
+    `data.format` row that is not a single safe path component, so
+    integrity, export, and copy consumers inherit clean values. The
+    write-side registrars match upstream's raise: `add_format()` and
+    `set_format()` refuse a format value or filename stem that is not a
+    single safe path component (`ValueError`, upstream's `add_format`
+    guard, plus cquarry's own `:` refusal that `_format_file_path`
+    enforces on read). What stays deliberately stricter than upstream is
+    the per-book read surface: `get_format_path()`, `get_formats()`, and
+    the cover reads raise `ValueError` naming the invalid catalogue row
+    for their own book, where upstream silently ignores such rows
+    (blanking an unsafe `books.path`, skipping an unsafe `data.format`,
+    substituting `book_<id>` for an unsafe `data.name`) --
+    silent omission, and the bulk twins (`get_formats_bulk()`,
+    `format_path_index()`) already carry the skip semantics for
+    whole-library sweeps. The mirrored predicates live in
+    `cquarry.helpers` as `is_safe_book_path()` / `is_safe_file_name()`
+    (upstream's shapes verbatim); `safe_data_relpath()` stays the
+    write-side data/-directory guard and is untouched.
 
 *(Former item 7; "`pages` sourcing"; was resolved in v1.3.0: Calibre now maintains page counts natively in `books_pages_link`, which cquarry reads first with the `#pages` custom column kept as an older-schema fallback. It is no longer a deviation.)*
 
