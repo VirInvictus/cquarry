@@ -452,6 +452,8 @@ class _PrefsMixin:
             "virtual_libraries",
             "user_categories",
             "grouped_search_terms",
+            "categories_using_hierarchy",
+            "categories_hierarchy_separators",
             "fts_enabled",
         }
     )
@@ -485,6 +487,31 @@ class _PrefsMixin:
                     raise ValueError(
                         f"grouped_search_terms: {name!r} needs a non-empty list "
                         "of member locations"
+                    )
+        elif key == "categories_using_hierarchy":
+            if not isinstance(value, list) or not all(
+                isinstance(k, str) and k.strip() for k in value
+            ):
+                raise ValueError(
+                    "categories_using_hierarchy is a list of category names"
+                )
+        elif key == "categories_hierarchy_separators":
+            if not isinstance(value, dict):
+                raise ValueError(
+                    "categories_hierarchy_separators is a dict of category -> separator"
+                )
+            from cquarry.helpers import HIERARCHY_SEPARATORS
+
+            for name, sep in value.items():
+                if not isinstance(name, str) or not name.strip():
+                    raise ValueError(
+                        "categories_hierarchy_separators: names must be "
+                        "non-empty strings"
+                    )
+                if sep not in HIERARCHY_SEPARATORS:
+                    raise ValueError(
+                        f"categories_hierarchy_separators: {name!r} needs a "
+                        f"separator from HIERARCHY_SEPARATORS, got {sep!r}"
                     )
         elif key == "user_categories":
             if not isinstance(value, dict):
@@ -533,7 +560,11 @@ class _PrefsMixin:
         ecosystem composes from: ``saved_searches`` (name -> expression),
         ``virtual_libraries`` (name -> expression), ``user_categories``
         (name -> ``[value, location, ...]`` member lists),
-        ``grouped_search_terms`` (name -> member locations), and
+        ``grouped_search_terms`` (name -> member locations),
+        ``categories_using_hierarchy`` (the hierarchical category names,
+        2.12.0) and ``categories_hierarchy_separators`` (category ->
+        separator, each from the ``HIERARCHY_SEPARATORS`` vocabulary;
+        2.12.0, issue #147), and
         ``fts_enabled`` (bool; Calibre builds the sidecar and drains the
         queue on its next start). Each payload is validated by key BEFORE
         anything is written -- a typo'd dict must not become GUI-visible

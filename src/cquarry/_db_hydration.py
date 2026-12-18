@@ -18,6 +18,7 @@ from xml.etree import ElementTree
 
 from cquarry._atomic_files import _atomic_output
 from cquarry.helpers import (
+    DEFAULT_HIERARCHY_SEPARATOR,
     SENTINEL_DATE_PREFIXES,
     _book_directory,
     _book_file,
@@ -1962,8 +1963,14 @@ class _HydrationMixin:
             if kind == "authors":
                 values = [unpipe_author(v) for v in values]
             if kind == "tags":
+                # The anchored child boundary follows the tags category's
+                # hierarchy separator, exactly like the engine's anchored
+                # rule (issue #147).
+                sep = self.get_hierarchy_separators().get(
+                    "tags", DEFAULT_HIERARCHY_SEPARATOR
+                )
                 if any(
-                    v.lower() == low or v.lower().startswith(low + ".") for v in values
+                    v.lower() == low or v.lower().startswith(low + sep) for v in values
                 ):
                     out.add(b["id"])
             elif any(v.lower() == low for v in values):

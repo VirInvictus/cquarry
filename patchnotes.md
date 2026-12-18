@@ -1,3 +1,24 @@
+## v2.12.0 (2026-12-18): Let hierarchical categories choose their level separator
+
+- Mirror Calibre 9.21's per-field configurable hierarchy separator
+  (336434912a, issue #147): a category listed in
+  `categories_using_hierarchy` may configure its level separator through
+  the `categories_hierarchy_separators` preference, chosen from the
+  `HIERARCHY_SEPARATORS` vocabulary (`.` default, `/`, `" / "`, `>`,
+  `" > "`, `|`, `" | "`).
+- Thread the separator through hierarchical search: the `=.x`/`=..x`
+  exact forms split values on the category's separator and the anchored
+  child rule honors it as the level boundary; locations outside the map
+  keep the dot behavior, so existing queries are unchanged (#147).
+- `get_categories()`' hierarchy ordering uses the category's separator
+  for the sort substitution, and `tags_to_tree()`/`tag_rollup()` take an
+  optional `sep` parameter (default `.`, so every existing caller is
+  unchanged) (#147).
+- Typed preferences gain `categories_using_hierarchy` and
+  `categories_hierarchy_separators` (validated against the vocabulary),
+  so cquarry tooling can configure the feature end to end; the reader
+  filters invalid entries exactly like upstream (#147).
+
 ## v2.11.0 (2026-12-18): Refuse reserved _index custom column labels
 
 - Refuse creating a custom column whose label ends in `_index` with a

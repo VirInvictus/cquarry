@@ -12,7 +12,12 @@ from datetime import datetime
 from typing import Any
 from warnings import deprecated
 
-from cquarry.helpers import normalize_rating, unpipe_author
+from cquarry.helpers import (
+    DEFAULT_HIERARCHY_SEPARATOR,
+    hierarchy_separators_from_pref,
+    normalize_rating,
+    unpipe_author,
+)
 from cquarry.search import (
     DT_BOOL,
     DT_DATE,
@@ -553,6 +558,34 @@ class _SearchProviderMixin:
             "order": order if isinstance(order, list) else [],
             "hidden": hidden if isinstance(hidden, list) else [],
         }
+
+    def get_hierarchy_separators(self) -> dict[str, str]:
+        """Hierarchical categories mapped to their level separator.
+
+        Mirrors upstream's ``cache.hierarchy_separators()`` (Calibre
+        9.21, 336434912a, issue #147): only the categories listed in
+        ``categories_using_hierarchy`` appear, their separator taken from
+        the vocabulary-filtered ``categories_hierarchy_separators``
+        preference and defaulting to ``.``. Feeds hierarchical search
+        matching (the ``=.x``/``=..x`` forms and the anchored child
+        boundary) and :meth:`get_categories`' hierarchy ordering.
+        """
+        seps = hierarchy_separators_from_pref(
+            self.get_preference("categories_hierarchy_separators")
+        )
+        raw_hier = self.get_preference("categories_using_hierarchy")
+        hierarchical = (
+            raw_hier if isinstance(raw_hier, (list, tuple, set, frozenset)) else ()
+        )
+        return {
+            str(k): seps.get(str(k), DEFAULT_HIERARCHY_SEPARATOR)
+            for k in hierarchical
+            if isinstance(k, str)
+        }
+
+    def hierarchy_separators(self) -> dict[str, str]:
+        """MetadataProvider hook: hierarchy separators for the engine."""
+        return self.get_hierarchy_separators()
 
     def grouped_search_terms(self) -> dict[str, list[str]]:
         """MetadataProvider hook: grouped search terms for the engine."""
