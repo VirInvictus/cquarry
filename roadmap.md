@@ -76,6 +76,7 @@ Standing rules for any lane, unchanged by the reopen:
 | Scoped catalogue reads | Annotation exports, filtered reads, and missing-file checks honoring scoped catalogues (#137) | 2026-12-16 | v2.9.1 |
 | Bulk format sizes | Stored per-format rows in one keyed map for audit size checks (#139) | 2026-12-17 | v2.10.0 |
 | Catalogue path guards | Poisoned metadata.db paths/formats blanked or skipped in the cache, refused at the registrars (#143) | 2026-12-18 | v2.10.1 |
+| Reserved label refusal | `_index` custom column labels refused at creation, upstream 9.21 parity (#146) | 2026-12-18 | v2.11.0 |
 
 ## The parity program (defined 2026-09-29)
 

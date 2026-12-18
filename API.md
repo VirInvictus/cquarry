@@ -3,7 +3,7 @@
 The full per-method reference. The [README](README.md) keeps the hero, the
 quick-starts, and the search grammar; everything callable lives here.
 
-**Version:** 2.10.1
+**Version:** 2.11.0
 
 ## Public API
 
@@ -345,8 +345,8 @@ print(cquarry.__version__)  # the release version, e.g. "2.3.0"
 | Member | Returns | Description |
 |--------|---------|-------------|
 | `create_library(dest_dir, *, prefs=None, custom_columns=None, allow_nonempty=False)` | `str` | Create a Calibre v28 catalogue and preferences backup in a new or empty directory. Never overwrite existing metadata. |
-| `clone_library(source, dest_dir)` | `str` | Create a new empty catalogue from the reader or source database path. Copy preferences and custom definitions and allocate a fresh library identity. |
-| `restore_database(library_dir, *, dry_run=False)` | `dict` | Recover original book IDs, metadata, formats, covers, and annotations from library sidecars. A preview reports recoverable books, custom columns, and scan errors. Applying the rebuild with Calibre closed saves the old database to `metadata_pre_restore.db` and swaps in the recovered database after integrity checks. |
+| `clone_library(source, dest_dir)` | `str` | Create a new empty catalogue from the reader or source database path. Copy preferences and custom definitions and allocate a fresh library identity. Since 2.11.0 (issue #146) raises `ValueError` for a source whose custom columns include a legacy `_index` label (the schema rebuild goes through the guarded creator; heal the source with Calibre first). |
+| `restore_database(library_dir, *, dry_run=False)` | `dict` | Recover original book IDs, metadata, formats, covers, and annotations from library sidecars. A preview reports recoverable books, custom columns, and scan errors. Applying the rebuild with Calibre closed saves the old database to `metadata_pre_restore.db` and swaps in the recovered database after integrity checks. Since 2.11.0 (issue #146) the apply raises `ValueError` when the recovered columns include a legacy `_index` label, exactly like upstream 9.21's restore path; the dry run still reports the recovered library. |
 | `WritableCalibreDB(db_path)` | `Handle` | Read/write handle. Registers Calibre's trigger dependencies (`title_sort()`, `uuid4()`, `PYNOCASE`) before any statement; context-manager supported. The database path accepts `str \| os.PathLike[str]`. |
 | `__enter__()` | `Self` | Context manager entry. |
 | `__exit__(*exc)` | `None` | Context manager exit: commits on a clean exit; rolls back when an exception is in flight (`BaseException` included, so Ctrl-C unwinds instead of committing a torn edit); commit failures propagate; then closes the connection. |
@@ -388,7 +388,7 @@ print(cquarry.__version__)  # the release version, e.g. "2.3.0"
 | `set_preference(key, value, *, validate=False)` | `bool` | Typed upsert of one search-grammar preference row (since 1.24.0): `saved_searches`, `virtual_libraries`, `user_categories`, `grouped_search_terms` (each validated by key before anything lands), or `fts_enabled` (bool). Pass `validate=True` (since 2.2.0) to compile-check `virtual_libraries` or `saved_searches` expressions and reject syntax or cycle errors. Stored as one JSON row in Calibre's shape; an equal payload is an honest False. |
 | `saved_search_add(name, expression, *, validate=False)` / `saved_search_delete(name)` / `saved_search_rename(old_name, new_name)` | `bool` | Single-entry saved-search mutations (since 1.24.0, the calibredb `saved_searches` parity item): add is a stripped upsert (with optional `validate=True` since 2.2.0), delete pops the exact stored spelling (an unknown name is an honest False), rename resolves case-insensitively to the stored spelling and REFUSES to overwrite an existing name where upstream silently overwrites. |
 | `virtual_library_add(name, expression, *, replace=False, validate=True)` / `virtual_library_rename(old_name, new_name)` / `virtual_library_delete(name)` / `virtual_libraries_delete(names)` | `bool` / `int` | Single-entry and multi-entry virtual-library mutations (since 2.2.0): enforce non-empty names and the `*`-prefix guard, refuse overwrites unless `replace=True`, statically validate syntax and cycle safety when `validate=True`, and synchronize `virtual_lib_on_startup`, `virt_libs_order`, and `virt_libs_hidden` inside the same transaction. `virtual_libraries_delete(names)` fails loudly if any name is missing and returns the deleted count. |
-| `create_custom_column(label, name, datatype, *, is_multiple=False, editable=True, display=None, strict=False)` | `int` | Create a custom column with upstream's exact DDL (since 1.20.0); returns the column number. Label rules are upstream's (lowercase word chars, letter first). |
+| `create_custom_column(label, name, datatype, *, is_multiple=False, editable=True, display=None)` | `int` | Create a custom column with upstream's exact DDL (since 1.20.0); returns the column number. Label rules are upstream's (lowercase word chars, letter first); since 2.11.0 (issue #146) a label ending in `_index` raises `ValueError` outright, exactly like Calibre 9.21's `create_custom_column` and calibredb (the suffix is reserved for a series column's `#<label>_index` index location and a column under one can leave the library unable to reopen). The former `strict` opt-in flag is removed: the refusal is unconditional, and pre-existing `_index` columns still read. Because `clone_library()` and `restore_database()` rebuild column schema through this creator, they refuse the same way for a library holding a live legacy `_index` column (upstream 9.21's restore path behaves identically). |
 | `delete_custom_column(label)` | `bool` | Flag the column `mark_for_delete=1` (since 1.20.0) -- the physical purge is Calibre's next-startup job; the column stays functional until then. |
 | `set_custom_column_metadata(label, *, name=None, editable=None, display=None)` | `bool` | Modify an existing column's name, editable flag, or display payload (since 1.24.0, upstream `backend.py:1407`): the verb that populates an enumeration's `enum_values` without Calibre open (the display dict replaces the stored payload wholesale). Honest no-op on equal values; a change sets `update_all_last_mod_dates_on_start` like upstream so the next Calibre start refreshes every book. No datatype or label parameter: type is baked into the storage layout and the label is the `#label` search token, so both are refused by omission. |
 | `list_trash()` | `list[dict[str, Any]]` | Inventory the trash newest-first (since 1.20.0; rich fields and read-only `CalibreDB.list_trash()` since 2.3.0): `{category, book_id, mtime, files, title, author, formats, restorable}` per entry across `.caltrash/b` and `.caltrash/f`. |
@@ -437,8 +437,9 @@ Use `index="auto"` with `set_series()` or `series_index="auto"` with
 `set_custom_column()` to apply the library numbering preference.
 For delimited appends, pass `split=True`. Name columns split on
 ampersands and other multi-text columns split on commas.
-Pass `strict=True` to `create_custom_column()` to reserve the `_index`
-suffix for derived series-index fields.
+Labels ending in `_index` are refused by `create_custom_column()`
+(since 2.11.0, unconditionally: upstream 9.21's reserved-suffix guard,
+issue #146); the suffix stays reserved for derived series-index fields.
 
 Every state-changing mutation also inserts the book id into `metadata_dirtied` (`INSERT OR IGNORE`; the table's `UNIQUE(book)` keeps it one row per book), which is what tells Calibre to regenerate that book's sidecar `.opf` and re-push metadata to wireless readers on its next startup. No-op mutations queue nothing, and databases predating the table keep working (the insert is guarded by a cached existence check).
 

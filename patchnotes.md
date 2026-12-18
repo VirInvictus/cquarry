@@ -1,3 +1,22 @@
+## v2.11.0 (2026-12-18): Refuse reserved _index custom column labels
+
+- Refuse creating a custom column whose label ends in `_index` with a
+  `ValueError`, exactly like Calibre 9.21's `create_custom_column` and
+  `calibredb add_custom_column` (4bad6a3151): the suffix is reserved for
+  a series column's `#<label>_index` index location, and a column under
+  one can leave the library unable to reopen (upstream's Launchpad
+  #2191836) (#146).
+- Remove the former `strict` opt-in flag: the refusal is unconditional,
+  matching upstream's guard with no bypass (#146).
+- Keep reading pre-existing `_index`-labeled columns untouched; only
+  creation is refused. Because `clone_library()` and
+  `restore_database()` rebuild a library's column schema through the
+  guarded creator, cloning or restoring a library that still holds a
+  live legacy `_index` column now fails loudly with the same
+  `ValueError` -- exactly like upstream 9.21, whose restore path calls
+  the guarded creator unfiltered. Heal the source library first (rename
+  or remove the column with Calibre) before cloning or restoring (#146).
+
 ## v2.10.1 (2026-12-18): Guard catalogue paths from library-folder escape
 
 - Mirror upstream Calibre 9.21's path-traversal fix (934dbc1af3) for
