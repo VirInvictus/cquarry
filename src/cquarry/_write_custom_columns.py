@@ -703,7 +703,6 @@ class _CustomColumnsMixin:
         is_multiple: bool = False,
         editable: bool = True,
         display: dict[str, Any] | None = None,
-        strict: bool = False,
     ) -> int:
         """Create a custom column and return its column number.
 
@@ -717,7 +716,14 @@ class _CustomColumnsMixin:
         ``books_list_filter()`` only evaluates inside Calibre -- views are
         lazy, so creating it is safe and keeps the schema faithful).
         Label rules are upstream's: lowercase letters/digits/underscores,
-        starting with a letter. ``is_multiple`` only applies to text (and
+        starting with a letter, and since 2.11.0 (issue #146) a label
+        ending in ``_index`` is refused outright, exactly like Calibre
+        9.21's ``create_custom_column`` (4bad6a3151) and calibredb: such
+        names are reserved for a series column's ``#<label>_index`` index
+        location, and a column under one can leave a library unable to
+        reopen (upstream's Launchpad #2191836). Pre-existing such columns
+        still read; only creation is refused. ``is_multiple`` only applies
+        to text (and
         composite). Also sets Calibre's
         ``update_all_last_mod_dates_on_start`` pref, exactly like upstream,
         so the next Calibre start refreshes every book's metadata. Once
@@ -739,8 +745,13 @@ class _CustomColumnsMixin:
                 "The label must contain only lower case letters, digits "
                 "and underscores, and start with a letter"
             )
-        if strict and label.endswith("_index"):
-            raise ValueError("Custom column labels ending in '_index' are reserved")
+        if label.endswith("_index"):
+            # Upstream 9.21's guard (4bad6a3151), word for word: the
+            # suffix is reserved for a series column's index location.
+            raise ValueError(
+                "The label must not end with _index, as such names are "
+                "reserved for the index of a series column"
+            )
         datatype = (datatype or "").strip().lower()
         if datatype not in self._CUSTOM_DATA_TYPES:
             raise ValueError(f"{datatype!r} is not a supported data type")

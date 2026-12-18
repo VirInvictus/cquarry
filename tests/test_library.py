@@ -87,6 +87,43 @@ class TestNativeLibrary(unittest.TestCase):
                 Path(db.get_format_path(book, "EPUB")).read_bytes(), b"fixture"
             )
 
+    def test_reserved_label_refusal_and_legacy_rebuild_verbs(self):
+        # Issue #146: creation is refused outright (upstream 9.21 parity).
+        with self.assertRaisesRegex(ValueError, "reserved"):
+            create_library(
+                self.root / "refused",
+                custom_columns=[
+                    {"label": "shelf_index", "name": "Shelf", "datatype": "text"}
+                ],
+            )
+        self.assertFalse((self.root / "refused" / "metadata.db").exists())
+        # A live legacy `_index` column still reads; only creation is
+        # refused. The rename below is how a pre-2.11 cquarry or an old
+        # calibredb could have created one.
+        with closing(sqlite3.connect(self.source)) as conn, conn:
+            conn.execute("UPDATE custom_columns SET label = 'arc_index'")
+        with CalibreDB(self.source) as db:
+            self.assertIn(
+                "arc_index", {c["label"] for c in db.get_custom_columns().values()}
+            )
+        # The schema-rebuild verbs go through the guarded creator too, so
+        # they refuse a legacy reserved column exactly like upstream
+        # 9.21's restore path, leaving the source untouched.
+        with self.assertRaisesRegex(ValueError, "reserved"):
+            clone_library(self.source, self.root / "clone")
+        self.assertFalse((self.root / "clone" / "metadata.db").exists())
+        epub = self.root / "seed.epub"
+        epub.write_bytes(b"fixture")
+        with WritableCalibreDB(self.source) as wdb:
+            book = wdb.add_book("Recovery", ["Test Author"], formats=[epub])
+            self.assertEqual(wdb.backup_metadata([book])["written"], [book])
+        report = restore_database(self.source.parent, dry_run=True)
+        self.assertIn("arc_index", report["custom_columns"])
+        original = self.source.read_bytes()
+        with self.assertRaisesRegex(ValueError, "reserved"):
+            restore_database(self.source.parent)
+        self.assertEqual(self.source.read_bytes(), original)
+
     def test_full_disk_checks_and_fts_keep_existing_defaults(self):
         epub = self.root / "seed.epub"
         epub.write_bytes(b"fixture")

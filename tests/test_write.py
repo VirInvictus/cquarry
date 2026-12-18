@@ -2638,13 +2638,12 @@ class TestAddBook(_WriteSideFixture, unittest.TestCase):
             )
             self.assertNotEqual(edition, target)
 
-    def test_custom_series_auto_index_and_strict_column_options(self):
+    def test_custom_series_auto_index_and_reserved_label_refusal(self):
         with self._wdb() as wdb:
+            # Upstream 9.21 parity (issue #146): the suffix is refused
+            # outright, with no opt-in flag left to bypass the guard.
             with self.assertRaisesRegex(ValueError, "reserved"):
-                wdb.create_custom_column(
-                    "shelf_index", "Shelf index", "int", strict=True
-                )
-            wdb.create_custom_column("shelf_index", "Shelf index", "int")
+                wdb.create_custom_column("shelf_index", "Shelf index", "int")
             wdb.create_custom_column("story_arc", "Arc", "series")
             wdb.set_custom_column(1, "story_arc", "Drama", series_index=7)
             wdb.set_custom_column(2, "story_arc", "Drama", series_index="auto")
