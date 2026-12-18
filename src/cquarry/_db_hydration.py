@@ -1557,13 +1557,13 @@ class _HydrationMixin:
         return [(row["name"], row["count"]) for row in cur.fetchall()]
 
     def tag_rollup_ids(
-        self, ids: Sequence[int] | None = None
+        self, ids: Sequence[int] | None = None, sep: str = DEFAULT_HIERARCHY_SEPARATOR
     ) -> dict[str, frozenset[int]]:
         """The id-set sibling of :func:`cquarry.helpers.tag_rollup` (1.25):
         ``{tag_path: frozenset(book_ids)}`` for every node including implied
         ones.
 
-        Only leaf tags may be assigned in a library; intermediate dot-path
+        Only leaf tags may be assigned in a library; intermediate path
         levels are implied by the name, so every prefix of every tag becomes
         a browsable node and accumulates its descendants' books -- the same
         rule the engine applies for ``tags:Fic.Fantasy``, so a browser built
@@ -1571,7 +1571,10 @@ class _HydrationMixin:
         ``len()`` of each set, which is where the counts-only
         :func:`helpers.tag_rollup` lands when fed ``get_tag_counts()``.
         ``ids`` restricts the books counted (the browse-over-a-subset shape;
-        None means the whole library). Promoted from Carrel's private
+        None means the whole library). ``sep`` (since 2.12.1, completing
+        issue #147's rollup half) is the tags category's hierarchy
+        separator, so a browser passes the same value the engine's
+        anchored rule uses. Promoted from Carrel's private
         ``_rollup`` with that waiver: the private copy stays until a
         consumer wave.
         """
@@ -1580,7 +1583,7 @@ class _HydrationMixin:
             if ids is not None and b["id"] not in ids:
                 continue
             for tag in b["tags"] or []:
-                for prefix in _tag_prefixes(tag):
+                for prefix in _tag_prefixes(tag, sep):
                     out.setdefault(prefix, set()).add(b["id"])
         return {k: frozenset(v) for k, v in out.items()}
 

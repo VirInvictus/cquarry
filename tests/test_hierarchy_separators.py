@@ -231,6 +231,26 @@ class TestHierarchySeparatorProviderAndWriter(unittest.TestCase):
             self.assertEqual(db.get_entity_book_ids("tags", "Biography"), {1})
             self.assertEqual(db.get_entity_book_ids("tags", "U.S.A."), set())
 
+    def test_tag_rollup_ids_takes_the_separator(self):
+        # The DB-level id-set twin builds implied nodes under the same
+        # separator (2.12.1, completing #147's rollup half).
+        db_path = self.root + "/metadata.db"
+        with WritableCalibreDB(db_path) as wdb:
+            wdb.add_book("One", ["A"])
+            wdb.set_tags(1, ["Biography/U.S.A.", "Biography/U.K."])
+            wdb.set_preference("categories_using_hierarchy", ["tags"])
+            wdb.set_preference("categories_hierarchy_separators", {"tags": "/"})
+        with CalibreDB(db_path) as db:
+            slash_rollup = db.tag_rollup_ids(sep="/")
+            dot_rollup = db.tag_rollup_ids()
+        self.assertIn("Biography", slash_rollup)
+        self.assertEqual(slash_rollup["Biography"], frozenset({1}))
+        self.assertNotIn("Biography", dot_rollup)
+        # Dot mode splits the whole slash string on dots (the trailing
+        # dot folds into the last implied prefix).
+        self.assertIn("Biography/U.S.A", dot_rollup)
+        self.assertIn("Biography/U.K", dot_rollup)
+
     def test_long_lived_reader_follows_refresh_for_separators(self):
         # The engine snapshots the separator map at first search. The
         # coherence boundary for a long-lived reader is refresh()

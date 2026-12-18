@@ -3,7 +3,7 @@
 The full per-method reference. The [README](README.md) keeps the hero, the
 quick-starts, and the search grammar; everything callable lives here.
 
-**Version:** 2.12.0
+**Version:** 2.12.1
 
 ## Public API
 
@@ -82,7 +82,7 @@ with CalibreDB("/path/to/metadata.db") as db:
 | `get_identifiers(book_id)` | `dict[str, str]` | All identifiers for a book (e.g. `isbn`, `amazon`, `lcc`), keyed by type. Empty on schemas predating the table. |
 | `get_all_tags()` | `list[str]` | Every distinct tag name, sorted alphabetically. |
 | `get_tag_counts()` | `list[tuple[str, int]]` | `(tag_name, book_count)` pairs, sorted by tag name. |
-| `tag_rollup_ids(ids=None)` | `dict[str, frozenset[int]]` | The id-set sibling of `helpers.tag_rollup` (since 1.25.0): `{tag_path: frozenset(book_ids)}` for every implied dot-path node, the engine's anchored-subtree rule, so a browser built on these sets answers `tags:` queries consistently; `len()` per set is where the counts-only rollup lands. `ids` restricts the books counted. Promoted from Carrel's private `_rollup`; that copy retired in the 2026-10-02 consumer wave (Carrel 0.6.43). |
+| `tag_rollup_ids(ids=None, sep=".")` | `dict[str, frozenset[int]]` | The id-set sibling of `helpers.tag_rollup` (since 1.25.0): `{tag_path: frozenset(book_ids)}` for every implied path node under the tags category's hierarchy separator, the engine's anchored-subtree rule, so a browser built on these sets answers `tags:` queries consistently; `len()` per set is where the counts-only rollup lands. `ids` restricts the books counted. `sep` (since 2.12.1, completing #147's rollup half) takes the category's configured separator; the default keeps the dot shape. Promoted from Carrel's private `_rollup`; that copy retired in the 2026-10-02 consumer wave (Carrel 0.6.43). |
 | `get_size_stats()` | `dict[str, int]` | Byte sizes for `metadata.db` (`main`), `full-text-search.db` (`fts`), and `.calnotes/notes.db` (`notes`). An absent or unreadable file reports 0. |
 | `is_fts_enabled()` | `bool` | Whether Calibre's FTS indexing is switched on for the library (since 1.25.0): the `fts_enabled` preference (upstream's default False). The in-process extraction-pool state is GUI/process state metadata.db cannot carry; the sidecar's presence is a separate question (the sidecar reads degrade to empty when the file is missing regardless of this flag). |
 | `get_all_link_maps_for_book(book_id)` | `dict[str, dict[str, str]]` | All of one book's entity links in one map (since 1.25.0, upstream's name and shape): `{field: {value: link_url}}` over authors/publisher/series/tags plus every normalized custom column carrying a link for the book (keyed `#label`). Links are per-value since 1.29.3 (issue #22): each value maps to its own stored URL and unlinked values are omitted -- the old path stamped one collapsed URL onto every value a multi-valued column holds. The `{book_id: url}` collapsed view stays on `custom_column_links()`. Empty fields are omitted, so an unlinked book answers `{}`; unknown books answer `{}` too. |
