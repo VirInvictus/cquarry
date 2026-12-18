@@ -3371,6 +3371,127 @@ class TestFormatsBulk(unittest.TestCase):
             self.assertEqual(bulk[1], db.get_formats(1))
 
 
+class TestBackupPathIndex(unittest.TestCase):
+    """backup_path_index: one-query sidecar path map (#152).
+
+    The fixture pins the parity the issue asks for: every mapped path is
+    one the per-book reader reads bytes from, and every book the per-book
+    reader answers None for (no directory, no sidecar yet, no path at all)
+    or raises for (escaped path) is absent from the map.
+    """
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.db_path = os.path.join(self.temp_dir, "metadata.db")
+        conn = sqlite3.connect(self.db_path)
+        conn.execute(
+            "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, sort TEXT,"
+            " author_sort TEXT, timestamp TEXT, pubdate TEXT, last_modified TEXT,"
+            " series_index REAL, path TEXT, has_cover INTEGER)"
+        )
+        conn.executemany(
+            "INSERT INTO books (id, title, sort, path, has_cover) VALUES (?,?,?,?,1)",
+            [
+                (1, "Backed Book", "Backed Book", "Auth A/Backed Book (1)"),
+                (2, "Pending Book", "Pending Book", "Auth A/Pending Book (2)"),
+                (3, "Bare Book", "Bare Book", "Auth A/Bare Book (3)"),
+                (4, "Poison Book", "Poison Book", "../Escape (4)"),
+                (5, "Pathless Book", "Pathless Book", ""),
+            ],
+        )
+        conn.commit()
+        conn.close()
+        # Book 1's directory carries the sidecar Calibre's backup thread
+        # writes; book 2's directory exists but the sidecar has not been
+        # written yet; book 3 has no directory at all; book 4's catalogued
+        # path escapes the library; book 5 is catalogued pathless.
+        d1 = os.path.join(self.temp_dir, "Auth A", "Backed Book (1)")
+        os.makedirs(d1)
+        self.opf1 = os.path.join(d1, "metadata.opf")
+        with open(self.opf1, "wb") as f:
+            f.write(b"<opf>book one</opf>")
+        os.makedirs(os.path.join(self.temp_dir, "Auth A", "Pending Book (2)"))
+
+    def tearDown(self):
+        shutil.rmtree(self.temp_dir)
+
+    def test_index_mirrors_per_book_reader(self):
+        with CalibreDB(self.db_path) as db:
+            index = db.backup_path_index()
+            self.assertEqual(index, {1: self.opf1})
+            # Every mapped path is one the per-book reader reads bytes
+            # from; every absent book is one the per-book reader answers
+            # None for.
+            for book_id, path in index.items():
+                with open(path, "rb") as f:
+                    self.assertEqual(db.read_backup(book_id), f.read())
+            for absent in (2, 3, 5):
+                self.assertIsNone(db.read_backup(absent))
+            # The escaped path is the divergence case: the per-book reader
+            # raises for its own book's invalid row; the index omits it.
+            self.assertNotIn(4, db.backup_path_index())
+            with self.assertRaises(ValueError):
+                db.read_backup(4)
+
+    def test_scoped_selection(self):
+        with CalibreDB(self.db_path) as db:
+            whole = db.backup_path_index()
+            self.assertEqual(db.backup_path_index([1]), {1: whole[1]})
+            self.assertEqual(db.backup_path_index([1, 999]), {1: whole[1]})
+            self.assertEqual(db.backup_path_index([999]), {})
+            self.assertEqual(db.backup_path_index([]), {})
+            # Absent-by-sidecar and absent-by-path books stay absent when
+            # selected explicitly.
+            self.assertEqual(db.backup_path_index([2, 3, 4, 5]), {})
+
+    def test_outer_map_copied_on_return(self):
+        with CalibreDB(self.db_path) as db:
+            whole = db.backup_path_index()
+            whole.clear()
+            self.assertEqual(db.backup_path_index(), {1: self.opf1})
+            scoped = db.backup_path_index([1])
+            scoped.clear()
+            self.assertIn(1, db.backup_path_index([1]))
+
+    def test_query_count_and_cache(self):
+        with CalibreDB(self.db_path) as db:
+            statements: list[str] = []
+            db.conn.set_trace_callback(statements.append)
+            db.backup_path_index()
+            # One books query for the whole pass, the issue's own ask.
+            self.assertEqual(len(statements), 1)
+            self.assertIn("books", statements[0])
+            db.conn.set_trace_callback(None)
+            # Warm cache: whole-library and scoped repeats read nothing.
+            statements.clear()
+            db.conn.set_trace_callback(statements.append)
+            db.backup_path_index()
+            db.backup_path_index([1])
+            self.assertEqual(len(statements), 0)
+            db.conn.set_trace_callback(None)
+            db.refresh()
+            statements.clear()
+            db.conn.set_trace_callback(statements.append)
+            db.backup_path_index([2])
+            self.assertEqual(len(statements), 1)
+            db.conn.set_trace_callback(None)
+
+    def test_sidecar_written_after_cache_needs_refresh(self):
+        # The stat rides the cache build, not the query: a sidecar written
+        # after the map was built stays unmapped until refresh() drops the
+        # cache, the documented coherence boundary.
+        pending = os.path.join(
+            self.temp_dir, "Auth A", "Pending Book (2)", "metadata.opf"
+        )
+        with CalibreDB(self.db_path) as db:
+            self.assertNotIn(2, db.backup_path_index())
+            with open(pending, "wb") as f:
+                f.write(b"<opf>late</opf>")
+            self.assertNotIn(2, db.backup_path_index())
+            db.refresh()
+            self.assertEqual(db.backup_path_index(), {1: self.opf1, 2: pending})
+
+
 class TestBooksByDateBuckets(unittest.TestCase):
     """books_by_year / books_by_month over any date field (1.25, Phase 16)."""
 

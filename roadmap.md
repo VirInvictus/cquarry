@@ -79,6 +79,7 @@ Standing rules for any lane, unchanged by the reopen:
 | Reserved label refusal | `_index` custom column labels refused at creation, upstream 9.21 parity (#146) | 2026-12-18 | v2.11.0 |
 | Hierarchy separators | Per-category level separator threaded through search, categories, and the tree helpers (#147) | 2026-12-18 | v2.12.0 |
 | Rollup twin separator | `tag_rollup_ids` gained `sep=`, completing #147's rollup half (#147) | 2026-12-18 | v2.12.1 |
+| Sidecar path index | One-query OPF sidecar path map for bulk drift reads, the bulk half of `read_backup` (#152) | 2026-12-18 | v2.13.0 |
 
 ## The parity program (defined 2026-09-29)
 

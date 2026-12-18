@@ -1,3 +1,16 @@
+## v2.13.0 (2026-12-18): One-query sidecar path index for the OPF drift lane
+
+- Add `CalibreDB.backup_path_index(book_ids=None)` (issue #152): the bulk
+  half of `read_backup()`, one cached `{book_id: path}` map from a single
+  `books` query riding the same `_book_file` containment the per-book
+  reader rides. Books with an empty, unresolvable, or sidecar-less
+  catalogued path are absent instead of the per-book reader's `None` (an
+  unresolvable row is the `get_formats_bulk` divergence, where the
+  per-book reader raises for its own book's invalid row), and callers
+  stream the file reads themselves, so a whole-library sidecar-drift
+  audit pays one catalogue query instead of one per book and never holds
+  every sidecar's bytes at once (CalibreQuarry #145's recorded limit).
+
 ## v2.12.1 (2026-12-18): Complete the separator's rollup twin
 
 - Give `CalibreDB.tag_rollup_ids()` the `sep` parameter its helper twin

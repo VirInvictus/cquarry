@@ -100,6 +100,9 @@ class CalibreDB(
         # Lazy stored-format-rows map for get_formats_bulk (2.10.0, #139);
         # refresh() drops it with the rest.
         self._format_rows_cache: dict[int, dict[str, dict[str, Any]]] | None = None
+        # Lazy sidecar-path index for backup_path_index (2.13.0, #152);
+        # refresh() drops it with the rest.
+        self._backup_path_index: dict[int, str] | None = None
         self._prefs_cache: dict[str, Any] | None = None
         self._cc_schema_cache: dict[str, bool] | None = None
         self._annotations_text_cache: dict[int, str] | None = None
