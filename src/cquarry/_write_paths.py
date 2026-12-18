@@ -280,6 +280,45 @@ class _PathsMixin:
             return None
         return _book_directory(os.path.dirname(self.db_path), row["path"])
 
+    def catalogued_format_path(
+        self, book_id: int, fmt: str, verify: bool = True
+    ) -> str:
+        """Resolve the absolute path of a catalogued format file on the write
+        handle.
+
+        Write-side twin of :meth:`cquarry.db.CalibreDB.get_format_path`: reads
+        ``books.path`` and ``data.name`` through this handle's connection (so
+        callers inside a batch see uncommitted rows) and builds
+        ``<library root>/<books.path>/<data.name>.<lower(fmt)>``. Raises
+        ValueError when the book or format is unknown and FileNotFoundError
+        when ``verify`` is set and the file is missing on disk.
+        """
+        row = self.conn.execute(
+            "SELECT path FROM books WHERE id = ?", (book_id,)
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"Book {book_id} not found")
+        drow = self.conn.execute(
+            "SELECT name FROM data WHERE book = ? AND upper(format) = upper(?)",
+            (book_id, fmt),
+        ).fetchone()
+        if drow is None:
+            avail = [
+                r["format"]
+                for r in self.conn.execute(
+                    "SELECT format FROM data WHERE book = ?", (book_id,)
+                )
+            ]
+            raise ValueError(
+                f"Book {book_id} has no {fmt.upper()} format. Available: "
+                f"{', '.join(avail) or 'none'}"
+            )
+        root = os.path.dirname(self.db_path)
+        path = _format_file_path(_book_directory(root, row["path"]), drow["name"], fmt)
+        if verify and not os.path.exists(path):
+            raise FileNotFoundError(f"Format file missing on disk: {path}")
+        return path
+
     def update_path(self, book_id: int) -> bool:
         """Repair a book's directory and format names using its stored metadata.
 

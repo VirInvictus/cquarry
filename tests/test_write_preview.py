@@ -93,6 +93,27 @@ class TestWritePreview(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "ended"):
                 preview.set_rating(self.one, 2)
 
+    def test_adopt_untracked_previews_as_adopt_format(self):
+        # Issue #154: a row-absent format whose destination file exists
+        # previews as adopt_format, not replace_format.
+        replacement = self.root / "adopted.epub"
+        replacement.write_bytes(b"adopted payload")
+        with WritableCalibreDB(self.db_path) as writer:
+            book_dir = Path(writer._book_dir_path(self.one))
+            orphan = book_dir / (next(book_dir.glob("*.epub")).stem + ".pdf")
+            orphan.write_bytes(b"orphan payload")
+            before = self._snapshot()
+            with writer.dry_run() as (preview, plan):
+                preview.add_format_file(
+                    self.one, "PDF", replacement, adopt_untracked=True
+                )
+            (op,) = plan.file_ops
+            self.assertEqual(op.action, "adopt_format")
+            self.assertEqual(op.format, "PDF")
+            self.assertEqual(op.destination, str(orphan))
+            self.assertEqual(plan.books[self.one]["formats"].added, ("PDF",))
+            self.assertEqual(self._snapshot(), before)
+
     def test_refuses_uncheckpointed_wal_without_touching_it(self):
         with WritableCalibreDB(self.db_path) as writer:
             mode = writer.conn.execute("PRAGMA journal_mode = WAL").fetchone()[0]
