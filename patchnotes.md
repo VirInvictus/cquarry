@@ -1,3 +1,24 @@
+## v2.14.0 (2026-12-18): Public write-handle format-path reader and an adopt-untracked add mode
+
+- Add `WritableCalibreDB.catalogued_format_path(book_id, fmt, verify=True)`
+  (issue #154): the write handle's first public catalogue reader, the
+  write-side twin of `CalibreDB.get_format_path()` with identical errors
+  and the identical `<library>/<books.path>/<name>.<ext>` build, read
+  through the writer's connection so callers inside a batch resolve
+  uncommitted rows. bindery's `install_format` replace branch can now
+  prove input identity and digest the catalogued file inside the write
+  lock without raw SQL.
+- Add `adopt_untracked=False` to `add_format_file()` (issue #154): a
+  destination occupied by an untracked file stages the source over it
+  inside the same transaction, the pre-existing file restored if the
+  batch fails, closing bindery's row-loss recovery shape (file on disk,
+  data row absent) that previously required the non-transactional
+  `atomic_replace` + `add_format` two-step. The default stays the
+  refusal; a non-regular untracked path is refused even with the flag;
+  the flag raises on an existing tracked format; `expected_digest`
+  still requires an existing tracked format. The dry-run preview
+  reports an adopt's file stage as an `adopt_format` operation.
+
 ## v2.13.0 (2026-12-18): One-query sidecar path index for the OPF drift lane
 
 - Add `CalibreDB.backup_path_index(book_ids=None)` (issue #152): the bulk

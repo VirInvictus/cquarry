@@ -2588,6 +2588,128 @@ class TestAddBook(_WriteSideFixture, unittest.TestCase):
             self.assertEqual(self._sql2("SELECT format FROM data"), [])
             self.assertFalse(directory.exists())
 
+    def _seed_orphan_destination(self):
+        """Set book 1's layout and plant an untracked EPUB at the catalogued
+        destination (the row-loss shape behind the adopt-untracked mode)."""
+        from cquarry._write_paths import _construct_file_name
+        from cquarry.helpers import construct_book_path
+
+        relpath = construct_book_path("Old Title", ["Zed A. Writer"], 1)
+        directory = Path(self.temp_dir).joinpath(*relpath.split("/"))
+        directory.mkdir(parents=True)
+        stem = _construct_file_name("Old Title", "Zed A. Writer", len("EPUB") + 1)
+        orphan = directory / f"{stem}.epub"
+        orphan.write_bytes(b"orphan payload")
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute("UPDATE books SET path = ? WHERE id = 1", (relpath,))
+            conn.commit()
+        finally:
+            conn.close()
+        return directory, orphan
+
+    def test_add_format_file_adopt_untracked_installs_over_orphan(self):
+        directory, orphan = self._seed_orphan_destination()
+        source = self._epub(b"tracked payload")
+        with self._wdb() as wdb:
+            with self.assertRaisesRegex(ValueError, "untracked format already exists"):
+                wdb.add_format_file(1, "EPUB", source)
+            self.assertEqual(orphan.read_bytes(), b"orphan payload")
+            self.assertEqual(self._sql2("SELECT book FROM data"), [])
+            self.assertTrue(
+                wdb.add_format_file(1, "EPUB", source, adopt_untracked=True)
+            )
+        self.assertEqual(orphan.read_bytes(), b"tracked payload")
+        self.assertEqual(
+            self._sql2("SELECT format, uncompressed_size, name FROM data"),
+            [("EPUB", len(b"tracked payload"), "Old Title - Zed A. Writer")],
+        )
+        self.assertEqual(list(directory.glob("*.epub")), [orphan])
+
+    def test_add_format_file_adopt_untracked_rollback_restores_orphan(self):
+        _, orphan = self._seed_orphan_destination()
+        epub = self._epub(b"tracked payload")
+        pdf = Path(self.temp_dir, "source.pdf")
+        pdf.write_bytes(b"second")
+        with (
+            self._wdb() as wdb,
+            self.assertRaisesRegex(ValueError, "changed size"),
+            wdb.batch(),
+        ):
+            wdb.add_format_file(1, "EPUB", epub, adopt_untracked=True)
+            wdb.add_format_file(1, "PDF", pdf)
+            pdf.write_bytes(b"modified before commit")
+        # The adopt swap installed before the PDF swap failed at commit, so
+        # the undo pass must have put the orphan's own bytes back.
+        self.assertEqual(orphan.read_bytes(), b"orphan payload")
+        self.assertEqual(self._sql2("SELECT book FROM data"), [])
+        self.assertFalse(list(orphan.parent.glob("*.pdf")))
+
+    def test_add_format_file_adopt_untracked_registers_in_place_when_samefile(self):
+        # The registering branch's shape: the file is already at the
+        # catalogued destination and only its data row is missing.
+        _, orphan = self._seed_orphan_destination()
+        orphan.write_bytes(b"registered payload")
+        with self._wdb() as wdb:
+            self.assertTrue(
+                wdb.add_format_file(1, "EPUB", orphan, adopt_untracked=True)
+            )
+        self.assertEqual(self._sql2("SELECT book FROM data"), [(1,)])
+        self.assertEqual(orphan.read_bytes(), b"registered payload")
+        self.assertEqual(
+            self._sql2("SELECT uncompressed_size FROM data"),
+            [(len(b"registered payload"),)],
+        )
+
+    def test_add_format_file_adopt_untracked_refuses_non_regular_and_tracked_rows(self):
+        _, orphan = self._seed_orphan_destination()
+        source = self._epub(b"tracked payload")
+        orphan.unlink()
+        orphan.mkdir()  # a directory parked at the destination
+        with (
+            self._wdb() as wdb,
+            self.assertRaisesRegex(ValueError, "not a regular file"),
+        ):
+            wdb.add_format_file(1, "EPUB", source, adopt_untracked=True)
+        orphan.rmdir()
+        orphan.write_bytes(b"orphan payload")
+        with self._wdb() as wdb:
+            wdb.add_format_file(1, "EPUB", source, adopt_untracked=True)  # tracked now
+            with self.assertRaisesRegex(
+                ValueError, "applies only when the format row is absent"
+            ):
+                wdb.add_format_file(1, "EPUB", source, adopt_untracked=True)
+
+    def test_catalogued_format_path_on_write_handle(self):
+        source = self._epub(b"first")
+        with self._wdb() as wdb:
+            wdb.add_format_file(1, "EPUB", source)
+            expected = str(
+                Path(wdb._book_dir_path(1), "Old Title - Zed A. Writer.epub")
+            )
+            self.assertEqual(wdb.catalogued_format_path(1, "EPUB"), expected)
+            self.assertEqual(wdb.catalogued_format_path(1, "epub"), expected)
+            with self.assertRaisesRegex(ValueError, r"Book 999 not found"):
+                wdb.catalogued_format_path(999, "EPUB")
+            with self.assertRaisesRegex(
+                ValueError, "has no PDF format. Available: EPUB"
+            ):
+                wdb.catalogued_format_path(1, "PDF")
+            with wdb.batch():
+                wdb.add_format_file(1, "PDF", source)
+                # The uncommitted row resolves inside the batch; its file
+                # only lands when the batch commits, so verify is off.
+                self.assertTrue(
+                    wdb.catalogued_format_path(1, "PDF", verify=False).endswith(".pdf")
+                )
+        os.unlink(expected)
+        with self._wdb() as wdb:
+            with self.assertRaisesRegex(FileNotFoundError, "missing on disk"):
+                wdb.catalogued_format_path(1, "EPUB")
+            self.assertEqual(
+                wdb.catalogued_format_path(1, "EPUB", verify=False), expected
+            )
+
     def test_add_book_merges_formats_with_explicit_target(self):
         epub = self._epub(b"first")
         pdf = Path(self.temp_dir, "source.pdf")

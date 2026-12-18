@@ -246,7 +246,11 @@ def _file_operations(writer: WritableCalibreDB) -> tuple[FileOperation, ...]:
     repaired = {}
     for item in writer._pending_file_changes:
         if isinstance(item, _FormatSwap):
-            action = "add_format" if item.create else "replace_format"
+            action = (
+                "add_format"
+                if item.create
+                else ("adopt_format" if item.adopted else "replace_format")
+            )
             if item.original is not None:
                 ops.append(
                     FileOperation(

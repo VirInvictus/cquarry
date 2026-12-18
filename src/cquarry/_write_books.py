@@ -53,6 +53,7 @@ class _FormatSwap:
     original: Path | None
     library: Path
     create: bool = False
+    adopted: bool = False
 
     def install(self, cleanup: contextlib.ExitStack, undo: contextlib.ExitStack):
         _contained_path(
@@ -363,12 +364,16 @@ class _BooksMixin:
         replace: bool = True,
         preserve_original: bool = False,
         expected_digest: str | None = None,
+        adopt_untracked: bool = False,
     ) -> bool:
         """Atomically install or replace a format and queue page and FTS work.
 
-        Refuse untracked files at the destination. Keep the source available
-        until the enclosing batch ends. An expected digest describes the
-        existing file, so it is accepted for replacements only.
+        Refuse untracked files at the destination unless ``adopt_untracked``
+        is set, which stages the source over an existing untracked destination
+        inside the same transaction; the pre-existing file is restored if the
+        batch fails. Keep the source available until the enclosing batch ends.
+        An expected digest describes the existing file, so it is accepted for
+        replacements only.
         """
         fmt = fmt.strip().upper()
         if not fmt or not fmt.replace("_", "").isalnum() or fmt.startswith("ORIGINAL_"):
@@ -386,6 +391,10 @@ class _BooksMixin:
             if existing is not None:
                 if not replace:
                     raise ValueError(f"Book {book_id} already has a {fmt} format")
+                if adopt_untracked:
+                    raise ValueError(
+                        "adopt_untracked applies only when the format row is absent"
+                    )
                 return self.replace_format_file(
                     book_id,
                     fmt,
@@ -431,8 +440,14 @@ class _BooksMixin:
                 else _construct_file_name(book["title"], author, len(fmt) + 1)
             )
             file_path = Path(_format_file_path(directory, name, fmt))
-            if file_path.exists():
-                raise ValueError(f"An untracked format already exists: {file_path}")
+            adopted = file_path.exists()
+            if adopted:
+                if not adopt_untracked:
+                    raise ValueError(f"An untracked format already exists: {file_path}")
+                if not file_path.is_file():
+                    raise ValueError(
+                        f"the untracked path is not a regular file: {file_path}"
+                    )
             self.add_format(book_id, fmt, name, size)
             self._pending_file_changes.append(
                 _FormatSwap(
@@ -444,7 +459,8 @@ class _BooksMixin:
                     None,
                     None,
                     library,
-                    create=True,
+                    create=not adopted,
+                    adopted=adopted,
                 )
             )
         return True
