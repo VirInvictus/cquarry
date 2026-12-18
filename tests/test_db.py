@@ -3208,6 +3208,169 @@ class TestFormatHashAndMetadata(unittest.TestCase):
             self.assertEqual(meta["mtime"].tzinfo, UTC)
 
 
+class TestFormatsBulk(unittest.TestCase):
+    """get_formats_bulk: stored per-format rows for many books (#139).
+
+    The fixture pins the two values the API must never confuse: the
+    STORED ``data.uncompressed_size`` (what the reader returns) and the
+    file's real byte count on disk (what only format_metadata measures).
+    """
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.db_path = os.path.join(self.temp_dir, "metadata.db")
+        conn = sqlite3.connect(self.db_path)
+        conn.execute(
+            "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, sort TEXT,"
+            " author_sort TEXT, timestamp TEXT, pubdate TEXT, last_modified TEXT,"
+            " series_index REAL, path TEXT, has_cover INTEGER)"
+        )
+        conn.executemany(
+            "INSERT INTO books (id, title, sort, path, has_cover) VALUES (?,?,?,?,1)",
+            [
+                (1, "Multi Book", "Multi Book", "Auth A/Multi Book (1)"),
+                (2, "Solo Book", "Solo Book", "Auth A/Solo Book (2)"),
+                (3, "Bare Book", "Bare Book", "Auth A/Bare Book (3)"),
+                (4, "Poison Book", "Poison Book", "Auth A/Poison Book (4)"),
+            ],
+        )
+        conn.execute(
+            "CREATE TABLE data (id INTEGER PRIMARY KEY, book INTEGER, format TEXT,"
+            " uncompressed_size INTEGER, name TEXT)"
+        )
+        conn.executemany(
+            "INSERT INTO data (book, format, name, uncompressed_size) VALUES (?,?,?,?)",
+            [
+                (1, "EPUB", "multi", 1111),
+                (1, "PDF", "multi", 2222),
+                (1, "MOBI", "multi", 3333),
+                (2, "epub", "solo", 4444),
+                # A NULL format value and an unresolvable catalogued name:
+                # both rows must be skipped, not raised over.
+                (2, None, "solo", 1),
+                (4, "EPUB", "", 5555),
+            ],
+        )
+        conn.commit()
+        conn.close()
+        # Book 1's EPUB exists with a byte count that deliberately differs
+        # from the stored 1111; book 2's file does not exist at all.
+        d1 = os.path.join(self.temp_dir, "Auth A", "Multi Book (1)")
+        os.makedirs(d1)
+        self.epub = os.path.join(d1, "multi.epub")
+        with open(self.epub, "wb") as f:
+            f.write(b"x" * 100)
+
+    def tearDown(self):
+        shutil.rmtree(self.temp_dir)
+
+    def test_bulk_mirrors_per_book_reader(self):
+        with CalibreDB(self.db_path) as db:
+            bulk = db.get_formats_bulk()
+            # Formatless book 3 and poison-named book 4 are absent.
+            self.assertEqual(set(bulk), {1, 2})
+            for book_id in bulk:
+                self.assertEqual(bulk[book_id], db.get_formats(book_id))
+            self.assertEqual(sorted(bulk[1]), ["EPUB", "MOBI", "PDF"])
+            # Lowercase-catalogued rows key uppercase, like the per-book read;
+            # the NULL-format row is skipped.
+            self.assertEqual(sorted(bulk[2]), ["EPUB"])
+
+    def test_unresolvable_rows_skipped_not_raised(self):
+        # The bulk contract is "paths where available": book 4's empty
+        # catalogued name is skipped wholesale (the book drops out), while
+        # the per-book reader raises for its own book's row.
+        with CalibreDB(self.db_path) as db:
+            self.assertNotIn(4, db.get_formats_bulk())
+            with self.assertRaises(ValueError):
+                db.get_formats(4)
+            # A scoped selection still answers over a library that carries
+            # the poison row.
+            self.assertEqual(db.get_formats_bulk([4]), {})
+            self.assertEqual(sorted(db.get_formats_bulk([1, 4])), [1])
+
+    def test_outer_map_copied_on_return(self):
+        # Mutating the returned outer map must not corrupt later reads
+        # (get_all_books's copy-the-container direction; inner per-book
+        # maps are shared, like get_all_books's rows).
+        with CalibreDB(self.db_path) as db:
+            whole = db.get_formats_bulk()
+            whole.clear()
+            self.assertEqual(sorted(db.get_formats_bulk()), [1, 2])
+            scoped = db.get_formats_bulk([1])
+            scoped.clear()
+            self.assertIn(1, db.get_formats_bulk([1]))
+
+    def test_stored_size_not_disk_size(self):
+        with CalibreDB(self.db_path) as db:
+            rows = db.get_formats_bulk()
+        self.assertEqual(rows[1]["EPUB"]["size_bytes"], 1111)
+        # The on-disk file is a different size; the file's presence must not
+        # sway the stored answer.
+        self.assertEqual(os.path.getsize(self.epub), 100)
+        self.assertEqual(rows[1]["EPUB"]["path"], self.epub)
+        # No file on disk still reads the stored count.
+        self.assertEqual(rows[2]["EPUB"]["size_bytes"], 4444)
+        self.assertEqual(
+            rows[2]["EPUB"]["path"],
+            os.path.join(self.temp_dir, "Auth A", "Solo Book (2)", "solo.epub"),
+        )
+
+    def test_scoped_selection(self):
+        with CalibreDB(self.db_path) as db:
+            whole = db.get_formats_bulk()
+            self.assertEqual(db.get_formats_bulk([1]), {1: whole[1]})
+            self.assertEqual(db.get_formats_bulk([2, 1]), {1: whole[1], 2: whole[2]})
+            self.assertEqual(db.get_formats_bulk([1, 999]), {1: whole[1]})
+            self.assertEqual(db.get_formats_bulk([999]), {})
+            self.assertEqual(db.get_formats_bulk([]), {})
+
+    def test_query_count_and_cache(self):
+        with CalibreDB(self.db_path) as db:
+            statements: list[str] = []
+            db.conn.set_trace_callback(statements.append)
+            db.get_formats_bulk()
+            self.assertEqual(len(statements), 1)
+            db.conn.set_trace_callback(None)
+            # Warm cache: whole-library and scoped repeats read nothing.
+            statements.clear()
+            db.conn.set_trace_callback(statements.append)
+            db.get_formats_bulk()
+            db.get_formats_bulk([1])
+            self.assertEqual(len(statements), 0)
+            db.conn.set_trace_callback(None)
+            db.refresh()
+            statements.clear()
+            db.conn.set_trace_callback(statements.append)
+            db.get_formats_bulk([2])
+            self.assertEqual(len(statements), 1)
+            db.conn.set_trace_callback(None)
+
+    def test_legacy_schema_size_none(self):
+        legacy = os.path.join(self.temp_dir, "legacy", "metadata.db")
+        os.makedirs(os.path.dirname(legacy))
+        conn = sqlite3.connect(legacy)
+        conn.execute(
+            "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, sort TEXT,"
+            " author_sort TEXT, timestamp TEXT, pubdate TEXT, last_modified TEXT,"
+            " series_index REAL, path TEXT, has_cover INTEGER)"
+        )
+        conn.execute(
+            "INSERT INTO books (id, title, sort, path) VALUES (1, 'T', 'T', 'a/T (1)')"
+        )
+        conn.execute(
+            "CREATE TABLE data (id INTEGER PRIMARY KEY, book INTEGER, format TEXT,"
+            " name TEXT)"
+        )
+        conn.execute("INSERT INTO data (book, format, name) VALUES (1, 'EPUB', 't')")
+        conn.commit()
+        conn.close()
+        with CalibreDB(legacy) as db:
+            bulk = db.get_formats_bulk()
+            self.assertEqual(bulk[1]["EPUB"]["size_bytes"], None)
+            self.assertEqual(bulk[1], db.get_formats(1))
+
+
 class TestBooksByDateBuckets(unittest.TestCase):
     """books_by_year / books_by_month over any date field (1.25, Phase 16)."""
 

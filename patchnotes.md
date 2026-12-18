@@ -1,3 +1,13 @@
+## v2.10.0 (2026-12-17): Expose stored per-format sizes in a bulk reader
+
+- Add `CalibreDB.get_formats_bulk(book_ids=None)`, the bulk shape of
+  `get_formats()`: one `{book_id: {FMT: {path, size_bytes, name}}}` map
+  over a single cached SQL read, whole-library or scoped to
+  caller-selected book IDs (#139).
+- Keep the per-book value shape and stored-size semantics so audit size
+  checks reuse their existing comparisons: `size_bytes` is the
+  catalogue's stored uncompressed size, never a disk measurement (#139).
+
 ## v2.9.1 (2026-12-16): Keep annotation reads and disk checks compatible with scoped catalogues
 
 - Keep annotation exports and filtered reads compatible with reader overrides

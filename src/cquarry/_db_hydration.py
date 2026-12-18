@@ -698,6 +698,76 @@ class _HydrationMixin:
             }
         return out
 
+    def get_formats_bulk(
+        self, book_ids: Sequence[int] | None = None
+    ) -> dict[int, dict[str, dict[str, Any]]]:
+        """Stored per-format rows for many books in one map (issue #139):
+        ``{book_id: {FMT: {path, size_bytes, name}}}``.
+
+        The bulk shape of :meth:`get_formats`: each per-book value is
+        what the per-book reader returns for that book, so a consumer's
+        existing checks port verbatim (CalibreQuarry's audit size
+        comparison). ``size_bytes`` is the STORED
+        ``data.uncompressed_size`` -- never the file's real size (pair
+        with :meth:`format_metadata` when the on-disk byte count is
+        wanted). ``path`` follows Calibre's storage layout from the
+        original DB location; rows whose catalogued path cannot be
+        resolved (empty name, unsafe book directory) are skipped, as
+        :meth:`format_path_index` skips them -- the one divergence from
+        the per-book reader, which raises for its own book's invalid row,
+        because a bulk pass answers with every resolvable row ("where
+        available") instead of failing a whole selection over one legacy
+        row. Rows with an empty format value are skipped too, and books
+        left with no rows, unknown book IDs included, are absent (no
+        empty inner maps). ``book_ids=None`` means the whole library; a
+        sequence scopes the result, and an empty sequence answers ``{}``.
+        One SQL read feeds every call shape, cached like
+        :meth:`format_path_index` (the database is read-only and the
+        connection short-lived); the outer map is copied on return, the
+        inner per-book maps shared with later reads, as
+        :meth:`get_all_books` shares its rows. ``refresh()`` clears the
+        cache.
+        """
+        if self._format_rows_cache is None:
+            root = os.path.dirname(os.path.abspath(self.db_path))
+            try:
+                rows = self.conn.execute(
+                    "SELECT d.book AS book, b.path AS book_path, d.format AS fmt,"
+                    " d.name AS name, d.uncompressed_size AS size"
+                    " FROM data d JOIN books b ON b.id = d.book"
+                ).fetchall()
+            except sqlite3.OperationalError:
+                rows = self.conn.execute(
+                    "SELECT d.book AS book, b.path AS book_path, d.format AS fmt,"
+                    " d.name AS name, NULL AS size"
+                    " FROM data d JOIN books b ON b.id = d.book"
+                ).fetchall()
+            built: dict[int, dict[str, dict[str, Any]]] = {}
+            for row in rows:
+                fmt = row["fmt"]
+                if not fmt:
+                    continue
+                try:
+                    path = _format_file_path(
+                        _book_directory(root, row["book_path"]), row["name"], fmt
+                    )
+                except ValueError:
+                    continue
+                built.setdefault(row["book"], {})[fmt.upper()] = {
+                    "path": path,
+                    "size_bytes": row["size"],
+                    "name": row["name"],
+                }
+            self._format_rows_cache = built
+        if book_ids is None:
+            return dict(self._format_rows_cache)
+        wanted = set(book_ids)
+        return {
+            book: rows
+            for book, rows in self._format_rows_cache.items()
+            if book in wanted
+        }
+
     def get_cover_path(self, book_id: int, verify: bool = True) -> str | None:
         """Resolve a book's cover image path (``cover.jpg`` only).
 
