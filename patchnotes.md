@@ -1,3 +1,12 @@
+## v2.12.1 (2026-12-18): Complete the separator's rollup twin
+
+- Give `CalibreDB.tag_rollup_ids()` the `sep` parameter its helper twin
+  received in 2.12.0, completing issue #147's rollup half: implied path
+  nodes now build under the tags category's hierarchy separator, so an
+  id-set browser agrees with separator-aware search by construction
+  (#147, caught by the downstream cascade check as Carrel's adoption
+  path).
+
 ## v2.12.0 (2026-12-18): Let hierarchical categories choose their level separator
 
 - Mirror Calibre 9.21's per-field configurable hierarchy separator

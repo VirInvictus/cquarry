@@ -78,6 +78,7 @@ Standing rules for any lane, unchanged by the reopen:
 | Catalogue path guards | Poisoned metadata.db paths/formats blanked or skipped in the cache, refused at the registrars (#143) | 2026-12-18 | v2.10.1 |
 | Reserved label refusal | `_index` custom column labels refused at creation, upstream 9.21 parity (#146) | 2026-12-18 | v2.11.0 |
 | Hierarchy separators | Per-category level separator threaded through search, categories, and the tree helpers (#147) | 2026-12-18 | v2.12.0 |
+| Rollup twin separator | `tag_rollup_ids` gained `sep=`, completing #147's rollup half (#147) | 2026-12-18 | v2.12.1 |
 
 ## The parity program (defined 2026-09-29)
 
