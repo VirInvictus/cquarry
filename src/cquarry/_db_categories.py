@@ -419,12 +419,9 @@ class _CategoriesMixin:
             if isinstance(raw_hier, (list, tuple, set, frozenset))
             else frozenset()
         )
-        raw_seps = self.get_preference("categories_hierarchy_separators")
-        hier_separators: dict[str, str] = {}
-        if isinstance(raw_seps, dict):
-            for k, v in raw_seps.items():
-                if isinstance(v, str) and v:
-                    hier_separators[str(k)] = v
+        # Upstream's filtered map (issue #147): vocabulary separators only,
+        # keyed by the categories actually listed as hierarchical.
+        hier_separators = self.get_hierarchy_separators()
         raw_articles = self.get_preference("per_language_title_sort_articles")
         ts_articles = raw_articles if isinstance(raw_articles, dict) else None
         raw_order = self.get_preference("title_series_sorting")

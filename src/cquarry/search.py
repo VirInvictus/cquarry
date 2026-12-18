@@ -14,6 +14,9 @@ Coverage:
     ``..`` (component) matching under ``=``, e.g. ``tags:=..SciFi`` matches
     the ``Fic.SciFi`` component exactly (components are stripped, so
     ``authors:=..Cherryh`` matches ``C.J. Cherryh``'s last component too).
+    The component boundary is the location's hierarchy separator (the
+    ``categories_hierarchy_separators`` map, provider hook or explicit
+    ``SearchEngine(hierarchy_separators=...)``; default dot, issue #147).
   - Multi-valued count operator: ``tags:#>3``, ``authors:#=2``, and
     ``identifiers:#<5`` compare the number of values in a multi-valued field.
   - Field locations: title, title_sort, authors/author, author_sort, series,
@@ -64,7 +67,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import Any, Protocol
 
-from cquarry.helpers import SENTINEL_DATE_PREFIXES
+from cquarry.helpers import DEFAULT_HIERARCHY_SEPARATOR, SENTINEL_DATE_PREFIXES
 
 # --- Match kinds ---
 CONTAINS = 0
@@ -528,25 +531,34 @@ def _matchkind(query: str) -> tuple[int, str]:
     return kind, query
 
 
-def _match_equals_folded(query: str, value: str) -> bool:
+def _match_equals_folded(
+    query: str, value: str, sep: str = DEFAULT_HIERARCHY_SEPARATOR
+) -> bool:
     if query.startswith(".."):
         return value == query[1:] or query[2:] in (
-            part.strip() for part in value.split(".") if part.strip()
+            part.strip() for part in value.split(sep) if part.strip()
         )
     if query.startswith("."):
         root = query[1:]
-        return value == root or value.startswith(root + ".")
+        return value == root or value.startswith(root + sep)
     return value == query
 
 
 def _match_text(
-    query: str, values: list[str], kind: int, *, folded_query: str | None = None
+    query: str,
+    values: list[str],
+    kind: int,
+    *,
+    folded_query: str | None = None,
+    sep: str = DEFAULT_HIERARCHY_SEPARATOR,
 ) -> bool:
     """Match a (single- or multi-valued) plain text field.
 
     Under ``=`` exact match, Calibre's leading-dot modifiers apply to every
     text field: ``.foo`` matches the subtree rooted at ``foo`` and ``..foo``
-    matches a single dot-delimited *component* exactly.
+    matches a single *component* exactly, where the component boundary is
+    the field's hierarchy separator (the default dot, or the category's
+    ``categories_hierarchy_separators`` entry, issue #147).
     """
     if kind == REGEXP:
         pat = _compiled_regex(query)
@@ -556,7 +568,7 @@ def _match_text(
     for v in values:
         fv = _fold(v)
         if kind == EQUALS:
-            if _match_equals_folded(q, fv):
+            if _match_equals_folded(q, fv, sep):
                 return True
         else:  # CONTAINS / ACCENT both fold accents here
             if q in fv:
@@ -565,13 +577,20 @@ def _match_text(
 
 
 def _match_hier(
-    query: str, values: list[str], kind: int, *, folded_query: str | None = None
+    query: str,
+    values: list[str],
+    kind: int,
+    *,
+    folded_query: str | None = None,
+    sep: str = DEFAULT_HIERARCHY_SEPARATOR,
 ) -> bool:
     """Match a hierarchical tag field.
 
-    Default (contains): anchored — ``Foo`` matches ``Foo`` and ``Foo.*``.
-    ``=`` exact: strict equality, with Calibre's leading-``.`` / ``..`` rules.
-    ``~`` regex / ``^`` accent: applied to the tag name directly.
+    Default (contains): anchored — ``Foo`` matches ``Foo`` and its
+    subcategories, where the child boundary is the field's hierarchy
+    separator (issue #147). ``=`` exact: strict equality, with Calibre's
+    leading-``.`` / ``..`` rules over the same separator. ``~`` regex /
+    ``^`` accent: applied to the tag name directly.
     """
     if kind == REGEXP:
         pat = _compiled_regex(query)
@@ -581,13 +600,13 @@ def _match_hier(
     for v in values:
         fv = _fold(v)
         if kind == EQUALS:
-            if _match_equals_folded(q, fv):
+            if _match_equals_folded(q, fv, sep):
                 return True
         elif kind == ACCENT:
             if q in fv:
                 return True
         else:  # CONTAINS -> anchored hierarchical (cquarry invariant)
-            if fv == q or fv.startswith(q + "."):
+            if fv == q or fv.startswith(q + sep):
                 return True
     return False
 
@@ -951,9 +970,33 @@ def _present(value: Any) -> bool:
 class SearchEngine:
     """Evaluate Calibre search expressions against a MetadataProvider."""
 
-    def __init__(self, provider: MetadataProvider):
+    def __init__(
+        self,
+        provider: MetadataProvider,
+        hierarchy_separators: dict[str, str] | None = None,
+    ):
         self.provider = provider
         self._custom = provider.custom_locations()
+        # Per-category hierarchy separators (Calibre 9.21's
+        # categories_hierarchy_separators preference, issue #147): the
+        # level separator each hierarchical category's values use, read
+        # from the optional provider hook like the preference maps above;
+        # an explicit map overrides. Locations outside the map keep the
+        # default dot behavior, so every existing query is unchanged.
+        if hierarchy_separators is not None:
+            seps = hierarchy_separators
+        else:
+            hook = getattr(provider, "hierarchy_separators", None)
+            seps = hook() if callable(hook) else {}
+        self._hierarchy_separators: dict[str, str] = (
+            {
+                str(k): v
+                for k, v in seps.items()
+                if isinstance(k, str) and isinstance(v, str) and v
+            }
+            if isinstance(seps, dict)
+            else {}
+        )
         # Grouped search terms (Calibre's preferences key of the same name):
         # group name -> member locations. Optional provider hook — standalone
         # providers simply don't define it and get no groups.
@@ -997,6 +1040,13 @@ class SearchEngine:
             | set(self._grouped)
             | {f"@{name}" for name in self._user_cats}
         )
+
+    def hierarchy_separator(self, location: str) -> str:
+        """The level separator one location's hierarchical values use.
+
+        Locations outside the separator map keep the default dot, exactly
+        like upstream's ``hierarchy_separator`` (issue #147)."""
+        return self._hierarchy_separators.get(location, DEFAULT_HIERARCHY_SEPARATOR)
 
     def compile(self, expr: str) -> CompiledQuery:
         """Parse and statically validate a search expression without hydrating books."""
@@ -1411,10 +1461,13 @@ class SearchEngine:
             }
         matcher = _match_hier if datatype == DT_HIER else _match_text
         folded = _fold(q) if kind != REGEXP else None
+        # The location's hierarchy separator (issue #147): the level
+        # boundary for the =./=.. exact forms and the anchored child rule.
+        sep = self.hierarchy_separator(location)
         return {
             b
             for b in candidates
-            if matcher(q, self._values(b, location), kind, folded_query=folded)
+            if matcher(q, self._values(b, location), kind, folded_query=folded, sep=sep)
         }
 
     def _match_numeric(self, location, datatype, query, candidates) -> set[int]:
@@ -1622,8 +1675,17 @@ class SearchEngine:
                         break
                     continue
                 vals = self._values(b, loc)
-                # 'all' treats every field as plain substring text
-                if _match_text(q, vals, kind, folded_query=q_folded):
+                # 'all' treats every field as plain substring text; the
+                # =./=.. forms still follow the location's hierarchy
+                # separator (upstream's ub_match passes it per location,
+                # issue #147).
+                if _match_text(
+                    q,
+                    vals,
+                    kind,
+                    folded_query=q_folded,
+                    sep=self.hierarchy_separator(loc),
+                ):
                     out.add(b)
                     break
             else:

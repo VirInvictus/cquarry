@@ -77,6 +77,7 @@ Standing rules for any lane, unchanged by the reopen:
 | Bulk format sizes | Stored per-format rows in one keyed map for audit size checks (#139) | 2026-12-17 | v2.10.0 |
 | Catalogue path guards | Poisoned metadata.db paths/formats blanked or skipped in the cache, refused at the registrars (#143) | 2026-12-18 | v2.10.1 |
 | Reserved label refusal | `_index` custom column labels refused at creation, upstream 9.21 parity (#146) | 2026-12-18 | v2.11.0 |
+| Hierarchy separators | Per-category level separator threaded through search, categories, and the tree helpers (#147) | 2026-12-18 | v2.12.0 |
 
 ## The parity program (defined 2026-09-29)
 

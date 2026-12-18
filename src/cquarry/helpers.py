@@ -406,6 +406,43 @@ def safe_data_relpath(relpath: str, *, strict: bool = False) -> list[str] | None
     return parts
 
 
+# The hierarchy-separator vocabulary (upstream Calibre 9.21,
+# 336434912a): a few strings rare in names, none containing the comma that
+# separates multi-value items or a character special in searches. The
+# spaced forms allow values such as "FICTION / Fantasy / Urban".
+DEFAULT_HIERARCHY_SEPARATOR = "."
+HIERARCHY_SEPARATORS = (".", "/", " / ", ">", " > ", "|", " | ")
+
+
+def hierarchy_separators_from_pref(val: object) -> dict[str, str]:
+    """The valid entries of the ``categories_hierarchy_separators``
+    preference: string keys whose value is a vocabulary separator other
+    than the default (upstream's ``hierarchy_separators_from_pref``)."""
+    if not isinstance(val, dict):
+        return {}
+    return {
+        k: v
+        for k, v in val.items()
+        if isinstance(k, str)
+        and v in HIERARCHY_SEPARATORS
+        and v != DEFAULT_HIERARCHY_SEPARATOR
+    }
+
+
+def hierarchy_components(
+    name: str, sep: str = DEFAULT_HIERARCHY_SEPARATOR
+) -> list[str]:
+    """Split one hierarchical value into its levels.
+
+    A value that does not form a clean hierarchy under ``sep`` (leading or
+    trailing separator, empty levels, or a round-trip mismatch) is one
+    single level (upstream's ``hierarchy_components``)."""
+    components = [t.strip() for t in name.split(sep) if t.strip()]
+    if not components or sep.join(components) != name:
+        return [name]
+    return components
+
+
 def is_safe_book_path(path: object) -> bool:
     """True when ``path`` is a relative path that stays inside the folder it
     is joined to on every platform (upstream's ``is_safe_book_path``,
@@ -637,30 +674,32 @@ def strip_html(html: str | None) -> str:
     return "\n".join(line for line in lines if line)
 
 
-def tags_to_tree(tags: list[str]) -> dict[str, Any]:
-    """Build a nested tree from dot-delimited hierarchical tags.
+def tags_to_tree(tags: list[str], sep: str = ".") -> dict[str, Any]:
+    """Build a nested tree from hierarchical tags.
 
     ``["Fiction.Science Fiction.Space", "Fiction.Fantasy", "NonFic"]`` becomes
     ``{"Fiction": {"Science Fiction": {"Space": {}}, "Fantasy": {}},
       "NonFic": {}}`` — ready for TreeView rendering or pretty printing.
+    ``sep`` (since 2.12.0, issue #147) is the category's hierarchy
+    separator; the default keeps the dot shape every consumer ships.
     """
     tree: dict[str, Any] = {}
     for tag in tags or []:
         node = tree
-        parts = [p for p in str(tag).split(".") if p]
+        parts = [p for p in str(tag).split(sep) if p]
         for part in parts:
             node = node.setdefault(part, {})
     return tree
 
 
-def _tag_prefixes(tag: str) -> Iterator[str]:
-    parts = [part for part in str(tag).split(".") if part]
+def _tag_prefixes(tag: str, sep: str = ".") -> Iterator[str]:
+    parts = [part for part in str(tag).split(sep) if part]
     for end in range(1, len(parts) + 1):
-        yield ".".join(parts[:end])
+        yield sep.join(parts[:end])
 
 
-def tag_rollup(counts: dict[str, int]) -> dict[str, int]:
-    """Roll up leaf/partial dot-path counts into subtree totals.
+def tag_rollup(counts: dict[str, int], sep: str = ".") -> dict[str, int]:
+    """Roll up leaf/partial path counts into subtree totals.
 
     Every node in the output carries its own count plus everything below it,
     the subtree total sidebars display: ``{"Fic.Fantasy": 3,
@@ -669,11 +708,13 @@ def tag_rollup(counts: dict[str, int]) -> dict[str, int]:
     Carrel's category union rule, so adopting the helper is render-identical
     for both. (The Phase 9 roadmap's example showed the keyed node keeping
     its bare 3; that example was corrected when this shipped.) The tree
-    itself stays with :func:`tags_to_tree`.
+    itself stays with :func:`tags_to_tree`. ``sep`` (since 2.12.0,
+    issue #147) is the category's hierarchy separator; the default keeps
+    the dot shape.
     """
     out: dict[str, int] = {}
     for path, n in (counts or {}).items():
-        for key in _tag_prefixes(path):
+        for key in _tag_prefixes(path, sep):
             out[key] = out.get(key, 0) + n
     return out
 

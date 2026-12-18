@@ -3,7 +3,7 @@
 The full per-method reference. The [README](README.md) keeps the hero, the
 quick-starts, and the search grammar; everything callable lives here.
 
-**Version:** 2.11.0
+**Version:** 2.12.0
 
 ## Public API
 
@@ -73,6 +73,7 @@ with CalibreDB("/path/to/metadata.db") as db:
 | `backup_to(dest)` | `str` | Copy `metadata.db` to `dest` as one consistent snapshot via sqlite3's backup API (since 1.23.0; a file copy of main+`-wal`+`-shm` can tear when Calibre checkpoints mid-copy). Creates or atomically replaces `dest` after a successful copy and returns its absolute path. An existing backup survives a failed copy. Refuses the source database and destinations with SQLite journal or WAL files. On a locked-DB snapshot connection, the snapshot is what gets copied. Accepts a string or an `os.PathLike[str]` destination. |
 | `external_changes_detected()` | `bool` | True when another connection has committed writes to this database file since this connection last looked (since 1.23.0, via `PRAGMA data_version`): the cheap staleness token for long-lived holders -- poll it and call `refresh()` only on True. Stays True until `refresh()` re-primes the baseline; on a snapshot connection it can never answer True (the copy is isolated), which is that boundary's reminder to reopen. |
 | `get_entities(kind)` | `list[dict[str, Any]]` | Entity rows for `authors` / `series` / `publishers` / `tags` / `languages` / `ratings`: `{id, name, sort, link, count}`, name-sorted (ratings carry the half-star integer as `name`). Raises `ValueError` for unknown kinds. |
+| `get_hierarchy_separators()` / `hierarchy_separators()` | `dict[str, str]` | Hierarchical categories mapped to their level separator (since 2.12.0, issue #147; upstream 9.21's `cache.hierarchy_separators()` shape): only the categories in `categories_using_hierarchy` appear, separators filtered to the `HIERARCHY_SEPARATORS` vocabulary and defaulting to `.`. `hierarchy_separators()` is the MetadataProvider hook `SearchEngine` reads at construction (an explicit `SearchEngine(hierarchy_separators=...)` map overrides); the map drives the `=.x`/`=..x` exact forms, the anchored child rule, and `get_categories()`' hierarchy ordering. |
 | `get_preference(key, default=None)` | `Any` | Typed read of any Calibre preference from the `preferences` table (JSON decoded where it parses). |
 | `get_field_metadata()` | `dict[str, Any]` | The rich `field_metadata` preference: per-custom-column GUI metadata keyed by label. |
 | `get_grouped_search_terms()` | `dict[str, list[str]]` | Grouped search terms driving `GroupName:query` expansion in the search engine. |
@@ -385,7 +386,7 @@ print(cquarry.__version__)  # the release version, e.g. "2.3.0"
 | `set_metadata_from_opf(book_id, opf_source, *, cover=None, allow_case_change=False)` | `bool` | Apply supplied fields and matching custom columns in one batch. Retain the destination UUID. Cover paths from a supplied OPF file must stay below its directory. |
 | `reindex_annotations(book_ids=None)` | `int` | Rebuild both annotation FTS5 indexes from the annotations table in one transaction. `book_ids` scopes the count returned. An empty list skips the rebuild and returns 0. Raises `ValueError` if either index is missing. |
 | `maintain(*, vacuum=True, analyze=True, integrity_check=False, include_fts=True)` | `dict[str, Any]` | Vacuum / analyze / integrity-check the library DB and its attached FTS sidecar (since 1.24.0, upstream `backend.py` `vacuum` plus the two statements calibredb users run by hand; the notes DB stays out of scope). Returns `{vacuumed, analyzed, fts_attached, integrity_check, fts_integrity_check}`; the check rows are `["ok"]` on a healthy file and `None` when not requested. Raises `RuntimeError` inside `batch()` or mid-transaction (VACUUM cannot run in a transaction). |
-| `set_preference(key, value, *, validate=False)` | `bool` | Typed upsert of one search-grammar preference row (since 1.24.0): `saved_searches`, `virtual_libraries`, `user_categories`, `grouped_search_terms` (each validated by key before anything lands), or `fts_enabled` (bool). Pass `validate=True` (since 2.2.0) to compile-check `virtual_libraries` or `saved_searches` expressions and reject syntax or cycle errors. Stored as one JSON row in Calibre's shape; an equal payload is an honest False. |
+| `set_preference(key, value, *, validate=False)` | `bool` | Typed upsert of one search-grammar preference row (since 1.24.0): `saved_searches`, `virtual_libraries`, `user_categories`, `grouped_search_terms` (each validated by key before anything lands), or `categories_using_hierarchy` (a list of category names), `categories_hierarchy_separators` (category -> separator from `HIERARCHY_SEPARATORS`, since 2.12.0, issue #147), `fts_enabled` (bool). Pass `validate=True` (since 2.2.0) to compile-check `virtual_libraries` or `saved_searches` expressions and reject syntax or cycle errors. Stored as one JSON row in Calibre's shape; an equal payload is an honest False. |
 | `saved_search_add(name, expression, *, validate=False)` / `saved_search_delete(name)` / `saved_search_rename(old_name, new_name)` | `bool` | Single-entry saved-search mutations (since 1.24.0, the calibredb `saved_searches` parity item): add is a stripped upsert (with optional `validate=True` since 2.2.0), delete pops the exact stored spelling (an unknown name is an honest False), rename resolves case-insensitively to the stored spelling and REFUSES to overwrite an existing name where upstream silently overwrites. |
 | `virtual_library_add(name, expression, *, replace=False, validate=True)` / `virtual_library_rename(old_name, new_name)` / `virtual_library_delete(name)` / `virtual_libraries_delete(names)` | `bool` / `int` | Single-entry and multi-entry virtual-library mutations (since 2.2.0): enforce non-empty names and the `*`-prefix guard, refuse overwrites unless `replace=True`, statically validate syntax and cycle safety when `validate=True`, and synchronize `virtual_lib_on_startup`, `virt_libs_order`, and `virt_libs_hidden` inside the same transaction. `virtual_libraries_delete(names)` fails loudly if any name is missing and returns the deleted count. |
 | `create_custom_column(label, name, datatype, *, is_multiple=False, editable=True, display=None)` | `int` | Create a custom column with upstream's exact DDL (since 1.20.0); returns the column number. Label rules are upstream's (lowercase word chars, letter first); since 2.11.0 (issue #146) a label ending in `_index` raises `ValueError` outright, exactly like Calibre 9.21's `create_custom_column` and calibredb (the suffix is reserved for a series column's `#<label>_index` index location and a column under one can leave the library unable to reopen). The former `strict` opt-in flag is removed: the refusal is unconditional, and pre-existing `_index` columns still read. Because `clone_library()` and `restore_database()` rebuild column schema through this creator, they refuse the same way for a library holding a live legacy `_index` column (upstream 9.21's restore path behaves identically). |
@@ -651,6 +652,15 @@ writes `@Name:true`); groups and real fields win over same-named categories; unk
   every platform; `cquarry.helpers.is_safe_file_name(name)` is True when a
   value is a single safe path component. Upstream's 9.21 guard shapes,
   shared by the cache blanking/skipping and the format-row registrars.
+- `cquarry.helpers.DEFAULT_HIERARCHY_SEPARATOR` (`"."`) and
+  `cquarry.helpers.HIERARCHY_SEPARATORS` (the `(".", "/", " / ", ">", " > ", "|", " | ")`
+  vocabulary) drive the per-category hierarchy separator (since 2.12.0,
+  issue #147). `cquarry.helpers.hierarchy_separators_from_pref(val)` filters
+  a stored `categories_hierarchy_separators` payload to its valid entries,
+  and `cquarry.helpers.hierarchy_components(name, sep)` splits one
+  hierarchical value into its levels (a non-clean value is one single
+  level), both upstream 9.21's shapes. `tags_to_tree(tags, sep=".")` and
+  `tag_rollup(counts, sep=".")` accept the category's separator.
 - `cquarry.search.BOOL_TRUE_WORDS` and `BOOL_FALSE_WORDS` expose the accepted
   true and false vocabulary for boolean fields.
 - `cquarry.annotations.NO_CFI` is the fallback path for unsortable annotations.
