@@ -18,6 +18,7 @@ from cquarry.helpers import (
     _construct_path_name,
     _contained_path,
     _format_file_path,
+    is_safe_file_name,
     sniff_image_format,
 )
 
@@ -40,6 +41,25 @@ def _construct_file_name(title: str, author: str, extlen: int) -> str:
     if not name:
         name = _ascii_filename("Unknown")
     return name
+
+
+def _reject_unsafe_format_parts(fmt: str, name: str) -> None:
+    """Refuse a format value or filename stem that is not a single safe
+    path component (upstream's ``add_format`` guard, Calibre 9.21
+    934dbc1af3: ``is_safe_file_name('x.' + fmt)``).
+
+    ``data.format`` and ``data.name`` are joined as ``<name>.<fmt.lower()>``
+    under the book directory by every reader, so a traversal component
+    stored here would point reads outside the library; the read side
+    already refuses such rows, and the write side must not create them
+    (#143). The ``:`` check is cquarry's own read-side rule
+    (``_format_file_path`` refuses Windows alternate-data-stream spellings
+    that upstream's single-component predicate lets through)."""
+    for label, value, probe in (("format", fmt, f"x.{fmt}"), ("name", name, name)):
+        if not is_safe_file_name(probe):
+            raise ValueError(f"Invalid {label}: {value!r}")
+        if ":" in value:
+            raise ValueError(f"Invalid {label}: {value!r}")
 
 
 def _reject_extension_name(fmt: str, name: str) -> None:

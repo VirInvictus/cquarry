@@ -1,3 +1,22 @@
+## v2.10.1 (2026-12-18): Guard catalogue paths from library-folder escape
+
+- Mirror upstream Calibre 9.21's path-traversal fix (934dbc1af3) for
+  libraries opened from a damaged or hostile metadata.db: catalogue
+  values that would resolve outside the library folder never enter the
+  shared cache, and the format-row registrars refuse traversal values
+  (#143).
+- Blank an unsafe `books.path` and skip an unsafe `data.format` row in
+  `get_all_books()` and `get_book()`, exactly like upstream's table-load
+  guards: the book reads as pathless, integrity and export consumers
+  inherit clean values (#143).
+- Raise `ValueError` from `add_format()` and `set_format()` on a format
+  value or filename stem that is not a single safe path component,
+  matching upstream's `add_format` guard (#143).
+- Keep the documented read contracts: the per-book getters keep raising
+  on their own book's unresolvable rows and the bulk readers keep
+  skipping them (§5.23); new on-disk canary tests prove no read, copy,
+  or export path resolves outside the library (#143).
+
 ## v2.10.0 (2026-12-17): Expose stored per-format sizes in a bulk reader
 
 - Add `CalibreDB.get_formats_bulk(book_ids=None)`, the bulk shape of

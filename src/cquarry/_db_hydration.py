@@ -25,6 +25,8 @@ from cquarry.helpers import (
     _data_directory,
     _format_file_path,
     _tag_prefixes,
+    is_safe_book_path,
+    is_safe_file_name,
     isbn_normalize,
     safe_data_relpath,
     strip_html,
@@ -371,6 +373,12 @@ class _HydrationMixin:
                 "SELECT book, format, NULL AS size FROM data"
             )
         for book_id, form, size in format_rows:
+            # A format value that cannot resolve to a single file component
+            # inside its book directory only comes from a damaged or
+            # malicious metadata.db (upstream 9.21's data-table guard,
+            # 934dbc1af3): skip the row instead of exposing the escape.
+            if form and not is_safe_file_name(f"x.{form}"):
+                continue
             fmap.setdefault(book_id, []).append(form)
             if size is not None:
                 smap[book_id] = smap.get(book_id, 0) + size
@@ -380,6 +388,12 @@ class _HydrationMixin:
         pmap = self._page_counts()
 
         for b in books:
+            # A catalogued book directory that would escape the library
+            # folder is blanked exactly like upstream's PathTable guard
+            # (934dbc1af3): the cache never hands the escape spelling to
+            # consumers, and the book reads as pathless (#143).
+            if b["path"] and not is_safe_book_path(b["path"]):
+                b["path"] = ""
             b["authors"] = amap.get(b["id"], [])
             b["author_sorts"] = asortmap.get(b["id"], [])
             b["author_links"] = alinkmap.get(b["id"], [])
@@ -484,6 +498,10 @@ class _HydrationMixin:
         if row is None:
             return None
         b = dict(row)
+        # The cache's escape guard (#143): a book directory that would
+        # leave the library folder reads as pathless here too.
+        if b["path"] and not is_safe_book_path(b["path"]):
+            b["path"] = ""
         try:
             cur.execute(
                 "SELECT a.name, a.sort, a.link FROM books_authors_link bal "
@@ -530,16 +548,32 @@ class _HydrationMixin:
                 (book_id,),
             ).fetchall()
         b["languages"] = [r["lang_code"] for r in lang_rows]
-        cur.execute("SELECT format FROM data WHERE book = ?", (book_id,))
-        b["formats"] = [r["format"] for r in cur.fetchall()]
+        # The cache's format guard (#143): the same skip get_all_books
+        # applies, so both row shapes agree on poisoned libraries, and the
+        # size sums only the kept rows.
         try:
-            srow = cur.execute(
-                "SELECT SUM(uncompressed_size) AS total FROM data WHERE book = ?",
+            fmt_rows = cur.execute(
+                "SELECT format, uncompressed_size FROM data WHERE book = ?",
                 (book_id,),
-            ).fetchone()
-            b["size"] = srow["total"] if srow is not None else None
+            ).fetchall()
         except sqlite3.OperationalError:
-            b["size"] = None  # very old schemas lack uncompressed_size
+            fmt_rows = [
+                {"format": r["format"], "uncompressed_size": None}
+                for r in cur.execute(
+                    "SELECT format FROM data WHERE book = ?", (book_id,)
+                ).fetchall()
+            ]
+
+        def _kept(row):
+            return not row["format"] or is_safe_file_name(f"x.{row['format']}")
+
+        b["formats"] = [r["format"] for r in fmt_rows if _kept(r)]
+        kept_sizes = [
+            r["uncompressed_size"]
+            for r in fmt_rows
+            if _kept(r) and r["uncompressed_size"] is not None
+        ]
+        b["size"] = sum(kept_sizes) if kept_sizes else None
         try:
             urow = cur.execute(
                 "SELECT uuid FROM books WHERE id = ?", (book_id,)
