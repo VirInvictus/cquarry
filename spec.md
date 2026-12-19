@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 2.15.0
+**Version:** 2.16.0
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -181,7 +181,11 @@ of `CalibreDB.get_format_path()` (same errors, same
 `<library>/<path>/<stem>.<ext>` build) reading through the writer's
 connection so callers inside a batch resolve uncommitted rows; the
 dry-run preview reports an adopt's file stage as an `adopt_format`
-operation.
+operation. Since 2.16.0 (issue #156) the write handle also carries the
+public book-directory reader `book_dir_path(book_id) -> str | None`
+(the `<library>/<books.path>` build; None for an unknown book or an
+empty path column -- the caller's distinction to make), retiring the
+last raw `SELECT path FROM books` read a write-lock consumer needed.
 
 **Read-side completeness (cquarry ≥ 1.6).** Every remaining table and view of the schema is surfaced: `get_feeds()` lists the news-recipe rows of `feeds`; `get_tag_browser_counts()` reads Calibre's own `tag_browser_*` views (custom columns rekeyed to `#label`, the ratings view's `rating` column aliased, and `tag_browser_series`'s `title_sort()` UDF supplied locally from `helpers` for the duration of the read, then removed) while skipping the `tag_browser_filtered_*` variants, which depend on Calibre's GUI-state `books_list_filter()` function; `get_entities()` gained a `ratings` kind (the `name` column carries the half-star integer as text); and both `get_all_books()` and `get_book()` rows now carry `uuid` and `identifiers` with identical shapes between the two (previously `size` was missing from `get_book` and both ids existed only on the internal search view). Languages honor `books_languages_link.item_order` (link-id order on schemas predating the column), matching Calibre's ordering. The `meta` view is deliberately not read: it requires Calibre's in-process `sortconcat()`/`concat()` aggregates; `get_all_books()` supersedes it.
 

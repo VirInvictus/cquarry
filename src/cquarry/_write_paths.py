@@ -280,6 +280,21 @@ class _PathsMixin:
             return None
         return _book_directory(os.path.dirname(self.db_path), row["path"])
 
+    def book_dir_path(self, book_id: int) -> str | None:
+        """The book's absolute catalogued directory on the write handle.
+
+        Write-side twin of the private layout reader the path verbs ride:
+        reads ``books.path`` through this handle's connection (so callers
+        inside a batch see uncommitted rows) and builds
+        ``<library root>/<books.path>``. Returns None when the book is
+        unknown or its ``path`` column is empty -- the caller decides
+        whether that means "prove the book exists" or "uncatalogued row",
+        which is exactly the distinction a raw ``SELECT path FROM books``
+        cannot make safely inside a write lock (issue #156; bindery's
+        install_format retires its last raw read with this).
+        """
+        return self._book_dir_path(book_id)
+
     def catalogued_format_path(
         self, book_id: int, fmt: str, verify: bool = True
     ) -> str:

@@ -1,3 +1,15 @@
+## v2.16.0 (2026-12-19): Public book-directory reader on the write handle
+
+- Add `WritableCalibreDB.book_dir_path(book_id) -> str | None`
+  (issue #156): the write handle's public book-directory reader,
+  building `<library root>/<books.path>` through the writer's
+  connection so callers inside a batch resolve uncommitted rows.
+  None for an unknown book or an empty path column -- the caller
+  decides which distinction matters, the method raises nothing.
+  bindery's `install_format` retires its last raw
+  `SELECT path FROM books` read with this (its VirInvictus/bindery-cli#169
+  closure noted the gap).
+
 ## v2.15.0 (2026-12-18): Opt-in notes sidecar writer through Calibre's own notes API
 
 - Add `cquarry.writenotes` (issue #157), the third opt-in engine tier
