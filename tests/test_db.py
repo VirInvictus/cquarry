@@ -5209,8 +5209,16 @@ class TestAnnotationsFts(unittest.TestCase):
             db.close()
 
     def test_reindex_restores_external_content_indexes(self):
+        # Since 2.17.0 (issue #160) book_ids scopes the rebuild itself:
+        # in-scope books come back, out-of-scope books stay unindexed.
         tables = ("annotations_fts", "annotations_fts_stemmed")
-        for book_ids, count in ((None, 3), ([1], 2), ([1, 2], 3), ([], 0)):
+        for book_ids, count, restored in (
+            (None, 3, True),
+            ([1], 2, False),
+            ([1, 2], 3, True),
+            ([], 0, False),
+            ([99], 0, False),
+        ):
             with self.subTest(book_ids=book_ids):
                 with WritableCalibreDB(self.db_path) as writer:
                     for table in tables:
@@ -5219,13 +5227,16 @@ class TestAnnotationsFts(unittest.TestCase):
                         )
                     writer.conn.commit()
                     self.assertEqual(writer.reindex_annotations(book_ids), count)
-                    if book_ids != []:
+                    if restored:
+                        # The strict integrity-check compares the whole
+                        # index against the content table, so it can only
+                        # pass once every annotated book is back.
                         for table in tables:
                             writer.conn.execute(
                                 f"INSERT INTO {table}({table}, rank) VALUES('integrity-check', 1)"
                             )
                 with CalibreDB(self.db_path) as db:
-                    expected = [] if book_ids == [] else [3]
+                    expected = [3] if restored else []
                     for stemmed in (True, False):
                         self.assertEqual(
                             [
@@ -5236,6 +5247,81 @@ class TestAnnotationsFts(unittest.TestCase):
                             ],
                             expected,
                         )
+
+    def test_reindex_scoped_pass_is_idempotent(self):
+        # The scoped pass on an in-sync index takes the delete+reinsert
+        # branch per row and leaves both indexes strict-clean (issue #160).
+        with WritableCalibreDB(self.db_path) as writer:
+            self.assertEqual(writer.reindex_annotations([1]), 2)
+            self.assertEqual(writer.reindex_annotations([1, 99]), 2)
+            for table in ("annotations_fts", "annotations_fts_stemmed"):
+                writer.conn.execute(
+                    f"INSERT INTO {table}({table}, rank) VALUES('integrity-check', 1)"
+                )
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(
+                [row["id"] for row in db.search_annotations("heaven")], [2]
+            )
+            self.assertEqual(
+                [row["id"] for row in db.search_annotations("twelve")], [3]
+            )
+
+    def test_reindex_scoped_rebuilds_mixed_presence(self):
+        # One pass over a book with one indexed row and one missing row
+        # exercises the delete and insert branches together (issue #160).
+        with WritableCalibreDB(self.db_path) as writer:
+            for table in ("annotations_fts", "annotations_fts_stemmed"):
+                writer.conn.execute(
+                    f"INSERT INTO {table}({table}, rowid, searchable_text) "
+                    "VALUES('delete', 2, 'can make a heaven of hell, a hell of heaven')"
+                )
+            writer.conn.commit()
+            self.assertEqual(writer.reindex_annotations([1]), 2)
+            for table in ("annotations_fts", "annotations_fts_stemmed"):
+                writer.conn.execute(
+                    f"INSERT INTO {table}({table}, rank) VALUES('integrity-check', 1)"
+                )
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual([row["id"] for row in db.search_annotations("mind")], [1])
+            self.assertEqual(
+                [row["id"] for row in db.search_annotations("heaven")], [2]
+            )
+            self.assertEqual(
+                [row["id"] for row in db.search_annotations("twelve")], [3]
+            )
+
+    def test_reindex_scoped_without_docsize_shadow_degrades_to_full_rebuild(self):
+        # columnsize=0 removes the docsize shadow, so per-row presence is
+        # unknowable and reinserting an indexed row would corrupt the
+        # index: the scoped call must degrade to the library-wide rebuild
+        # (issue #160 guard).
+        tables = ("annotations_fts", "annotations_fts_stemmed")
+        with WritableCalibreDB(self.db_path) as writer:
+            for table, tokenizer in (
+                ("annotations_fts", "unicode61"),
+                ("annotations_fts_stemmed", "porter unicode61"),
+            ):
+                writer.conn.execute(f"DROP TABLE {table}")
+                writer.conn.execute(
+                    f"CREATE VIRTUAL TABLE {table} USING fts5("
+                    "searchable_text, content='annotations', content_rowid='id', "
+                    f"tokenize='{tokenizer} remove_diacritics 2', columnsize=0)"
+                )
+            for table in tables:
+                writer.conn.execute(f"INSERT INTO {table}({table}) VALUES('rebuild')")
+            writer.conn.commit()
+            self.assertEqual(writer.reindex_annotations([1]), 2)
+            # an empty in-scope set on the same schema is a clean no-op,
+            # not a probe of the missing docsize table (issue #160)
+            self.assertEqual(writer.reindex_annotations([99]), 0)
+        with CalibreDB(self.db_path) as db:
+            # the degradation rebuilds library-wide, so book 2 heals too
+            self.assertEqual(
+                [row["id"] for row in db.search_annotations("twelve")], [3]
+            )
+            self.assertEqual(
+                [row["id"] for row in db.search_annotations("heaven")], [2]
+            )
 
     def test_reindex_requires_both_fts_tables(self):
         with WritableCalibreDB(self.db_path) as writer:

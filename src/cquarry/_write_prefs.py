@@ -141,12 +141,23 @@ def _unframe_conversion_blob(blob: bytes) -> bytes:
 
 class _PrefsMixin:
     def reindex_annotations(self, book_ids: list[int] | None = None) -> int:
-        """Rebuild both external-content annotation search indexes.
+        """Rebuild the external-content annotation search indexes.
 
-        SQLite rebuilds the full indexes from the annotations table.
-        ``book_ids`` limits the returned annotation count. An empty list
-        skips the rebuild, and ``None`` returns the library-wide count.
-        Raises ``ValueError`` if either index is missing.
+        ``book_ids=None`` rebuilds both indexes library-wide (SQLite's
+        table-level ``'rebuild'``) and returns the library-wide annotation
+        count. ``book_ids`` scopes the rebuild itself since 2.17.0 (issue
+        #160): each in-scope annotation is deleted and reinserted through
+        its stored text when the index already carries it, reinserted
+        directly when the index is missing it, and out-of-scope books are
+        left untouched. Presence is read from the ``*_docsize`` shadows,
+        one FTS5 row per indexed rowid; a schema without them
+        (``columnsize=0``, which neither Calibre nor cquarry produces) has
+        no presence oracle, so the call degrades to the honest
+        library-wide rebuild. Out-of-band drift between stored text and
+        indexed tokens (raw SQL surgery; every sanctioned write path goes
+        through the sync triggers) still needs ``None``. An empty list
+        skips the rebuild and returns 0. Raises ``ValueError`` if either
+        index is missing.
         """
         tables = ("annotations_fts", "annotations_fts_stemmed")
         if not all(self._table_exists(table) for table in tables):
@@ -155,19 +166,50 @@ class _PrefsMixin:
         if ids is not None and not ids:
             return 0
         with self._write_tx():
-            for table in tables:
-                self.conn.execute(f"INSERT INTO {table}({table}) VALUES('rebuild')")
             if ids is None:
+                for table in tables:
+                    self.conn.execute(f"INSERT INTO {table}({table}) VALUES('rebuild')")
                 return self.conn.execute("SELECT COUNT(*) FROM annotations").fetchone()[
                     0
                 ]
-            return sum(
-                count
-                for book_id, count in self.conn.execute(
-                    "SELECT book, COUNT(*) FROM annotations GROUP BY book"
+            rows = [
+                (row[0], row[1])
+                for row in self.conn.execute(
+                    "SELECT id, searchable_text FROM annotations "
+                    "WHERE book IN (SELECT value FROM json_each(?)) ORDER BY id",
+                    (json.dumps(sorted(ids)),),
+                ).fetchall()
+            ]
+            if not rows:
+                return 0
+            scope_json = json.dumps([row_id for row_id, _ in rows])
+            for table in tables:
+                docsize = f"{table}_docsize"
+                if not self._table_exists(docsize):
+                    # No presence oracle without the docsize shadow, and
+                    # reinserting an already-indexed row corrupts the
+                    # index: degrade to the library-wide rebuild.
+                    self.conn.execute(f"INSERT INTO {table}({table}) VALUES('rebuild')")
+                    continue
+                indexed = {
+                    row[0]
+                    for row in self.conn.execute(
+                        f"SELECT rowid FROM {docsize} "
+                        "WHERE rowid IN (SELECT value FROM json_each(?))",
+                        (scope_json,),
+                    )
+                }
+                stale = [row for row in rows if row[0] in indexed]
+                if stale:
+                    self.conn.executemany(
+                        f"INSERT INTO {table}({table}, rowid, searchable_text) "
+                        "VALUES('delete', ?, ?)",
+                        stale,
+                    )
+                self.conn.executemany(
+                    f"INSERT INTO {table}(rowid, searchable_text) VALUES (?, ?)", rows
                 )
-                if book_id in ids
-            )
+            return len(rows)
 
     def write_metadata_db_prefs_backup(self) -> str:
         """Write ``metadata_db_prefs_backup.json`` beside metadata.db

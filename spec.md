@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 2.16.0
+**Version:** 2.17.0
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -149,7 +149,11 @@ the book for OPF regeneration.
 The read side exposes the same queue for observability: `CalibreDB.get_dirtied_books()` returns the sorted, deduplicated ids awaiting resync (empty list when the table is absent). It never clears the queue; that remains Calibre's job (`mark_book_as_clean()`). The annotations sibling queue gets the same treatment: `get_annotations_dirtied_books()` observes `annotations_dirtied`, the ids Calibre pushes highlights/bookmarks from. The FTS sidecar's extraction queue gets the same treatment (cquarry ≥ 1.24): `get_dirtied_formats()` observes the sidecar's `dirtied_formats` as sorted `(book_id, format)` pairs, uppercase formats; Calibre consumes that queue, and the write module's FTS queue verbs (cquarry ≥ 1.24: `fts_reindex_book`, `fts_reindex_all`, `fts_queue_clear` -- upstream `dirty_book`/`dirty_existing`/`remove_dirty`/`clear_all_dirty`) are its only sanctioned mutators; removing INDEXED text (`fts_unindex`'s index-row deletion) stays Calibre's job, because the `books_text` delete triggers tokenize through Calibre's custom FTS5 tokenizer.
 
 **Maintenance and transaction helpers.** `reindex_annotations()` rebuilds
-the annotation search indexes. `write_metadata_db_prefs_backup()` atomically
+the annotation search indexes; since 2.17.0 (issue #160) `book_ids` scopes
+the rebuild itself (per-row delete+reinsert for indexed rows, direct
+reinsert for rows the index is missing, out-of-scope books untouched)
+through the `*_docsize` shadows, degrading to the library-wide rebuild
+when a schema lacks them. `write_metadata_db_prefs_backup()` atomically
 exports stored preferences. `conversion_options_payload()` reads one
 conversion recipe. `mark_for_pages_recount()` queues page scans and
 `pages_needs_scan()` lists queued books. `refresh_format_sizes()` reads the
@@ -297,7 +301,7 @@ These are permanent, dependency- or GUI-bound limitations, not bugs.
    change would recase the shared source row. A whole-library rename can
    change that spelling.
 
-13. **`annotations:` matching** (dated 2026-09-09, updated 2026-12-12). A grammar query such as `annotations:notes` matches the concatenated annotation text. Use `search_annotations()` for FTS5 stemming and ranked annotation rows or `annotation_search_count()` for the count. The corresponding indexes are `annotations_fts` and `annotations_fts_stemmed`. The opt-in writer can rebuild both with `reindex_annotations()`.
+13. **`annotations:` matching** (dated 2026-09-09, updated 2026-12-12). A grammar query such as `annotations:notes` matches the concatenated annotation text. Use `search_annotations()` for FTS5 stemming and ranked annotation rows or `annotation_search_count()` for the count. The corresponding indexes are `annotations_fts` and `annotations_fts_stemmed`. The opt-in writer can rebuild both with `reindex_annotations()`; since 2.17.0 (issue #160) its `book_ids` scopes the rebuild itself through the `*_docsize` shadows (library-wide when they are absent).
 14. **Count-operator scope on custom columns** (dated 2026-10-02, from the search audit). Upstream gates the multi-valued count operator (`#>N`/`#<N`/`#=N`) on the field metadata's `is_multiple`, so it works on every multi-valued field, including multi-valued enumeration columns. cquarry gates it on its own multi-valued datatypes (text-multi, hierarchical tags, identifiers); an enum custom column registers as plain text even when `is_multiple`, so `#enumcol:#>2` matches as literal text here. Multi-valued enum columns are rare; recorded rather than silently widened.
 15. **Relative-date vocabulary** (dated 2026-10-02, from the search audit; extended 2026-11-05, the 9.18 audit). Three vocabulary edges, mirrored: upstream accepts a negative count (`-3daysago` feeds `timedelta(-3)` and moves the boundary into the future; cquarry's `\d+` regex raises `ParseException` -- the same rule the 9.18 `Nmonthsago`/`Nyearsago` words follow), cquarry accepts the singular `1dayago` spelling that upstream's `daysago`-only pattern rejects (upstream's 9.18 `monthsago`/`yearsago` are plural-only and cquarry mirrors them exactly, so no new singular edge), and upstream's translated date words (the `_()`-localized `today`/`daysago` vocabularies, extended in 9.18) have no equivalent here -- English only, like the ICU declines in §5.2. Dependency- and translation-bound; none change day-precision English queries. Upstream's 9.18 date-precision fix (dotted and month-name spellings such as `15.01.2020` or `January 2020` used to compare by year only) stays outside this contract: cquarry's explicit-format parser rejects those spellings instead of parsing them (§5.7), so the mis-compare cannot occur here.
 16. **`loc:="X"` exact-vs-contains** (dated 2026-10-02, from the search audit; the result-set side of §5.10). For a text location with no exact-match machinery, upstream drops a leading `=` from the query and runs a CONTAINS match; cquarry honors `=` as an exact match, so the same query can return different result sets on the two engines. §5.10 records the parse shape (upstream mis-lexes the quoted form); this records what the mis-lex does to results. The 2026-12-01 lexer extension (issue #30) widens the gap in the other direction: `~`/`^`/`=./`relational prefixes now produce operator-faithful results here where upstream drops them and contains-matches, so multi-word regex, accent, hierarchical-exact, and quoted relational queries diverge from upstream by being *more* correct, not less.
