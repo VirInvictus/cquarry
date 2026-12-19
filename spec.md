@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 2.14.0
+**Version:** 2.15.0
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -11,14 +11,14 @@ The contract. Read this before changing semantics.
 
 ## 1. Mission
 
-Provide a single, canonical Calibre database and search evaluation engine for the Python ecosystem: every read path is strictly read-only, and the only sanctioned write path lives in an explicitly opt-in module (§3.6). By centralizing the parsing of Calibre's search grammar, cquarry ensures that all consumers (CLI, web, GTK4) agree exactly on which books match a given query or virtual library definition.
+Provide a single, canonical Calibre database and search evaluation engine for the Python ecosystem: every read path is strictly read-only, and the sanctioned write paths live in explicitly opt-in modules (§3.6: `cquarry.write` for `metadata.db`; §3.1's notes paragraph: `cquarry.writenotes` for the notes sidecar, delegated through Calibre's own interpreter). By centralizing the parsing of Calibre's search grammar, cquarry ensures that all consumers (CLI, web, GTK4) agree exactly on which books match a given query or virtual library definition.
 
 ## 2. Hard constraints
 
 These are invariants. Violating any of them is a spec breach.
 
 - **No external dependencies.** The package runs on the Python 3.14+ standard library. The disk check defaults to exact name and extension ignores. The opt-in parity mode adds glob-based name matching (issue #124).
-- **Read-only by design.** The read path (`CalibreDB`) never writes to `metadata.db`: it opens the database with `?mode=ro` and issues only `SELECT` statements. The lock-escape path snapshots the database to a temp file through sqlite's backup API rather than attempting a write lock. Write access exists only in the separate, explicitly opt-in `cquarry.write` module (§3.6), which is never reachable through the read-only `CalibreDB` class and must be imported on purpose.
+- **Read-only by design.** The read path (`CalibreDB`) never writes to `metadata.db`: it opens the database with `?mode=ro` and issues only `SELECT` statements. The lock-escape path snapshots the database to a temp file through sqlite's backup API rather than attempting a write lock. Write access exists only in separate, explicitly opt-in modules -- `cquarry.write` (§3.6) for `metadata.db` and `cquarry.writenotes` (§3.1, since 2.15.0) for the notes sidecar -- neither of which is ever reachable through the read-only `CalibreDB` class; each must be imported on purpose.
 - **Search parity.** `SearchEngine` must behave like Calibre's native search bar. This includes implicit AND evaluation, hierarchical tag anchoring, identifier keypair routing, date math with precision levels, custom column type dispatch, saved-search interpolation, multi-valued count operators, language canonicalization, and virtual library cross-reference recursion detection. Documented deviations (see §5) are acceptable only when they are dependency-bound (ICU, the `regex` module), GUI-state-bound, or correctness-bound -- the deviation fixes an upstream defect (a mis-lex that silently degrades a valid query, a precision loss, an error-contract leak) -- and the dependency- and GUI-state-bound classes must not change the result set for queries a user would plausibly write. A correctness-bound deviation changes results only by being more faithful to the query the user actually wrote (§5.10, §5.16, §5.19); it is recorded with the upstream defect it repairs.
 - **No silent data loss.** The lock-escape snapshot takes one consistent copy through the backup API (WAL content folded in; since 1.23). A snapshot torn mid-checkpoint can silently read stale data, and (issue #25, since 1.29.9) a raw main-file copy can read UNCOMMITTED rows -- a rollback-journal writer that spills dirty pages before its commit leaves the copied B-tree structurally valid but mixed, so the pre-1.29.9 leash fallback to the raw file trio is REMOVED: a writer holding the lock past `SNAPSHOT_LEASH` now raises an actionable `OperationalError` (release the lock or raise the leash) and the failed snapshot's temp artifacts are cleaned up on the spot; committed copies clean their temp files on `close()` and on context manager exit.
 
@@ -42,7 +42,7 @@ The `color()` helper, its ANSI constants, and the `transaction()` alias are depr
 
 **MetadataProvider implementation.** `CalibreDB` implements the `MetadataProvider` protocol (§3.2) so that `SearchEngine` can be constructed with it directly. The provider methods (`all_ids`, `field`, `vl_expression`, `saved_search`, `custom_locations`) are public but are primarily the search engine's interface; most consumers use `search()` and `resolve_vl()` instead. Since 2.12.0 (issue #147) the protocol also carries the optional `hierarchy_separators()` hook (the filtered `categories_using_hierarchy` x `categories_hierarchy_separators` map, upstream's `cache.hierarchy_separators()` shape), which `SearchEngine` reads at construction like the other preference hooks; `get_hierarchy_separators()` is the typed read.
 
-**Entity notes.** `get_entity_notes()` reads `.calnotes/notes.db` through a read-only sidecar connection (`notes.doc` stores HTML). The `item` and `colname` filters work independently. A locked notes database uses the same consistent SQLite backup as `metadata.db`, and any temporary snapshot is discarded on refresh or close. `get_entity_note_resources()` lists an entity note's attachments, and `get_note_resource_path()` resolves validated resource identifiers under `.calnotes/resources/` (symlinks raise `ValueError`). Since 2.3.0, `field_supports_notes()`, `list_entity_notes()`, `items_with_notes_in_book()`, `export_note_html()` (inlining `calres://` resources as `data:<mime>;base64,...` with `data-filename`), `export_note_text()`, and `search_notes_text()` cover read, discovery, search, and export parity. Writes to `.calnotes/notes.db` stay outside pure-stdlib `cquarry.write` because `notes_fts` triggers invoke Calibre's compiled C `calibre` FTS5 tokenizer.
+**Entity notes.** `get_entity_notes()` reads `.calnotes/notes.db` through a read-only sidecar connection (`notes.doc` stores HTML). The `item` and `colname` filters work independently. A locked notes database uses the same consistent SQLite backup as `metadata.db`, and any temporary snapshot is discarded on refresh or close. `get_entity_note_resources()` lists an entity note's attachments, and `get_note_resource_path()` resolves validated resource identifiers under `.calnotes/resources/` (symlinks raise `ValueError`). Since 2.3.0, `field_supports_notes()`, `list_entity_notes()`, `items_with_notes_in_book()`, `export_note_html()` (inlining `calres://` resources as `data:<mime>;base64,...` with `data-filename`), `export_note_text()`, and `search_notes_text()` cover read, discovery, search, and export parity. Writes to `.calnotes/notes.db` stay outside pure-stdlib `cquarry.write` because `notes_fts` triggers invoke Calibre's compiled C `calibre` FTS5 tokenizer. Since 2.15.0 (issue #157), `cquarry.writenotes` is the third opt-in tier: a pure-stdlib plan/snapshot/verify engine that delegates the writes themselves to Calibre's own interpreter through `calibre-debug -e` (the tokenizer ships only inside Calibre, so no native writer can exist). `NotesWriter.plan_notes()` builds `NotesWritePlan`s (colname normalization to the `field_supports_notes()` canon with case-insensitive matching and `COLLATE BINARY` verification, NFC doc rewrites, directive-driven `set_note`/`repoint_note` ops, table-driven resource GC), `dry_run()` previews without writing, and `apply()` snapshots the whole `.calnotes/` tree, dispatches the four v1 ops (`rename_colname`, `set_note`, `repoint_note`, `gc_resources`) through a shipped runner, auto-restores the snapshot on dispatch failure, verifies by fresh read-back, and retains the snapshot for manual `restore()` on a verification mismatch. The engine owns mechanics; frontends keep the policy rails (closed-Calibre guard, backup-dir location, dry-run default, exit codes, gate wiring).
 
 ### 3.2 The search engine (`search.py`)
 
@@ -115,7 +115,13 @@ SQLite's `file:` URI mode parses `?` as query-string and `#` as fragment. A libr
 
 A JSON file at `~/.config/cquarry/config.json` persists the database path across sessions. `get_db_path()` and `set_db_path()` are the read/write interface. `load_config()` and `save_config()` are the underlying I/O. The TUI and `find_db()` write to the same user-facing config. Direct calls to `set_db_path()` propagate save errors to the caller.
 
-### 3.6 Write access (`write.py`); opt-in
+### 3.6 Write access (`write.py`, and the notes tier `writenotes.py`); opt-in
+
+`cquarry.write` owns every `metadata.db` mutation. The notes sidecar's write
+tier (`cquarry.writenotes`, §3.1) is a separate opt-in module with the same
+import-on-purpose fence and its own transaction boundary (the `.calnotes/`
+snapshot); the two write modules never import each other, and neither is
+reachable from the read path.
 
 A caller with a verified replacement can use `replace_format_file` to retain
 the catalogued filename, update its stored size and matching page metadata,
@@ -349,7 +355,7 @@ cquarry is the shared foundation. Changes to its behavior affect all of these:
 ## 7. Out of scope (non-goals)
 
 - Writing to `metadata.db` from the read-only `CalibreDB` class. Ever.
-- Running `calibredb` or shelling out to Calibre.
+- Running `calibredb` or shelling out to Calibre. **Amended 2026-12-18 (issue #157, Brandon's recorded design decision):** the blanket decline moves to a SCOPED commitment -- `cquarry.writenotes` dispatches a shipped runner script through `calibre-debug -e` because the `notes_fts` tokenizer ships only inside Calibre's interpreter, so no stdlib writer can exist; everything else (running `calibredb`, shelling out to `ebook-meta` or the GUI binaries) stays out of scope, and the engine tier itself remains pure stdlib that never opens the sidecar for writing.
 - Evaluating GPM templates or Calibre's template language. **Amended 2026-12-01 (issue #35, Brandon's recorded decision):** the blanket decline moves to a SCOPED commitment -- `cquarry.template` evaluates the minimal read-only subset ({field}, {field:format}, ifempty/strcat/list_union/switch) and nothing more; Python expressions, prefixed functions, and nested-function forms stay out of scope, and the evaluator never writes.
 - Thread safety. `CalibreDB` is designed for single-threaded, short-lived use. Concurrent access from multiple threads is not supported and not tested.
 - Async I/O. All database access is synchronous `sqlite3`.

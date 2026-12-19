@@ -1,0 +1,947 @@
+"""Opt-in notes-sidecar writes through Calibre's own interpreter (issue #157).
+
+The third engine tier beside the read path (:class:`cquarry.db.CalibreDB`)
+and the metadata write path (:class:`cquarry.write.WritableCalibreDB`). It
+is never reachable through either and must be imported on purpose; like
+``cquarry.write`` it is pure stdlib, and it never opens
+``.calnotes/notes.db`` for writing.
+
+Why no native writer can exist: ``notes_fts`` / ``notes_fts_stemmed``
+declare ``tokenize = 'calibre remove_diacritics 2'`` (and porter), four
+triggers keep both indexes in sync on every notes-row write, and FTS5
+re-tokenizes old and new text through that tokenizer -- which ships only
+inside Calibre's interpreter (``calibre-extensions/sqlite_extension.so``,
+loaded through apsw). A stdlib ``INSERT`` into the notes table on a
+scratch copy of a real 9.21 sidecar fails with ``no such tokenizer``.
+Writes therefore run INSIDE Calibre via a shipped runner script
+(``calibre-debug -e``), so searchable-text derivation, resource diffing,
+graveyard retirement, and FTS maintenance are correct by construction.
+
+The engine owns mechanics; the frontend owns policy (closed-Calibre
+guard, backup-dir location, dry-run default, exit codes, gate wiring,
+rendering) exactly as it already does for ``metadata.db`` writes:
+
+1. **Plan** (:meth:`NotesWriter.plan_notes`): builds a
+   :class:`NotesWritePlan` from the existing stdlib reads. Colname
+   canon = ``field_supports_notes()``'s set; normalization matches
+   case-insensitively (``colname`` is ``COLLATE NOCASE`` under
+   ``UNIQUE(item, colname)``) and rewrites spellings that differ.
+   Orphan detection against the metadata entity tables. No alias table:
+   singular forms like ``author`` are not Calibre spellings and stay
+   unmapped until a real drift case appears.
+2. **Snapshot**: a timestamped copy of the whole ``.calnotes/`` tree
+   (notes.db + resources/ + retired/ + backup/) taken out of the sidecar
+   before dispatch. The snapshot is the transaction boundary:
+   ``batch()`` semantics are emulated across the foreign process with
+   backup + restore.
+3. **Dispatch**: ``calibre-debug -e <runner> -- --plan <json>``. Ops run
+   in safe order -- colname renames, then note set/update/delete, then
+   orphan re-points, then resource GC. One JSON result line per op;
+   nonzero exit on the first failure.
+4. **Compensation and verification**: a nonzero (or timed-out) dispatch
+   auto-restores the snapshot. Read-back verification (stdlib) then
+   checks each op's expected state; mismatches raise
+   :class:`NotesVerifyError` and NEVER auto-restore, because the writes
+   landed and auto-restoring could destroy data Calibre added meanwhile.
+   :meth:`NotesWriter.restore` is the manual recovery verb.
+
+Verified against Calibre 9.21: ``rename_note`` is a silent no-op against
+an occupied target and a COPY (the source row stays) against a free one,
+so the runner re-points by copying, then retiring the orphan source --
+graveyard file move plus the live-row DELETE, which fires the notes FTS
+triggers that only run inside Calibre. The public empty-doc delete
+cannot stand in: it resolves the item's display value through Calibre's
+field-id map first, which raises KeyError for an orphaned entity in a
+fresh session. The sidecar's ``colname`` is ``COLLATE NOCASE``, so
+every colname comparison here that distinguishes spellings compares
+``COLLATE BINARY``. Example::
+
+    from cquarry.db import CalibreDB
+    from cquarry.writenotes import NotesWriter
+
+    with CalibreDB("~/Calibre Library/metadata.db") as db:
+        writer = NotesWriter(db)
+        plan = writer.plan_notes(normalize_colnames=True, gc_resources=True)
+        if plan.ops:
+            result = writer.apply(plan)   # snapshots, dispatches, verifies
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+import unicodedata
+from collections.abc import Iterable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from cquarry.db import CalibreDB
+
+__all__ = [
+    "ApplyResult",
+    "CalibreUnavailable",
+    "GcResources",
+    "NotesDispatchError",
+    "NotesPlanError",
+    "NotesSnapshotError",
+    "NotesVerifyError",
+    "NotesWriteError",
+    "NotesWritePlan",
+    "NotesWriter",
+    "RenameColname",
+    "RepointNote",
+    "SetNote",
+]
+
+_PLAN_VERSION = 1
+_RUNNER_NAME = "_writenotes_runner.py"
+
+
+class NotesWriteError(Exception):
+    """Base class for the writenotes tier's typed errors."""
+
+
+class CalibreUnavailable(NotesWriteError):
+    """``calibre-debug`` was not found, so the write cannot be delegated."""
+
+
+class NotesPlanError(NotesWriteError, ValueError):
+    """The requested plan is invalid against this library's state."""
+
+
+class NotesSnapshotError(NotesWriteError):
+    """The ``.calnotes/`` snapshot or restore could not be completed."""
+
+
+class NotesDispatchError(NotesWriteError):
+    """The dispatched runner failed; the snapshot was restored."""
+
+
+class NotesVerifyError(NotesWriteError):
+    """Read-back verification found mismatches; the snapshot is retained."""
+
+
+@dataclass(frozen=True)
+class RenameColname:
+    """Rewrite one stored ``colname`` spelling to its canon spelling.
+
+    ``item_ids`` are the items the drifted spelling held at plan time;
+    ``existing_new_items`` are the items already under the canon
+    spelling. The post-write expectation is the union of both.
+    """
+
+    old: str
+    new: str
+    item_ids: tuple[int, ...]
+    existing_new_items: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class SetNote:
+    """Create, update, or delete one entity note through ``set_notes_for``.
+
+    An empty ``doc`` deletes the note and retires it to Calibre's
+    graveyard (Calibre's own semantics). ``existed_before`` records
+    whether a note row was present at plan time.
+    """
+
+    colname: str
+    item: int
+    doc: str
+    existed_before: bool
+
+
+@dataclass(frozen=True)
+class RepointNote:
+    """Re-point an orphaned note to a live entity of the same column.
+
+    When the target is free, ``rename_note`` copies the doc and
+    resource links onto the target and the orphan source is retired to
+    the graveyard (Calibre's ``rename_note`` copies rather than moves,
+    verified against 9.21). When the target already holds a note the
+    copy is skipped and the orphan source is retired alone
+    (conservative: a live note is never merged or overwritten).
+    """
+
+    colname: str
+    from_item: int
+    to_item: int
+    item_value: str
+    source_doc: str
+
+
+@dataclass(frozen=True)
+class GcResources:
+    """Run Calibre's ``remove_unreferenced_resources`` (always ordered last).
+
+    ``unreferenced`` carries the resource hashes the planner found
+    orphaned in the ``resources`` table (no note links them); the
+    read-back verification checks they are gone after dispatch.
+    """
+
+    unreferenced: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class NotesWritePlan:
+    """An ordered, verified-against-pre-state set of notes-sidecar ops."""
+
+    ops: tuple[RenameColname | SetNote | RepointNote | GcResources, ...]
+    drifted_colnames: tuple[dict[str, Any], ...] = ()
+    orphaned_notes: tuple[dict[str, Any], ...] = ()
+
+    def to_payload(self, library_path: str) -> dict[str, Any]:
+        """The runner-plan JSON dict (version 1 schema)."""
+        ops = []
+        for op in self.ops:
+            if isinstance(op, RenameColname):
+                ops.append({"kind": "rename_colname", "from": op.old, "to": op.new})
+            elif isinstance(op, SetNote):
+                ops.append(
+                    {
+                        "kind": "set_note",
+                        "colname": op.colname,
+                        "item": op.item,
+                        "doc": op.doc,
+                    }
+                )
+            elif isinstance(op, RepointNote):
+                ops.append(
+                    {
+                        "kind": "repoint_note",
+                        "colname": op.colname,
+                        "from_item": op.from_item,
+                        "to_item": op.to_item,
+                        "item_value": op.item_value,
+                    }
+                )
+            else:
+                ops.append({"kind": "gc_resources"})
+        return {
+            "version": _PLAN_VERSION,
+            "library_path": os.path.abspath(library_path),
+            "ops": ops,
+        }
+
+
+@dataclass(frozen=True)
+class ApplyResult:
+    """What one successful :meth:`NotesWriter.apply` did."""
+
+    snapshot_dir: str | None
+    results: tuple[dict[str, Any], ...]
+
+
+def _connect_notes_ro(db_path: str) -> sqlite3.Connection | None:
+    """Open ``.calnotes/notes.db`` read-only (fresh, never cached).
+
+    The planner and the verifier each open their own connection: the
+    verifier's must be opened after dispatch so a reader's cached
+    connection cannot answer from pre-write state. The URI goes through
+    :func:`cquarry.helpers.db_uri_ro` -- hand-built ``file:`` strings
+    break on library paths carrying ``?`` or ``#``.
+    """
+    path = os.path.join(os.path.dirname(db_path), ".calnotes", "notes.db")
+    if not os.path.exists(path):
+        return None
+    from cquarry.helpers import db_uri_ro
+
+    conn = sqlite3.connect(db_uri_ro(path), uri=True)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _notes_has_searchable(conn: sqlite3.Connection) -> bool:
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(notes)").fetchall()}
+    return "searchable_text" in cols
+
+
+class NotesWriter:
+    """Plan, snapshot, dispatch, and verify notes-sidecar writes.
+
+    ``reader`` is a :class:`cquarry.db.CalibreDB` opened on the library
+    whose ``metadata.db`` the entity lookups ride; its notes-sidecar
+    connection is NOT used (this class reads the sidecar through fresh
+    own connections so verification cannot answer from stale state).
+    ``calibre_debug`` names the ``calibre-debug`` executable (resolved
+    via ``PATH`` when None); ``snapshot_dir`` is the timestamped backup
+    root (default ``<library>/.calnotes-snapshots/``); ``dispatch_timeout``
+    bounds one runner invocation in seconds. Every ``apply()`` retains
+    its snapshot as the backup of record -- the engine has no pruning
+    verb by design (retention is frontend policy); sweep-style callers
+    own pruning ``notes-*`` directories they no longer need.
+    """
+
+    def __init__(
+        self,
+        reader: CalibreDB,
+        *,
+        calibre_debug: str | None = None,
+        snapshot_dir: str | None = None,
+        dispatch_timeout: float = 300.0,
+    ):
+        self._reader = reader
+        self._db_path = reader.db_path
+        self._library_dir = os.path.dirname(self._db_path)
+        self._calibre_debug = calibre_debug or shutil.which("calibre-debug")
+        self._snapshot_dir = snapshot_dir or os.path.join(
+            self._library_dir, ".calnotes-snapshots"
+        )
+        self._dispatch_timeout = dispatch_timeout
+        self._snapshot_counter = 0
+
+    # -- planning --
+
+    def _canon_colnames(self) -> frozenset[str]:
+        return self._reader.field_supports_notes()  # type: ignore[return-value]
+
+    def _stored_notes(self) -> list[dict[str, Any]]:
+        conn = _connect_notes_ro(self._db_path)
+        if conn is None:
+            return []
+        try:
+            return [
+                dict(row)
+                for row in conn.execute(
+                    "SELECT item, colname, doc FROM notes ORDER BY id"
+                ).fetchall()
+            ]
+        except sqlite3.OperationalError:
+            # A sidecar file without the notes table (pre-notes schema)
+            # reads as empty, like every sidecar read on the read side.
+            return []
+        finally:
+            conn.close()
+
+    def _entity_items(self, colname: str) -> dict[int, str]:
+        return self._reader._note_entity_name_map(colname)
+
+    def _unreferenced_resources(self) -> tuple[str, ...]:
+        """Resource hashes Calibre's own GC would remove, detected the
+        same way (verified against 9.21): rows in the ``resources``
+        table that no ``notes_resources_link`` row references. When a
+        note is rewritten without a resource, Calibre deletes the
+        resource FILE immediately and leaves the table row for the GC;
+        files on disk with no table row are invisible to Calibre's GC
+        and stay out of this set (this tier never writes the sidecar,
+        so it cannot clean them either). The verification for the GC op
+        checks exactly these hashes are gone from the table, with their
+        files absent.
+        """
+        conn = _connect_notes_ro(self._db_path)
+        if conn is None:
+            return ()
+        try:
+            try:
+                rows = conn.execute(
+                    "SELECT hash FROM resources WHERE hash NOT IN "
+                    "(SELECT resource FROM notes_resources_link) ORDER BY hash"
+                ).fetchall()
+            except sqlite3.OperationalError:
+                return ()
+            return tuple(row[0] for row in rows)
+        finally:
+            conn.close()
+
+    def plan_notes(
+        self,
+        *,
+        normalize_colnames: bool = False,
+        nfc_normalize_docs: bool = False,
+        set_notes: Iterable[dict[str, Any]] | None = None,
+        repoints: Iterable[dict[str, Any]] | None = None,
+        gc_resources: bool = False,
+    ) -> NotesWritePlan:
+        """Build a :class:`NotesWritePlan` from the stdlib reads.
+
+        ``normalize_colnames`` emits a :class:`RenameColname` per stored
+        spelling that differs from its canon spelling (case-insensitive
+        match; canon = ``field_supports_notes()``'s set).
+        ``nfc_normalize_docs`` emits a :class:`SetNote` per stored doc
+        that is not already NFC. ``set_notes`` takes
+        ``{"colname", "item", "doc"}`` directives (canon colnames; an
+        empty ``doc`` deletes); ``repoints`` takes
+        ``{"colname", "from_item", "to_item"}`` directives where the
+        source item is an orphan (its entity row is gone) and the target
+        item is live. ``gc_resources`` appends the resource GC, which
+        always runs last; it targets the resources-table rows no note
+        links (Calibre's own GC scope -- files it already removed at
+        unlink time, and untracked files it never sees).
+        """
+        canon = self._canon_colnames()
+        stored = self._stored_notes()
+        conn = _connect_notes_ro(self._db_path)
+        try:
+            if (set_notes or repoints) and conn is None:
+                raise NotesPlanError(
+                    "No .calnotes/notes.db sidecar: nothing to write notes against"
+                )
+            drift: list[dict[str, Any]] = []
+            renames: list[RenameColname] = []
+            by_colname: dict[str, list[int]] = {}
+            for row in stored:
+                by_colname.setdefault(row["colname"], []).append(int(row["item"]))
+            for stored_name, items in sorted(by_colname.items()):
+                lowered = stored_name.strip().lower()
+                if lowered in canon and stored_name != lowered:
+                    drift.append(
+                        {"stored": stored_name, "canon": lowered, "items": len(items)}
+                    )
+                    if normalize_colnames:
+                        renames.append(
+                            RenameColname(
+                                old=stored_name,
+                                new=lowered,
+                                item_ids=tuple(items),
+                                existing_new_items=tuple(by_colname.get(lowered, ())),
+                            )
+                        )
+            orphans: list[dict[str, Any]] = []
+            entity_maps: dict[str, dict[int, str]] = {}
+            for row in stored:
+                colname = row["colname"]
+                if colname.lower() not in canon:
+                    continue
+                imap = entity_maps.get(colname.lower())
+                if imap is None:
+                    imap = entity_maps[colname.lower()] = self._entity_items(colname)
+                if int(row["item"]) not in imap:
+                    orphans.append({"colname": colname, "item": int(row["item"])})
+
+            set_ops: list[SetNote] = []
+            existing = {(int(r["item"]), r["colname"].lower()) for r in stored}
+            if nfc_normalize_docs:
+                # NFC rewrites go first so an explicit directive for the
+                # same note replaces them in the dedupe below. The op
+                # targets the canon spelling (renames run first at
+                # dispatch, and Calibre's field tables are keyed by
+                # canon -- a drifted spelling raises KeyError there) and
+                # skips orphaned items (the entity-id lookup inside
+                # Calibre would raise for them; their docs stay as
+                # stored, and the orphaned_notes report names them).
+                for row in stored:
+                    doc = row["doc"] or ""
+                    if not doc or unicodedata.normalize("NFC", doc) == doc:
+                        continue
+                    colname = row["colname"]
+                    canon_name = colname.lower()
+                    item = int(row["item"])
+                    if canon_name not in canon:
+                        continue
+                    imap = entity_maps.get(canon_name)
+                    if imap is not None and item not in imap:
+                        continue
+                    set_ops.append(
+                        SetNote(
+                            canon_name,
+                            item,
+                            unicodedata.normalize("NFC", doc),
+                            (item, canon_name) in existing,
+                        )
+                    )
+            for directive in set_notes or ():
+                colname = str(directive.get("colname", ""))
+                item = directive.get("item")
+                doc = directive.get("doc")
+                if not isinstance(item, int):
+                    raise NotesPlanError("set_notes directive needs an integer item")
+                if not isinstance(doc, str):
+                    raise NotesPlanError("set_notes directive needs a string doc")
+                self._require_canon(colname, canon)
+                key = (item, colname.lower())
+                if doc == "":
+                    # Delete-and-retire is also the orphan cleanup path:
+                    # the item need not exist when deleting.
+                    set_ops.append(SetNote(colname, item, doc, key in existing))
+                    continue
+                imap = entity_maps.get(colname.lower())
+                if imap is None:
+                    imap = entity_maps[colname.lower()] = self._entity_items(colname)
+                if item not in imap:
+                    raise NotesPlanError(
+                        f"No {colname} entity {item!r}; live entities: {sorted(imap)}"
+                    )
+                set_ops.append(SetNote(colname, item, doc, key in existing))
+            # NFC rewrites ride the set path; dedupe per (colname, item)
+            # keeping the last entry (explicit directives win).
+            deduped: dict[tuple[str, int], SetNote] = {}
+            for op in set_ops:
+                deduped[(op.colname.lower(), op.item)] = op
+
+            repoint_ops: list[RepointNote] = []
+            for directive in repoints or ():
+                colname = str(directive.get("colname", ""))
+                self._require_canon(colname, canon)
+                from_item = directive.get("from_item")
+                to_item = directive.get("to_item")
+                if not isinstance(from_item, int) or not isinstance(to_item, int):
+                    raise NotesPlanError(
+                        "repoints directive needs integer from_item and to_item"
+                    )
+                if from_item == to_item:
+                    raise NotesPlanError("repoint source and target are the same item")
+                imap = entity_maps.get(colname.lower())
+                if imap is None:
+                    imap = entity_maps[colname.lower()] = self._entity_items(colname)
+                if from_item in imap:
+                    raise NotesPlanError(
+                        f"repoint source {colname} item {from_item} is not an "
+                        "orphan; its entity row is still live"
+                    )
+                if to_item not in imap:
+                    raise NotesPlanError(
+                        f"repoint target {colname} item {to_item} has no entity "
+                        f"row; live entities: {sorted(imap)}"
+                    )
+                source_doc = next(
+                    (
+                        r["doc"]
+                        for r in stored
+                        if int(r["item"]) == from_item
+                        and r["colname"].lower() == colname.lower()
+                    ),
+                    None,
+                )
+                if source_doc is None:
+                    raise NotesPlanError(
+                        f"No note to repoint for {colname} item {from_item}"
+                    )
+                repoint_ops.append(
+                    RepointNote(
+                        colname=colname,
+                        from_item=from_item,
+                        to_item=to_item,
+                        item_value=imap[to_item],
+                        source_doc=source_doc,
+                    )
+                )
+
+            gc_op: list[GcResources] = []
+            if gc_resources:
+                unreferenced = self._unreferenced_resources()
+                # An empty set skips the op: apply() stays an honest
+                # no-op instead of spending a Calibre startup on a
+                # provable nothing.
+                if unreferenced:
+                    gc_op.append(GcResources(unreferenced=unreferenced))
+        finally:
+            if conn is not None:
+                conn.close()
+
+        ops: tuple[Any, ...] = (
+            tuple(renames) + tuple(deduped.values()) + tuple(repoint_ops) + tuple(gc_op)
+        )
+        return NotesWritePlan(
+            ops=ops,
+            drifted_colnames=tuple(drift),
+            orphaned_notes=tuple(orphans),
+        )
+
+    def _require_canon(self, colname: str, canon: frozenset[str]) -> None:
+        if colname not in canon:
+            raise NotesPlanError(
+                f"Unknown notes colname {colname!r}; supported colnames: "
+                f"{sorted(canon)}"
+            )
+
+    def dry_run(self, plan: NotesWritePlan) -> list[dict[str, Any]]:
+        """Preview rows for a plan. Nothing is written or dispatched."""
+        rows: list[dict[str, Any]] = []
+        for op in plan.ops:
+            if isinstance(op, RenameColname):
+                rows.append(
+                    {
+                        "kind": "rename_colname",
+                        "target": f"{op.old} -> {op.new}",
+                        "effect": f"rewrite colname for items {list(op.item_ids)}",
+                    }
+                )
+            elif isinstance(op, SetNote):
+                action = (
+                    "delete-and-retire"
+                    if op.doc == ""
+                    else ("update" if op.existed_before else "create")
+                )
+                rows.append(
+                    {
+                        "kind": "set_note",
+                        "target": f"{op.colname}[{op.item}]",
+                        "effect": action,
+                    }
+                )
+            elif isinstance(op, RepointNote):
+                rows.append(
+                    {
+                        "kind": "repoint_note",
+                        "target": f"{op.colname}[{op.from_item} -> {op.to_item}]",
+                        "effect": (
+                            "copy the note onto the live target and retire "
+                            "the orphan source; retire alone when the "
+                            "target is occupied"
+                        ),
+                    }
+                )
+            else:
+                rows.append(
+                    {
+                        "kind": "gc_resources",
+                        "target": f"{len(op.unreferenced)} orphaned resource row(s)",
+                        "effect": "remove_unreferenced_resources",
+                    }
+                )
+        return rows
+
+    # -- snapshot / restore --
+
+    def _make_snapshot(self) -> str:
+        source = os.path.join(self._library_dir, ".calnotes")
+        if not os.path.isdir(source):
+            raise NotesSnapshotError(
+                f"No .calnotes sidecar directory to snapshot: {source}"
+            )
+        os.makedirs(self._snapshot_dir, exist_ok=True)
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+        # Same-second snapshots from one process (two apply calls in a
+        # loop) collide on the pid alone; the counter keeps them distinct.
+        target = os.path.join(
+            self._snapshot_dir, f"notes-{stamp}-{os.getpid()}-{self._snapshot_counter}"
+        )
+        self._snapshot_counter += 1
+        try:
+            shutil.copytree(source, target)
+        except OSError as exc:
+            raise NotesSnapshotError(f"Snapshot of {source} failed: {exc}") from exc
+        return target
+
+    def restore(self, snapshot_dir: str) -> None:
+        """Replace the live ``.calnotes/`` with a snapshot's contents.
+
+        The manual recovery verb for a verification mismatch (the
+        dispatch-failure path restores automatically). The live tree is
+        renamed aside first, the snapshot copied in, and the aside
+        removed only after the copy succeeds; a mid-copy failure puts
+        the aside path in the error so the good copy is never lost
+        unnamed.
+        """
+        calnotes = os.path.join(self._library_dir, ".calnotes")
+        if not os.path.isdir(snapshot_dir):
+            raise NotesSnapshotError(f"Snapshot directory missing: {snapshot_dir}")
+        aside = f"{calnotes}.pre-restore-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}"
+        try:
+            if os.path.exists(calnotes):
+                os.rename(calnotes, aside)
+        except OSError as exc:
+            raise NotesSnapshotError(
+                f"Restore from {snapshot_dir} failed at the aside rename "
+                f"({aside}): {exc}"
+            ) from exc
+        try:
+            shutil.copytree(snapshot_dir, calnotes)
+        except OSError as exc:
+            if os.path.exists(aside) and not os.path.exists(calnotes):
+                os.rename(aside, calnotes)
+                raise NotesSnapshotError(
+                    f"Restore from {snapshot_dir} failed; the live "
+                    f".calnotes/ was put back from {aside}: {exc}"
+                ) from exc
+            raise NotesSnapshotError(
+                f"Restore from {snapshot_dir} failed mid-copy; the "
+                f"previous sidecar is preserved UNNAMED at {aside} -- "
+                f"move it back by hand: {exc}"
+            ) from exc
+        shutil.rmtree(aside, ignore_errors=True)
+
+    # -- dispatch --
+
+    def _runner_path(self) -> str:
+        return os.path.join(os.path.dirname(os.path.abspath(__file__)), _RUNNER_NAME)
+
+    def _dispatch(self, plan: NotesWritePlan) -> list[dict[str, Any]]:
+        if not self._calibre_debug:
+            raise CalibreUnavailable(
+                "calibre-debug was not found on PATH; notes-sidecar writes "
+                "must run inside Calibre's own interpreter. Install Calibre "
+                "or pass calibre_debug= explicitly."
+            )
+        # Calibre's db() takes the LIBRARY DIRECTORY, not metadata.db.
+        payload = plan.to_payload(self._library_dir)
+        fd, plan_path = tempfile.mkstemp(prefix="cquarry-notes-plan-", suffix=".json")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle)
+            try:
+                completed = subprocess.run(
+                    [
+                        self._calibre_debug,
+                        "-e",
+                        self._runner_path(),
+                        "--",
+                        "--plan",
+                        plan_path,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=self._dispatch_timeout,
+                    cwd=tempfile.gettempdir(),
+                    check=False,  # the return code is the dispatch signal
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise NotesDispatchError(
+                    f"calibre-debug dispatch timed out after {self._dispatch_timeout}s"
+                ) from exc
+            except FileNotFoundError as exc:
+                raise CalibreUnavailable(
+                    f"The calibre-debug executable is not usable: "
+                    f"{self._calibre_debug!r}"
+                ) from exc
+            results = []
+            for line in completed.stdout.splitlines():
+                line = line.strip()
+                if not line.startswith("{"):
+                    continue
+                try:
+                    results.append(json.loads(line))
+                except json.JSONDecodeError:
+                    continue
+        finally:
+            with contextlib.suppress(OSError):
+                os.unlink(plan_path)
+        if completed.returncode != 0:
+            detail = (completed.stderr or completed.stdout or "").strip()[-2000:]
+            raise _DispatchFailure(results, completed.returncode, detail)
+        return results
+
+    # -- apply --
+
+    def apply(self, plan: NotesWritePlan) -> ApplyResult:
+        """Snapshot, dispatch, and verify one plan.
+
+        An empty plan is an honest no-op. A dispatch failure (nonzero
+        exit, timeout) restores the snapshot moments after taking it and
+        raises :class:`NotesDispatchError`; a failed restore never
+        replaces the dispatch error (the message records the restore
+        failure instead). A verification mismatch -- including runner
+        output that parsed as success but does not match the sidecar --
+        raises :class:`NotesVerifyError` and keeps the snapshot for
+        :meth:`restore`: the writes already landed, so auto-restoring
+        could destroy newer Calibre-side data.
+        """
+        if not plan.ops:
+            return ApplyResult(snapshot_dir=None, results=())
+        if not self._calibre_debug:
+            # Fail closed BEFORE the snapshot: there is nothing to
+            # compensate when the delegation itself is unavailable.
+            raise CalibreUnavailable(
+                "calibre-debug was not found on PATH; notes-sidecar writes "
+                "must run inside Calibre's own interpreter. Install Calibre "
+                "or pass calibre_debug= explicitly."
+            )
+        snapshot = self._make_snapshot()
+        try:
+            results = self._dispatch(plan)
+        except NotesWriteError as dispatch_error:
+            try:
+                self.restore(snapshot)
+            except NotesWriteError as restore_failure:
+                raise NotesDispatchError(
+                    f"{dispatch_error} -- ADDITIONALLY the automatic "
+                    f"snapshot restore failed ({restore_failure}); the "
+                    f"pre-write copy survives at {snapshot}"
+                ) from restore_failure
+            raise
+        mismatches = self._verify(plan, results)
+        if mismatches:
+            raise NotesVerifyError(
+                "Read-back verification found mismatches after the notes "
+                "write; the snapshot is retained at "
+                f"{snapshot} for NotesWriter.restore(): " + "; ".join(mismatches)
+            )
+        return ApplyResult(snapshot_dir=snapshot, results=tuple(results))
+
+    def _verify(self, plan: NotesWritePlan, results: list[dict[str, Any]]) -> list[str]:
+        by_index: dict[int, dict[str, Any]] = {}
+        for row in results:
+            index = row.get("index")
+            if isinstance(index, int):
+                by_index[index] = row
+        mismatches: list[str] = []
+        conn = _connect_notes_ro(self._db_path)
+        if conn is None:
+            return [
+                "the notes sidecar is gone after dispatch; refusing to report success"
+            ]
+        try:
+            for index, op in enumerate(plan.ops):
+                row = by_index.get(index)
+                if row is None or row.get("status") == "error":
+                    mismatches.append(
+                        f"op {index} ({_op_kind(op)}): no success result "
+                        f"from the runner ({row!r})"
+                    )
+                    continue
+                mismatches.extend(self._verify_op(op, row, conn))
+        finally:
+            conn.close()
+        return mismatches
+
+    def _verify_op(
+        self, op: Any, row: dict[str, Any], conn: sqlite3.Connection
+    ) -> list[str]:
+        if isinstance(op, RenameColname):
+            # Post-all-ops state is what verification reads, so the new
+            # spelling is checked as a SUPERSET of the plan-time
+            # expectation: same-plan set_note creates/deletes and
+            # repoint landings legitimately change the row set, NOCASE
+            # makes one rename rewrite every drifted spelling of the
+            # colname, and equality would flag all of those as failures
+            # and recommend restoring good data. What must hold exactly
+            # is the old spelling's absence -- a missed rename always
+            # shows up there.
+            old = conn.execute(
+                "SELECT item FROM notes WHERE colname = ? COLLATE BINARY",
+                (op.old,),
+            ).fetchall()
+            new_items = {
+                int(r[0])
+                for r in conn.execute(
+                    "SELECT item FROM notes WHERE colname = ? COLLATE BINARY",
+                    (op.new,),
+                ).fetchall()
+            }
+            if old:
+                return [f"rename {op.old!r} -> {op.new!r}: old spelling still present"]
+            expected_items = set(op.item_ids) | set(op.existing_new_items)
+            if not expected_items.issubset(new_items):
+                return [
+                    (
+                        f"rename {op.old!r} -> {op.new!r}: expected items "
+                        f"{sorted(expected_items)} not all present under the "
+                        f"new spelling (found {sorted(new_items)})"
+                    )
+                ]
+            return []
+        if isinstance(op, SetNote):
+            found = conn.execute(
+                "SELECT doc, searchable_text FROM notes WHERE colname = ? AND item = ?",
+                (op.colname, op.item),
+            ).fetchone()
+            if op.doc == "":
+                if found is not None:
+                    return [
+                        (
+                            f"set_note {op.colname}[{op.item}]: delete did not "
+                            "remove the row"
+                        )
+                    ]
+                return []
+            if found is None:
+                return [f"set_note {op.colname}[{op.item}]: note row absent"]
+            if found["doc"] != op.doc:
+                return [
+                    (
+                        f"set_note {op.colname}[{op.item}]: stored doc differs "
+                        "from the dispatched doc"
+                    )
+                ]
+            has_searchable = _notes_has_searchable(conn)
+            if has_searchable and not (found["searchable_text"] or "").strip():
+                return [
+                    (
+                        f"set_note {op.colname}[{op.item}]: searchable_text is "
+                        "empty (FTS derivation did not run)"
+                    )
+                ]
+            return []
+        if isinstance(op, RepointNote):
+            source = conn.execute(
+                "SELECT 1 FROM notes WHERE colname = ? AND item = ? LIMIT 1",
+                (op.colname, op.from_item),
+            ).fetchone()
+            if source is not None:
+                return [
+                    (
+                        f"repoint {op.colname}[{op.from_item} -> {op.to_item}]: "
+                        "source note still present"
+                    )
+                ]
+            if row.get("status") == "retired_source":
+                return []
+            target = conn.execute(
+                "SELECT doc FROM notes WHERE colname = ? AND item = ?",
+                (op.colname, op.to_item),
+            ).fetchone()
+            if target is None or target["doc"] != op.source_doc:
+                return [
+                    (
+                        f"repoint {op.colname}[{op.from_item} -> {op.to_item}]: "
+                        "target note missing or its doc is not the source's"
+                    )
+                ]
+            return []
+        if isinstance(op, GcResources):
+            # Calibre deletes the resource FILE when a note is rewritten
+            # without it; the GC's own job is the orphaned TABLE rows.
+            still_rows = [
+                h
+                for h in op.unreferenced
+                if conn.execute(
+                    "SELECT 1 FROM resources WHERE hash = ?", (h,)
+                ).fetchone()
+                is not None
+            ]
+            still_files = [
+                h
+                for h in op.unreferenced
+                if os.path.isfile(self._resource_file_path(h))
+            ]
+            if still_rows or still_files:
+                return [
+                    (
+                        f"gc_resources: still present -- table rows: {still_rows}, "
+                        f"files: {still_files}"
+                    )
+                ]
+            return []
+        return []
+
+    def _resource_file_path(self, resource_hash: str) -> str:
+        """The on-disk path for a ``algorithm:digest`` resource hash."""
+        algorithm, _, digest = resource_hash.partition(":")
+        return os.path.join(
+            self._library_dir,
+            ".calnotes",
+            "resources",
+            digest[:2],
+            f"{algorithm}-{digest}",
+        )
+
+
+class _DispatchFailure(NotesDispatchError):
+    """Internal: carries the runner's partial results across the restore."""
+
+    def __init__(self, results: list[dict[str, Any]], returncode: int, detail: str):
+        self.results = results
+        self.returncode = returncode
+        self.detail = detail
+        tail = detail or "no output"
+        super().__init__(
+            f"calibre-debug runner exited {returncode}; snapshot restored. "
+            f"Runner output tail: {tail}"
+        )
+
+
+def _op_kind(op: Any) -> str:
+    if isinstance(op, RenameColname):
+        return "rename_colname"
+    if isinstance(op, SetNote):
+        return "set_note"
+    if isinstance(op, RepointNote):
+        return "repoint_note"
+    return "gc_resources"

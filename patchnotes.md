@@ -1,3 +1,47 @@
+## v2.15.0 (2026-12-18): Opt-in notes sidecar writer through Calibre's own notes API
+
+- Add `cquarry.writenotes` (issue #157), the third opt-in engine tier
+  beside `cquarry.db` and `cquarry.write`: a pure-stdlib plan / snapshot /
+  verify engine whose writes run inside Calibre's own interpreter through
+  a shipped runner (`calibre-debug -e`). No native writer can exist -- the
+  `notes_fts` triggers tokenize through Calibre's compiled C `calibre`
+  FTS5 tokenizer, which ships only inside Calibre's interpreter. The
+  engine owns mechanics; frontends keep the policy rails (closed-Calibre
+  guard, backup-dir location, dry-run default, exit codes, gate wiring)
+  exactly as they already do for `metadata.db` writes.
+- `NotesWriter.plan_notes()` builds a `NotesWritePlan` from the existing
+  stdlib reads: colname normalization to the `field_supports_notes()`
+  canon (case-insensitive matching against the sidecar's `COLLATE NOCASE`
+  `colname`; every spelling-distinguishing comparison uses
+  `COLLATE BINARY`), optional NFC doc rewrites, directive-driven
+  `set_note` and `repoint_note` ops, and the resource GC, which targets
+  exactly what Calibre's own GC targets -- `resources` table rows no
+  note links. `dry_run()` previews without writing.
+- `NotesWriter.apply()` snapshots the whole `.calnotes/` tree to a
+  timestamped directory (default `<library>/.calnotes-snapshots/`),
+  dispatches the four v1 ops in safe order (`rename_colname`,
+  `set_note`, `repoint_note`, `gc_resources`), auto-restores the
+  snapshot on dispatch failure or timeout, verifies every op by fresh
+  stdlib read-back, and on a verification mismatch raises
+  `NotesVerifyError` with the snapshot retained for manual
+  `restore()` -- the writes landed, so auto-restoring could destroy
+  newer Calibre-side data. `apply()` fails closed with
+  `CalibreUnavailable` when `calibre-debug` is absent, before taking the
+  snapshot.
+- Verified Calibre 9.21 behaviors the tier is built around:
+  `rename_note` is a silent no-op against an occupied target and a copy
+  (source row stays) against a free one, so a re-point copies and then
+  retires the orphan source (graveyard file move plus the live-row
+  delete); the public empty-doc delete cannot retire an orphaned entity
+  in a fresh session (field-id lookup raises KeyError); rewriting a note
+  without a resource deletes the resource file immediately while the
+  GC's job is the orphaned table row.
+- Tests: the plan/snapshot/verify stdlib tier always runs (fixture
+  mirrors the real 9.21 sidecar schema, fake dispatchers stand in for
+  the runner); the live-seam tier drives real `calibre-debug` against a
+  scratch library seeded through Calibre itself and skips where
+  Calibre is absent.
+
 ## v2.14.0 (2026-12-18): Public write-handle format-path reader and an adopt-untracked add mode
 
 - Add `WritableCalibreDB.catalogued_format_path(book_id, fmt, verify=True)`
