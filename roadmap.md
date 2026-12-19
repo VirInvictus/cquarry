@@ -83,6 +83,7 @@ Standing rules for any lane, unchanged by the reopen:
 | Write-handle format reader | `catalogued_format_path` and the `adopt_untracked` add mode for in-lock installs (#154) | 2026-12-18 | v2.14.0 |
 | Notes-sidecar writer | Opt-in `cquarry.writenotes` tier: plan/snapshot/verify in stdlib, writes delegated through `calibre-debug` (#157) | 2026-12-18 | v2.15.0 |
 | Write-handle directory reader | `book_dir_path()` public book-directory reader on the write handle (#156) | 2026-12-19 | v2.16.0 |
+| Annotation reindex scoping | Real book scoping in `reindex_annotations` via the `*_docsize` presence oracle (#160) | 2026-12-19 | v2.17.0 |
 
 ## The parity program (defined 2026-09-29)
 
