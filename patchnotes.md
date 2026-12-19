@@ -1,3 +1,26 @@
+## v2.17.0 (2026-12-19): Real book scoping for the annotation reindex
+
+- `WritableCalibreDB.reindex_annotations(book_ids)` now scopes the
+  rebuild itself (issue #160): each in-scope annotation is deleted and
+  reinserted through its stored text when the index already carries it
+  and reinserted directly when the index is missing it, while
+  out-of-scope books stay untouched. Previously the parameter scoped
+  only the returned count and the rebuild stayed library-wide.
+- Presence is read from the FTS5 `*_docsize` shadows (one row per
+  indexed rowid), which both Calibre 9.21 and cquarry maintain, so a
+  row the index is missing can never poison a scoped pass. A schema
+  without the shadows (`columnsize=0`, which neither producer creates)
+  degrades to the honest library-wide rebuild, because reinserting an
+  already-indexed row would corrupt the index. `book_ids=None` keeps
+  the table-level rebuild, unknown ids are a no-op, and the returned
+  count stays the in-scope annotation count.
+- Out-of-band drift between stored text and indexed tokens (reachable
+  only through raw SQL surgery; Calibre's and cquarry's write paths all
+  go through the sync triggers) still needs the library-wide rebuild.
+  CalibreQuarry's `run annotations --reindex --ids` can flip its
+  count-only wording to real scoping on its next floor bump
+  (VirInvictus/CalibreQuarry adoption).
+
 ## v2.16.0 (2026-12-19): Public book-directory reader on the write handle
 
 - Add `WritableCalibreDB.book_dir_path(book_id) -> str | None`
