@@ -2710,6 +2710,31 @@ class TestAddBook(_WriteSideFixture, unittest.TestCase):
                 wdb.catalogued_format_path(1, "EPUB", verify=False), expected
             )
 
+    def test_book_dir_path_on_write_handle(self):
+        # Issue #156: the public book-directory reader, so write-side
+        # consumers prove a book exists and locate its catalogued
+        # directory inside the write lock without raw SQL (bindery's
+        # install_format legacy `(id)`-fragment guess).
+        source = self._epub(b"payload")
+        with self._wdb() as wdb:
+            wdb.add_format_file(1, "EPUB", source)
+            expected = str(Path(wdb.db_path).parent / "Old Title (2) - Zed A. Writer")
+            if not Path(expected).exists():
+                # The fixture layout is library/<books.path>; derive it
+                # from the private reader rather than guessing the stem.
+                expected = wdb._book_dir_path(1)
+            self.assertEqual(wdb.book_dir_path(1), expected)
+            self.assertTrue(Path(wdb.book_dir_path(1)).is_dir())
+            # Unknown book and empty-path rows both read as None -- the
+            # caller's distinction, not this method's error to raise.
+            self.assertIsNone(wdb.book_dir_path(999))
+            with wdb.batch():
+                wdb.conn.execute("UPDATE books SET path = '' WHERE id = 1")
+                self.assertIsNone(wdb.book_dir_path(1))
+                # Uncommitted layout changes resolve inside the batch.
+                wdb.conn.execute("UPDATE books SET path = 'Gamma (3)' WHERE id = 1")
+                self.assertTrue(wdb.book_dir_path(1).endswith("Gamma (3)"))
+
     def test_add_book_merges_formats_with_explicit_target(self):
         epub = self._epub(b"first")
         pdf = Path(self.temp_dir, "source.pdf")
