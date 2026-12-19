@@ -1,0 +1,947 @@
+"""cquarry.writenotes tests (issue #157).
+
+Two tiers. The plan / snapshot / verify stdlib tier always runs, against a
+synthetic notes.db whose plain schema (no FTS triggers) lets the fake
+dispatchers mutate it with stdlib sqlite -- the fake dispatcher stands in
+for the calibre-debug runner exactly where the real one would act. The
+live-seam tier drives the REAL calibre-debug against a scratch library
+seeded through Calibre itself (so the FTS triggers stay consistent) and
+skips wherever calibre-debug is absent -- CI runs the stdlib tier only.
+
+No test in this file ever touches a real library."""
+
+import os
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+import unittest
+
+from cquarry.db import CalibreDB
+from cquarry.writenotes import (
+    ApplyResult,
+    CalibreUnavailable,
+    GcResources,
+    NotesDispatchError,
+    NotesPlanError,
+    NotesVerifyError,
+    NotesWritePlan,
+    NotesWriter,
+    RenameColname,
+    RepointNote,
+    SetNote,
+)
+
+
+class _NotesFixture(unittest.TestCase):
+    """Synthetic library: authors + tags + one normalized text custom
+    column, a plain notes table (stdlib-writable), and a resources/ dir
+    holding one referenced and one unreferenced file."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.db_path = os.path.join(self.temp_dir, "metadata.db")
+        conn = sqlite3.connect(self.db_path)
+        conn.executescript(
+            """
+            CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT);
+            CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT,
+                sort TEXT, link TEXT DEFAULT '');
+            CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT);
+            CREATE TABLE custom_columns (id INTEGER PRIMARY KEY, label TEXT,
+                name TEXT, datatype TEXT, is_multiple BOOL NOT NULL DEFAULT 0,
+                normalized BOOL NOT NULL DEFAULT 0, display TEXT DEFAULT '{}');
+            CREATE TABLE custom_column_1 (id INTEGER PRIMARY KEY, value TEXT);
+            INSERT INTO authors (id, name, sort) VALUES
+                (1, 'Alpha Author', 'Author, Alpha'),
+                (2, 'Beta Author', 'Author, Beta');
+            INSERT INTO tags (id, name) VALUES (1, 'Probe'), (2, 'Other');
+            INSERT INTO custom_columns VALUES
+                (1, 'genre', 'Genre', 'text', 0, 1, '{}');
+            """
+        )
+        conn.commit()
+        conn.close()
+        os.makedirs(os.path.join(self.temp_dir, ".calnotes", "resources", "ab"))
+        self.notes_path = os.path.join(self.temp_dir, ".calnotes", "notes.db")
+        nconn = sqlite3.connect(self.notes_path)
+        nconn.executescript(
+            """
+            CREATE TABLE notes (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                item INTEGER NOT NULL, colname TEXT NOT NULL COLLATE NOCASE,
+                doc TEXT NOT NULL DEFAULT '',
+                searchable_text TEXT NOT NULL DEFAULT '',
+                ctime REAL DEFAULT 0, mtime REAL DEFAULT 0,
+                UNIQUE(item, colname));
+            CREATE TABLE resources (hash TEXT PRIMARY KEY NOT NULL,
+                name TEXT NOT NULL);
+            CREATE TABLE notes_resources_link (id INTEGER PRIMARY KEY,
+                note INTEGER, resource TEXT);
+            INSERT INTO resources VALUES
+                ('xxh64:deadbeef', 'ref.png'),
+                ('xxh64:cafebabe', 'junk.png');
+            INSERT INTO notes_resources_link (note, resource) VALUES
+                (1, 'xxh64:deadbeef');
+            """
+        )
+        # Row 4 stores a decomposed (NFD) accent for the NFC test.
+        nconn.execute(
+            "INSERT INTO notes (item, colname, doc, searchable_text) VALUES "
+            "(1, 'authors', '<p>alpha</p>', 'alpha'),"
+            "(2, 'Authors', '<p>drift</p>', 'drift'),"
+            "(3, 'tags', '<p>orphan</p>', 'orphan'),"
+            "(1, 'tags', ?, 'nfd')",
+            ("caf\u0065\u0301",),
+        )
+        nconn.commit()
+        nconn.close()
+        referenced = os.path.join(
+            self.temp_dir, ".calnotes", "resources", "de", "xxh64-deadbeef"
+        )
+        os.makedirs(os.path.dirname(referenced))
+        with open(referenced, "wb") as handle:
+            handle.write(b"ref")
+        unreferenced = os.path.join(
+            self.temp_dir, ".calnotes", "resources", "ca", "xxh64-cafebabe"
+        )
+        os.makedirs(os.path.dirname(unreferenced))
+        with open(unreferenced, "wb") as handle:
+            handle.write(b"junk")
+
+    def tearDown(self):
+        shutil.rmtree(self.temp_dir)
+
+    def _reader(self) -> CalibreDB:
+        return CalibreDB(self.db_path)
+
+    def _writer(self, reader: CalibreDB) -> NotesWriter:
+        # calibre_debug= keeps a truthy sentinel so the stdlib tier never
+        # resolves the real binary; fake dispatchers replace _dispatch.
+        return NotesWriter(reader, calibre_debug="cq-sentinel-calibre-debug")
+
+    def _note_rows(self) -> list[tuple]:
+        conn = sqlite3.connect(self.notes_path)
+        try:
+            return conn.execute(
+                "SELECT item, colname, doc FROM notes ORDER BY id"
+            ).fetchall()
+        finally:
+            conn.close()
+
+
+class TestPlanNotes(_NotesFixture):
+    def test_canon_set_and_drift_report(self):
+        with self._reader() as reader:
+            plan = self._writer(reader).plan_notes()
+        self.assertEqual(
+            plan.drifted_colnames,
+            ({"stored": "Authors", "canon": "authors", "items": 1},),
+        )
+        self.assertEqual(plan.ops, ())
+        self.assertEqual(plan.orphaned_notes, ({"colname": "tags", "item": 3},))
+
+    def test_normalize_emits_rename_with_affected_items(self):
+        with self._reader() as reader:
+            plan = self._writer(reader).plan_notes(normalize_colnames=True)
+        self.assertEqual(len(plan.ops), 1)
+        op = plan.ops[0]
+        self.assertEqual((op.old, op.new, op.item_ids), ("Authors", "authors", (2,)))
+
+    def test_directive_on_unknown_colname_lists_supported(self):
+        with self._reader() as reader:
+            writer = self._writer(reader)
+            with self.assertRaises(NotesPlanError) as caught:
+                writer.plan_notes(
+                    set_notes=[{"colname": "author", "item": 1, "doc": "<p>x</p>"}]
+                )
+        self.assertIn("supported colnames", str(caught.exception))
+        self.assertIn("'authors'", str(caught.exception))
+
+    def test_directive_on_missing_entity_lists_live(self):
+        with self._reader() as reader:
+            writer = self._writer(reader)
+            with self.assertRaises(NotesPlanError) as caught:
+                writer.plan_notes(
+                    set_notes=[{"colname": "authors", "item": 99, "doc": "<p>x</p>"}]
+                )
+        self.assertIn("live entities", str(caught.exception))
+        self.assertIn("[1, 2]", str(caught.exception))
+
+    def test_directive_type_validation(self):
+        with self._reader() as reader:
+            writer = self._writer(reader)
+            for directive in (
+                {"colname": "authors", "item": "1", "doc": "<p>x</p>"},
+                {"colname": "authors", "item": 1, "doc": None},
+            ):
+                with (
+                    self.subTest(directive=directive),
+                    self.assertRaises(NotesPlanError),
+                ):
+                    writer.plan_notes(set_notes=[directive])
+            with self.assertRaises(NotesPlanError):
+                writer.plan_notes(
+                    repoints=[{"colname": "tags", "from_item": "3", "to_item": 2}]
+                )
+
+    def test_delete_directive_allows_orphan_item(self):
+        with self._reader() as reader:
+            plan = self._writer(reader).plan_notes(
+                set_notes=[{"colname": "tags", "item": 3, "doc": ""}]
+            )
+        op = plan.ops[0]
+        self.assertIsInstance(op, SetNote)
+        self.assertEqual(
+            (op.colname, op.item, op.doc, op.existed_before), ("tags", 3, "", True)
+        )
+
+    def test_repoint_validations(self):
+        with self._reader() as reader:
+            writer = self._writer(reader)
+            with self.assertRaises(NotesPlanError):  # source not an orphan
+                writer.plan_notes(
+                    repoints=[{"colname": "authors", "from_item": 1, "to_item": 2}]
+                )
+            with self.assertRaises(NotesPlanError):  # target not live
+                writer.plan_notes(
+                    repoints=[{"colname": "tags", "from_item": 3, "to_item": 99}]
+                )
+            with self.assertRaises(NotesPlanError):  # same item
+                writer.plan_notes(
+                    repoints=[{"colname": "tags", "from_item": 3, "to_item": 3}]
+                )
+            with self.assertRaises(NotesPlanError):  # no note on the source
+                writer.plan_notes(
+                    repoints=[{"colname": "tags", "from_item": 99, "to_item": 1}]
+                )
+
+    def test_repoint_resolves_target_display_value(self):
+        with self._reader() as reader:
+            plan = self._writer(reader).plan_notes(
+                repoints=[{"colname": "tags", "from_item": 3, "to_item": 2}]
+            )
+        op = plan.ops[0]
+        self.assertIsInstance(op, RepointNote)
+        self.assertEqual(op.item_value, "Other")
+        self.assertEqual(op.source_doc, "<p>orphan</p>")
+
+    def test_nfc_rewrite_and_directive_override(self):
+        with self._reader() as reader:
+            writer = self._writer(reader)
+            plan = writer.plan_notes(nfc_normalize_docs=True)
+            nfc_ops = [op for op in plan.ops if isinstance(op, SetNote)]
+            self.assertEqual(len(nfc_ops), 1)
+            self.assertEqual(nfc_ops[0].item, 1)
+            self.assertEqual(nfc_ops[0].colname, "tags")
+            self.assertEqual(nfc_ops[0].doc, "caf\u00e9")
+            explicit = writer.plan_notes(
+                nfc_normalize_docs=True,
+                set_notes=[{"colname": "tags", "item": 1, "doc": "<p>fresh</p>"}],
+            )
+        set_ops = [op for op in explicit.ops if isinstance(op, SetNote)]
+        self.assertEqual(len(set_ops), 1)
+        self.assertEqual(set_ops[0].doc, "<p>fresh</p>")
+
+    def test_nfc_rewrites_target_canon_and_skip_orphans(self):
+        # The drifted 'Authors' row gets a non-NFC doc, and the orphan
+        # tags note (item 3) gets one too: the NFC ops must target the
+        # canon spelling (renames run first at dispatch and Calibre's
+        # field tables raise KeyError on drifted spellings) and skip
+        # the orphan (the entity-id lookup inside Calibre would raise).
+        conn = sqlite3.connect(self.notes_path)
+        try:
+            conn.execute(
+                "UPDATE notes SET doc = ? WHERE colname = 'Authors' COLLATE BINARY",
+                ("caf\u0065\u0301 drift",),
+            )
+            conn.execute(
+                "UPDATE notes SET doc = ? WHERE item = 3 AND colname = 'tags'",
+                ("caf\u0065\u0301 orphan",),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        with self._reader() as reader:
+            plan = self._writer(reader).plan_notes(nfc_normalize_docs=True)
+        nfc_ops = [op for op in plan.ops if isinstance(op, SetNote)]
+        self.assertEqual(
+            [(op.colname, op.item) for op in nfc_ops], [("authors", 2), ("tags", 1)]
+        )
+        self.assertTrue(all(op.doc == "caf\u00e9" + op.doc[4:] for op in nfc_ops))
+
+    def test_multi_drift_renames_verify_against_nocase_writes(self):
+        # Two drift spellings of one canon: rename_field's UPDATE
+        # compares NOCASE, so the first rename rewrites BOTH spellings.
+        # The verifier reads post-all-ops state, so each op's check must
+        # hold there -- old spelling absent (binary) and the canon
+        # spelling a superset of the plan-time expectation.
+        mconn = sqlite3.connect(self.db_path)
+        try:
+            mconn.execute(
+                "INSERT INTO authors (id, name, sort) VALUES "
+                "(3, 'Gamma Author', 'Author, Gamma')"
+            )
+            mconn.commit()
+        finally:
+            mconn.close()
+        conn = sqlite3.connect(self.notes_path)
+        try:
+            # NOCASE uniqueness forbids two spellings on one item; the
+            # second drifted spelling lives on its own entity.
+            conn.execute(
+                "INSERT INTO notes (item, colname, doc, searchable_text) VALUES "
+                "(3, 'AUTHORS', '<p>shouty</p>', 'shouty')"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        with self._reader() as reader:
+            writer = self._writer(reader)
+            plan = writer.plan_notes(normalize_colnames=True)
+        self.assertEqual(len(plan.ops), 2)
+        # by_colname iterates sorted() (case-sensitive: uppercase first).
+        self.assertEqual(
+            [(op.old, op.new) for op in plan.ops],
+            [("AUTHORS", "authors"), ("Authors", "authors")],
+        )
+
+    def test_library_path_with_uri_metacharacters_plans_cleanly(self):
+        # '?' and '#' in the library path break hand-built file: URIs;
+        # the planner and verifier go through helpers.db_uri_ro.
+        fancy = os.path.join(self.temp_dir, "Books #2?drafts")
+        os.makedirs(fancy)
+        shutil.move(self.temp_dir + "/metadata.db", fancy + "/metadata.db")
+        shutil.move(self.temp_dir + "/.calnotes", fancy + "/.calnotes")
+        self.db_path = os.path.join(fancy, "metadata.db")
+        self.notes_path = os.path.join(fancy, ".calnotes", "notes.db")
+        with self._reader() as reader:
+            plan = self._writer(reader).plan_notes(normalize_colnames=True)
+        self.assertEqual(len(plan.ops), 1)
+
+    def test_gc_detection_lists_only_unreferenced(self):
+        # Calibre's GC scope: resources-table rows no note links. The
+        # linked hash stays; the unlinked row is the op's target.
+        with self._reader() as reader:
+            plan = self._writer(reader).plan_notes(gc_resources=True)
+        gc_ops = [op for op in plan.ops if isinstance(op, GcResources)]
+        self.assertEqual(len(gc_ops), 1)
+        self.assertEqual(gc_ops[0].unreferenced, ("xxh64:cafebabe",))
+
+    def test_gc_on_missing_sidecar_is_an_honest_noop(self):
+        shutil.rmtree(os.path.join(self.temp_dir, ".calnotes"))
+        with self._reader() as reader:
+            plan = self._writer(reader).plan_notes(gc_resources=True)
+        self.assertEqual(plan.ops, ())
+
+    def test_dry_run_previews_without_touching_anything(self):
+        before = self._note_rows()
+        notes_mtime = os.path.getmtime(self.notes_path)
+        with self._reader() as reader:
+            writer = self._writer(reader)
+            plan = writer.plan_notes(
+                normalize_colnames=True,
+                nfc_normalize_docs=True,
+                repoints=[{"colname": "tags", "from_item": 3, "to_item": 2}],
+                gc_resources=True,
+            )
+            rows = writer.dry_run(plan)
+        self.assertEqual(
+            [row["kind"] for row in rows],
+            [
+                "rename_colname",
+                "set_note",
+                "repoint_note",
+                "gc_resources",
+            ],
+        )
+        self.assertEqual(rows[1]["effect"], "update")
+        self.assertEqual(self._note_rows(), before)
+        self.assertEqual(os.path.getmtime(self.notes_path), notes_mtime)
+        self.assertFalse(
+            os.path.exists(os.path.join(self.temp_dir, ".calnotes-snapshots"))
+        )
+
+
+class TestApplyStdlib(_NotesFixture):
+    def _fake_dispatcher(self):
+        """Build a dispatcher that applies the plan's effects with stdlib
+        sqlite (the fixture has no FTS triggers) and answers runner-shaped
+        result rows."""
+
+        def dispatch(plan: NotesWritePlan):
+            rows = []
+            conn = sqlite3.connect(self.notes_path)
+            try:
+                for index, op in enumerate(plan.ops):
+                    try:
+                        detail = self._fake_apply_op(conn, op)
+                        rows.append(
+                            {
+                                "index": index,
+                                "kind": _kind(op),
+                                "status": "ok",
+                                **detail,
+                            }
+                        )
+                    except Exception as exc:  # deliberate failure point
+                        conn.rollback()
+                        rows.append(
+                            {
+                                "index": index,
+                                "kind": _kind(op),
+                                "status": "error",
+                                "error": str(exc),
+                            }
+                        )
+                        raise NotesDispatchError(f"fake failure at op {index}") from exc
+                conn.commit()
+            finally:
+                conn.close()
+            return rows
+
+        return dispatch
+
+    def _fake_apply_op(self, conn: sqlite3.Connection, op) -> dict:
+        if isinstance(op, RenameColname):
+            conn.execute(
+                "UPDATE notes SET colname = ? WHERE colname = ?", (op.new, op.old)
+            )
+            return {}
+        if isinstance(op, SetNote):
+            if op.doc == "":
+                conn.execute(
+                    "DELETE FROM notes WHERE colname = ? AND item = ?",
+                    (op.colname, op.item),
+                )
+                return {"deleted": True}
+            conn.execute(
+                "INSERT INTO notes (item, colname, doc, searchable_text) "
+                "VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(item, colname) DO UPDATE SET doc = excluded.doc",
+                (op.item, op.colname, op.doc, "fake"),
+            )
+            return {}
+        if isinstance(op, RepointNote):
+            occupied = conn.execute(
+                "SELECT 1 FROM notes WHERE colname = ? AND item = ? LIMIT 1",
+                (op.colname, op.to_item),
+            ).fetchone()
+            if occupied is not None:
+                conn.execute(
+                    "DELETE FROM notes WHERE colname = ? AND item = ?",
+                    (op.colname, op.from_item),
+                )
+                return {"status": "retired_source"}
+            conn.execute(
+                "UPDATE notes SET item = ? WHERE colname = ? AND item = ?",
+                (op.to_item, op.colname, op.from_item),
+            )
+            return {"status": "renamed"}
+        if isinstance(op, GcResources):
+            for resource_hash in op.unreferenced:
+                conn.execute("DELETE FROM resources WHERE hash = ?", (resource_hash,))
+                path = self._resource_file(resource_hash)
+                if os.path.isfile(path):
+                    os.unlink(path)
+            return {}
+        raise AssertionError(f"fake dispatcher got unknown op {op!r}")
+
+    def _resource_file(self, resource_hash: str) -> str:
+        algorithm, _, digest = resource_hash.partition(":")
+        return os.path.join(
+            self.temp_dir,
+            ".calnotes",
+            "resources",
+            digest[:2],
+            f"{algorithm}-{digest}",
+        )
+
+    def test_multi_drift_renames_verify_against_nocase_writes(self):
+        # Two drift spellings of one canon: rename_field's UPDATE
+        # compares NOCASE, so the first rename rewrites BOTH spellings.
+        # The verifier reads post-all-ops state, so each op's check must
+        # hold there -- old spelling absent (binary) and the canon
+        # spelling a superset of the plan-time expectation.
+        mconn = sqlite3.connect(self.db_path)
+        try:
+            mconn.execute(
+                "INSERT INTO authors (id, name, sort) VALUES "
+                "(3, 'Gamma Author', 'Author, Gamma')"
+            )
+            mconn.commit()
+        finally:
+            mconn.close()
+        conn = sqlite3.connect(self.notes_path)
+        try:
+            # NOCASE uniqueness forbids two spellings on one item; the
+            # second drifted spelling lives on its own entity.
+            conn.execute(
+                "INSERT INTO notes (item, colname, doc, searchable_text) VALUES "
+                "(3, 'AUTHORS', '<p>shouty</p>', 'shouty')"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        with self._reader() as reader:
+            writer = self._writer(reader)
+            plan = writer.plan_notes(normalize_colnames=True)
+        self.assertEqual(len(plan.ops), 2)
+        writer._dispatch = self._fake_dispatcher()
+        result = writer.apply(plan)
+        self.assertEqual(len(result.results), 2)
+        spellings = {colname for _, colname, _ in self._note_rows()}
+        self.assertNotIn("Authors", spellings)
+        self.assertNotIn("AUTHORS", spellings)
+        self.assertIn(("authors", 3), {(c.lower(), i) for i, c, _ in self._note_rows()})
+
+    def test_rename_with_same_plan_set_note_verifies_as_superset(self):
+        # A same-plan directive CREATING a row under the renamed colname
+        # legitimately grows the canon row set after the rename; the
+        # post-all-ops superset check must pass it (the old equality
+        # check flagged correct writes and recommended restore()).
+        mconn = sqlite3.connect(self.db_path)
+        try:
+            mconn.execute(
+                "INSERT INTO authors (id, name, sort) VALUES "
+                "(3, 'Gamma Author', 'Author, Gamma')"
+            )
+            mconn.commit()
+        finally:
+            mconn.close()
+        with self._reader() as reader:
+            writer = self._writer(reader)
+            plan = writer.plan_notes(
+                normalize_colnames=True,
+                set_notes=[{"colname": "authors", "item": 3, "doc": "<p>new</p>"}],
+            )
+            writer._dispatch = self._fake_dispatcher()
+            result = writer.apply(plan)
+        self.assertEqual(result.results[0]["status"], "ok")
+        self.assertIn(("authors", 3), {(c.lower(), i) for i, c, _ in self._note_rows()})
+
+    def test_empty_plan_is_an_honest_noop(self):
+        with self._reader() as reader:
+            result = self._writer(reader).apply(NotesWritePlan(ops=()))
+        self.assertEqual(result, ApplyResult(snapshot_dir=None, results=()))
+        self.assertFalse(
+            os.path.exists(os.path.join(self.temp_dir, ".calnotes-snapshots"))
+        )
+
+    def test_apply_without_calibre_fails_closed_before_snapshot(self):
+        with self._reader() as reader:
+            writer = self._writer(reader)
+            writer._calibre_debug = None
+            plan = writer.plan_notes(normalize_colnames=True)
+            with self.assertRaises(CalibreUnavailable):
+                writer.apply(plan)
+        self.assertFalse(
+            os.path.exists(os.path.join(self.temp_dir, ".calnotes-snapshots"))
+        )
+        self.assertEqual(len(self._note_rows()), 4)
+
+    def test_apply_success_verifies_readback(self):
+        with self._reader() as reader:
+            writer = self._writer(reader)
+            plan = writer.plan_notes(
+                normalize_colnames=True,
+                set_notes=[{"colname": "authors", "item": 1, "doc": "<p>v2</p>"}],
+                repoints=[{"colname": "tags", "from_item": 3, "to_item": 2}],
+                gc_resources=True,
+            )
+            writer._dispatch = self._fake_dispatcher()
+            result = writer.apply(plan)
+        self.assertTrue(os.path.isdir(result.snapshot_dir))
+        # The repoint op's row carries the branch it took, like the runner.
+        self.assertEqual(
+            [row["status"] for row in result.results], ["ok", "ok", "renamed", "ok"]
+        )
+        rows = {(colname, item): doc for item, colname, doc in self._note_rows()}
+        self.assertNotIn(("Authors", 2), rows)
+        self.assertEqual(rows[("authors", 2)], "<p>drift</p>")
+        self.assertEqual(rows[("authors", 1)], "<p>v2</p>")
+        self.assertNotIn(("tags", 3), rows)  # moved onto the free target
+        self.assertEqual(rows[("tags", 2)], "<p>orphan</p>")
+        # The GC'd row's file goes with it (content-addressed path).
+        self.assertFalse(
+            os.path.isfile(
+                os.path.join(
+                    self.temp_dir, ".calnotes", "resources", "ca", "xxh64-cafebabe"
+                )
+            )
+        )
+
+    def test_dispatch_failure_restores_the_snapshot(self):
+        original = self._note_rows()
+        with self._reader() as reader:
+            writer = self._writer(reader)
+            plan = writer.plan_notes(
+                normalize_colnames=True,
+                set_notes=[{"colname": "authors", "item": 1, "doc": "<p>v2</p>"}],
+            )
+
+            def failing_dispatch(plan):
+                conn = sqlite3.connect(self.notes_path)
+                try:
+                    # Apply the first op like the runner would, then die
+                    # before the second: the snapshot must undo it.
+                    conn.execute(
+                        "UPDATE notes SET colname = 'authors' WHERE colname = 'Authors'"
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+                raise NotesDispatchError("calibre-debug runner exited 3")
+
+            writer._dispatch = failing_dispatch
+            with self.assertRaises(NotesDispatchError):
+                writer.apply(plan)
+        self.assertEqual(self._note_rows(), original)
+        # The snapshot survives for manual inspection.
+        snapshots = os.path.join(self.temp_dir, ".calnotes-snapshots")
+        self.assertTrue(os.path.isdir(snapshots))
+        self.assertTrue(os.listdir(snapshots))
+
+    def test_verify_mismatch_keeps_snapshot_and_reports(self):
+        with self._reader() as reader:
+            writer = self._writer(reader)
+            plan = writer.plan_notes(normalize_colnames=True)
+            # The dispatcher lies: success rows, no effects.
+            writer._dispatch = lambda plan: [
+                {"index": 0, "kind": "rename_colname", "status": "ok"}
+            ]
+            with self.assertRaises(NotesVerifyError) as caught:
+                writer.apply(plan)
+        self.assertIn("snapshot is retained", str(caught.exception))
+        self.assertIn("old spelling still present", str(caught.exception))
+        self.assertEqual(len(self._note_rows()), 4)  # untouched, honestly
+
+    def test_manual_restore_recovers_a_kept_snapshot(self):
+        with self._reader() as reader:
+            writer = self._writer(reader)
+            plan = writer.plan_notes(normalize_colnames=True)
+            writer._dispatch = lambda plan: [
+                {"index": 0, "kind": "rename_colname", "status": "ok"}
+            ]
+            with self.assertRaises(NotesVerifyError):
+                writer.apply(plan)
+            # The caller saw the mismatch and restores by hand.
+            snapshot = os.listdir(os.path.join(self.temp_dir, ".calnotes-snapshots"))[0]
+            conn = sqlite3.connect(self.notes_path)
+            conn.execute("DELETE FROM notes")
+            conn.commit()
+            conn.close()
+            writer.restore(os.path.join(self.temp_dir, ".calnotes-snapshots", snapshot))
+        self.assertEqual(len(self._note_rows()), 4)
+
+
+def _kind(op) -> str:
+    if isinstance(op, RenameColname):
+        return "rename_colname"
+    if isinstance(op, SetNote):
+        return "set_note"
+    if isinstance(op, RepointNote):
+        return "repoint_note"
+    return "gc_resources"
+
+
+@unittest.skipUnless(
+    shutil.which("calibre-debug"), "live-seam tier needs calibre-debug on PATH"
+)
+class TestWritenotesLiveSeam(unittest.TestCase):
+    """The real dispatch path: scratch library, notes seeded through
+    Calibre itself, plans applied through calibre-debug and verified by
+    the same stdlib read-back the engine uses. Runs only where Calibre
+    is installed (each runner invocation costs a Calibre startup)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.temp_dir = tempfile.mkdtemp(prefix="cq-writenotes-live-")
+        cls.lib = os.path.join(cls.temp_dir, "lib")
+        cls.db_path = os.path.join(cls.lib, "metadata.db")
+        os.makedirs(cls.lib)
+        for filename, title, authors, tags in (
+            ("one.txt", "One", "Alpha One", "ProbeTag"),
+            ("two.txt", "Two", "Beta Two", "OtherTag"),
+        ):
+            path = os.path.join(cls.temp_dir, filename)
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(f"{title} content\n")
+            subprocess.run(
+                [
+                    shutil.which("calibredb"),
+                    "--with-library",
+                    cls.lib,
+                    "add",
+                    "--title",
+                    title,
+                    "--authors",
+                    authors,
+                    "--tags",
+                    tags,
+                    path,
+                ],
+                check=True,
+                capture_output=True,
+                timeout=600,
+            )
+        cls.reader = CalibreDB(cls.db_path)
+        cls.writer = NotesWriter(cls.reader)
+        conn = cls.reader.conn
+        cls.alpha_id = conn.execute(
+            "SELECT id FROM authors WHERE name = 'Alpha One'"
+        ).fetchone()[0]
+        cls.beta_id = conn.execute(
+            "SELECT id FROM authors WHERE name = 'Beta Two'"
+        ).fetchone()[0]
+        cls.tag1_id = conn.execute(
+            "SELECT id FROM tags WHERE name = 'ProbeTag'"
+        ).fetchone()[0]
+        cls.tag2_id = conn.execute(
+            "SELECT id FROM tags WHERE name = 'OtherTag'"
+        ).fetchone()[0]
+        seed = cls.writer.plan_notes(
+            set_notes=[
+                {
+                    "colname": "authors",
+                    "item": cls.alpha_id,
+                    "doc": "<p>alpha seeded</p>",
+                },
+                {
+                    "colname": "authors",
+                    "item": cls.beta_id,
+                    "doc": "<p>beta seeded</p>",
+                },
+                {
+                    "colname": "tags",
+                    "item": cls.tag1_id,
+                    "doc": "<p>tag seeded</p>",
+                },
+            ]
+        )
+        cls.writer.apply(seed)
+        notes = cls.reader.get_entity_notes()
+        assert len(notes) == 3, f"seed failed: {notes}"
+
+        # Attach one resource to each author note through Calibre itself
+        # (add_notes_resource is outside the four v1 ops): the doc-rewrite
+        # and repoint tests below exercise the paths that can silently
+        # destroy attachments or fail on the retire tuple shape.
+        seeder = os.path.join(cls.temp_dir, "seed_resources.py")
+        with open(seeder, "w", encoding="utf-8") as handle:
+            handle.write(
+                "import os\n"
+                "from calibre.library import db\n"
+                f"lib = {cls.lib!r}\n"
+                "cache = db(lib).new_api\n"
+                f"alpha, beta = {cls.alpha_id}, {cls.beta_id}\n"
+                "for item, name in ((alpha, 'alpha.png'), (beta, 'beta.png')):\n"
+                "    rhash = cache.add_notes_resource(b'png-bytes-' + str(item).encode(), name)\n"
+                "    doc = cache.notes_for('authors', item)\n"
+                "    cache.set_notes_for('authors', item, doc, resource_hashes=[rhash])\n"
+                "    print(rhash)\n"
+            )
+        done = subprocess.run(
+            [shutil.which("calibre-debug"), "-e", seeder],
+            capture_output=True,
+            text=True,
+            timeout=600,
+            check=False,  # the return code is asserted below
+        )
+        assert done.returncode == 0, f"resource seed failed: {done.stderr[-400:]}"
+        hashes = [line.strip() for line in done.stdout.splitlines() if ":" in line]
+        assert len(hashes) == 2, f"resource seed printed {done.stdout!r}"
+        cls.resource_hashes = hashes
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.reader.close()
+        shutil.rmtree(cls.temp_dir, ignore_errors=True)
+
+    def _live_notes(self) -> list[tuple]:
+        path = os.path.join(self.lib, ".calnotes", "notes.db")
+        conn = sqlite3.connect(path)
+        try:
+            return conn.execute(
+                "SELECT item, colname, doc FROM notes ORDER BY id"
+            ).fetchall()
+        finally:
+            conn.close()
+
+    def _orphan_entity(self, table: str, link_table: str, link_col: str, item_id: int):
+        """Remove an entity row and its book link with stdlib sqlite.
+        Calibre is not running; the next dispatch opens fresh state.
+        This is what turns a seeded note into the orphan the repoint op
+        consumes."""
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute(f"DELETE FROM {link_table} WHERE {link_col} = ?", (item_id,))
+            conn.execute(f"DELETE FROM {table} WHERE id = ?", (item_id,))
+            conn.commit()
+        finally:
+            conn.close()
+
+    def test_rename_roundtrip_through_real_fts(self):
+        # Two applies: per-op verification reads post-dispatch state, so
+        # a single roundtrip plan would measure op1's expectation
+        # against op2's legitimate restore. Each direction gets its own
+        # snapshot, dispatch, and read-back.
+        there = NotesWritePlan(
+            ops=(RenameColname("authors", "Authors", (self.alpha_id, self.beta_id)),)
+        )
+        self.writer.apply(there)
+        self.assertEqual(
+            {colname for _, colname, _ in self._live_notes() if colname != "tags"},
+            {"Authors"},
+        )
+        back = NotesWritePlan(
+            ops=(RenameColname("Authors", "authors", (self.alpha_id, self.beta_id)),)
+        )
+        self.writer.apply(back)
+        self.assertEqual(
+            sorted((colname, item) for item, colname, _ in self._live_notes()),
+            sorted(
+                [
+                    ("authors", self.alpha_id),
+                    ("authors", self.beta_id),
+                    ("tags", self.tag1_id),
+                ]
+            ),
+        )
+
+    def _assert_resource_linked(self, colname: str, item_id: int, resource_hash: str):
+        """The note's link row survives and the content-addressed file
+        is on disk (Calibre deletes the file the moment the link is
+        dropped, so this is the sensitive canary)."""
+        algorithm, _, digest = resource_hash.partition(":")
+        path = os.path.join(
+            self.lib, ".calnotes", "resources", digest[:2], f"{algorithm}-{digest}"
+        )
+        conn = sqlite3.connect(os.path.join(self.lib, ".calnotes", "notes.db"))
+        try:
+            link = conn.execute(
+                "SELECT 1 FROM notes_resources_link l "
+                "JOIN notes n ON n.id = l.note "
+                "WHERE n.colname = ? AND n.item = ? AND l.resource = ?",
+                (colname, item_id, resource_hash),
+            ).fetchone()
+        finally:
+            conn.close()
+        self.assertIsNotNone(
+            link, f"{resource_hash} unlinked from {colname}[{item_id}]"
+        )
+        self.assertTrue(os.path.isfile(path), f"{resource_hash} file missing")
+
+    def test_set_update_delete_and_both_repoint_branches(self):
+        # 1. update through the real searchable-text derivation
+        update = self.writer.plan_notes(
+            set_notes=[
+                {
+                    "colname": "authors",
+                    "item": self.alpha_id,
+                    "doc": "<p>alpha v2</p>",
+                }
+            ]
+        )
+        self.writer.apply(update)
+        conn = sqlite3.connect(os.path.join(self.lib, ".calnotes", "notes.db"))
+        try:
+            row = conn.execute(
+                "SELECT doc, searchable_text FROM notes WHERE colname='authors' "
+                "AND item = ?",
+                (self.alpha_id,),
+            ).fetchone()
+        finally:
+            conn.close()
+        self.assertEqual(row[0], "<p>alpha v2</p>")
+        self.assertIn("Alpha One", row[1])
+        self.assertIn("alpha v2", row[1])
+        # The rewrite must NOT drop the note's attachments: with the
+        # runner default, Calibre treats absent resource_hashes as
+        # "removed" (link row dropped, resource file hard-deleted).
+        alpha_hash = self.resource_hashes[0]
+        self._assert_resource_linked("authors", self.alpha_id, alpha_hash)
+
+        # 2. orphan the beta author and tag1, then repoint both: the
+        # authors branch hits the occupied target (retire) and the tags
+        # branch hits a free target (rename).
+        self._orphan_entity("authors", "books_authors_link", "author", self.beta_id)
+        self._orphan_entity("tags", "books_tags_link", "tag", self.tag1_id)
+        repoints = self.writer.plan_notes(
+            repoints=[
+                {
+                    "colname": "authors",
+                    "from_item": self.beta_id,
+                    "to_item": self.alpha_id,
+                },
+                {"colname": "tags", "from_item": self.tag1_id, "to_item": self.tag2_id},
+            ]
+        )
+        result = self.writer.apply(repoints)
+        # The runner overwrites "ok" with the branch each repoint took.
+        statuses = sorted(row["status"] for row in result.results)
+        self.assertEqual(statuses, ["renamed", "retired_source"])
+        rows = {(colname, item): doc for item, colname, doc in self._live_notes()}
+        # Occupied branch: beta's note retired, alpha's doc untouched.
+        self.assertNotIn(("authors", self.beta_id), rows)
+        self.assertEqual(rows[("authors", self.alpha_id)], "<p>alpha v2</p>")
+        # Free branch: tag1's note moved (doc follows) onto tag2.
+        self.assertNotIn(("tags", self.tag1_id), rows)
+        self.assertEqual(rows[("tags", self.tag2_id)], "<p>tag seeded</p>")
+
+        # 3. empty-doc delete retires alpha's note through the public path
+        delete = self.writer.plan_notes(
+            set_notes=[{"colname": "authors", "item": self.alpha_id, "doc": ""}]
+        )
+        self.writer.apply(delete)
+        rows = {(colname, item) for item, colname, _ in self._live_notes()}
+        self.assertNotIn(("authors", self.alpha_id), rows)
+
+    def test_gc_removes_unreferenced_resource(self):
+        # Calibre's GC scope: an unlinked resources-TABLE row. The file
+        # goes too (a table row's file lives at the content address).
+        resource_hash = "xxh64:cafebabe1234"
+        junk = os.path.join(
+            self.lib, ".calnotes", "resources", "ca", "xxh64-cafebabe1234"
+        )
+        os.makedirs(os.path.dirname(junk), exist_ok=True)
+        with open(junk, "wb") as handle:
+            handle.write(b"junk")
+        conn = sqlite3.connect(os.path.join(self.lib, ".calnotes", "notes.db"))
+        try:
+            conn.execute(
+                "INSERT INTO resources (hash, name) VALUES (?, 'junk.png')",
+                (resource_hash,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        plan = self.writer.plan_notes(gc_resources=True)
+        self.writer.apply(plan)
+        self.assertFalse(os.path.isfile(junk))
+        conn = sqlite3.connect(os.path.join(self.lib, ".calnotes", "notes.db"))
+        try:
+            self.assertEqual(
+                conn.execute(
+                    "SELECT 1 FROM resources WHERE hash = ?", (resource_hash,)
+                ).fetchone(),
+                None,
+            )
+        finally:
+            conn.close()
+
+    def test_hand_built_plan_failure_restores(self):
+        before = self._live_notes()
+        plan = NotesWritePlan(
+            ops=(
+                SetNote("authors", 99999, "<p>x</p>", False),
+                SetNote("tags", self.tag2_id, "<p>never applied</p>", False),
+            )
+        )
+        with self.assertRaises(NotesDispatchError) as caught:
+            self.writer.apply(plan)
+        self.assertIn("99999", str(caught.exception))
+        self.assertEqual(self._live_notes(), before)
+
+
+if __name__ == "__main__":
+    unittest.main()

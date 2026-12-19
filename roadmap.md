@@ -80,6 +80,8 @@ Standing rules for any lane, unchanged by the reopen:
 | Hierarchy separators | Per-category level separator threaded through search, categories, and the tree helpers (#147) | 2026-12-18 | v2.12.0 |
 | Rollup twin separator | `tag_rollup_ids` gained `sep=`, completing #147's rollup half (#147) | 2026-12-18 | v2.12.1 |
 | Sidecar path index | One-query OPF sidecar path map for bulk drift reads, the bulk half of `read_backup` (#152) | 2026-12-18 | v2.13.0 |
+| Write-handle format reader | `catalogued_format_path` and the `adopt_untracked` add mode for in-lock installs (#154) | 2026-12-18 | v2.14.0 |
+| Notes-sidecar writer | Opt-in `cquarry.writenotes` tier: plan/snapshot/verify in stdlib, writes delegated through `calibre-debug` (#157) | 2026-12-18 | v2.15.0 |
 
 ## The parity program (defined 2026-09-29)
 
@@ -214,7 +216,10 @@ the queue. cquarry's half of every item is phased above.
 
 - **Notes system** (`.calnotes/notes.db`): declined 2026-09-05; **REVERSED 2026-12-01
   (Brandon)**: the read-only reader (get_entity_notes) is built against synthetic
-  fixtures -- the write side and notes_fts stay out.
+  fixtures. The write-side reversal is recorded in issue #157 (design signed off
+  2026-12-18, Brandon) and shipped as the opt-in `cquarry.writenotes` tier in v2.15.0:
+  writes delegate through Calibre's own interpreter because the `notes_fts` tokenizer
+  ships only inside Calibre; no native stdlib writer exists.
 - **`embed_metadata` into format files**: stdlib-violating (needs per-format metadata
   writers); a frontend concern that shells to `ebook-meta`/`calibredb` where needed
   (O-lane).

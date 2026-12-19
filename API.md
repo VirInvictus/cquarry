@@ -3,7 +3,7 @@
 The full per-method reference. The [README](README.md) keeps the hero, the
 quick-starts, and the search grammar; everything callable lives here.
 
-**Version:** 2.14.0
+**Version:** 2.15.0
 
 ## Public API
 
@@ -513,6 +513,37 @@ Pure-stdlib EPUB CFI reading-order sort keys and chapter-grouped Markdown/plain-
 | `render_bookmark_as_text(bookmark, lines, render_timestamp=format_annotation_timestamp, *, as_markdown=False, link_prefix=None)` | `None` | Append one bookmark to `lines`. A link prefix adds a Markdown link for an EPUB CFI. |
 | `ChapterGroup` | `Class` | Group annotations by `toc_family_titles` into a chapter tree and render via `render_as_text(lines, as_markdown=True, link_prefix=None)`. |
 | `annotations_to_markdown(annots, *, as_markdown=True, link_prefix=None, sort_by_cfi=True, include_removed=False)` | `str` | High-level renderer returning chapter-grouped Markdown or plain text. |
+
+
+### Notes-sidecar writes (from `cquarry.writenotes`, since 2.15.0)
+
+The third opt-in engine tier beside `cquarry.db` and `cquarry.write`. Pure
+stdlib; it never opens `.calnotes/notes.db` for writing. The writes
+themselves run inside Calibre's own interpreter through a shipped runner
+(`calibre-debug -e`), because the `notes_fts` tokenizer ships only inside
+Calibre. The engine owns mechanics (plan, snapshot, dispatch, verify); the
+frontend keeps the policy rails (closed-Calibre guard, backup-dir location,
+dry-run default, exit codes, gate wiring) exactly as it does for
+`cquarry.write`.
+
+| Member | Returns | Description |
+|--------|---------|-------------|
+| `NotesWriter(reader, *, calibre_debug=None, snapshot_dir=None, dispatch_timeout=300.0)` | `NotesWriter` | Planner/executor over a `CalibreDB` reader opened on the library. `calibre_debug` names the executable (resolved via `PATH` when None); `snapshot_dir` is the timestamped backup root (default `<library>/.calnotes-snapshots/`). |
+| `NotesWriter.plan_notes(*, normalize_colnames=False, nfc_normalize_docs=False, set_notes=None, repoints=None, gc_resources=False)` | `NotesWritePlan` | Build a plan from the stdlib reads. `normalize_colnames` emits `RenameColname` per stored spelling differing from the `field_supports_notes()` canon (case-insensitive match); `nfc_normalize_docs` emits `SetNote` per non-NFC doc; `set_notes` takes `{"colname", "item", "doc"}` directives (canon colnames; empty doc deletes-and-retires, orphan items allowed); `repoints` takes `{"colname", "from_item", "to_item"}` directives where the source is an orphan and the target is live; `gc_resources` appends the resource GC (always ordered last). Raises `NotesPlanError` (a `ValueError`) listing available names for unknown colnames, missing live entities, non-orphan sources, and missing targets. The plan also reports `drifted_colnames` and `orphaned_notes` without emitting ops. |
+| `NotesWriter.dry_run(plan)` | `list[dict]` | Preview rows (`kind`, `target`, `effect`). Nothing is written or dispatched. |
+| `NotesWriter.apply(plan)` | `ApplyResult` | Snapshot `.calnotes/`, dispatch the runner, verify by fresh read-back. An empty plan is a no-op. Dispatch failure (nonzero exit, timeout, `calibre-debug` missing) auto-restores the snapshot and raises `CalibreUnavailable` or `NotesDispatchError`. A verification mismatch raises `NotesVerifyError` and keeps the snapshot -- the writes landed, so auto-restoring could destroy newer Calibre-side data. |
+| `NotesWriter.restore(snapshot_dir)` | `None` | Manual recovery: replace the live `.calnotes/` with a snapshot's contents. |
+| `NotesWritePlan` | `dataclass` | Ordered ops (`RenameColname`, `SetNote`, `RepointNote`, `GcResources`) plus `drifted_colnames` / `orphaned_notes` reports. |
+| `ApplyResult` | `dataclass` | `snapshot_dir` (the retained backup) and the runner's per-op `results`. |
+
+Verified Calibre behaviors the tier is built around (9.21): `rename_note` is
+a silent no-op against an occupied target and a copy against a free one, so
+a re-point copies and then retires the orphan source; the public empty-doc
+delete cannot retire an orphaned entity (its field-id lookup raises
+`KeyError` in a fresh session); Calibre deletes a resource's file when the
+note is rewritten without it and the GC removes the orphaned `resources`
+table row; the sidecar's `colname` is `COLLATE NOCASE`, so the
+spellings-distinguishing comparisons here use `COLLATE BINARY`.
 
 
 ### Minimal composite templates (from `cquarry.template`, since 1.31.0)
