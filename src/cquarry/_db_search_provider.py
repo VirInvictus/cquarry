@@ -607,20 +607,36 @@ class _SearchProviderMixin:
                 lazy.add("#" + label)
         return frozenset(lazy)
 
-    def _engine(self) -> SearchEngine:
+    def _engine(self, safe_regex: bool = False) -> SearchEngine:
+        # One cached engine per screen posture (issue #169): the flag is
+        # per-call, so both postures coexist without rebuilding.
+        if safe_regex:
+            if self._search_engine_safe is None:
+                self._search_engine_safe = SearchEngine(self, safe_regex=True)
+            return self._search_engine_safe
         if self._search_engine is None:
             self._search_engine = SearchEngine(self)
         return self._search_engine
 
-    def compile_search(self, query: str) -> CompiledQuery:
-        """Compile and statically validate a search expression without hydrating books."""
-        return self._engine().compile(query)
+    def compile_search(self, query: str, *, safe_regex: bool = False) -> CompiledQuery:
+        """Compile and statically validate a search expression without
+        hydrating books. ``safe_regex=True`` (issue #169) refuses the
+        catastrophic nested-quantifier shapes with
+        :class:`ParseException`."""
+        return self._engine(safe_regex).compile(query)
 
     def search(
-        self, query: str, *, candidates: Iterable[int] | None = None
+        self,
+        query: str,
+        *,
+        candidates: Iterable[int] | None = None,
+        safe_regex: bool = False,
     ) -> set[int]:
-        """Resolve an arbitrary Calibre search expression to a set of book IDs."""
-        return self._engine().search(query, candidates=candidates)
+        """Resolve an arbitrary Calibre search expression to a set of book
+        IDs. ``safe_regex=True`` (issue #169) refuses the catastrophic
+        nested-quantifier regex shapes with :class:`ParseException`; the
+        default keeps exact parity with Calibre's own unguarded regex."""
+        return self._engine(safe_regex).search(query, candidates=candidates)
 
     def resolve_vl(self, vl_name: str) -> set[int]:
         """Resolve a virtual library name to a set of book IDs.

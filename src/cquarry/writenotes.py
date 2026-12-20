@@ -149,13 +149,17 @@ class SetNote:
 
     An empty ``doc`` deletes the note and retires it to Calibre's
     graveyard (Calibre's own semantics). ``existed_before`` records
-    whether a note row was present at plan time.
+    whether a note row was present at plan time. ``orphan`` marks an
+    empty-doc delete whose entity item no longer exists: Calibre's
+    resolving delete path cannot retire it (issue #206), so the runner
+    takes the direct retirement path instead.
     """
 
     colname: str
     item: int
     doc: str
     existed_before: bool
+    orphan: bool = False
 
 
 @dataclass(frozen=True)
@@ -210,6 +214,7 @@ class NotesWritePlan:
                         "colname": op.colname,
                         "item": op.item,
                         "doc": op.doc,
+                        "orphan": op.orphan,
                     }
                 )
             elif isinstance(op, RepointNote):
@@ -458,8 +463,19 @@ class NotesWriter:
                 key = (item, colname.lower())
                 if doc == "":
                     # Delete-and-retire is also the orphan cleanup path:
-                    # the item need not exist when deleting.
-                    set_ops.append(SetNote(colname, item, doc, key in existing))
+                    # the item need not exist when deleting. The orphan
+                    # flag rides the payload so the runner retires a
+                    # stored orphan directly instead of through Calibre's
+                    # entity-resolving delete, which exits 3 on it
+                    # (issue #206).
+                    imap = entity_maps.get(colname.lower())
+                    if imap is None:
+                        imap = entity_maps[colname.lower()] = self._entity_items(
+                            colname
+                        )
+                    set_ops.append(
+                        SetNote(colname, item, doc, key in existing, item not in imap)
+                    )
                     continue
                 imap = entity_maps.get(colname.lower())
                 if imap is None:

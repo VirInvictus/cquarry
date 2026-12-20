@@ -83,6 +83,13 @@ def _normalize_pubdate(value: str | date | datetime | None) -> str:
     if isinstance(value, datetime):
         dt = value if value.tzinfo else value.replace(tzinfo=UTC)
         return dt.astimezone(UTC).isoformat(" ")
+    if not isinstance(value, date):
+        # The typed-error contract: a bare AttributeError from value.year
+        # is never the surface for a wrong pubdate type (issue #178).
+        raise TypeError(
+            "Expected str, date, datetime, or None for pubdate, "
+            f"got {type(value).__name__}"
+        )
     return datetime(value.year, value.month, value.day, tzinfo=UTC).isoformat(" ")
 
 
@@ -209,7 +216,12 @@ class _TxMixin:
                             ):
                                 with contextlib.suppress(sqlite3.Error):
                                     self.conn.rollback()
-                                self._pending_post_commit.clear()
+                                # Trim to the batch-entry watermark, never
+                                # clear() (issue #172): a retry tail left by
+                                # an EARLIER committed batch's failed flush
+                                # is committed work that a later flush must
+                                # still complete.
+                                del self._pending_post_commit[self._batch_queue_mark :]
                                 self._dup_map = None
                                 for orphan in self._batch_dirs:
                                     shutil.rmtree(orphan, ignore_errors=True)
@@ -230,14 +242,18 @@ class _TxMixin:
                         for orphan in self._batch_dirs:
                             shutil.rmtree(orphan, ignore_errors=True)
                         # The rollback resurrected whatever the queued ops
-                        # were aimed at: the queue is dropped with the
-                        # transaction, never flushed by a LATER batch against
-                        # rows the rollback brought back. The duplicate map
+                        # were aimed at: everything queued inside THIS batch
+                        # dies with the transaction (trimmed to the
+                        # batch-entry watermark, not cleared -- issue #172),
+                        # never flushed by a LATER batch against rows the
+                        # rollback brought back, while a retry tail left by
+                        # an earlier committed batch's failed flush survives
+                        # for the next flush to complete. The duplicate map
                         # dies too: its appended entries reference rows the
                         # rollback undid (the drift net would also catch
                         # this, but a rollback is exactly when to not trust
                         # the snapshot).
-                        self._pending_post_commit.clear()
+                        del self._pending_post_commit[self._batch_queue_mark :]
                         self._dup_map = None
                 finally:
                     # Reset BEFORE propagating: a flush failure after the

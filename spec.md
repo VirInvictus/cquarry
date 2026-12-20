@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 2.17.1
+**Version:** 2.17.2
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -346,6 +346,20 @@ These are permanent, dependency- or GUI-bound limitations, not bugs.
     (upstream's shapes verbatim); `safe_data_relpath()` stays the
     write-side data/-directory guard and is untouched.
 
+24. **`title_sort()` quote corners** (dated 2026-12-20, issue #204;
+    record-only, the behavior is deliberate and stays). A differential
+    run against Calibre 9.21's own `title_sort()` (87 titles, default
+    order plus seven languages) is identical on every well-formed title
+    and differs only where a quote opens a title: upstream's output is
+    malformed in every corner (it drops one quote of a pair, or appends
+    a stray one), while cquarry keeps a wrapping quote pair in place,
+    leaves an unbalanced opening quote alone, and under
+    `per_language_title_sort_articles` still moves a quote-formed
+    article (`'n` under `lang="nld"`) to the end
+    (`"'n Boeke"` sorts as `"'n Boeke"`, not `"Boeke, 'n"`).
+    Upstream's corners read as its own quote-handling bug, so recording
+    this beats mimicking it; `tests/test_helpers.py` pins the corners.
+
 *(Former item 7; "`pages` sourcing"; was resolved in v1.3.0: Calibre now maintains page counts natively in `books_pages_link`, which cquarry reads first with the `#pages` custom column kept as an older-schema fallback. It is no longer a deviation.)*
 
 ## 6. Downstream consumers
@@ -357,7 +371,7 @@ cquarry is the shared foundation. Changes to its behavior affect all of these:
 | **CalibreQuarry** (CLI/TUI) | `CalibreDB`, `search()`, `search_books()`, `get_book()`, `get_book_dossier()` (the `--book` dossier renders over it), `get_all_books()`, `get_custom_columns()`, `load_custom_column()`, `get_virtual_libraries()`, `get_vl_ui_state()`, `resolve_vl()`, `get_annotations()`, `get_plugin_data()`, `get_dirtied_books()`, `get_formats()`, `get_cover_path()`, `get_library_uuid()`, `get_all_series()`, `get_tag_counts()`, `get_format_path()`, `find_db()`, `format_stars()`, `strip_html()`, `tags_to_tree()`, `normalize_author_display()`, `detect_series_gaps()`, `get_image_size()`, `integrity` (the `--audit` predicates), `analytics` (`--analytics`/`--stats`), `helpers.isbn_normalize`/`isbn_check_digit_is_valid`/`to_isbn13` (LibraryThing exporter + ISBN audit), `write.WritableCalibreDB` |
 | **Hermitage** (GTK4 gallery) | `CalibreDB`, `search()`, `get_all_books()`, `get_custom_columns()`, `load_custom_column()`, `get_virtual_libraries()`, `get_saved_searches()`, `get_vl_ui_state()`, `get_annotations()`, `get_last_read_positions()`, `get_comments()` (bulk comments read; no more `db.conn` reach-ins), `normalize_rating()`, `integrity` + `analytics` (Insights/health views), `helpers.tag_rollup` (genre sidebar) |
 | **Carrel-calibre-web** (web reader) | `CalibreDB`, `search()`, `get_virtual_libraries()`, `get_vl_ui_state()`, `resolve_vl()`, `field()` (native `pages`), `get_annotations()`, `get_last_read_positions()`, `detect_series_gaps()` |
-| **Bindery** (EPUB repair) | `get_image_size()` (cover audit), `get_format_path()` (EPUB resolution; the `CalibreIdResolver` id map rides `format_path_index()`), `get_book()` (single-entity `audit --id` fetch), `get_formats()` (audited-format reporting), `write.WritableCalibreDB` (optional flag tagging) |
+| **bindery-cli** (EPUB repair; the repo renamed from Bindery) | `get_image_size()` (cover audit), `get_format_path()` (EPUB resolution; the `CalibreIdResolver` id map rides `format_path_index()`), `get_book()` (single-entity `audit --id` fetch), `get_formats()` (audited-format reporting), `write.WritableCalibreDB` (optional flag tagging) |
 | **cquarry-plugins** | Per-plugin cquarry floors. Plugins use read helpers directly or route writes through CalibreQuarry's host. Quality Check uses path repair, and Modify EPUB and Compress PDF use transactional format replacement. |
 
 ## 7. Out of scope (non-goals)

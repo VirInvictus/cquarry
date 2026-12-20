@@ -5,6 +5,10 @@ split on a configured level separator instead of the default dot, in the
 browser ordering. The engine cases mirror upstream's own pinned search
 block from the commit's test hunk."""
 
+import os
+import shutil
+import sqlite3
+import tempfile
 import unittest
 
 from cquarry.db import CalibreDB
@@ -246,10 +250,12 @@ class TestHierarchySeparatorProviderAndWriter(unittest.TestCase):
         self.assertIn("Biography", slash_rollup)
         self.assertEqual(slash_rollup["Biography"], frozenset({1}))
         self.assertNotIn("Biography", dot_rollup)
-        # Dot mode splits the whole slash string on dots (the trailing
-        # dot folds into the last implied prefix).
-        self.assertIn("Biography/U.S.A", dot_rollup)
-        self.assertIn("Biography/U.K", dot_rollup)
+        # Dot mode: neither slash value forms a clean dot hierarchy (the
+        # filtered split never round-trips), so under the clean-hierarchy
+        # rule (#196) each is ONE opaque node instead of the old fake
+        # "Biography/U"/"Biography/U.S" dot-prefix garbage.
+        self.assertIn("Biography/U.S.A.", dot_rollup)
+        self.assertIn("Biography/U.K.", dot_rollup)
 
     def test_long_lived_reader_follows_refresh_for_separators(self):
         # The engine snapshots the separator map at first search. The
@@ -273,3 +279,73 @@ class TestHierarchySeparatorProviderAndWriter(unittest.TestCase):
             db.refresh()
             self.assertEqual(db.search("tags:=.Biography"), {1})
             self.assertEqual(db.search("tags:=.A"), set())
+
+
+class TestEmptyHierarchyLevelAgreement(unittest.TestCase):
+    """Issue #196: a value with an empty hierarchy level (A..B) is one
+    opaque node everywhere -- the rollup helpers, the tree builder, and
+    the engine's anchored subtree rule agree with hierarchy_components."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.temp_dir, True)
+        d = self.temp_dir
+        p = os.path.join(d, "metadata.db")
+        c = sqlite3.connect(p)
+        c.executescript(
+            """
+        CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, sort TEXT,
+            author_sort TEXT, timestamp TEXT, pubdate TEXT, last_modified TEXT,
+            series_index REAL, path TEXT, has_cover INTEGER, uuid TEXT);
+        CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT, sort TEXT, link TEXT);
+        CREATE TABLE books_authors_link (id INTEGER PRIMARY KEY, book INT, author INT);
+        CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT);
+        CREATE TABLE books_tags_link (id INTEGER PRIMARY KEY, book INT, tag INT);
+        CREATE TABLE languages (id INTEGER PRIMARY KEY, lang_code TEXT);
+        CREATE TABLE books_languages_link (id INTEGER PRIMARY KEY, book INT, lang_code INT);
+        CREATE TABLE series (id INTEGER PRIMARY KEY, name TEXT);
+        CREATE TABLE books_series_link (id INTEGER PRIMARY KEY, book INT, series INT);
+        CREATE TABLE publishers (id INTEGER PRIMARY KEY, name TEXT);
+        CREATE TABLE books_publishers_link (id INTEGER PRIMARY KEY, book INT, publisher INT);
+        CREATE TABLE ratings (id INTEGER PRIMARY KEY, rating INT);
+        CREATE TABLE books_ratings_link (id INTEGER PRIMARY KEY, book INT, rating INT);
+        CREATE TABLE data (id INTEGER PRIMARY KEY, book INT, format TEXT,
+            uncompressed_size INT, name TEXT);
+        CREATE TABLE identifiers (id INTEGER PRIMARY KEY, book INT, type TEXT, val TEXT);
+        CREATE TABLE comments (id INTEGER PRIMARY KEY, book INT, text TEXT);
+        CREATE TABLE preferences (id INTEGER PRIMARY KEY, key TEXT, val TEXT);
+        """
+        )
+        c.executemany(
+            "INSERT INTO books (id, title, sort, author_sort) VALUES (?,?,?,?)",
+            [(1, "One", "One", "A"), (2, "Two", "Two", "A")],
+        )
+        c.executemany(
+            "INSERT INTO tags (id, name) VALUES (?,?)", [(1, "A.B"), (2, "A..B")]
+        )
+        c.executemany(
+            "INSERT INTO books_tags_link (book, tag) VALUES (?,?)", [(1, 1), (2, 2)]
+        )
+        c.commit()
+        c.close()
+        self.db_path = p
+
+    def test_rollup_agrees_with_search(self):
+        from cquarry.db import CalibreDB
+        from cquarry.helpers import tags_to_tree
+
+        with CalibreDB(self.db_path) as db:
+            rollup = db.tag_rollup_ids()
+            self.assertEqual(rollup["A.B"], frozenset({1}))
+            # The opaque node keeps only its own book.
+            self.assertEqual(rollup["A..B"], frozenset({2}))
+            # The opaque node contributes nothing to A's subtree; the
+            # plain contains search still answers on text, which is not
+            # the subtree rule.
+            self.assertEqual(rollup["A"], frozenset({1}))
+            self.assertEqual(sorted(db.search('tags:="A.B"')), [1])
+            self.assertEqual(sorted(db.search("tags:A")), [1, 2])
+            self.assertEqual(sorted(db.search("tags:=.A")), [1])
+        tree = tags_to_tree(["A.B", "A..B"])
+        self.assertEqual(sorted(tree), ["A", "A..B"])
+        self.assertEqual(sorted(tree["A"]), ["B"])

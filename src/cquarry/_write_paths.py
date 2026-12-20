@@ -140,15 +140,33 @@ class _PathRepair:
             return
 
         if old != new:
-            if not new.parent.exists():
-                new.parent.mkdir()
-                undo.callback(new.parent.rmdir)
-            os.rename(old, new)
-            undo.callback(os.rename, new, old)
-            if old.parent not in (new.parent, self.root):
-                # Undo runs before cleanup. On rollback the old parent again
-                # contains the book, so the attempted rmdir leaves it intact.
-                cleanup.callback(_remove_empty_directory, old.parent)
+            if old.exists() and new.exists() and old.samefile(new):
+                # The same directory under a case-differing spelling
+                # (case-insensitive filesystems): rename every differing
+                # segment in order, exactly like _apply_relayout, with
+                # matching undo entries (#175, the closed #105 survivor
+                # -- a single os.rename only fixes the leaf's casing).
+                segs_old = self.old_rel.split("/")
+                segs_new = self.new_rel.split("/")
+                if len(segs_old) == len(segs_new):
+                    current = root
+                    for old_seg, new_seg in zip(segs_old, segs_new):
+                        previous = os.path.join(current, old_seg)
+                        following = os.path.join(current, new_seg)
+                        if old_seg != new_seg:
+                            os.replace(previous, following)
+                            undo.callback(os.replace, following, previous)
+                        current = following
+            else:
+                if not new.parent.exists():
+                    new.parent.mkdir()
+                    undo.callback(new.parent.rmdir)
+                os.rename(old, new)
+                undo.callback(os.rename, new, old)
+                if old.parent not in (new.parent, self.root):
+                    # Undo runs before cleanup. On rollback the old parent again
+                    # contains the book, so the attempted rmdir leaves it intact.
+                    cleanup.callback(_remove_empty_directory, old.parent)
 
         for fmt, name in self.renames:
             source = Path(_format_file_path(os.fspath(new), name, fmt))
@@ -422,9 +440,14 @@ class _PathsMixin:
         ):
             raise ValueError(f"Repair the path for book {book_id} in a separate batch")
         if repair and old_rel:
-            parts = old_rel.split("/")
-            if len(parts) != 2 or any(part in ("", ".", "..") for part in parts):
-                raise ValueError(f"Invalid catalogued book path: {old_rel!r}")
+            # Any safe relative book path is repairable into the canonical
+            # layout (issue #175): 1-segment and deep legacy layouts
+            # included, exactly what _book_directory() and the read side
+            # accept. Traversal, backslashes, and links stay refused.
+            try:
+                _book_directory(os.path.dirname(self.db_path), old_rel)
+            except ValueError as exc:
+                raise ValueError(f"Invalid catalogued book path: {old_rel!r}") from exc
             if self.conn.execute(
                 "SELECT 1 FROM books WHERE path IN (?, ?) AND id != ?",
                 (old_rel, new_rel, book_id),

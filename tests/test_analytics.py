@@ -20,6 +20,7 @@ from cquarry.analytics import (
     vl_overlap,
 )
 from cquarry.db import CalibreDB
+from cquarry.write import WritableCalibreDB
 
 
 class TestAnalytics(unittest.TestCase):
@@ -297,6 +298,103 @@ class TestVlOverlapMaxArity(unittest.TestCase):
         full = vl_overlap(_Db())
         self.assertEqual(len(full), 26)
         self.assertEqual(len(vl_overlap(_Db(), max_arity=3)), 10 + 10)
+
+
+class TestGenreDistributionShape(unittest.TestCase):
+    """Issues #183 and #214: the rollup follows the library's configured
+    tags separator, and the synthetic no-tags bucket never overwrites a
+    literal tag's share."""
+
+    _SCHEMA = """
+    CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, sort TEXT,
+        author_sort TEXT, timestamp TEXT, pubdate TEXT, last_modified TEXT,
+        series_index REAL, path TEXT, has_cover INTEGER, uuid TEXT);
+    CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT, sort TEXT, link TEXT);
+    CREATE TABLE books_authors_link (id INTEGER PRIMARY KEY, book INT, author INT);
+    CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT);
+    CREATE TABLE books_tags_link (id INTEGER PRIMARY KEY, book INT, tag INT);
+    CREATE TABLE languages (id INTEGER PRIMARY KEY, lang_code TEXT);
+    CREATE TABLE books_languages_link (id INTEGER PRIMARY KEY, book INT, lang_code INT);
+    CREATE TABLE series (id INTEGER PRIMARY KEY, name TEXT);
+    CREATE TABLE books_series_link (id INTEGER PRIMARY KEY, book INT, series INT);
+    CREATE TABLE publishers (id INTEGER PRIMARY KEY, name TEXT);
+    CREATE TABLE books_publishers_link (id INTEGER PRIMARY KEY, book INT, publisher INT);
+    CREATE TABLE ratings (id INTEGER PRIMARY KEY, rating INT);
+    CREATE TABLE books_ratings_link (id INTEGER PRIMARY KEY, book INT, rating INT);
+    CREATE TABLE data (id INTEGER PRIMARY KEY, book INT, format TEXT,
+        uncompressed_size INT, name TEXT);
+    CREATE TABLE identifiers (id INTEGER PRIMARY KEY, book INT, type TEXT, val TEXT);
+    CREATE TABLE comments (id INTEGER PRIMARY KEY, book INT, text TEXT);
+    CREATE TABLE preferences (id INTEGER PRIMARY KEY, key TEXT, val TEXT);
+    """
+
+    def _db(self, tags_separators=None):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        p = os.path.join(d, "metadata.db")
+        c = sqlite3.connect(p)
+        c.executescript(self._SCHEMA)
+        c.executemany(
+            "INSERT INTO books (id, title, sort, author_sort) VALUES (?,?,?,?)",
+            [
+                (1, "One", "One", "A"),
+                (2, "Two", "Two", "A"),
+                (3, "Three", "Three", "A"),
+            ],
+        )
+        c.commit()
+        c.close()
+        if tags_separators:
+            with WritableCalibreDB(p) as wdb:
+                wdb.set_preference("categories_using_hierarchy", ["tags"])
+                wdb.set_preference("categories_hierarchy_separators", tags_separators)
+        db = CalibreDB(p)
+        self.addCleanup(db.close)
+        return db
+
+    def _tag(self, db, name, book_id):
+        conn = sqlite3.connect(db.db_path)
+        cur = conn.execute("INSERT INTO tags (name) VALUES (?)", (name,))
+        tag_id = cur.lastrowid
+        conn.execute(
+            "INSERT INTO books_tags_link (book, tag) VALUES (?, ?)", (book_id, tag_id)
+        )
+        conn.commit()
+        conn.close()
+
+    def test_separator_threading_preserves_the_tree(self):
+        # Issue #183: with a non-dot separator the hierarchy must survive;
+        # the old dot-only split reported three unrelated flat tags and
+        # lost the Fiction root entirely.
+        sep = " / "
+        db = self._db({"tags": sep})
+        self._tag(db, sep.join(("Fiction", "Fantasy", "Epic")), 1)
+        self._tag(db, sep.join(("Fiction", "Fantasy")), 2)
+        dist = genre_distribution(db)
+        self.assertAlmostEqual(dist["Fiction"], 2 / 3)
+        self.assertAlmostEqual(dist[sep.join(("Fiction", "Fantasy"))], 2 / 3)
+        self.assertAlmostEqual(dist[sep.join(("Fiction", "Fantasy", "Epic"))], 1 / 3)
+        keys = list(dist)
+        self.assertLess(
+            keys.index("Fiction"), keys.index(sep.join(("Fiction", "Fantasy")))
+        )
+
+    def test_literal_untagged_tag_keeps_its_share(self):
+        # Issue #214: "untagged" as both a real tag path and the synthetic
+        # bucket used to overwrite the real tag's entry.
+        db = self._db()
+        self._tag(db, "untagged", 1)
+        dist = genre_distribution(db)
+        self.assertAlmostEqual(dist["untagged"], 1 / 3)  # the real tag's share
+        self.assertAlmostEqual(dist.untagged, 2 / 3)  # the synthetic bucket
+        self.assertEqual(dist.total, 3)
+
+    def test_untagged_key_agrees_without_collision(self):
+        db = self._db()
+        self._tag(db, "Fic", 1)
+        dist = genre_distribution(db)
+        self.assertAlmostEqual(dist["untagged"], 2 / 3)
+        self.assertAlmostEqual(dist.untagged, 2 / 3)
 
 
 if __name__ == "__main__":

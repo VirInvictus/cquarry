@@ -67,7 +67,11 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import Any, Protocol
 
-from cquarry.helpers import DEFAULT_HIERARCHY_SEPARATOR, SENTINEL_DATE_PREFIXES
+from cquarry.helpers import (
+    DEFAULT_HIERARCHY_SEPARATOR,
+    SENTINEL_DATE_PREFIXES,
+    hierarchy_components,
+)
 
 # --- Match kinds ---
 CONTAINS = 0
@@ -490,6 +494,93 @@ class _Parser:
 # ============================================================================
 
 
+_UNBOUNDED_QUANT = re.compile(r"\*|\+|\{\d+,\}")
+
+
+def _regex_has_nested_unbounded_quantifier(pattern: str) -> bool:
+    """The safe_regex screen (issue #169): True when an unbounded
+    quantifier is applied to a group whose own body contains an unbounded
+    quantifier -- the textbook catastrophic-backtracking shape
+    (``(a+)+``, ``(a|b*)+``, ``(x+y)+``). A scanner, not a regex: it
+    walks the pattern honoring ``\\`` escapes and ``[...]`` classes, so
+    quantifier characters inside a class never count and escaped
+    metacharacters never lie. A heuristic, not a proof: it stops the
+    textbook shapes, which is what the flag promises (a real deadline is
+    impossible while the match holds the GIL)."""
+    n = len(pattern)
+
+    def unbounded_at(at: int) -> bool:
+        if at >= n:
+            return False
+        if pattern[at] in "*+":
+            return True
+        if pattern[at] == "{":
+            return _UNBOUNDED_QUANT.match(pattern, at) is not None
+        return False
+
+    def body_has_unbounded(body: str) -> bool:
+        i = 0
+        length = len(body)
+        while i < length:
+            c = body[i]
+            if c == "\\":
+                i += 2
+                continue
+            if c == "[":
+                i += 1
+                while i < length and body[i] != "]":
+                    if body[i] == "\\":
+                        i += 1
+                    i += 1
+                i += 1
+                continue
+            if unbounded_at(i):
+                return True
+            i += 1
+        return False
+
+    stack: list[int] = []
+    nested: list[bool] = [
+        False
+    ]  # parallel to stack: does this level's body carry an unbounded quantifier
+    i = 0
+    while i < n:
+        c = pattern[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == "[":
+            i += 1
+            while i < n and pattern[i] != "]":
+                if pattern[i] == "\\":
+                    i += 1
+                i += 1
+            i += 1
+            continue
+        if c == "(":
+            # (?: (?P<name> and friends: the group body starts after the marker
+            marker = re.match(r"\((?:\?:|\?P<[^>]*>|\?<[^>]*>)?", pattern[i:])
+            stack.append(i)
+            nested.append(False)
+            i += len(marker.group(0)) if marker else 1
+            continue
+        if c == ")":
+            if stack:
+                start = stack.pop()
+                has = nested.pop()
+                quantified = unbounded_at(i + 1)
+                if quantified and (has or body_has_unbounded(pattern[start + 1 : i])):
+                    return True
+                if (has or quantified) and nested:
+                    nested[-1] = True
+            i += 1
+            continue
+        if unbounded_at(i) and nested:
+            nested[-1] = True
+        i += 1
+    return False
+
+
 @functools.lru_cache(maxsize=512)
 def _compiled_regex(query: str) -> re.Pattern[str]:
     """One compiled pattern per query text (issue #31): the matcher runs
@@ -540,6 +631,14 @@ def _match_equals_folded(
         )
     if query.startswith("."):
         root = query[1:]
+        if len(hierarchy_components(value, sep)) == 1 and value != root:
+            # The clean-hierarchy rule (issue #196): a value that does not
+            # form a clean hierarchy under the separator is one opaque
+            # node and a child of nothing -- "A..B" never merges into
+            # "A"'s or "A.B"'s subtree, agreeing with hierarchy_components
+            # and the rollup helpers (documented spec section 5 deviation:
+            # upstream's raw startswith would count it a child of "A").
+            return False
         return value == root or value.startswith(root + sep)
     return value == query
 
@@ -974,8 +1073,15 @@ class SearchEngine:
         self,
         provider: MetadataProvider,
         hierarchy_separators: dict[str, str] | None = None,
+        safe_regex: bool = False,
     ):
         self.provider = provider
+        # The opt-in regex screen (issue #169): when set, a quoted ~
+        # pattern with an unbounded quantifier nested inside another
+        # unbounded quantifier raises ParseException instead of running
+        # unbounded. Off by default: parity with Calibre's own unguarded
+        # in-process regex is untouched.
+        self._safe_regex = bool(safe_regex)
         self._custom = provider.custom_locations()
         # Per-category hierarchy separators (Calibre 9.21's
         # categories_hierarchy_separators preference, issue #147): the
@@ -1047,6 +1153,18 @@ class SearchEngine:
         Locations outside the separator map keep the default dot, exactly
         like upstream's ``hierarchy_separator`` (issue #147)."""
         return self._hierarchy_separators.get(location, DEFAULT_HIERARCHY_SEPARATOR)
+
+    def _screen_regex(self, query: str) -> None:
+        """The safe_regex gate (issue #169): raise when the pattern is the
+        catastrophic shape. Validation-time, so both match paths (text and
+        hierarchical) are covered by construction."""
+        if self._safe_regex and _regex_has_nested_unbounded_quantifier(query):
+            raise ParseException(
+                "Unsafe regex rejected by safe_regex: an unbounded "
+                "quantifier nested inside another unbounded quantifier can "
+                "run unbounded (the match holds the GIL, so no timeout is "
+                "possible). Rephrase the pattern or drop safe_regex."
+            )
 
     def compile(self, expr: str) -> CompiledQuery:
         """Parse and statically validate a search expression without hydrating books."""
@@ -1147,6 +1265,7 @@ class SearchEngine:
                     uses_lazy = True
                     kind, q = _matchkind(raw_query)
                     if kind == REGEXP:
+                        self._screen_regex(q)
                         _compiled_regex(q)
                     return
 
@@ -1204,11 +1323,13 @@ class SearchEngine:
                         keyq_raw, _, valq_raw = q_ident.partition(":")
                         keyq_kind, keyq = _matchkind(keyq_raw.strip())
                         if keyq_kind == REGEXP:
+                            self._screen_regex(keyq)
                             _compiled_regex(keyq)
                     else:
                         valq_raw = q_ident
                     valq_kind, valq = _matchkind(valq_raw.strip())
                     if valq_kind == REGEXP:
+                        self._screen_regex(valq)
                         _compiled_regex(valq)
                     return
 
@@ -1239,6 +1360,7 @@ class SearchEngine:
                 )
                 kind, q = _matchkind(q_text)
                 if kind == REGEXP:
+                    self._screen_regex(q)
                     _compiled_regex(q)
 
             _validate(tree, initial_seen, allow_groups=True)
@@ -1264,6 +1386,11 @@ class SearchEngine:
         all_ids = self.provider.all_ids()
         if not expr:
             return set(all_ids)
+        if self._safe_regex:
+            # The fast parse+evaluate path below skips compile()'s
+            # validators, so the flag re-validates here (issue #169):
+            # the screen runs before any book is touched.
+            self.compile(expr)
         try:
             tree = _Parser(self.locations).parse(expr)
             return self._evaluate(tree, set(all_ids), set())
@@ -1437,9 +1564,19 @@ class SearchEngine:
         if v is None:
             return []
         if isinstance(v, list):
-            return [str(x) for x in v if x is not None and str(x) != ""]
-        s = str(v)
-        return [s] if s else []
+            values = [str(x) for x in v if x is not None and str(x) != ""]
+        else:
+            s = str(v)
+            values = [s] if s else []
+        if location == "languages":
+            # Value-side canonicalization (issue #193, completing the
+            # Option A bucketing): upstream canonicalizes language codes
+            # at WRITE time, so its stores never hold non-canonical
+            # spellings and this compare is vacuous upstream; a
+            # third-party-written "en" here must join the eng node's
+            # answer the same way the query side does (#60).
+            values = [_canonical_languages(value) for value in values]
+        return values
 
     def _match_textlike(self, location, datatype, query, candidates) -> set[int]:
         kind, q = _matchkind(query)

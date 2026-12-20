@@ -38,6 +38,10 @@ from cquarry.search import SearchEngine
 
 __all__ = ["CalibreDB", "_backup_into", "_discard_snapshot", "_snapshot_copy"]
 
+# The backup_to(leash=) sentinel: omitted takes SNAPSHOT_LEASH; an explicit
+# leash=None is the documented opt-out from the bounded wait.
+_LEASH_DEFAULT: object = object()
+
 
 class CalibreDB(
     _HydrationMixin,
@@ -71,6 +75,14 @@ class CalibreDB(
         self._init_caches()
 
         self.conn = self._open(db_path)
+        # Prime the staleness baseline eagerly (issue #191): the first
+        # external write after open must be reportable, so the first poll
+        # compares against the state at open instead of priming on
+        # itself and swallowing that write.
+        self._prime_data_version()
+
+    def _prime_data_version(self) -> None:
+        self._data_version = self.conn.execute("PRAGMA data_version").fetchone()[0]
 
     def _init_caches(self) -> None:
         """(Re)initialize every lazy cache; __init__ and refresh() share it."""
@@ -85,6 +97,7 @@ class CalibreDB(
 
         # Search-engine state (lazily built).
         self._search_engine: SearchEngine | None = None
+        self._search_engine_safe: SearchEngine | None = None
         self._search_view: dict[int, dict[str, Any]] | None = None
         self._custom_loc_cache: dict[str, str] | None = None
         self._custom_label_cache: dict[str, dict[str, Any]] | None = None
@@ -134,6 +147,7 @@ class CalibreDB(
         """
         self._close_sidecars()
         self._init_caches()
+        self._prime_data_version()
 
     def _open(self, db_path: str) -> sqlite3.Connection:
         """Open the database read-only, falling back to a snapshot if locked."""
@@ -164,7 +178,12 @@ class CalibreDB(
             self._tmp_path = None
             self._close_sidecars()
 
-    def backup_to(self, dest: str | os.PathLike[str]) -> str:
+    def backup_to(
+        self,
+        dest: str | os.PathLike[str],
+        *,
+        leash: float | None | object = _LEASH_DEFAULT,
+    ) -> str:
         """Copy the library's ``metadata.db`` to ``dest`` as one consistent
         snapshot, via sqlite3's backup API (1.23).
 
@@ -177,6 +196,12 @@ class CalibreDB(
         copy of the live file. Consumers backing up a library
         (CalibreQuarry's ``--backup`` shape) belong here instead of
         re-deriving the copy.
+
+        ``leash`` (issue #186) bounds the wait when another process holds
+        the write lock: the default is :data:`CalibreDB.SNAPSHOT_LEASH`,
+        and a trip raises the same actionable ``OperationalError`` as the
+        lock-escape snapshot, leaving no temp file beside ``dest``. Pass
+        ``leash=None`` explicitly to restore the old unbounded wait.
         """
         dest = os.path.abspath(os.path.expanduser(dest))
         for source in (self._source_db_path, self._tmp_path):
@@ -194,10 +219,23 @@ class CalibreDB(
         parent = os.path.dirname(dest)
         os.makedirs(parent, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=parent, prefix=".cquarry-backup-", suffix=".db")
+        # The sentinel default (review pass): an EXPLICIT leash=None is
+        # the documented opt-out from the bounded wait; an omitted leash
+        # takes SNAPSHOT_LEASH. Without the sentinel the two were
+        # indistinguishable and the docstring's escape hatch was
+        # unreachable.
+        bound = self.SNAPSHOT_LEASH if leash is _LEASH_DEFAULT else leash
         try:
             os.close(fd)
             with contextlib.closing(sqlite3.connect(tmp)) as dst:
-                _backup_into(self.conn, dst)
+                try:
+                    _backup_into(self.conn, dst, leash=bound)
+                except TimeoutError as exc:
+                    raise sqlite3.OperationalError(
+                        f"The database write lock was held for longer than "
+                        f"the {bound:g} second backup leash; release the "
+                        f"lock or pass a longer backup_to(leash=...)"
+                    ) from exc
             os.replace(tmp, dest)
         finally:
             _discard_snapshot(tmp)
@@ -218,11 +256,10 @@ class CalibreDB(
         isolated from the live file), which is exactly the reopen boundary
         :meth:`refresh` documents.
         """
-        row = self.conn.execute("PRAGMA data_version").fetchone()
-        version = row[0]
-        if self._data_version is None:
-            self._data_version = version  # first observation primes only
-            return False
+        version = self.conn.execute("PRAGMA data_version").fetchone()[0]
+        # The baseline is primed at open and at refresh() (issue #191);
+        # the first poll after either compares against that state, so the
+        # documented poll-and-refresh-on-True pattern cannot miss a write.
         return version != self._data_version
 
     def __enter__(self) -> Self:

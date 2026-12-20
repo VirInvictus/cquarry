@@ -634,6 +634,31 @@ class TestApplyStdlib(_NotesFixture):
             writer.restore(os.path.join(self.temp_dir, ".calnotes-snapshots", snapshot))
         self.assertEqual(len(self._note_rows()), 4)
 
+    def test_orphan_deletes_mark_the_payload_and_live_deletes_do_not(self):
+        # Issue #206: the planner knows which empty-doc deletes target a
+        # stored orphan; the flag rides the payload so the runner takes
+        # the direct retirement path instead of Calibre's entity
+        # resolution (which exits 3 on an orphan).
+        with self._reader() as reader:
+            writer = self._writer(reader)
+            plan = writer.plan_notes(
+                set_notes=[
+                    {"colname": "tags", "item": 3, "doc": ""},
+                    {"colname": "authors", "item": 1, "doc": ""},
+                ]
+            )
+        by_colname = {op.colname: op for op in plan.ops if isinstance(op, SetNote)}
+        self.assertTrue(by_colname["tags"].orphan)
+        self.assertFalse(by_colname["authors"].orphan)
+        payload = plan.to_payload(self.temp_dir)
+        flags = {
+            op["colname"]: op.get("orphan")
+            for op in payload["ops"]
+            if op["kind"] == "set_note"
+        }
+        self.assertTrue(flags["tags"])
+        self.assertFalse(flags["authors"])
+
     def test_restore_refuses_backup_roots_and_incomplete_snapshots(self):
         # Issue #205: restore() used to accept any directory. Passing the
         # backup ROOT (which holds snapshot directories, not notes.db)
@@ -921,6 +946,60 @@ class TestWritenotesLiveSeam(unittest.TestCase):
         self.writer.apply(delete)
         rows = {(colname, item) for item, colname, _ in self._live_notes()}
         self.assertNotIn(("authors", self.alpha_id), rows)
+
+    def test_orphan_delete_directive_retires_without_the_resolving_path(self):
+        # Issue #206: an empty-doc delete for a stored orphan used to be
+        # dispatched through Calibre's entity-resolving delete, which
+        # exits 3 on the orphan's missing display value and got
+        # compensated back. The orphan flag routes it through the direct
+        # retirement path instead. The sacrifice entity is created HERE
+        # so the class's shared seeded notes and live entities stay
+        # intact for the other tests in alphabetical order.
+        fodder = os.path.join(self.temp_dir, "fodder.txt")
+        with open(fodder, "w", encoding="utf-8") as handle:
+            handle.write("fodder content\n")
+        subprocess.run(
+            [
+                shutil.which("calibredb"),
+                "--with-library",
+                self.lib,
+                "add",
+                "--title",
+                "Fodder",
+                "--authors",
+                "Fodder Author",
+                "--tags",
+                "SacrificeTag",
+                fodder,
+            ],
+            check=True,
+            capture_output=True,
+            timeout=600,
+        )
+        conn = sqlite3.connect(self.db_path)
+        try:
+            tag_id = conn.execute(
+                "SELECT id FROM tags WHERE name = 'SacrificeTag'"
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        seed = self.writer.plan_notes(
+            set_notes=[{"colname": "tags", "item": tag_id, "doc": "<p>doomed</p>"}]
+        )
+        self.writer.apply(seed)
+        self._orphan_entity("tags", "books_tags_link", "tag", tag_id)
+        plan = self.writer.plan_notes(
+            set_notes=[{"colname": "tags", "item": tag_id, "doc": ""}]
+        )
+        orphan_op = next(
+            op for op in plan.ops if isinstance(op, SetNote) and op.doc == ""
+        )
+        self.assertTrue(orphan_op.orphan)
+        self.writer.apply(plan)  # real dispatch; must not raise
+        rows = {(colname, item) for item, colname, _ in self._live_notes()}
+        # The orphan's note is gone; adjacent notes are untouched.
+        self.assertNotIn(("tags", tag_id), rows)
+        self.assertIn(("authors", self.beta_id), rows)
 
     def test_gc_removes_unreferenced_resource(self):
         # Calibre's GC scope: an unlinked resources-TABLE row. The file

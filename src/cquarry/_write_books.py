@@ -6,6 +6,7 @@ import contextlib
 import filecmp
 import hashlib
 import json
+import math
 import os
 import shutil
 import sqlite3
@@ -27,7 +28,8 @@ from cquarry._write_paths import (
 )
 from cquarry._write_prefs import _unframe_conversion_blob
 from cquarry._write_preview import FileOperation, _QueuedFileOperation
-from cquarry._write_tx import _normalize_pubdate
+from cquarry._write_trash import _trash_format_code
+from cquarry._write_tx import _normalize_pubdate, _normalize_ws
 from cquarry.helpers import (
     _book_directory,
     _contained_path,
@@ -100,8 +102,25 @@ class _FormatSwap:
             os.fsync(stream.fileno())
 
         if self.create:
-            os.link(staged, self.target)
-            undo.callback(self.target.unlink)
+            try:
+                os.link(staged, self.target)
+            except FileExistsError:
+                raise
+            except OSError:
+                # No hard links available (exFAT, SMB, FUSE): copy into the
+                # verified-absent target with exclusive-create semantics,
+                # exactly like _save_original's fallback (issue #173). A
+                # file appearing at target after the plan still refuses
+                # through the "xb" open.
+                with self.target.open("xb") as output:
+                    undo.callback(self.target.unlink)
+                    with staged.open("rb") as stream:
+                        shutil.copyfileobj(stream, output)
+                    output.flush()
+                    os.fsync(output.fileno())
+                shutil.copystat(staged, self.target)
+            else:
+                undo.callback(self.target.unlink)
             return
 
         backup = directory / "original"
@@ -512,6 +531,11 @@ class _BooksMixin:
             return changed
 
     def _queue_format_removal(self, book_id: int, fmt: str, *, trash: bool) -> None:
+        if trash:
+            # The trash verbs restore by format code, so an untrashable one
+            # is refused at plan time, before any file probing (#174) --
+            # the refusal must not depend on the row's file existing.
+            _trash_format_code(fmt)
         row = self.conn.execute(
             "SELECT b.path, d.name FROM data d JOIN books b ON b.id = d.book "
             "WHERE d.book = ? AND upper(d.format) = ?",
@@ -553,7 +577,27 @@ class _BooksMixin:
                 target = _contained_path(directory, fmt.lower())
                 os.makedirs(directory, exist_ok=True)
                 if not os.path.exists(target) or not os.path.samefile(current, target):
-                    os.link(current, target)
+                    try:
+                        os.link(current, target)
+                    except OSError:
+                        # No hard links available (issue #173): land the
+                        # trash entry through a temp file and os.replace.
+                        # The data row is already committed here; failing
+                        # would strand the format file untrashed.
+                        fd, tmp = tempfile.mkstemp(dir=directory, suffix=".tmp")
+                        try:
+                            with (
+                                open(current, "rb") as src,
+                                os.fdopen(fd, "wb") as output,
+                            ):
+                                shutil.copyfileobj(src, output)
+                                output.flush()
+                                os.fsync(output.fileno())
+                            os.replace(tmp, target)
+                        except BaseException:
+                            with contextlib.suppress(OSError):
+                                os.unlink(tmp)
+                            raise
             os.unlink(current)
 
         operation = _QueuedFileOperation(
@@ -780,16 +824,21 @@ class _BooksMixin:
         :meth:`set_pages` records counts), and a schema predating the
         table raises ``ValueError`` like :meth:`set_pages`.
         """
+        if isinstance(book_ids, bool):
+            raise TypeError("book_ids must be an id or a sequence of ids, got bool")
         if isinstance(book_ids, int):
             book_ids = [book_ids]
         book_ids = list(book_ids)
+        if any(isinstance(book_id, bool) for book_id in book_ids):
+            raise TypeError(f"book_ids must be ids, got a bool element: {book_ids!r}")
         if not self._table_exists("books_pages_link"):
             raise ValueError("Schema predates books_pages_link")
         changed = 0
         with self._write_tx():
             for book_id in book_ids:
                 cur = self.conn.execute(
-                    "UPDATE books_pages_link SET needs_scan = 1 WHERE book = ?",
+                    "UPDATE books_pages_link SET needs_scan = 1 "
+                    "WHERE book = ? AND needs_scan = 0",
                     (int(book_id),),
                 )
                 changed += cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
@@ -1129,6 +1178,12 @@ class _BooksMixin:
             fmt = ext.upper()
             if not fmt:
                 raise ValueError(f"Format file has no extension: {src!r}")
+            # The sibling registrars' format-code rule (issues #174/#177):
+            # alphanumeric plus underscore, exactly what add_format_file
+            # and the trash verbs enforce downstream, so a dry-run plan or
+            # a live book can never carry a format like "EP:UB" or "A B".
+            if not fmt or not fmt.replace("_", "").isalnum():
+                raise ValueError(f"Invalid format: {fmt!r}")
             if fmt in seen_fmts:
                 raise ValueError(f"Duplicate format seed: {fmt}")
             seen_fmts.add(fmt)
@@ -1181,9 +1236,11 @@ class _BooksMixin:
                 )
             )
             if languages is not None
-            else [canonical_language(str(language).strip())]
-            if language is not None
-            else []
+            else (
+                [canonical_language(str(language).strip())]
+                if language is not None and str(language).strip()
+                else []
+            )
         )
         clean_language = clean_languages[0] if clean_languages else None
         if series_index is not None and not (series and series.strip()):
@@ -1200,7 +1257,10 @@ class _BooksMixin:
                 raise ValueError(
                     "Automerge requires a matching book ID from the caller"
                 )
-            self._ensure_fts_attached()
+            # The ATTACH is a live-connection mutation; a dry run must
+            # leave the connection untouched (issue #177).
+            if not dry_run:
+                self._ensure_fts_attached()
             with self.batch() if not dry_run else contextlib.nullcontext():
                 self._require_book(merge_into)
                 registered = {
@@ -1233,6 +1293,36 @@ class _BooksMixin:
                         self.add_format_file(merge_into, fmt, src)
                     return merge_into
 
+        # Preview/apply parity (issue #177): settle what the live setters
+        # below would reject or normalize BEFORE the dry_run split, so a
+        # plan never contradicts its own apply.
+        if series is not None:
+            series = _normalize_ws(str(series)) or None
+        if rating is not None:
+            numeric_stars = float(rating)
+            if not 0 <= numeric_stars <= 5:
+                raise ValueError(f"Rating must be within 0-5 stars, got {rating}")
+        if author_sort is not None and not str(author_sort).strip():
+            raise ValueError("Author sort must not be empty")
+        if title_sort is not None and not str(title_sort).strip():
+            raise ValueError("Title sort must not be empty")
+        if (
+            series is not None
+            and series_index is not None
+            and series_index != "auto"
+            and not math.isfinite(float(series_index))
+        ):
+            raise ValueError(f"Invalid series index: {series_index!r}")
+        # Cleaned BEFORE the split (issue #177, review pass): the plan and
+        # the apply must carry the same list -- set_tags refuses blanks,
+        # so a raw list that the plan showed cleaned would fail only at
+        # apply time.
+        tags = (
+            [tag for tag in (_normalize_ws(tag) for tag in tags) if tag]
+            if tags is not None
+            else None
+        )
+
         if dry_run:
             plan = self._add_book_plan(
                 title,
@@ -1253,14 +1343,14 @@ class _BooksMixin:
                 row["sort"] = title_sort
             if series:
                 row["series_index"] = (
-                    self._series_write_index(series.strip())
+                    self._series_write_index(series)
                     if series_index == "auto"
                     else float(series_index)
                     if series_index is not None
                     else 1.0
                 )
             for name, value in (
-                ("tags", list(tags) if tags is not None else None),
+                ("tags", tags),
                 ("series", series),
                 ("rating", rating),
                 ("comments", comments),

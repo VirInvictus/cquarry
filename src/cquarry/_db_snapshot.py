@@ -59,19 +59,28 @@ def _snapshot_copy(src_path: str, tmp: str, leash: float = 10.0) -> None:
     ``CalibreDB.SNAPSHOT_LEASH`` when Calibre legitimately holds long
     transactions.
     """
+    started = time.monotonic()
     try:
         with (
-            contextlib.closing(sqlite3.connect(db_uri_ro(src_path), uri=True)) as src,
+            contextlib.closing(
+                sqlite3.connect(db_uri_ro(src_path), uri=True, timeout=0.25)
+            ) as src,
             contextlib.closing(sqlite3.connect(tmp)) as dst,
         ):
+            # A short busy timeout (issue #187): the default 5 s handler
+            # used to run INSIDE the first backup step before the leash
+            # clock could see it, so a sub-5s leash still waited 10 s and
+            # the message reported the leash instead of the elapsed time.
             _backup_into(src, dst, leash=leash)
     except BaseException as exc:
         _discard_snapshot(tmp)
         if isinstance(exc, TimeoutError):
+            elapsed = time.monotonic() - started
             raise sqlite3.OperationalError(
                 f"Database is locked (Calibre is running) and no consistent "
-                f"snapshot could be taken within {leash} seconds; release "
-                f"the lock or raise CalibreDB.SNAPSHOT_LEASH"
+                f"snapshot could be taken within {elapsed:.1f} seconds "
+                f"(leash {leash:g}); release the lock or raise "
+                f"CalibreDB.SNAPSHOT_LEASH"
             ) from exc
         if isinstance(exc, sqlite3.Error):
             raise sqlite3.OperationalError(
@@ -115,8 +124,11 @@ def _open_ro_with_snapshot(
 ) -> tuple[sqlite3.Connection | None, str | None]:
     """Open and probe a read-only SQLite handle, snapshotting on a held lock."""
     conn = None
+    started = time.monotonic()
     try:
-        conn = sqlite3.connect(db_uri_ro(path), uri=True)
+        # The probe rides the same short busy timeout as the snapshot
+        # source (issue #187), so the leash governs the whole wait.
+        conn = sqlite3.connect(db_uri_ro(path), uri=True, timeout=0.25)
         conn.execute(probe_sql)
     except sqlite3.OperationalError as exc:
         _close_ro_handle(conn, None)
@@ -132,7 +144,10 @@ def _open_ro_with_snapshot(
         return conn, None
     if locked_notice is not None:
         print(locked_notice, file=sys.stderr)
-    conn, snapshot = _open_snapshot(path, leash, prefix=prefix)
+    # The probe wait already burned part of the leash (issue #187): the
+    # snapshot gets whatever remains, so the total stays within the bound.
+    remaining = max(0.0, leash - (time.monotonic() - started))
+    conn, snapshot = _open_snapshot(path, remaining, prefix=prefix)
     conn.row_factory = sqlite3.Row
     return conn, snapshot
 

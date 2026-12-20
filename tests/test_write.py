@@ -3998,13 +3998,49 @@ class TestBatchFlushFailure(unittest.TestCase):
         row = self._sql(f"SELECT path FROM books WHERE id = {book_id}")[0][0]
         return os.path.join(self.temp_dir, *row.split("/"))
 
+    def test_retry_tail_survives_an_unrelated_failed_batch(self):
+        # Issue #172: a committed retry tail (a flush OSError after the
+        # COMMIT) used to be wiped by the next unrelated failed batch's
+        # queue clear(); the tail is committed work the next flush must
+        # still complete.
+        from unittest import mock
+
+        self._book_dir(1, "Doomed")
+        wdb = WritableCalibreDB(self.db_path)
+        with (
+            mock.patch.object(
+                wdb, "_remove_book_dir", side_effect=OSError("transient")
+            ),
+            self.assertRaises(OSError),
+        ):
+            wdb.remove_book(1, delete_files="trash")
+        self.assertEqual(len(wdb._pending_post_commit), 1)
+        try:
+            with wdb.batch():
+                raise RuntimeError("unrelated")
+        except RuntimeError:
+            pass
+        # The tail survives the unrelated rollback, and the stranded
+        # directory stays until a flush actually moves it.
+        self.assertEqual(len(wdb._pending_post_commit), 1)
+        doomed = os.path.join(self.temp_dir, "Doomed (1)")
+        self.assertTrue(os.path.isdir(doomed))
+        # The same handle's next flush completes the committed removal
+        # (the retry tail lives on the writer instance).
+        wdb._flush_pending_post_commit()
+        self.assertFalse(os.path.isdir(doomed))
+        self.assertTrue(
+            os.path.isdir(os.path.join(self.temp_dir, ".caltrash", "b", "1"))
+        )
+        wdb.close()
+
     def test_flush_failure_resets_batch_state_before_propagating(self):
         # add_book registers its directory for the batch's compensation;
         # remove_book queues its file removal; the flush after the COMMIT
         # fails. The state must already be reset when the caller sees the
         # error, or a later failed exit would rmtree the committed book.
         wdb = WritableCalibreDB(self.db_path)
-        self._book_dir(1, "Doomed")
+        doomed_dir = self._book_dir(1, "Doomed")
 
         def disk_full(book_id, book_dir, mode):
             raise OSError("disk full")
@@ -4031,12 +4067,19 @@ class TestBatchFlushFailure(unittest.TestCase):
             len([e for e in wdb._pending_post_commit if e[0] == "removal"]), 1
         )
         # A later FAILED batch must leave the committed book's files alone
-        # (and drops the stale queue with its rollback, the 1.18 rule).
+        # and keep the committed retry tail for the next flush (issue
+        # #172: the old whole-queue clear silently destroyed committed
+        # work from earlier batches).
         del wdb._remove_book_dir  # reveal the class's real method again
         with self.assertRaises(RuntimeError), wdb.batch():
             raise RuntimeError("boom")
         self.assertTrue(os.path.isdir(new_dir))
-        self.assertEqual(wdb._pending_post_commit, [])
+        self.assertEqual(
+            len([e for e in wdb._pending_post_commit if e[0] == "removal"]), 1
+        )
+        # The same handle's next flush completes the committed removal.
+        wdb._flush_pending_post_commit()
+        self.assertFalse(os.path.isdir(doomed_dir))
         wdb.close()
 
     def test_a_failed_flush_retries_cleanly(self):
@@ -9081,8 +9124,24 @@ class TestPagesDirtyQueue(unittest.TestCase):
         wdb = WritableCalibreDB(self.db_path)
         self.assertEqual(wdb.mark_for_pages_recount(1), 1)
         self.assertEqual(wdb.pages_needs_scan(), [1])
-        self.assertEqual(wdb.mark_for_pages_recount([1, 2]), 2)
+        # Book 1 is already queued (needs_scan = 1): only book 2 is NEWLY
+        # queued, per the documented "number newly queued" contract
+        # (issue #176 -- the old assert baked the overcount in).
+        self.assertEqual(wdb.mark_for_pages_recount([1, 2]), 1)
         self.assertEqual(wdb.pages_needs_scan(), [1, 2])
+        # A fully queued set is an honest zero.
+        self.assertEqual(wdb.mark_for_pages_recount([1, 2]), 0)
+        wdb.close()
+
+    def test_bool_ids_are_refused(self):
+        # bool is an int subclass: True used to queue book 1 silently
+        # (issue #176).
+        wdb = WritableCalibreDB(self.db_path)
+        with self.assertRaises(TypeError):
+            wdb.mark_for_pages_recount(True)
+        with self.assertRaises(TypeError):
+            wdb.mark_for_pages_recount([True])
+        self.assertEqual(wdb.pages_needs_scan(), [])
         wdb.close()
 
     def test_missing_rows_and_schema(self):
@@ -10071,6 +10130,308 @@ class TestBatchAutoRollbackPoisoning(unittest.TestCase):
             .fetchone()
         )
         self.assertEqual(row[0], "Original Title")
+
+
+class TestWriteValidationGaps(unittest.TestCase):
+    """Issues #173/#174/#175/#177/#178/#180: format-code and filename
+    validation on the remaining registration entry points, pubdate error
+    types, dry-run/live parity in add_book, hard-link-free filesystems,
+    multi-segment path repair, and atomic trash-rescue copies."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.temp_dir, True)
+        lib = os.path.join(self.temp_dir, "lib")
+        os.makedirs(lib)
+        create_library(lib)
+        self.db_path = os.path.join(lib, "metadata.db")
+        self.lib = lib
+
+    def _wdb(self):
+        return WritableCalibreDB(self.db_path)
+
+    def _epub(self, name="a.epub", payload=b"BYTES"):
+        path = os.path.join(self.temp_dir, name)
+        with open(path, "wb") as f:
+            f.write(payload)
+        return path
+
+    # --- #178: pubdate error types ----------------------------------------
+
+    def test_normalize_pubdate_type_errors(self):
+        from cquarry._write_tx import _normalize_pubdate
+
+        for bad in (12345, True, 3.14, []):
+            with self.subTest(bad=bad), self.assertRaises(TypeError):
+                _normalize_pubdate(bad)
+        with self._wdb() as wdb:
+            book = wdb.add_book("Dated", ["Author"])
+            with self.assertRaises(TypeError):
+                wdb.set_pubdate(book, 12345)
+            with self.assertRaises(TypeError):
+                wdb.set_timestamp(book, 12345)
+            with self.assertRaises(TypeError):
+                wdb.add_book("Bad Date", ["Author"], pubdate=12345)
+
+    # --- #174: format-code validation gaps ---------------------------------
+
+    def test_add_book_rejects_invalid_format_codes(self):
+        colon = self._epub("bad.ep:ub", b"COLON")
+        space = self._epub("sp.a b", b"SPACE")
+        with self._wdb() as wdb:
+            with self.assertRaises(ValueError):
+                wdb.add_book("T", ["A"], formats=[colon], dry_run=True)
+            with self.assertRaises(ValueError):
+                wdb.add_book("T", ["A"], formats=[colon])
+            with self.assertRaises(ValueError):
+                wdb.add_book("T", ["A"], formats=[space])
+            # Nothing was written by the refused calls.
+            self.assertEqual(
+                wdb.conn.execute("SELECT COUNT(*) FROM books").fetchone()[0], 0
+            )
+
+    def test_trash_removal_refuses_untrashable_format_codes(self):
+        epub = self._epub()
+        with self._wdb() as wdb:
+            book = wdb.add_book("Trash Code", ["Author"], formats=[epub])
+            # The registrars refuse creating such a row now (#174); a row
+            # that predates the guard (raw SQL, an old cquarry) must still
+            # be refused at the trash plan instead of stranding the file
+            # post-commit.
+            conn = sqlite3.connect(self.db_path)
+            register_udfs(conn)
+            conn.execute(
+                "INSERT INTO data (book, format, name, uncompressed_size) "
+                "VALUES (?, 'A B', 'Legacy', 5)",
+                (book,),
+            )
+            conn.commit()
+            conn.close()
+            with self.assertRaises(ValueError):
+                wdb.remove_format(book, "A B", delete_files="trash")
+            # The EPUB row survived the refused plan.
+            self.assertIn(
+                "EPUB",
+                [
+                    r[0]
+                    for r in wdb.conn.execute(
+                        "SELECT format FROM data WHERE book=?", (book,)
+                    ).fetchall()
+                ],
+            )
+
+    def test_move_book_from_trash_skips_unresolvable_files(self):
+        with self._wdb() as wdb:
+            epub = self._epub()
+            book = wdb.add_book("Restore Skip", ["Author"], formats=[epub])
+            wdb.remove_book(book, delete_files="trash")
+            trash_entry = os.path.join(self.lib, ".caltrash", "b", str(book))
+            # A stray file whose extension cannot form a resolvable format
+            # must not abort the recovery (issue #174).
+            with open(os.path.join(trash_entry, "bad.ep:ub"), "wb") as f:
+                f.write(b"STRAY")
+            wdb.move_book_from_trash(book)
+            rows = [
+                dict(r)
+                for r in wdb.conn.execute(
+                    "SELECT format, name FROM data WHERE book=?", (book,)
+                )
+            ]
+            self.assertEqual([r["format"] for r in rows], ["EPUB"])
+            # The stray file was skipped, not registered, and the book's
+            # real format is catalogued and resolvable.
+            self.assertTrue(os.path.isfile(wdb.catalogued_format_path(book, "EPUB")))
+
+    # --- #173: hard-link-free filesystem fallbacks --------------------------
+
+    def test_add_format_file_create_without_hard_links(self):
+        import errno
+        from unittest.mock import patch
+
+        source = self._epub("linkless.epub", b"LINKLESS")
+        with self._wdb() as wdb:
+            wdb.add_book("Linkless Add", ["Author"])
+        with (
+            self._wdb() as wdb,
+            patch("os.link", side_effect=OSError(errno.EPERM, "no hard links")),
+        ):
+            self.assertTrue(wdb.add_format_file(1, "EPUB", source, replace=True))
+        with self._wdb() as wdb:
+            self.assertTrue(wdb.catalogued_format_path(1, "EPUB").endswith(".epub"))
+            with open(wdb.catalogued_format_path(1, "EPUB"), "rb") as f:
+                self.assertEqual(f.read(), b"LINKLESS")
+
+    def test_remove_format_trash_without_hard_links(self):
+        import errno
+        from unittest.mock import patch
+
+        epub = self._epub("trash-linkless.epub", b"TRASH ME")
+        with self._wdb() as wdb:
+            book = wdb.add_book("Linkless Trash", ["Author"], formats=[epub])
+            book_dir = wdb.book_dir_path(book)
+        with (
+            self._wdb() as wdb,
+            patch("os.link", side_effect=OSError(errno.EPERM, "no hard links")),
+        ):
+            self.assertTrue(wdb.remove_format(book, "EPUB", delete_files="trash"))
+        # The row is gone, the file landed in the trash, and nothing is
+        # stranded in the book directory.
+        self.assertEqual(self._fmt_rows(book), [])
+        trashed = os.path.join(self.lib, ".caltrash", "f", str(book), "epub")
+        with open(trashed, "rb") as f:
+            self.assertEqual(f.read(), b"TRASH ME")
+        self.assertEqual(os.listdir(book_dir), [])
+
+    def _fmt_rows(self, book_id):
+        conn = sqlite3.connect(self.db_path)
+        try:
+            return [
+                tuple(r)
+                for r in conn.execute(
+                    "SELECT format FROM data WHERE book=?", (book_id,)
+                ).fetchall()
+            ]
+        finally:
+            conn.close()
+
+    # --- #175: multi-segment path repair ------------------------------------
+
+    def test_update_path_repairs_deep_legacy_layout(self):
+        epub = self._epub("deep.epub", b"DEEP")
+        with self._wdb() as wdb:
+            book = wdb.add_book("Deep Book", ["Author"], formats=[epub])
+            old_rel = f"Author/SubFolder/Deep Book ({book})"
+            old_dir = os.path.join(self.lib, *old_rel.split("/"))
+            os.makedirs(os.path.dirname(old_dir), exist_ok=True)
+            shutil.move(wdb.book_dir_path(book), old_dir)
+            conn = sqlite3.connect(self.db_path)
+            conn.execute("UPDATE books SET path = ? WHERE id = ?", (old_rel, book))
+            conn.commit()
+            conn.close()
+            self.assertTrue(wdb.update_path(book))
+            self.assertEqual(
+                sqlite3.connect(self.db_path)
+                .execute("SELECT path FROM books WHERE id=?", (book,))
+                .fetchone()[0],
+                f"Author/Deep Book ({book})",
+            )
+            self.assertTrue(os.path.isfile(wdb.catalogued_format_path(book, "EPUB")))
+            self.assertFalse(os.path.exists(old_dir))
+            # Traversal rows stay refused.
+            conn = sqlite3.connect(self.db_path)
+            conn.execute(
+                "UPDATE books SET path = '../../esc/X (1)' WHERE id = ?", (book,)
+            )
+            conn.commit()
+            conn.close()
+            with self.assertRaises(ValueError):
+                wdb.update_path(book)
+
+    # --- #177: dry-run/live parity -------------------------------------------
+
+    def test_tags_plan_matches_apply(self):
+        # Review pass on #177: the plan and the apply must carry the SAME
+        # list -- a raw list with a blank tag planned cleaned but raised
+        # at apply (set_tags refuses blanks), so the cleaned list rides
+        # both sides of the split.
+        with self._wdb() as wdb:
+            plan = wdb.add_book(
+                "T", ["A"], tags=["  SciFi  ", "", "A  B"], dry_run=True
+            )
+            self.assertEqual(plan["tags"], ["SciFi", "A B"])
+            book = wdb.add_book("T2", ["A"], tags=["  SciFi  ", "", "A  B"])
+            self.assertIsNotNone(book)
+        stored = (
+            sqlite3.connect(self.db_path)
+            .execute("SELECT name FROM tags ORDER BY name")
+            .fetchall()
+        )
+        self.assertEqual([r[0] for r in stored], ["A B", "SciFi"])
+
+    def test_dossier_guards_poisoned_rows(self):
+        # Issue #188: one poisoned row renders the metadata with no file
+        # section instead of aborting the whole detail batch.
+        conn = sqlite3.connect(self.db_path)
+        register_udfs(conn)
+        conn.execute(
+            "INSERT INTO books (id, title, sort, path, has_cover)"
+            " VALUES (9, 'Poisoned', 'Poisoned', '../../esc/X (9)', 1)"
+        )
+        conn.commit()
+        conn.close()
+        with CalibreDB(self.db_path) as db:
+            d = db.get_book_dossier(9)
+            self.assertIsNotNone(d)
+            self.assertEqual(d["book"]["path"], "")
+            self.assertIsNone(d["cover_path"])
+            self.assertEqual(d["formats"], {})
+
+    def test_dry_run_parity_with_live_validation(self):
+        colon = self._epub("colon2.ep:ub", b"X")
+        with self._wdb() as wdb:
+            plan = wdb.add_book("T", ["A"], series="   ", dry_run=True)
+            self.assertNotIn("series", plan)
+            plan = wdb.add_book("T", ["A"], language="   ", dry_run=True)
+            self.assertIsNone(plan["language"])
+            with self.assertRaises(ValueError):
+                wdb.add_book("T", ["A"], rating=99.0, dry_run=True)
+            with self.assertRaises(ValueError):
+                wdb.add_book("T", ["A"], rating=float("nan"), dry_run=True)
+            with self.assertRaises(ValueError):
+                wdb.add_book("T", ["A"], author_sort="", dry_run=True)
+            with self.assertRaises(ValueError):
+                wdb.add_book("T", ["A"], title_sort="", dry_run=True)
+            with self.assertRaises(ValueError):
+                wdb.add_book(
+                    "T", ["A"], series="S", series_index=float("nan"), dry_run=True
+                )
+            with self.assertRaises(ValueError):
+                wdb.add_book("T", ["A"], formats=[colon], dry_run=True)
+            plan = wdb.add_book("T", ["A"], tags=["  SciFi  ", ""], dry_run=True)
+            self.assertEqual(plan["tags"], ["SciFi"])
+
+    def test_automerge_dry_run_does_not_attach_fts(self):
+        epub = self._epub("merge.epub", b"MERGE")
+        with self._wdb() as wdb:
+            book = wdb.add_book("Merge Target", ["Author"], formats=[epub])
+            other = self._epub("merge2.epub", b"MERGE2")
+            self._fts_state_before = wdb._fts_state
+            plan = wdb.add_book(
+                "Merge Target",
+                ["Author"],
+                formats=[other],
+                automerge="overwrite",
+                merge_into=book,
+                dry_run=True,
+            )
+            self.assertTrue(plan["dry_run"])
+            self.assertEqual(wdb._fts_state, self._fts_state_before)
+
+    # --- #180: atomic trash-rescue copies ------------------------------------
+
+    def test_copy_format_from_trash_never_truncates_the_destination(self):
+        import resource
+
+        big = self._epub("big.epub", b"PK\x03\x04" + b"x" * (256 * 1024))
+        with self._wdb() as wdb:
+            book = wdb.add_book("Rescue", ["Author"], formats=[big])
+            wdb.remove_format(book, "EPUB", delete_files="trash")
+            dest = os.path.join(self.temp_dir, "recovered.epub")
+            with open(dest, "wb") as f:
+                f.write(b"PRE-EXISTING 21 BYTES")
+            old = resource.getrlimit(resource.RLIMIT_FSIZE)
+            try:
+                resource.setrlimit(resource.RLIMIT_FSIZE, (8192, old[1]))
+                with self.assertRaises(OSError):
+                    wdb.copy_format_from_trash(book, "EPUB", dest)
+            finally:
+                resource.setrlimit(resource.RLIMIT_FSIZE, old)
+            with open(dest, "rb") as f:
+                self.assertEqual(f.read(), b"PRE-EXISTING 21 BYTES")
+            # The success path still places identical bytes.
+            self.assertTrue(wdb.copy_format_from_trash(book, "EPUB", dest))
+            with open(dest, "rb") as f:
+                self.assertEqual(f.read()[:4], b"PK\x03\x04")
 
 
 if __name__ == "__main__":

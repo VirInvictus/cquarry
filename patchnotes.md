@@ -1,3 +1,93 @@
+## v2.17.2 (2026-12-20): Write, read, and docs fix sweep
+
+The 33-issue audit sweep, cluster by cluster. Every behavioral decision
+the audit flagged was confirmed before coding (Option A on all fourteen
+gated issues).
+
+- Trash and rescue (issues #180, #174, #170-followups): `copy_format_
+  from_trash()` and `copy_book_from_trash()` place files atomically
+  through the house helper, so a mid-copy failure leaves a pre-existing
+  destination untouched instead of truncating it. `add_book()` and
+  `_queue_format_removal()` enforce the sibling format-code rule
+  (alphanumeric plus underscore) up front -- dry runs included -- and
+  `move_book_from_trash()` skips files whose extension cannot form a
+  resolvable format instead of registering rows that fail
+  `catalogued_format_path()`. `remove_format(delete_files="trash")`
+  refuses untrashable codes at plan time and falls back to a temp-file
+  copy when `os.link` fails (no-hard-link filesystems), as does
+  `add_format_file()`'s create mode.
+- Batch semantics (issues #171-followups, #172, #209): a failed batch
+  trims the deferred-op queue to its batch-entry watermark instead of
+  clearing it, so a committed retry tail from an earlier batch survives
+  for the next flush. README and the programmer contract lead with the
+  three observable failure shapes (caught savepoint, poisoned pass,
+  post-commit flush) instead of a blanket rollback claim.
+- Recovery (issues #207-followups already shipped; #208 shipped; #213):
+  the export filename planner loads custom-column values for any `#`
+  reference in the template, so `{#ifempty(#shelf, ...)}` sees the value
+  instead of an absent one.
+- Read contract (issues #182, #201): `list_books()` folds every builtin
+  text sort key through the search engine's fold (case- and
+  accent-insensitive, matching the engine and Calibre's collation), and
+  a blank builtin value sorts last like every other blank. The old
+  raw-code-point order ("Zebra" before "apple", É after Z) is gone.
+- Hierarchy agreement (issues #196, #183): `_tag_prefixes()`,
+  `tags_to_tree()`, and the engine's anchored subtree rule all adopt the
+  shared `hierarchy_components()` clean-hierarchy rule, so `A..B` is one
+  opaque node everywhere and never merges with `A.B` (a documented spec
+  section 5 deviation: upstream's raw startswith would count it a child
+  of "A"; upstream's `..` component match keeps its stripped-component
+  parity). `genre_distribution()` reads the library's tags separator
+  like `tag_rollup_ids()`, and its result now carries the synthetic
+  no-tags bucket in `.untagged` (plus `.total`) while the mapping stays
+  available: a literal `untagged` tag keeps its own share under the
+  `"untagged"` key instead of being overwritten (issue #214).
+- Analytics bounds (issue #184): `detect_series_gaps()` caps its list at
+  1000 entries and the new `detect_series_gap_runs()` returns the
+  compact `(start, end)` runs -- one bad 99999999 row used to build a
+  3.75 GB list.
+- Read guards (issues #188, #189, #190, #191): `get_book_dossier()`
+  guards its cover/format reads like `export_rows()` (one poisoned row
+  renders without a file section instead of aborting the batch); an
+  empty `data.format` row skips like every unsafe value, so
+  `find_formatless()` sees the book; the ancient-schema degrade arms
+  narrow to real schema errors so a locked or I/O error surfaces instead
+  of silently caching empty uuids and identifiers; and
+  `external_changes_detected()` primes its baseline at open and
+  `refresh()`, so the documented poll-and-refresh pattern no longer
+  misses the first external write.
+- Snapshot and backup (issues #186, #187): `backup_to()` gains a leash
+  (default `SNAPSHOT_LEASH`) raising the same actionable
+  `OperationalError` under a held write lock, the lock-escape leash now
+  counts from the constructor's start with a short busy timeout (a 0.5 s
+  leash actually fails in about 0.5 s), and the error reports the
+  measured elapsed time instead of the configured leash.
+- Categories (issues #192, #193): identifier nodes whose key the grammar
+  cannot express (whitespace, quotes, backslash) carry an empty
+  `search_expression` instead of one that answers empty or raises, and
+  language nodes bucket by canonical code so a non-canonical stored code
+  joins its canonical node with a reproducing expression.
+- Search safety (issue #169): the opt-in `search(..., safe_regex=True)`
+  and `compile_search(..., safe_regex=True)` flag refuses quoted regex
+  patterns with an unbounded quantifier nested inside another unbounded
+  quantifier (`(a+)+` shapes) via `ParseException`; off by default, so
+  parity with Calibre's own unguarded regex is untouched. README and
+  spec section 5 record the hazard and the flag.
+- Comment sanitization (issue #195): `strip_html()` removes only
+  markup-shaped spans, so a literal `<` no longer eats the text through
+  the next `>` ("I <3 this book" survives).
+- Notes (issues #205-followups, #206): `restore()` validation shipped in
+  2.17.1; the planner now marks orphaned empty-doc deletes in the plan
+  payload and the runner retires them directly instead of exiting 3
+  through Calibre's entity-resolving delete.
+- Docs (issues #163, #167, #181, #203, #204): the module inventories in
+  AGENTS.md and README cover the v2.4.0-v2.15.0 modules; the
+  bindery-cli rename reached spec section 6, the roadmap, and the
+  contracts; roadmap records the pre-PyPI release boundary (tags begin
+  at v1.9.0; backfilling v1.0.0-v1.8.0 would fire publish.yml); the
+  rating-node docstring names the `:g` star literal; and spec section 5
+  item 24 records the `title_sort()` quote corners with test pins.
+
 ## v2.17.1 (2026-12-19): Trash containment, batch rollback, and recovery-integrity hotfixes
 
 - `WritableCalibreDB.expire_trash()` and `empty_trash()` validate the
