@@ -552,6 +552,17 @@ class TestLanguageAwareTitleSort(unittest.TestCase):
         )
 
 
+    def test_quote_handling_corners_documented_deviation(self):
+        # Pinned quote-handling corners documented in spec.md section 5 (#204).
+        self.assertEqual(title_sort("'n Boeke"), "'n Boeke")
+        self.assertEqual(title_sort("'n Ander"), "'n Ander")
+        self.assertEqual(title_sort('The "Foo Bar"'), '"Foo Bar", The')
+        self.assertEqual(title_sort("The 'Journey'"), "'Journey', The")
+        self.assertEqual(title_sort('"The Foo'), '"The Foo')
+        self.assertEqual(title_sort("'n Boeke", lang="nld"), "Boeke, 'n")
+        self.assertEqual(title_sort("'n Ander", lang="nld"), "Ander, 'n")
+        self.assertEqual(title_sort('"The Foo', lang="nld"), '"The Foo')
+
 class TestTitleSortPattern(unittest.TestCase):
     def test_language_aliases_and_fallback(self):
         for lang in ("fr", "French", "fra"):

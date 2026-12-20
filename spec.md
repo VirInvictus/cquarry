@@ -346,6 +346,8 @@ These are permanent, dependency- or GUI-bound limitations, not bugs.
     (upstream's shapes verbatim); `safe_data_relpath()` stays the
     write-side data/-directory guard and is untouched.
 
+24. **`title_sort()` quote-handling corners.** `cquarry.helpers.title_sort()` strips only a matching wrapping quote pair before moving leading articles, whereas Calibre's `calibre.ebooks.metadata.title_sort` (audited at v9.21.0) can drop one quote of a pair or append a stray quote on edge-case titles. On the five default-order corners where outputs differ, cquarry preserves balanced quotes and leaves unbalanced leading quotes untouched: `"'n Boeke"` -> `"'n Boeke"`, `"'n Ander"` -> `"'n Ander"`, `'The "Foo Bar"'` -> `'"Foo Bar", The'`, `"The 'Journey'"` -> `"'Journey', The"`, and `'"The Foo'` -> `'"The Foo'`. Under `lang="nld"`, cquarry moves the leading `'n` article (`"'n Boeke"` -> `"Boeke, 'n"`, `"'n Ander"` -> `"Ander, 'n"`) and still leaves `'"The Foo'` untouched. This behavior is intentional; see `tests/test_helpers.py`.
+
 *(Former item 7; "`pages` sourcing"; was resolved in v1.3.0: Calibre now maintains page counts natively in `books_pages_link`, which cquarry reads first with the `#pages` custom column kept as an older-schema fallback. It is no longer a deviation.)*
 
 ## 6. Downstream consumers
