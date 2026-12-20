@@ -88,6 +88,8 @@ Standing rules for any lane, unchanged by the reopen:
 | Audit fix sweep | Trash rescue atomicity and format-code validation, batch queue watermarks, folded sort keys, hierarchy clean-rule agreement, genre bucket split, gap runs API, read guards, snapshot leash, safe regex screen, notes orphan retirement, docs completion (#163-#178, #180-#184, #188-#196, #201, #206, #209, #213, #214) | 2026-12-20 | v2.17.2 |
 | Audit enhancements and test-suite split | Snapshot GC finalizer, precise open errors, copied-sidecar identity check, NFD-folded entity lookups, set-normalized restrictions, single-book composite path, shared custom-column translation, scoped annotation count, module __all__, 3.15 classifier, and the giant test files split per module (#164, #165, #166, #168, #194, #197, #198, #199, #200, #202, #210, #211, #212) | 2026-12-20 | v2.18.0 |
 
+| Write-path safety, recovery reporting, and export budgets | Occupied-destination refusal with dry-run parity, validated-ID recovery claim, link-conflict report, no-clobber publication fallback with partial-copy cleanup, export byte budgets, fold-empty category expressions, sidecar snapshot GC cell, shared annotation filter builder, untagged-key 3.0.0 deprecation, collection dedupe and handle hygiene (#219-#228, #230, #231) | 2026-12-20 | v2.19.0 |
+
 ## The parity program (defined 2026-09-29)
 
 The ecosystem's working answer to "fully 1:1 parity with the Calibre application": every
