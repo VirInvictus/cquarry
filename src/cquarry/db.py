@@ -18,6 +18,7 @@ import contextlib
 import os
 import sqlite3
 import tempfile
+import weakref
 from typing import Any, Self
 
 from cquarry._db_annotations import _AnnotationsMixin
@@ -32,15 +33,25 @@ from cquarry._db_snapshot import (
     _close_ro_handle,
     _discard_snapshot,
     _open_ro_with_snapshot,
-    _snapshot_copy,
+    _snapshot_copy,  # noqa: F401 -- explicit-import surface (issue #165)
 )
 from cquarry.search import SearchEngine
 
-__all__ = ["CalibreDB", "_backup_into", "_discard_snapshot", "_snapshot_copy"]
+__all__ = ["CalibreDB"]
 
 # The backup_to(leash=) sentinel: omitted takes SNAPSHOT_LEASH; an explicit
 # leash=None is the documented opt-out from the bounded wait.
 _LEASH_DEFAULT: object = object()
+
+
+def _release_snapshot(conn: sqlite3.Connection, tmp: str | None) -> None:
+    """The GC half of the lock-escape snapshot lifecycle (issue #198):
+    an instance dropped without close() closes its connection best-effort
+    (the finalizer can run on a thread where the close is refused) and
+    always unlinks the snapshot copy."""
+    with contextlib.suppress(Exception):
+        conn.close()
+    _discard_snapshot(tmp)
 
 
 class CalibreDB(
@@ -75,6 +86,14 @@ class CalibreDB(
         self._init_caches()
 
         self.conn = self._open(db_path)
+        # A lock-escape snapshot's temp copy must not outlive the instance
+        # (issue #198): close() detaches the finalizer; an instance that
+        # is simply dropped removes the copy at collection.
+        self._snapshot_finalizer = None
+        if self._tmp_path is not None:
+            self._snapshot_finalizer = weakref.finalize(
+                self, _release_snapshot, self.conn, self._tmp_path
+            )
         # Prime the staleness baseline eagerly (issue #191): the first
         # external write after open must be reportable, so the first poll
         # compares against the state at open instead of priming on
@@ -105,6 +124,10 @@ class CalibreDB(
         self._custom_val_cache: dict[str, dict[int, Any]] = {}
         self._custom_series_indices: dict[str, dict[int, float]] = {}
         self._composite_rows_cache: dict[int, dict[str, Any]] | None = None
+        # Per-book composite row memo (issue #202): never aliased with the
+        # whole-library cache; a sweep populates _composite_rows_cache and
+        # the single-book memo stops growing (its reads go to the sweep).
+        self._composite_single_cache: dict[int, dict[str, Any]] | None = None
         self._composite_eval_stack: set[tuple[int, str]] = set()
         self._comments_cache: dict[int, str] | None = None
         self._pages_col_cache: Any = _UNSET
@@ -177,6 +200,12 @@ class CalibreDB(
         finally:
             self._tmp_path = None
             self._close_sidecars()
+        # The GC finalizer must not double-close after a real close
+        # (issue #198): detach it idempotently (finalize() on a dead or
+        # detached finalizer is a no-op).
+        if self._snapshot_finalizer is not None:
+            self._snapshot_finalizer()
+            self._snapshot_finalizer = None
 
     def backup_to(
         self,

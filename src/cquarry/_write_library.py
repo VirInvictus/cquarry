@@ -222,6 +222,27 @@ def _scan_books(library: Path) -> tuple[list[_RecoveredBook], list[dict]]:
             try:
                 opf = opf_path.read_bytes()
                 meta = parse_opf(opf)
+                # Identity check (issue #211, Brandon's call: report and
+                # skip): a sidecar whose OPF carries a Calibre book ID
+                # that disagrees with the folder suffix is a COPIED
+                # sidecar -- applying its metadata would restore a
+                # demonstrably different entry under this id, so the
+                # directory is reported and skipped. OPFs without the ID
+                # (legacy and portable sidecars) stay accepted.
+                opf_id = meta["calibre_book_id"]
+                if opf_id is not None and str(opf_id).strip() != str(book_id):
+                    errors.append(
+                        {
+                            "book_id": book_id,
+                            "path": relpath,
+                            "error": (
+                                f"OPF Calibre book ID mismatch: sidecar "
+                                f"carries {opf_id!r}, folder suffix says "
+                                f"{book_id}"
+                            ),
+                        }
+                    )
+                    continue
                 formats = {}
                 for candidate in sorted(
                     path.iterdir(),

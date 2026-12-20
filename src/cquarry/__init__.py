@@ -1,2 +1,6 @@
-VERSION = "2.17.2"
+__all__ = [
+    "VERSION",
+]
+
+VERSION = "2.18.0"
 __version__ = VERSION

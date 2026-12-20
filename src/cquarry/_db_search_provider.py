@@ -100,6 +100,43 @@ def _canonical_pref_name(name: str, names) -> str | None:
     return None
 
 
+# The ONE Calibre-column -> search-location translation (issue #210):
+# datatype map, multi-value promotion for text/composite, and the guard
+# letting a real #label_index column suppress the synthetic series index.
+# Pure: the reader adapter feeds it from the cached schema, the writer's
+# adapter from its own in-transaction rows.
+_CUSTOM_DT_MAP = {
+    "text": DT_TEXT,  # promoted to DT_TEXT_MULTI when is_multiple
+    "comments": DT_TEXT,
+    "enumeration": DT_TEXT,
+    "series": DT_TEXT,
+    "composite": DT_TEXT,  # promoted to DT_TEXT_MULTI when is_multiple
+    "int": DT_INT,
+    "float": DT_FLOAT,
+    "rating": DT_RATING,
+    "bool": DT_BOOL,
+    "datetime": DT_DATE,
+}
+
+
+def _custom_locations_from_columns(
+    columns: dict[str, tuple[str, bool]],
+) -> dict[str, str]:
+    """`{label_lower: (datatype, is_multiple)}` -> `{"#label": engine_dt}`
+    plus the synthetic `#<series>_index` locations."""
+    out: dict[str, str] = {}
+    for label, (dt, is_multi) in columns.items():
+        engine_dt = _CUSTOM_DT_MAP.get(dt)
+        if engine_dt is None:
+            continue
+        if dt in ("text", "composite") and is_multi:
+            engine_dt = DT_TEXT_MULTI
+        out["#" + label] = engine_dt
+        if dt == "series" and label + "_index" not in columns:
+            out["#" + label + "_index"] = DT_FLOAT
+    return out
+
+
 class _SearchProviderMixin:
     def _custom_columns_schema(self) -> dict[str, bool]:
         """Which optional columns the custom_columns table has (cached).
@@ -419,7 +456,19 @@ class _SearchProviderMixin:
 
     def _composite_row(self, book_id: int) -> dict[str, Any] | None:
         if self._composite_rows_cache is None:
-            self._composite_rows_cache = {b["id"]: b for b in self.get_all_books()}
+            # Single-book path (issue #202): a one-book composite read
+            # must not hydrate the whole library and leave the whole-
+            # library cache behind. The row shape is identical to a
+            # get_all_books() row (get_book() documents it as such), so
+            # evaluate_template renders identically. The memo is its OWN
+            # dict -- a later get_all_books() sweep replaces the real
+            # cache wholesale and never aliases these entries.
+            row = self.get_book(book_id)
+            if row is None:
+                return None
+            if self._composite_single_cache is None:
+                self._composite_single_cache = {}
+            return self._composite_single_cache.setdefault(book_id, row)
         return self._composite_rows_cache.get(book_id)
 
     def _resolve_template_custom(self, book_id: int, template: str) -> dict[str, Any]:
@@ -873,8 +922,17 @@ class _SearchProviderMixin:
         if self._search_view is not None:
             return self._search_view
 
+        all_rows = self.get_all_books()
+        # The sweep hydrates every row anyway: fill the composite cache
+        # here (issue #202, review pass) so library-wide composite
+        # evaluation -- the bare-term sweep and #composite queries -- rides
+        # this bulk hydration instead of one get_book() per book.
+        if any(
+            col["datatype"] == "composite" for col in self._custom_by_label().values()
+        ):
+            self._composite_rows_cache = {b["id"]: b for b in all_rows}
         view: dict[int, dict[str, Any]] = {}
-        for b in self.get_all_books():
+        for b in all_rows:
             series = b["series"]
             index = b["series_index"]
             view[b["id"]] = {
@@ -911,33 +969,17 @@ class _SearchProviderMixin:
         self._search_view = view
         return view
 
-    # Calibre custom-column datatype -> search-engine datatype.
-    _CUSTOM_DT_MAP = {
-        "text": DT_TEXT,  # promoted to DT_TEXT_MULTI when is_multiple
-        "comments": DT_TEXT,
-        "enumeration": DT_TEXT,
-        "series": DT_TEXT,
-        "composite": DT_TEXT,  # promoted to DT_TEXT_MULTI when is_multiple
-        "int": DT_INT,
-        "float": DT_FLOAT,
-        "rating": DT_RATING,
-        "bool": DT_BOOL,
-        "datetime": DT_DATE,
-    }
+    # Calibre custom-column datatype -> search-engine datatype (the pure
+    # translation lives in the module-level _custom_locations_from_columns,
+    # shared with the writer's adapter since 2.18.0, issue #210).
 
     def _build_custom_locations(self) -> dict[str, str]:
-        out: dict[str, str] = {}
-        by_label = self._custom_by_label()
-        for label, col in by_label.items():
-            engine_dt = self._CUSTOM_DT_MAP.get(col["datatype"])
-            if engine_dt is None:
-                continue
-            if col["datatype"] in ("text", "composite") and col["is_multiple"]:
-                engine_dt = DT_TEXT_MULTI
-            out["#" + label] = engine_dt
-            if col["datatype"] == "series" and label + "_index" not in by_label:
-                out["#" + label + "_index"] = DT_FLOAT
-        return out
+        return _custom_locations_from_columns(
+            {
+                label: (col["datatype"], bool(col["is_multiple"]))
+                for label, col in self._custom_by_label().items()
+            }
+        )
 
     def _custom_by_label(self) -> dict[str, dict[str, Any]]:
         if self._custom_label_cache is None:

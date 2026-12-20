@@ -1,0 +1,722 @@
+"""WritableCalibreDB write_entities tests (split from tests/test_write.py, issue #166; method names kept)."""
+
+from _write_fixtures import (
+    _ADD_BOOK_SCHEMA,
+    _WRITE_SCHEMA,
+    _make_simple_db,
+    _WriteSideFixture,
+)
+
+"""Tests for the opt-in write module (cquarry.write).
+
+The fixture recreates the trigger hazards that make blind writes fail against
+a real Calibre library: books_insert_trg calls the title_sort() and uuid4()
+SQL functions, which only exist after register_udfs().
+"""
+
+import json
+import os
+import shutil
+import sqlite3
+import tempfile
+import unittest
+from contextlib import closing
+from pathlib import Path
+
+from cquarry.write import (
+    WritableCalibreDB,
+    register_udfs,
+)
+
+
+class TestMetadataDirtied(unittest.TestCase):
+    """Every mutation must queue OPF regeneration via ``metadata_dirtied``.
+
+    Calibre regenerates a book's sidecar .opf only for ids present in that
+    table (backend.py ``dirtied_books()``), so a write path that skips the
+    insert leaves external edits invisible to Calibre's sync machinery.
+    """
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.db_path = os.path.join(self.temp_dir, "metadata.db")
+        _make_simple_db(self.db_path, with_dirtied=True)
+
+    def tearDown(self):
+        shutil.rmtree(self.temp_dir)
+
+    def _dirtied(self):
+        conn = sqlite3.connect(self.db_path)
+        try:
+            return [
+                r[0]
+                for r in conn.execute(
+                    "SELECT book FROM metadata_dirtied ORDER BY book"
+                ).fetchall()
+            ]
+        finally:
+            conn.close()
+
+    def _seed_books(self, wdb, *ids):
+        for i in ids:
+            wdb.conn.execute(
+                "INSERT INTO books (id, title) VALUES (?, ?)", (i, f"T{i}")
+            )
+        wdb.conn.commit()
+
+    def test_update_title_marks_dirty(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            self._seed_books(wdb, 1, 2)
+            wdb.update_title(1, "Renamed")
+        self.assertEqual(self._dirtied(), [1])
+
+    def test_tag_mutations_mark_dirty_only_on_change(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            self._seed_books(wdb, 1, 2)
+            self.assertTrue(wdb.add_tag(1, "Audited"))
+            # No-op re-add must not queue anything new.
+            self.assertFalse(wdb.add_tag(1, "Audited"))
+            self.assertTrue(wdb.add_tag(2, "Audited"))
+            self.assertTrue(wdb.remove_tag(1, "Audited"))
+            # No-op remove of an absent link.
+            self.assertFalse(wdb.remove_tag(1, "Audited"))
+        self.assertEqual(self._dirtied(), [1, 2])
+
+    def test_identifier_upserts_mark_dirty(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            self._seed_books(wdb, 3)
+            wdb.set_identifiers(3, {"isbn": "9780000000000", "goodreads": None})
+        self.assertEqual(self._dirtied(), [3])
+
+    def test_clear_identifier_marks_dirty(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            self._seed_books(wdb, 3)
+            wdb.set_identifier(3, "mobi-asin", "B000123456")
+            wdb.clear_identifier(3, "mobi-asin")
+            # An honest no-op clear queues nothing new.
+            self.assertFalse(wdb.clear_identifier(3, "mobi-asin"))
+        self.assertEqual(self._dirtied(), [3])
+
+    def test_repeated_mutations_do_not_duplicate_rows(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            self._seed_books(wdb, 5)
+            wdb.update_title(5, "One")
+            wdb.update_title(5, "Two")
+            wdb.add_tag(5, "X")
+        # INSERT OR IGNORE semantics: one queued entry per book.
+        self.assertEqual(self._dirtied(), [5])
+
+    def test_schema_without_table_still_writes(self):
+        # Databases predating metadata_dirtied keep working: the existence
+        # check degrades to a no-op instead of raising OperationalError.
+        legacy = os.path.join(self.temp_dir, "legacy.db")
+        conn = sqlite3.connect(legacy)
+        conn.executescript(
+            """
+            CREATE TABLE books (
+                id INTEGER PRIMARY KEY, title TEXT, sort TEXT,
+                timestamp TEXT, last_modified TEXT, path TEXT
+            );
+            CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT UNIQUE);
+            CREATE TABLE books_tags_link (
+                id INTEGER PRIMARY KEY, book INTEGER, tag INTEGER,
+                UNIQUE(book, tag)
+            );
+            CREATE TABLE identifiers (
+                id INTEGER PRIMARY KEY, book INTEGER, type TEXT, val TEXT,
+                UNIQUE(book, type)
+            );
+            """
+        )
+        conn.commit()
+        conn.close()
+        with WritableCalibreDB(legacy) as wdb:
+            wdb.conn.execute("INSERT INTO books (id, title) VALUES (1, 'T')")
+            wdb.conn.commit()
+            self.assertTrue(wdb.add_tag(1, "Audited"))
+            wdb.update_title(1, "Renamed")
+
+
+class TestEntityRename(_WriteSideFixture, unittest.TestCase):
+    """C.2: rename_entity / remove_entity_everywhere (1.19), against the
+    trigger-hazard schema (the insert/update triggers call title_sort and
+    uuid4, so setUp must register the UDFs before seeding)."""
+
+    SCHEMA = _ADD_BOOK_SCHEMA
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.db_path = os.path.join(self.temp_dir, "metadata.db")
+        conn = sqlite3.connect(self.db_path)
+        register_udfs(conn)
+        conn.executescript(self.SCHEMA)
+        conn.execute(
+            "INSERT INTO books (id, title, sort, author_sort) "
+            "VALUES (1, 'Old Title', 'Old Title', 'Writer, Zed A.')"
+        )
+        conn.execute("INSERT INTO books (id, title, sort) VALUES (2, 'Other', 'Other')")
+        conn.execute(
+            "INSERT INTO authors VALUES (1, 'Zed A. Writer', 'Writer, Zed A.', '')"
+        )
+        conn.executemany(
+            "INSERT INTO books_authors_link (book, author) VALUES (?, 1)", [(1,), (2,)]
+        )
+        conn.commit()
+        conn.close()
+
+    def _exec(self, sql, params=()):
+        # Seed helper: commit + trigger UDFs (series_insert_trg calls
+        # title_sort), unlike the read-only _sql2.
+        conn = sqlite3.connect(self.db_path)
+        try:
+            register_udfs(conn)
+            conn.execute(sql, params)
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _link(self, book, table, col, item_id):
+        self._exec(
+            f"INSERT INTO books_{table}_link (book, {col}) VALUES (?, ?)",
+            (book, item_id),
+        )
+
+    def _dirtied(self):
+        return sorted(r[0] for r in self._sql2("SELECT book FROM metadata_dirtied"))
+
+    def test_rename_author_in_place_recomputes_and_relays(self):
+        self._exec(
+            "INSERT INTO authors (id, name, sort) VALUES (2, 'Ann Leckie', 'Leckie, Ann')"
+        )
+        self._exec("INSERT INTO books_authors_link (book, author) VALUES (1, 2)")
+        self._exec("UPDATE books SET path = 'Zed A. Writer/Old Title (1)' WHERE id = 1")
+        book_dir = os.path.join(self.temp_dir, "Zed A. Writer", "Old Title (1)")
+        os.makedirs(book_dir)
+        with open(os.path.join(book_dir, "cover.jpg"), "wb") as f:
+            f.write(b"C")
+        with self._wdb() as wdb:
+            n = wdb.rename_entity("authors", "Zed A. Writer", "Zed A. Writer Junior")
+        self.assertEqual(n, 2)  # both seeded books carry the author
+        self.assertEqual(
+            self._sql2("SELECT name, sort FROM authors WHERE id = 1"),
+            [("Zed A. Writer Junior", "Writer, Zed A.")],
+        )
+        # author_sort recomputed from the surviving per-author sort keys.
+        self.assertEqual(
+            self._sql2("SELECT author_sort FROM books WHERE id = 1")[0][0],
+            "Writer, Zed A. & Leckie, Ann",
+        )
+        self.assertEqual(self._dirtied(), [1, 2])
+        # The on-disk layout re-laid to the new author name.
+        self.assertFalse(os.path.exists(book_dir))
+        self.assertTrue(
+            os.path.isdir(
+                os.path.join(self.temp_dir, "Zed A. Writer Junior", "Old Title (1)")
+            )
+        )
+
+    def test_rename_author_case_merge_drops_duplicate_links(self):
+        self._exec(
+            "INSERT INTO authors (id, name, sort) VALUES (2, 'zed a. writer', '')"
+        )
+        self._link(2, "authors", "author", 2)  # book 2 carries BOTH spellings
+        with self._wdb() as wdb:
+            n = wdb.rename_entity("authors", "zed a. writer", "Zed A. Writer")
+        self.assertEqual(n, 1)  # book 2 changed: its duplicate-spelling
+        # link (the one that would collide with the survivor's UNIQUE) was
+        # dropped, leaving the book linked to the single surviving row.
+        self.assertEqual(
+            self._sql2("SELECT COUNT(*) FROM authors WHERE id = 2")[0][0], 0
+        )
+        self.assertEqual(
+            self._sql2("SELECT author FROM books_authors_link WHERE book = 2"),
+            [(1,)],
+        )
+
+    def test_rename_series_merge_renumbers_incoming_books(self):
+        self._exec(
+            "INSERT INTO series (id, name) VALUES (1, 'Dune Saga'), (2, 'dune saga')"
+        )
+        self._exec("UPDATE books SET series_index = 1 WHERE id = 1")
+        self._exec("UPDATE books SET series_index = 5 WHERE id = 2")
+        self._link(1, "series", "series", 1)
+        self._link(2, "series", "series", 2)
+        with self._wdb() as wdb:
+            n = wdb.rename_entity("series", "dune saga", "Dune Saga")
+        self.assertEqual(n, 1)  # book 2 moved onto the survivor
+        self.assertEqual(self._sql2("SELECT COUNT(*) FROM series")[0][0], 1)
+        # Incoming book renumbers to max + 1 over the survivor's books.
+        self.assertEqual(
+            self._sql2("SELECT series_index FROM books WHERE id = 2")[0][0], 2.0
+        )
+        self.assertEqual(self._dirtied(), [2])
+
+    def test_remove_entity_everywhere_author_relays_and_recomputes(self):
+        self._exec("UPDATE books SET path = 'Zed A. Writer/Old Title (1)' WHERE id = 1")
+        book_dir = os.path.join(self.temp_dir, "Zed A. Writer", "Old Title (1)")
+        os.makedirs(book_dir)
+        with self._wdb() as wdb:
+            n = wdb.remove_entity_everywhere("authors", "Zed A. Writer")
+        self.assertEqual(n, 2)
+        self.assertEqual(self._sql2("SELECT COUNT(*) FROM authors")[0][0], 0)
+        self.assertEqual(self._sql2("SELECT COUNT(*) FROM books_authors_link")[0][0], 0)
+        self.assertEqual(
+            self._sql2("SELECT author_sort FROM books WHERE id = 1")[0][0], ""
+        )
+        self.assertEqual(self._dirtied(), [1, 2])
+        # Authorless path component falls back to Unknown.
+        self.assertTrue(
+            os.path.isdir(os.path.join(self.temp_dir, "Unknown", "Old Title (1)"))
+        )
+
+    def test_remove_entity_everywhere_series_resets_indices(self):
+        self._exec("INSERT INTO series (id, name) VALUES (1, 'Dune Saga')")
+        self._exec("UPDATE books SET series_index = 3 WHERE id = 1")
+        self._link(1, "series", "series", 1)
+        self._link(2, "series", "series", 1)
+        with self._wdb() as wdb:
+            n = wdb.remove_entity_everywhere("series", "Dune Saga")
+        self.assertEqual(n, 2)
+        self.assertEqual(
+            self._sql2("SELECT series_index FROM books WHERE id IN (1, 2)"),
+            [(1.0,), (1.0,)],
+        )
+        self.assertEqual(self._dirtied(), [1, 2])
+
+    def test_honest_noops_and_validation(self):
+        with self._wdb() as wdb:
+            self.assertEqual(
+                wdb.rename_entity("authors", "Zed A. Writer", "Zed A. Writer"), 0
+            )
+            self.assertEqual(wdb.remove_entity_everywhere("tags", "Nobody"), 0)
+            with self.assertRaises(ValueError):
+                wdb.rename_entity("ratings", "a", "b")  # not a name table
+            with self.assertRaises(ValueError):
+                wdb.rename_entity("authors", "Missing", "Whatever")
+            with self.assertRaises(ValueError):
+                wdb.remove_entity_everywhere("authors", "  ")
+
+
+class TestVLScopedRename(unittest.TestCase):
+    """A partial rename changes links only for the chosen books."""
+
+    def setUp(self):
+
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.db_path = str(self.root / "metadata.db")
+        self._script(
+            """
+            CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, sort TEXT,
+                author_sort TEXT, timestamp TEXT, pubdate TEXT, series_index REAL,
+                has_cover INTEGER DEFAULT 0, last_modified TEXT, path TEXT);
+            CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE UNIQUE, sort TEXT);
+            CREATE TABLE books_authors_link (id INTEGER PRIMARY KEY, book INTEGER, author INTEGER,
+                UNIQUE(book, author));
+            CREATE TABLE series (id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE UNIQUE, sort TEXT);
+            CREATE TABLE books_series_link (id INTEGER PRIMARY KEY, book INTEGER UNIQUE, series INTEGER);
+            CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE UNIQUE);
+            CREATE TABLE books_tags_link (id INTEGER PRIMARY KEY, book INTEGER, tag INTEGER,
+                UNIQUE(book, tag));
+            CREATE TABLE publishers (id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE UNIQUE, sort TEXT);
+            CREATE TABLE books_publishers_link (id INTEGER PRIMARY KEY, book INTEGER UNIQUE, publisher INTEGER);
+            CREATE TABLE data (id INTEGER PRIMARY KEY, book INTEGER, format TEXT,
+                uncompressed_size INTEGER, name TEXT);
+            CREATE TABLE metadata_dirtied (id INTEGER PRIMARY KEY,
+                book INTEGER NOT NULL, UNIQUE(book));
+            INSERT INTO books (id, title, sort, author_sort, path, last_modified) VALUES
+                (1, 'Scoped', 'Scoped', 'Author, A.', 'A. Author/Scoped (1)', '2024-01-01'),
+                (2, 'Unscoped', 'Unscoped', 'Author, A.', 'A. Author/Unscoped (2)', '2024-01-01');
+            INSERT INTO authors (id, name, sort) VALUES (1, 'A. Author', 'Author, A.');
+            INSERT INTO books_authors_link (book, author) VALUES (1, 1), (2, 1);
+            """
+        )
+        for name in ("Scoped (1)", "Unscoped (2)"):
+            directory = self.root / "A. Author" / name
+            directory.mkdir(parents=True)
+            (directory / "keep.txt").write_text(name)
+
+    def _script(self, sql):
+
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.executescript(sql)
+
+    def _rows(self, sql):
+
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            return conn.execute(sql).fetchall()
+
+    def test_partial_author_rename_creates_target_and_preserves_unscoped_book(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            count = wdb.rename_entity(
+                "authors", "A. Author", "B. Author", restrict_to_book_ids=[1]
+            )
+        self.assertEqual(count, 1)
+        self.assertEqual(
+            self._rows("SELECT name FROM authors ORDER BY id"),
+            [("A. Author",), ("B. Author",)],
+        )
+        self.assertEqual(
+            self._rows("SELECT author_sort, path FROM books ORDER BY id"),
+            [
+                ("Author, B.", "B. Author/Scoped (1)"),
+                ("Author, A.", "A. Author/Unscoped (2)"),
+            ],
+        )
+        self.assertEqual(
+            self._rows("SELECT book, author FROM books_authors_link ORDER BY book"),
+            [(1, 2), (2, 1)],
+        )
+        self.assertEqual(self._rows("SELECT book FROM metadata_dirtied"), [(1,)])
+        self.assertEqual(
+            self._rows("SELECT last_modified FROM books WHERE id = 2"),
+            [("2024-01-01",)],
+        )
+        self.assertEqual(
+            (self.root / "B. Author/Scoped (1)/keep.txt").read_text(), "Scoped (1)"
+        )
+        self.assertEqual(
+            (self.root / "A. Author/Unscoped (2)/keep.txt").read_text(), "Unscoped (2)"
+        )
+
+    def test_partial_author_merge_reuses_target_and_keeps_first_link_order(self):
+        self._script(
+            """
+            INSERT INTO authors VALUES (2, 'B. Author', 'Target Sort'), (3, 'C. Writer', 'Later');
+            INSERT INTO books_authors_link (book, author) VALUES (1, 3), (1, 2);
+            """
+        )
+        with WritableCalibreDB(self.db_path) as wdb:
+            self.assertEqual(
+                wdb.rename_entity(
+                    "authors", "A. Author", "B. Author", restrict_to_book_ids=[1]
+                ),
+                1,
+            )
+        self.assertEqual(
+            self._rows("SELECT book, author FROM books_authors_link ORDER BY id"),
+            [(1, 2), (2, 1), (1, 3)],
+        )
+        self.assertEqual(
+            self._rows("SELECT author_sort FROM books ORDER BY id"),
+            [("Target Sort & Later",), ("Author, A.",)],
+        )
+        self.assertTrue((self.root / "B. Author/Scoped (1)/keep.txt").is_file())
+
+    def test_partial_series_merge_appends_to_target_without_changing_unscoped_indices(
+        self,
+    ):
+        self._script(
+            """
+            INSERT INTO books (id, series_index) VALUES (3, 99), (4, 7);
+            UPDATE books SET series_index = 50 WHERE id IN (1, 2);
+            INSERT INTO series VALUES (1, 'Before', 'Before'), (2, 'After', 'After');
+            INSERT INTO books_series_link (book, series) VALUES (1, 1), (2, 1), (3, 1), (4, 2);
+            """
+        )
+        with WritableCalibreDB(self.db_path) as wdb:
+            self.assertEqual(
+                wdb.rename_entity(
+                    "series", "Before", "After", restrict_to_book_ids=[3, 1]
+                ),
+                2,
+            )
+        self.assertEqual(
+            self._rows(
+                "SELECT b.id, l.series, b.series_index FROM books b JOIN books_series_link l ON l.book = b.id ORDER BY b.id"
+            ),
+            [(1, 2, 8.0), (2, 1, 50.0), (3, 2, 9.0), (4, 2, 7.0)],
+        )
+        self.assertEqual(
+            self._rows("SELECT book FROM metadata_dirtied ORDER BY book"), [(1,), (3,)]
+        )
+
+    def test_partial_tag_and_publisher_renames_preserve_other_links(self):
+        self._script(
+            """
+            INSERT INTO tags VALUES (1, 'Old Tag');
+            INSERT INTO books_tags_link (book, tag) VALUES (1, 1), (2, 1);
+            INSERT INTO publishers VALUES (1, 'Old Publisher', 'Old Publisher');
+            INSERT INTO books_publishers_link (book, publisher) VALUES (1, 1), (2, 1);
+            """
+        )
+        with WritableCalibreDB(self.db_path) as wdb:
+            self.assertEqual(
+                wdb.rename_entity(
+                    "tags", "Old Tag", "New Tag", restrict_to_book_ids=[1]
+                ),
+                1,
+            )
+            self.assertEqual(
+                wdb.rename_entity(
+                    "publishers",
+                    "Old Publisher",
+                    "New Publisher",
+                    restrict_to_book_ids=[2],
+                ),
+                1,
+            )
+        self.assertEqual(
+            self._rows(
+                "SELECT name FROM tags JOIN books_tags_link ON tags.id = tag ORDER BY book"
+            ),
+            [("New Tag",), ("Old Tag",)],
+        )
+        self.assertEqual(
+            self._rows(
+                "SELECT name FROM publishers JOIN books_publishers_link ON publishers.id = publisher ORDER BY book"
+            ),
+            [("Old Publisher",), ("New Publisher",)],
+        )
+
+    def test_partial_merge_prefers_exact_spelling_in_legacy_tag_table(self):
+        self._script(
+            """
+            DROP TABLE tags;
+            CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT UNIQUE);
+            INSERT INTO tags VALUES (1, 'Source'), (2, 'Beta'), (3, 'beta');
+            INSERT INTO books_tags_link (book, tag) VALUES (1, 1), (2, 1);
+            """
+        )
+        with WritableCalibreDB(self.db_path) as wdb:
+            self.assertEqual(
+                wdb.rename_entity("tags", "Source", "beta", restrict_to_book_ids=[1]), 1
+            )
+        self.assertEqual(
+            self._rows("SELECT book, tag FROM books_tags_link ORDER BY book"),
+            [(1, 3), (2, 1)],
+        )
+
+    def test_partial_author_merge_prefers_exact_piped_spelling(self):
+        self._script(
+            """
+            DROP TABLE authors;
+            CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT UNIQUE, sort TEXT);
+            INSERT INTO authors VALUES
+                (1, 'A. Author', 'Author, A.'),
+                (2, 'ALPHA, J.', 'Legacy Sort'),
+                (3, 'Alpha| J.', 'Piped Sort');
+            """
+        )
+        with WritableCalibreDB(self.db_path) as wdb:
+            self.assertEqual(
+                wdb.rename_entity(
+                    "authors", "A. Author", "Alpha, J.", restrict_to_book_ids=[1]
+                ),
+                1,
+            )
+        self.assertEqual(
+            self._rows("SELECT book, author FROM books_authors_link ORDER BY book"),
+            [(1, 3), (2, 1)],
+        )
+
+    def test_empty_subset_does_not_change_shared_row(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            for scope in ([], [99]):
+                self.assertEqual(
+                    wdb.rename_entity(
+                        "authors", "A. Author", "B. Author", restrict_to_book_ids=scope
+                    ),
+                    0,
+                )
+        self.assertEqual(self._rows("SELECT name FROM authors"), [("A. Author",)])
+        self.assertEqual(self._rows("SELECT book FROM metadata_dirtied"), [])
+
+    def test_subset_covering_all_links_renames_in_place(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            self.assertEqual(
+                wdb.rename_entity(
+                    "authors", "A. Author", "B. Author", restrict_to_book_ids=[2, 1]
+                ),
+                2,
+            )
+        self.assertEqual(self._rows("SELECT id, name FROM authors"), [(1, "B. Author")])
+        self.assertEqual(
+            self._rows("SELECT book FROM metadata_dirtied ORDER BY book"), [(1,), (2,)]
+        )
+
+    def test_case_only_partial_rename_refuses_to_change_shared_spelling(self):
+        with (
+            WritableCalibreDB(self.db_path) as wdb,
+            self.assertRaisesRegex(ValueError, "case-only"),
+        ):
+            wdb.rename_entity(
+                "authors", "A. Author", "a. author", restrict_to_book_ids=[1]
+            )
+        self.assertEqual(self._rows("SELECT name FROM authors"), [("A. Author",)])
+        self.assertEqual(self._rows("SELECT book FROM metadata_dirtied"), [])
+
+
+class TestVirtualLibraryCrudAndValidation(unittest.TestCase):
+    """Issues #113 & #119: single-entry VL CRUD, startup/UI pref sync,
+    *-prefix guard, and opt-in preference validation."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self.tmp.name, "metadata.db")
+        con = sqlite3.connect(self.db_path)
+        con.executescript(_WRITE_SCHEMA)
+        con.commit()
+        con.close()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _pref(self, key: str):
+        con = sqlite3.connect(self.db_path)
+        row = con.execute(
+            "SELECT val FROM preferences WHERE key = ?", (key,)
+        ).fetchone()
+        con.close()
+        return json.loads(row[0]) if row else None
+
+    def test_virtual_library_add_guards_validation_and_replace(self):
+        from cquarry.search import ParseException
+
+        with WritableCalibreDB(self.db_path) as wdb:
+            with self.assertRaises(ValueError):
+                wdb.virtual_library_add("", "tags:SciFi")
+            with self.assertRaises(ValueError):
+                wdb.virtual_library_add("*Temp", "tags:SciFi")
+            with self.assertRaises(ValueError):
+                wdb.virtual_library_add("SciFi", "   ")
+            with self.assertRaises(ParseException):
+                wdb.virtual_library_add("Broken", "rating:notanumber")
+            with self.assertRaises(ParseException):
+                wdb.virtual_library_add("Loop", 'vl:"Loop"')
+
+            self.assertTrue(wdb.virtual_library_add("SciFi", " tags:SciFi "))
+            self.assertEqual(self._pref("virtual_libraries"), {"SciFi": "tags:SciFi"})
+
+            with self.assertRaises(ValueError):
+                wdb.virtual_library_add("SciFi", "tags:Other")
+            with self.assertRaises(ValueError):
+                wdb.virtual_library_add("scifi", "tags:Other")
+
+            self.assertFalse(
+                wdb.virtual_library_add("SciFi", "tags:SciFi", replace=True)
+            )
+            self.assertTrue(
+                wdb.virtual_library_add(
+                    "SciFi", "tags:SciFi and rating:>=4", replace=True
+                )
+            )
+            # Mutual cycle caught before commit.
+            self.assertTrue(wdb.virtual_library_add("Sub", 'vl:"SciFi"'))
+            with self.assertRaises(ParseException):
+                wdb.virtual_library_add("SciFi", 'vl:"Sub"', replace=True)
+            # validate=False permits legacy/unsupported expressions.
+            self.assertTrue(
+                wdb.virtual_library_add("Legacy", "template:{title}", validate=False)
+            )
+
+    def test_virtual_library_rename_and_delete_sync_ui_prefs(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.virtual_library_add("Alpha", "tags:A")
+            wdb.virtual_library_add("Beta", "tags:B")
+            wdb.virtual_library_add("Gamma", "tags:C")
+            wdb.conn.execute(
+                "INSERT OR REPLACE INTO preferences(key, val) VALUES (?, ?)",
+                ("virtual_lib_on_startup", json.dumps("Beta")),
+            )
+            wdb.conn.execute(
+                "INSERT OR REPLACE INTO preferences(key, val) VALUES (?, ?)",
+                ("virt_libs_order", json.dumps({"Alpha": 0, "Beta": 1, "Gamma": 2})),
+            )
+            wdb.conn.execute(
+                "INSERT OR REPLACE INTO preferences(key, val) VALUES (?, ?)",
+                ("virt_libs_hidden", json.dumps(["Beta", "Gamma"])),
+            )
+            wdb.conn.commit()
+
+            with self.assertRaises(ValueError):
+                wdb.virtual_library_rename("Beta", "*Bad")
+            with self.assertRaises(ValueError):
+                wdb.virtual_library_rename("Beta", "alpha")
+            with self.assertRaises(ValueError):
+                wdb.virtual_library_rename("Missing", "Delta")
+            self.assertFalse(wdb.virtual_library_rename("beta", "Beta"))
+
+            self.assertTrue(wdb.virtual_library_rename("beta", "Beta Renamed"))
+            vls = self._pref("virtual_libraries")
+            self.assertEqual(list(vls.keys()), ["Alpha", "Beta Renamed", "Gamma"])
+            self.assertEqual(self._pref("virtual_lib_on_startup"), "Beta Renamed")
+            self.assertEqual(
+                list(self._pref("virt_libs_order").keys()),
+                ["Alpha", "Beta Renamed", "Gamma"],
+            )
+            self.assertEqual(self._pref("virt_libs_hidden"), ["Beta Renamed", "Gamma"])
+
+            # Single delete: honest False when missing, cleans prefs when found.
+            self.assertFalse(wdb.virtual_library_delete("NoSuch"))
+            self.assertTrue(wdb.virtual_library_delete("beta renamed"))
+            self.assertEqual(self._pref("virtual_lib_on_startup"), "")
+            self.assertNotIn("Beta Renamed", self._pref("virt_libs_order"))
+            self.assertEqual(self._pref("virt_libs_hidden"), ["Gamma"])
+
+            # Multi-delete: fails loudly if any name is absent, leaving DB intact.
+            with self.assertRaises(ValueError):
+                wdb.virtual_libraries_delete(["Alpha", "Missing"])
+            self.assertEqual(
+                list(self._pref("virtual_libraries").keys()), ["Alpha", "Gamma"]
+            )
+            self.assertEqual(wdb.virtual_libraries_delete(["alpha", "Gamma"]), 2)
+            self.assertEqual(self._pref("virtual_libraries"), {})
+            self.assertEqual(self._pref("virt_libs_order"), {})
+            self.assertEqual(self._pref("virt_libs_hidden"), [])
+
+    def test_virtual_library_list_order_sync_and_batch_rollback(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.virtual_library_add("One", "tags:One")
+            wdb.conn.execute(
+                "INSERT OR REPLACE INTO preferences(key, val) VALUES (?, ?)",
+                ("virt_libs_order", json.dumps(["One"])),
+            )
+            wdb.conn.commit()
+            wdb.virtual_library_rename("One", "First")
+            self.assertEqual(self._pref("virt_libs_order"), ["First"])
+
+            with self.assertRaises(RuntimeError), wdb.batch():
+                wdb.virtual_library_add("Temp", "tags:Temp")
+                wdb.virtual_library_delete("First")
+                raise RuntimeError("abort")
+            self.assertEqual(self._pref("virtual_libraries"), {"First": "tags:One"})
+            self.assertEqual(self._pref("virt_libs_order"), ["First"])
+
+    def test_preference_validation_opt_in_on_set_preference_and_saved_search_add(self):
+        from cquarry.search import ParseException
+
+        with WritableCalibreDB(self.db_path) as wdb:
+            # Default validate=False preserves legacy tolerance.
+            self.assertTrue(
+                wdb.set_preference("virtual_libraries", {"Legacy": "template:{title}"})
+            )
+            self.assertTrue(wdb.saved_search_add("LegacySS", "template:{title}"))
+
+            # validate=True rejects broken syntax and cycles without mutating.
+            with self.assertRaises(ParseException):
+                wdb.set_preference(
+                    "virtual_libraries",
+                    {"A": 'vl:"B"', "B": 'vl:"A"'},
+                    validate=True,
+                )
+            with self.assertRaises(ParseException):
+                wdb.set_preference(
+                    "saved_searches",
+                    {"Bad": "rating:nope"},
+                    validate=True,
+                )
+            with self.assertRaises(ParseException):
+                wdb.saved_search_add("SelfLoop", 'search:"SelfLoop"', validate=True)
+
+            self.assertTrue(
+                wdb.saved_search_add(
+                    "GoodSS", "tags:SciFi and rating:>=4", validate=True
+                )
+            )
+            self.assertTrue(
+                wdb.set_preference(
+                    "virtual_libraries",
+                    {"Base": "tags:SciFi", "Top": 'vl:"Base" and rating:>=4'},
+                    validate=True,
+                )
+            )

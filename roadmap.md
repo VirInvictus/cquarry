@@ -86,6 +86,7 @@ Standing rules for any lane, unchanged by the reopen:
 | Annotation reindex scoping | Real book scoping in `reindex_annotations` via the `*_docsize` presence oracle (#160) | 2026-12-19 | v2.17.0 |
 | Trash, batch, and recovery hotfixes | Trash symlink containment, auto-rollback poisoning, depth-full recovery scan, non-editable column value recovery, notes restore validation (#170, #171, #179, #205, #207, #208) | 2026-12-19 | v2.17.1 |
 | Audit fix sweep | Trash rescue atomicity and format-code validation, batch queue watermarks, folded sort keys, hierarchy clean-rule agreement, genre bucket split, gap runs API, read guards, snapshot leash, safe regex screen, notes orphan retirement, docs completion (#163-#178, #180-#184, #188-#196, #201, #206, #209, #213, #214) | 2026-12-20 | v2.17.2 |
+| Audit enhancements and test-suite split | Snapshot GC finalizer, precise open errors, copied-sidecar identity check, NFD-folded entity lookups, set-normalized restrictions, single-book composite path, shared custom-column translation, scoped annotation count, module __all__, 3.15 classifier, and the giant test files split per module (#164, #165, #166, #168, #194, #197, #198, #199, #200, #202, #210, #211, #212) | 2026-12-20 | v2.18.0 |
 
 ## The parity program (defined 2026-09-29)
 

@@ -2,6 +2,13 @@
 
 from __future__ import annotations
 
+__all__ = [
+    "OPF",
+    "metadata_to_opf",
+    "parse_opf",
+]
+
+
 import json
 from collections.abc import Iterable, Mapping
 from typing import Any
@@ -62,6 +69,7 @@ def parse_opf(xml: str | bytes) -> dict[str, Any]:
         "author_sort": _meta_content("calibre:author_sort"),
         "tags": [],
         "identifiers": {},
+        "calibre_book_id": None,
         "uuid": None,
         "comments": _text_of("description"),
         "publisher": _text_of("publisher"),
@@ -119,6 +127,11 @@ def parse_opf(xml: str | bytes) -> dict[str, Any]:
             continue
         if scheme.lower() == "uuid":
             out["uuid"] = value
+        elif scheme.lower() == "calibre":
+            # Calibre's own restore matches sidecars by this id (issue
+            # #211): expose it so the recovery scan can detect a copied
+            # sidecar whose folder suffix disagrees.
+            out["calibre_book_id"] = value
         elif scheme and scheme.lower() != "calibre":
             out["identifiers"][scheme.lower()] = value
     for el in metadata:

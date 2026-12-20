@@ -814,14 +814,18 @@ class _HydrationMixin:
                     " FROM data d JOIN books b ON b.id = d.book"
                 ).fetchall()
             built: dict[int, dict[str, dict[str, Any]]] = {}
+            dir_memo: dict[str, str] = {}
             for row in rows:
                 fmt = row["fmt"]
                 if not fmt:
                     continue
                 try:
-                    path = _format_file_path(
-                        _book_directory(root, row["book_path"]), row["name"], fmt
-                    )
+                    memo = dir_memo.get(row["book_path"])
+                    if memo is None:
+                        memo = dir_memo[row["book_path"]] = _book_directory(
+                            root, row["book_path"]
+                        )
+                    path = _format_file_path(memo, row["name"], fmt)
                 except ValueError:
                     continue
                 built.setdefault(row["book"], {})[fmt.upper()] = {
@@ -1311,6 +1315,7 @@ class _HydrationMixin:
             return self._format_path_index
         root = os.path.dirname(os.path.abspath(self.db_path))
         idx: dict[str, int] = {}
+        dir_memo: dict[str, str] = {}
         try:
             rows = self.conn.execute(
                 "SELECT d.book AS book, d.format AS format, d.name AS name, "
@@ -1323,9 +1328,13 @@ class _HydrationMixin:
             if not fmt:
                 continue
             try:
-                path = _format_file_path(
-                    _book_directory(root, row["path"]), row["name"], fmt
-                )
+                # One validated resolution per distinct books.path (issue
+                # #199): the memo lives only for this build, so a
+                # directory that changes between calls re-validates.
+                memo = dir_memo.get(row["path"])
+                if memo is None:
+                    memo = dir_memo[row["path"]] = _book_directory(root, row["path"])
+                path = _format_file_path(memo, row["name"], fmt)
             except ValueError:
                 continue
             idx[os.path.normcase(os.path.normpath(path))] = row["book"]
@@ -1682,9 +1691,16 @@ class _HydrationMixin:
         ``_rollup`` with that waiver: the private copy stays until a
         consumer wave.
         """
+        # One O(len(ids)) normalization instead of a list scan per book
+        # (issue #200): a set/frozenset passes through as-is.
+        wanted = (
+            ids
+            if isinstance(ids, (set, frozenset))
+            else (set(ids) if ids is not None else None)
+        )
         out: dict[str, set[int]] = {}
         for b in self.get_all_books():
-            if ids is not None and b["id"] not in ids:
+            if wanted is not None and b["id"] not in wanted:
                 continue
             for tag in b["tags"] or []:
                 for prefix in _tag_prefixes(tag, sep):
@@ -2070,7 +2086,10 @@ class _HydrationMixin:
             # Stored rows keep the piped create shape; both the display
             # (comma) and piped spellings resolve (issue #23).
             name = unpipe_author(name)
-        low = name.lower()
+        # The engine's fold on BOTH sides (issue #194): an NFD spelling
+        # that search() matches used to answer empty here because
+        # str.lower() preserves the decomposition.
+        low = _fold(name)
         out: set[int] = set()
         for b in self.get_all_books():
             values = b.get(row_key) or []
@@ -2086,15 +2105,15 @@ class _HydrationMixin:
                     "tags", DEFAULT_HIERARCHY_SEPARATOR
                 )
                 if any(
-                    v.lower() == low
+                    folded == low
                     or (
-                        v.lower().startswith(low + sep)
+                        folded.startswith(low + sep)
                         and len(hierarchy_components(v, sep)) > 1
                     )
-                    for v in values
+                    for v, folded in ((v, _fold(v)) for v in values)
                 ):
                     out.add(b["id"])
-            elif any(v.lower() == low for v in values):
+            elif any(_fold(v) == low for v in values):
                 out.add(b["id"])
         return out
 

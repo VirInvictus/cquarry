@@ -125,6 +125,10 @@ def _open_ro_with_snapshot(
     """Open and probe a read-only SQLite handle, snapshotting on a held lock."""
     conn = None
     started = time.monotonic()
+    # Precise typed error for the misleading open shape (issue #197): a
+    # directory path used to surface as a bare `disk I/O error`.
+    if os.path.isdir(path):
+        raise IsADirectoryError(f"Database path is a directory: {path}")
     try:
         # The probe rides the same short busy timeout as the snapshot
         # source (issue #187), so the leash governs the whole wait.
@@ -132,7 +136,29 @@ def _open_ro_with_snapshot(
         conn.execute(probe_sql)
     except sqlite3.OperationalError as exc:
         _close_ro_handle(conn, None)
-        if "locked" not in str(exc).lower():
+        # A read-only connection cannot roll back a hot journal, so a
+        # crash-left journal surfaces as `disk I/O error` or `attempt to
+        # write a readonly database` (SQLite wants to recover before
+        # reading; issue #197). A WRITER-held lock is the normal locked
+        # path below; the precise hot-journal message beats both bare
+        # texts.
+        message = str(exc).lower()
+        if "locked" not in message and (
+            "i/o error" in message or "readonly database" in message
+        ):
+            if optional:
+                # The sidecar probes degrade to empty by contract (#197
+                # review pass): a hot journal on full-text-search.db or
+                # notes.db must not turn those reads into hard errors.
+                return None, None
+            raise sqlite3.OperationalError(
+                f"{path} could not be read read-only ({str(exc).strip()}): "
+                f"a hot rollback journal is present -- Calibre was "
+                f"interrupted mid-write or is still running. Open Calibre "
+                f"and let it recover, or close Calibre before reading "
+                f"with cquarry."
+            ) from exc
+        if "locked" not in message:
             if optional:
                 return None, None
             raise

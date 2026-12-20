@@ -1203,11 +1203,25 @@ class _AnnotationsMixin:
         return results
 
     def annotation_search_count(
-        self, query: str, *, book_id: int | None = None, stemmed: bool = True
+        self,
+        query: str,
+        *,
+        book_id: int | None = None,
+        stemmed: bool = True,
+        book_ids: Iterable[int] | None = None,
+        user_type: str | None = None,
+        user: str | None = None,
+        annotation_type: str | None = None,
+        ignore_removed: bool = True,
     ) -> int:
         """How many annotations match the FTS5 ``query`` (issue #35) --
         the COUNT half of :meth:`search_annotations` without fetching
-        rows. 0 on schemas without the FTS tables or on an empty query.
+        rows or building snippets. The scope keywords mirror the row
+        search (``book_ids``/``user_type``/``user``/``annotation_type``/
+        ``ignore_removed`` added in 2.18.0, issue #212) and share its
+        filter construction, so a scoped count and an unbounded scoped
+        row search answer the same request. 0 on schemas without the FTS
+        tables or on an empty query.
         """
         if not (query or "").strip():
             return 0
@@ -1215,9 +1229,23 @@ class _AnnotationsMixin:
         sql = f"SELECT COUNT(*) FROM {table} f JOIN annotations a ON a.id = f.rowid"
         params: list[Any] = [query]
         sql += f" WHERE {table} MATCH ?"
-        if book_id is not None:
-            sql += " AND a.book = ?"
-            params.append(int(book_id))
+        conditions, scope_params = _annotation_scope(book_id, book_ids, "a.book")
+        params.extend(scope_params)
+        for name, value in (
+            ("user_type", user_type),
+            ("user", user),
+            ("annot_type", annotation_type),
+        ):
+            if value is not None:
+                conditions.append(f"a.{name} = ?")
+                params.append(value)
+        if ignore_removed:
+            conditions.append(
+                "CASE WHEN json_valid(a.annot_data) THEN "
+                "COALESCE(json_extract(a.annot_data, '$.removed'), 0) = 0 ELSE 1 END"
+            )
+        if conditions:
+            sql += " AND " + " AND ".join(conditions)
         try:
             return self.conn.execute(sql, params).fetchone()[0]
         except sqlite3.OperationalError as e:
