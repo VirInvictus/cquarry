@@ -9,12 +9,12 @@ import sqlite3
 import tempfile
 import unittest
 
-from test_db_hydration import TestCalibreDB
+import test_db_hydration
 
 from cquarry.db import CalibreDB
 
 
-class TestFacetCounts(TestCalibreDB):
+class TestFacetCounts(test_db_hydration.TestCalibreDB):
     def test_duplicate_locations_dedupe(self):
         # Review pass on #36: the single-pass shape shares one counts dict
         # per location; a repeated location must dedupe, not double-tally.
@@ -400,6 +400,90 @@ class TestGetCategories(unittest.TestCase):
                     set(node["id_set"]),
                     f"{key}:{node['name']}",
                 )
+
+    def test_fold_and_dot_names_carry_empty_expressions(self):
+        # Issue #227: the exact match folds accents case-insensitively and
+        # reads leading dots as hierarchy operators, so "Résumé" answered
+        # for both spellings and ".Draft" selected the plain child. Such
+        # nodes now carry the #192 empty expression instead of one that
+        # reproduces a different book set; ordinary spellings keep theirs.
+        con = sqlite3.connect(self.db_path)
+        con.execute(
+            "INSERT INTO tags (id, name) VALUES (4, 'Résumé'), (5, 'Resume'), "
+            "(6, '.Draft'), (7, 'Draft')"
+        )
+        con.execute(
+            "INSERT INTO books_tags_link (book, tag) VALUES (1, 4), (1, 6), "
+            "(2, 5), (2, 7)"
+        )
+        con.execute(
+            "INSERT INTO custom_columns (id, label, name, datatype, is_multiple, "
+            "normalized) VALUES (4, 'shelf', 'Shelf', 'text', 0, 1)"
+        )
+        con.execute(
+            "CREATE TABLE custom_column_4 "
+            "(id INTEGER PRIMARY KEY, value TEXT, link TEXT DEFAULT '')"
+        )
+        con.execute(
+            "CREATE TABLE books_custom_column_4_link "
+            "(id INTEGER PRIMARY KEY, book INTEGER, value INTEGER)"
+        )
+        con.execute(
+            "INSERT INTO custom_column_4 (id, value) VALUES (1, 'Café'), (2, 'Cafe')"
+        )
+        con.execute(
+            "INSERT INTO books_custom_column_4_link (book, value) VALUES (1, 1), (2, 2)"
+        )
+        con.commit()
+        con.close()
+        self.db.refresh()
+        cats = self.db.get_categories()
+        by_name = {n["name"]: n for n in cats["tags"]}
+        self.assertEqual(by_name["Résumé"]["id_set"], {1})
+        self.assertEqual(by_name["Résumé"]["search_expression"], "")
+        self.assertEqual(by_name["Resume"]["search_expression"], "")
+        self.assertEqual(by_name[".Draft"]["search_expression"], "")
+        # The plain spelling keeps a real expression: no fold sibling.
+        self.assertEqual(by_name["Draft"]["search_expression"], 'tags:="Draft"')
+        self.assertEqual(self.db.search(by_name["Draft"]["search_expression"]), {2})
+        # Every surviving expression still reproduces exactly its own ids.
+        for key, nodes in cats.items():
+            for node in nodes:
+                expr = node["search_expression"]
+                if expr:
+                    self.assertEqual(
+                        self.db.search(expr),
+                        set(node["id_set"]),
+                        f"{key}:{node['name']}",
+                    )
+        # The normalized text column folds the same way (issue #227's
+        # custom-column case).
+        shelf = {n["name"]: n for n in cats["#shelf"]}
+        self.assertEqual(shelf["Café"]["search_expression"], "")
+        self.assertEqual(shelf["Cafe"]["search_expression"], "")
+        # The composite site folds the same way (the review pass's
+        # missing case): a make_category composite whose values collide
+        # under the fold carries empty expressions on both spellings,
+        # and the unrestricted spelling keeps its own.
+        con = sqlite3.connect(self.db_path)
+        con.execute("UPDATE books SET title = 'Café' WHERE id = 1")
+        con.execute("UPDATE books SET title = 'Cafe' WHERE id = 2")
+        con.execute(
+            "INSERT INTO custom_columns (id, label, name, datatype, is_multiple, "
+            "display, normalized) VALUES (5, 'tagc', 'TagC', 'composite', 0, ?, 0)",
+            ('{"make_category": true, "composite_template": "{title}"}',),
+        )
+        con.commit()
+        con.close()
+        self.db.refresh()
+        tagc = {
+            n["name"]: n
+            for n in self.db.get_categories(include_composites=True)["#tagc"]
+        }
+        self.assertEqual(tagc["Café"]["id_set"], {1})
+        self.assertEqual(tagc["Café"]["search_expression"], "")
+        self.assertEqual(tagc["Cafe"]["search_expression"], "")
+        self.assertEqual(tagc["Gamma"]["search_expression"], '#tagc:="Gamma"')
 
 
 class TestInverseLibraryMaps(unittest.TestCase):

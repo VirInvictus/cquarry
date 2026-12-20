@@ -1323,6 +1323,16 @@ class _BooksMixin:
             else None
         )
 
+        # Issue #229 parity: the apply refuses an occupied destination,
+        # so the plan refuses the same path for the same catalogue state
+        # -- a plan never contradicts its own apply (the #177 rule).
+        occupied_dir = _book_directory(
+            os.path.dirname(self.db_path),
+            construct_book_path(title, cleaned_authors, self._predict_book_id()),
+        )
+        if os.path.lexists(occupied_dir):
+            raise ValueError(f"Book directory is already occupied: {occupied_dir}")
+
         if dry_run:
             plan = self._add_book_plan(
                 title,
@@ -1399,17 +1409,22 @@ class _BooksMixin:
                     "UPDATE books SET pubdate = ? WHERE id = ?",
                     (pubdate_text, book_id),
                 )
-                # The directory name carries the fresh id, so it cannot
-                # belong to any live book; a leftover orphan from a crashed
-                # prior attempt is absorbed (and removed wholesale if this
-                # attempt fails).
-                book_dir = _book_directory(os.path.dirname(self.db_path), rel_path)
-                os.makedirs(book_dir, exist_ok=True)
+                candidate = _book_directory(os.path.dirname(self.db_path), rel_path)
+                if os.path.lexists(candidate):
+                    # Issue #229: an occupied destination is refused, never
+                    # adopted -- registering an existing directory for
+                    # rollback removal would let a later failure delete
+                    # files this batch never created (the path repair's
+                    # collision rule, same message). The failure arm below
+                    # only removes book_dir, so the refusal assigns nothing.
+                    raise ValueError(f"Book directory is already occupied: {candidate}")
+                os.makedirs(candidate)
+                book_dir = candidate
                 # Batch-scoped compensation: the outermost batch's failed
                 # exit removes every directory created inside the pass
                 # (always registered: add_book only ever runs inside its
                 # own batch()).
-                self._batch_dirs.append(book_dir)
+                self._batch_dirs.append(candidate)
                 for fmt, src, ext, _size in fmt_entries:
                     stem = _construct_file_name(title, first_author, len(ext) + 1)
                     placed = _place_stream(src, _format_file_path(book_dir, stem, ext))
@@ -1771,6 +1786,21 @@ class _BooksMixin:
                 resolved.append((name, row["sort"] or name, False))
         return resolved
 
+    def _predict_book_id(self) -> int:
+        """The id the next ``add_book`` INSERT will take (the dry-run
+        plan's prediction and the occupied-destination parity probe share
+        one implementation)."""
+        try:
+            seq = self.conn.execute(
+                "SELECT seq FROM sqlite_sequence WHERE name = ?", ("books",)
+            ).fetchone()
+            return (seq["seq"] if seq else 0) + 1
+        except sqlite3.OperationalError:
+            # No sqlite_sequence (no AUTOINCREMENT): max-id fallback.
+            return self.conn.execute(
+                "SELECT IFNULL(MAX(id), 0) + 1 AS nxt FROM books"
+            ).fetchone()["nxt"]
+
     def _add_book_plan(
         self,
         title: str,
@@ -1785,16 +1815,7 @@ class _BooksMixin:
         pubdate_text: str,
     ) -> dict[str, Any]:
         """The ``dry_run=True`` plan: predicted id/path, filenames, row diff."""
-        try:
-            seq = self.conn.execute(
-                "SELECT seq FROM sqlite_sequence WHERE name = ?", ("books",)
-            ).fetchone()
-            predicted_id = (seq["seq"] if seq else 0) + 1
-        except sqlite3.OperationalError:
-            # No sqlite_sequence (no AUTOINCREMENT): max-id fallback.
-            predicted_id = self.conn.execute(
-                "SELECT IFNULL(MAX(id), 0) + 1 AS nxt FROM books"
-            ).fetchone()["nxt"]
+        predicted_id = self._predict_book_id()
         ts_order, ts_articles = self._title_sort_prefs()
         return {
             "dry_run": True,

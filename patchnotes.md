@@ -1,3 +1,71 @@
+## v2.19.0 (2026-12-20): Write-path safety, recovery reporting, and export budget fixes
+
+- `add_book()` refuses a directory that already sits at the computed book
+  path (#229, Brandon's call): the destination is never adopted, so a
+  later rollback can no longer delete files the batch never created,
+  while batch-created directories still compensate away. The dry run
+  probes the same predicted path, so a plan never contradicts its own
+  apply. The three placement-failure tests now exercise the failure arm
+  at the placement primitive, which the refusal made the only reachable
+  route.
+- OPF recovery claims a book's ID only after its sidecar validates
+  (#219): an empty or malformed decoy folder sharing the suffix gets its
+  own scan error and can no longer drop the real book regardless of scan
+  order. Two usable candidates for one ID keep the both-reported,
+  neither-installed ambiguity policy.
+- OPF recovery reports conflicting entity links (#224, Brandon's call):
+  `restore_database()`'s report (preview and apply) carries `conflicts`,
+  listing every distinct nonempty value with its first carrying book and
+  the value the first-wins selection installs. Matching links and absent
+  values never conflict; the selection policy is unchanged.
+- Export, library creation, cloning, and recovery publication fall back
+  to a no-clobber exclusive-create copy on filesystems without hard
+  links (#220), the publication cousins of #173's format-write fallback;
+  the retained recovery backup is fully on disk before the catalogue
+  swap. A failed fallback copy unlinks its partial target before
+  re-raising, so a retry never meets its own residue (review pass).
+- `plan_export()` fits generated names to the destination's per-component
+  byte budget (#230): `PC_NAME_MAX` where the platform reports it, else
+  the common 255-byte limit, with room reserved for the longest suffix
+  before the fit, so a 90-character CJK title no longer passes planning
+  and dies with ENAMETOOLONG. Truncation-induced collisions surface in
+  planning; caller-supplied extra-file names are preserved and reported
+  when they cannot fit, and the budget probe answers from the nearest
+  existing ancestor when the destination does not exist yet (review
+  pass).
+- Text-bucketed category nodes carry an empty `search_expression` when no
+  supported syntax can reproduce exactly their books (#227, Brandon's
+  call): names starting with the hierarchy operator dots, and names
+  sharing an accent/case fold with a different stored spelling of the
+  same category. Buckets stay per spelling; ordinary names, quoted
+  values, and hierarchy preferences are unchanged. Restricted composite
+  calls evaluate the template across the library to build the
+  fold-collision set (the same sweep a composite search already
+  performs; review pass).
+- Lazily acquired FTS and notes sidecar snapshots join the lock-escape
+  GC ownership cell (#221), the #198 model extended: refresh(), close(),
+  and collection each remove their sidecar copies, including when a
+  sidecar reopens after a refresh.
+- `annotation_search_count()` and `search_annotations()` build their
+  WHERE clause through one shared filter builder (#226); signatures and
+  results are unchanged.
+- The synthetic `"untagged"` mapping key in `GenreDistribution` is
+  deprecated for removal in 3.0.0 (#228, Brandon's call): the API and
+  docstrings now point consumers at `.untagged`; the mapping shape is
+  unchanged in this release and the key's removal lands with the
+  coordinated consumer floor bump in 3.0.0.
+- Test integrity: the three cross-module TestCase imports became
+  module-qualified bases (#222), so both runners collect each of the 13
+  formerly duplicated IDs once; the writer regression assertions close
+  their scratch SQLite handles (#231), and the warning-enabled focused
+  writer run is clean.
+- Docs: `backup_to` ownership and its two call forms are corrected in
+  the API (#223), since the method belongs to `CalibreDB` and v2.18.0's
+  entry named the writer by mistake; omitted `leash` is bounded by
+  `SNAPSHOT_LEASH` while explicit `leash=None` is the unbounded opt-out.
+  The roadmap's shipped reversals and finished consumer pointers are
+  collapsed (#225).
+
 ## v2.18.0 (2026-12-20): Audit enhancements, split test suites, and package metadata
 
 - `WritableCalibreDB.backup_to()` takes `leash=` (issue #186) and the

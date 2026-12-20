@@ -18,7 +18,7 @@ from cquarry.helpers import (
     title_sort,
     unpipe_author,
 )
-from cquarry.search import canonical_language
+from cquarry.search import _fold, canonical_language
 
 
 class _CategoriesMixin:
@@ -388,7 +388,12 @@ class _CategoriesMixin:
         categories, ``search``, and ``news`` are upstream GUI
         synthesizations outside the portable subset. Expression values are
         escaped (backslash and quote), so nodes with quotes in their names
-        still round-trip. Where results overlap
+        still round-trip. Text-bucketed nodes carry an empty expression
+        (issue #227, the #192 convention) when no supported syntax can
+        reproduce exactly their books: names starting with the hierarchy
+        operator dots, and names sharing an accent/case fold with a
+        different stored spelling of the same category (the engine's
+        exact match folds, so both spellings would answer). Where results overlap
         :meth:`get_tag_browser_counts`, counts and average ratings agree
         (same data, same rule); two documented naming differences remain:
         rating nodes surface STARS -- the node name is the ``:g``-format
@@ -457,6 +462,22 @@ class _CategoriesMixin:
             # grammar has no form for.
             return not any(ch.isspace() or ch in '"\\' for ch in key)
 
+        def _text_node_expression(location: str, name: str, spellings: set[str]) -> str:
+            # Issue #227 (the #192 empty-expression convention for text
+            # nodes): the engine folds accents case-insensitively under
+            # exact match and gives leading dots their hierarchy meaning
+            # before the comparison, so a name sharing a fold with a
+            # DIFFERENT stored spelling of the same category -- or one
+            # starting with the operator dots -- has no query that
+            # reproduces exactly its own books. The bucket stays per
+            # spelling; only the expression yields.
+            if name.startswith("."):
+                return ""
+            probe = _fold(name)
+            if any(other != name and _fold(other) == probe for other in spellings):
+                return ""
+            return f'{location}:="{_escape(name)}"'
+
         def _node(
             node_id: int | None,
             name: str,
@@ -520,26 +541,28 @@ class _CategoriesMixin:
                     for e in self.get_entities(entity_kind)
                 }
             buckets: dict[str, set[int]] = {}
-            for b in restricted:
+            # Issue #227: the fold-collision set is the category's stored
+            # spellings across the WHOLE library, not just the restricted
+            # books -- the engine matches stored values wherever they live.
+            spellings: set[str] = set()
+            for b in restricted if book_ids is None else rows:
                 value = b[field]
                 # List fields bucket per element; scalar fields (series,
                 # publisher) are one value, never iterated as a string.
                 for one in value if isinstance(value, (list, tuple)) else [value]:
-                    if one:
-                        buckets.setdefault(
-                            display(one) if display else str(one), set()
-                        ).add(b["id"])
-            if location == "languages":
-                # Bucket by the CANONICAL code (issue #193): the engine
-                # canonicalizes language queries (#60), so a node named
-                # after a non-canonical stored code ("en", "English")
-                # would carry an id_set its own expression cannot
-                # reproduce -- canonical codes Calibre writes bucket
-                # identically, so canonical libraries see no change.
-                canonical: dict[str, set[int]] = {}
-                for name, ids in buckets.items():
-                    canonical.setdefault(canonical_language(name), set()).update(ids)
-                buckets = canonical
+                    if not one:
+                        continue
+                    key = display(one) if display else str(one)
+                    if location == "languages":
+                        # Bucket by the CANONICAL code (issue #193): the
+                        # engine canonicalizes language queries (#60), so a
+                        # node named after a non-canonical stored code
+                        # ("en", "English") would carry an id_set its own
+                        # expression cannot reproduce.
+                        key = canonical_language(key)
+                    spellings.add(key)
+                    if book_ids is None or b["id"] in wanted:
+                        buckets.setdefault(key, set()).add(b["id"])
             nodes: list[dict[str, Any]] = []
             for name, ids in buckets.items():
                 stored_sort = (meta.get(name, {}) or {}).get("sort")
@@ -556,7 +579,7 @@ class _CategoriesMixin:
                         name,
                         stored_sort or name,
                         ids,
-                        f'{location}:="{_escape(name)}"',
+                        _text_node_expression(location, name, spellings),
                     )
                 )
             return _sort_nodes(location, nodes)
@@ -642,21 +665,24 @@ class _CategoriesMixin:
                 location = "#" + col["label"]
                 is_names = bool(display.get("is_names"))
                 buckets: dict[str, set[int]] = {}
-                for b in restricted:
+                spellings: set[str] = set()
+                for b in restricted if book_ids is None else rows:
                     value = self._custom_value(b["id"], location)
                     if not value:
                         continue
                     for one in value if isinstance(value, (list, tuple)) else [value]:
                         sval = str(one).strip()
                         if sval:
-                            buckets.setdefault(sval, set()).add(b["id"])
+                            spellings.add(sval)
+                            if book_ids is None or b["id"] in wanted:
+                                buckets.setdefault(sval, set()).add(b["id"])
                 nodes = [
                     _node(
                         None,
                         sval,
                         author_to_author_sort(sval) if is_names else sval,
                         ids,
-                        f'{location}:="{_escape(sval)}"',
+                        _text_node_expression(location, sval, spellings),
                     )
                     for sval, ids in buckets.items()
                 ]
@@ -705,6 +731,19 @@ class _CategoriesMixin:
                 ]
                 out[location] = _sort_nodes(location, nodes, is_rating=True)
             else:
+                # Issue #227: stored spellings across the whole library feed
+                # the fold-collision check; load_custom_column already
+                # reads every book's value.
+                spellings = {
+                    sval
+                    for stored in values.values()
+                    for one in (
+                        stored if isinstance(stored, (list, tuple)) else [stored]
+                    )
+                    if one is not None
+                    for sval in (str(one),)
+                    if sval.strip()
+                }
                 nodes = []
                 for value, ids in buckets.items():
                     sval = str(value)
@@ -725,7 +764,7 @@ class _CategoriesMixin:
                             sval,
                             sort_val,
                             ids,
-                            f'{location}:="{_escape(sval)}"',
+                            _text_node_expression(location, sval, spellings),
                         )
                     )
                 out[location] = _sort_nodes(location, nodes)

@@ -609,6 +609,61 @@ class TestAnnotationsFts(unittest.TestCase):
         finally:
             db.close()
 
+    def test_scoped_count_matches_unbounded_scoped_rows(self):
+        # Issue #226: the count shares the row search's WHERE construction,
+        # so a scoped count equals the unbounded scoped row search for the
+        # same request -- across books, users, types, and removed flags --
+        # and an explicit empty scope is empty on both sides.
+        from contextlib import closing
+
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.executescript("""
+                INSERT INTO annotations (id, book, format, annot_id, annot_type,
+                    user_type, user, annot_data, searchable_text) VALUES
+                (10, 1, 'EPUB', 'a10', 'highlight', 'local', 'amy',
+                 '{"type": "highlight"}', 'shared word one'),
+                (11, 2, 'EPUB', 'a11', 'bookmark', 'local', 'bob',
+                 '{"type": "highlight"}', 'shared word two'),
+                (12, 2, 'EPUB', 'a12', 'highlight', 'device', 'amy',
+                 '{"type": "highlight", "removed": true}', 'shared word three'),
+                (13, 3, 'EPUB', 'a13', 'highlight', 'local', 'amy',
+                 '{"type": "highlight"}', 'shared word four');
+            """)
+        db = CalibreDB(self.db_path)
+        try:
+            self.assertEqual(
+                [r["id"] for r in db.search_annotations("word")], [10, 11, 13]
+            )
+            self.assertEqual(db.annotation_search_count("word"), 3)
+            self.assertEqual(
+                [r["id"] for r in db.search_annotations("word", book_ids=[2])], [11]
+            )
+            self.assertEqual(db.annotation_search_count("word", book_ids=[2]), 1)
+            self.assertEqual(
+                [r["id"] for r in db.search_annotations("word", user="amy")], [10, 13]
+            )
+            self.assertEqual(db.annotation_search_count("word", user="amy"), 2)
+            self.assertEqual(
+                [
+                    r["id"]
+                    for r in db.search_annotations("word", annotation_type="bookmark")
+                ],
+                [11],
+            )
+            self.assertEqual(
+                db.annotation_search_count("word", annotation_type="bookmark"), 1
+            )
+            # Combined scopes intersect; the removed row stays hidden.
+            self.assertEqual(
+                db.annotation_search_count("word", book_id=2, user="amy"), 0
+            )
+            self.assertEqual(db.annotation_search_count("word", book_id=2), 1)
+            # An explicit empty scope is empty on both sides.
+            self.assertEqual(db.search_annotations("word", book_ids=[]), [])
+            self.assertEqual(db.annotation_search_count("word", book_ids=[]), 0)
+        finally:
+            db.close()
+
 
 class TestEntityNotes(unittest.TestCase):
     """Issue #35 (Brandon's recorded reversal): the .calnotes/notes.db

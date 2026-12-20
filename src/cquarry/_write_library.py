@@ -16,7 +16,7 @@ from typing import Any
 
 from cquarry._write_schema import initialize_schema
 from cquarry.db import CalibreDB
-from cquarry.helpers import _contained_path
+from cquarry.helpers import _contained_path, _publish_no_clobber
 from cquarry.integrity import _looks_like_ebook_file
 from cquarry.opf import parse_opf
 
@@ -92,9 +92,15 @@ def create_library(
                 encoding="utf-8",
             )
             with contextlib.ExitStack() as undo:
-                os.link(backup_source, backup)
+                # Issue #220: publication falls back to a no-clobber copy
+                # on volumes without hard links; both targets are
+                # verified absent above, so a late appearance still
+                # refuses (the fallback's exclusive-create open).
+                _publish_no_clobber(os.fspath(backup_source), os.fspath(backup))
                 undo.callback(backup.unlink)
-                os.link(scratch / "metadata.db", target)
+                _publish_no_clobber(
+                    os.fspath(scratch / "metadata.db"), os.fspath(target)
+                )
                 undo.pop_all()
         return os.fspath(target)
     except BaseException:
@@ -183,25 +189,6 @@ def _scan_books(library: Path) -> tuple[list[_RecoveredBook], list[dict]]:
                 continue
             book_id = int(match[1])
             relpath = path.relative_to(library).as_posix()
-            if book_id in seen_ids:
-                previous = found.pop(book_id, None)
-                if previous is not None:
-                    errors.append(
-                        {
-                            "book_id": book_id,
-                            "path": previous.relpath,
-                            "error": "Duplicate book directory ID",
-                        }
-                    )
-                errors.append(
-                    {
-                        "book_id": book_id,
-                        "path": relpath,
-                        "error": "Duplicate book directory ID",
-                    }
-                )
-                continue
-            seen_ids.add(book_id)
             opf_path = Path(
                 _contained_path(
                     os.fspath(library),
@@ -243,6 +230,30 @@ def _scan_books(library: Path) -> tuple[list[_RecoveredBook], list[dict]]:
                         }
                     )
                     continue
+                # Issue #219: ID ownership is claimed only by a VALIDATED
+                # candidate, so an empty or malformed decoy sharing the
+                # folder suffix cannot block the real book regardless of
+                # scan order (its own scan error still reports). Two usable
+                # candidates claiming the same id keep the old ambiguity
+                # policy: both reported, neither installed.
+                if book_id in seen_ids:
+                    previous = found.pop(book_id, None)
+                    if previous is not None:
+                        errors.append(
+                            {
+                                "book_id": book_id,
+                                "path": previous.relpath,
+                                "error": "Duplicate book directory ID",
+                            }
+                        )
+                    errors.append(
+                        {
+                            "book_id": book_id,
+                            "path": relpath,
+                            "error": "Duplicate book directory ID",
+                        }
+                    )
+                    continue
                 formats = {}
                 for candidate in sorted(
                     path.iterdir(),
@@ -260,6 +271,7 @@ def _scan_books(library: Path) -> tuple[list[_RecoveredBook], list[dict]]:
                             fmt, (fmt, candidate.stem, candidate.stat().st_size)
                         )
                 cover = path / "cover.jpg"
+                seen_ids.add(book_id)
                 found[book_id] = _RecoveredBook(
                     book_id,
                     relpath,
@@ -398,17 +410,61 @@ def _identity(path: Path) -> tuple[int, ...] | None:
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
+def _link_conflicts(books: Sequence[_RecoveredBook]) -> list[dict]:
+    """Issue #224: conflicting nonempty entity links across the recovery
+    set. Selection stays first-wins (scan order feeds ``set_metadata_from_opf``'s
+    only-set-if-empty rule); the report exists so the winner is never
+    silent. Matching links and absent values are not conflicts; each
+    distinct value keeps its first carrying book."""
+    seen: dict[tuple[str, str], dict] = {}
+    for book in books:
+        maps = book.metadata.get("link_maps")
+        if not isinstance(maps, Mapping):
+            continue
+        for kind, links in maps.items():
+            if not isinstance(links, Mapping):
+                continue
+            for name, value in links.items():
+                if not isinstance(value, str) or not value.strip():
+                    continue
+                entry = seen.setdefault(
+                    (kind, str(name)), {"values": [], "book_ids": [], "paths": []}
+                )
+                if value not in entry["values"]:
+                    entry["values"].append(value)
+                    entry["book_ids"].append(book.book_id)
+                    entry["paths"].append(book.relpath)
+    return [
+        {
+            "kind": kind,
+            "name": name,
+            "values": entry["values"],
+            "book_ids": entry["book_ids"],
+            "paths": entry["paths"],
+            "selected": entry["values"][0],
+        }
+        for (kind, name), entry in seen.items()
+        if len(entry["values"]) > 1
+    ]
+
+
 def restore_database(
     library_dir: str | os.PathLike[str],
     *,
     dry_run: bool = False,
 ) -> dict:
-    """Recover a catalogue from the on-disk OPFs. Close Calibre before applying."""
+    """Recover a catalogue from the on-disk OPFs. Close Calibre before applying.
+
+    The report carries ``conflicts`` (issue #224): entity links whose
+    backups disagree are listed with every distinct value, its first
+    carrying book, and the value the first-wins selection installs. The
+    selection policy itself is unchanged."""
     library = _directory(library_dir)
     if not library.is_dir() or library.is_symlink() or library.is_junction():
         raise ValueError(f"Invalid library directory: {library}")
     books, errors = _scan_books(library)
     prefs, custom = _recover_preferences(library, books, errors)
+    conflicts = _link_conflicts(books)
     # Non-editable stored columns are staged EDITABLE so the OPF replay's
     # normal edit path accepts the values their sidecars carry, and the
     # stored flags go back on the staged catalogue before it publishes
@@ -425,6 +481,7 @@ def restore_database(
         "restored": 0,
         "failed": sum(error["book_id"] is not None for error in errors),
         "errors": errors,
+        "conflicts": conflicts,
         "pre_restore_path": None,
         "custom_columns": [field["label"] for field in custom],
     }
@@ -466,11 +523,15 @@ def restore_database(
             raise ValueError("Library catalogue changed during recovery")
         with contextlib.ExitStack() as undo:
             if original is not None:
-                os.link(source, backup)
+                # Issue #220: the retained backup publishes through the
+                # no-clobber fallback on link-less volumes; the copy is
+                # fully on disk before the staged catalogue replaces the
+                # original, so the staged-backup requirement holds.
+                _publish_no_clobber(os.fspath(source), os.fspath(backup))
                 undo.callback(backup.unlink)
                 result["pre_restore_path"] = os.fspath(backup)
                 os.replace(database, source)
             else:
-                os.link(database, source)
+                _publish_no_clobber(os.fspath(database), os.fspath(source))
             undo.pop_all()
     return result

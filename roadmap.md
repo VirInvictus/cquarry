@@ -201,8 +201,9 @@ the queue. cquarry's half of every item is phased above.
 
 - **CalibreQuarry**: its Phase 20 (opened 2026-09-29) carries the orchestration verbs
   (`backup-metadata`, `restore-database`, `clone`, `fts-index`, catalog plugin builds,
-  `customize`, the calibre-debug subset, the ebook-device USBMS wrapper) and adopts
-  `get_dirtied_formats()` when Phase 14 ships it.
+  `customize`, the calibre-debug subset, the ebook-device USBMS wrapper).
+  `get_dirtied_formats()` is ADOPTED there (the API shipped v1.24.0; CalibreQuarry
+  calls it in its db_ops and FTS paths).
 - **Hermitage**: ADOPTED 2026-10-02 in 1.8.6 (get_annotations_decoded,
   ordered-VL-names, unpipe_author, the canonical identifier table); the optional
   `strip_html(keep_paragraphs=True)` growth was DECLINED for now (the local
@@ -219,24 +220,21 @@ the queue. cquarry's half of every item is phased above.
 
 ## Declined (kept per recorded decisions; reversal needs a new recorded decision)
 
-- **Notes system** (`.calnotes/notes.db`): declined 2026-09-05; **REVERSED 2026-12-01
-  (Brandon)**: the read-only reader (get_entity_notes) is built against synthetic
-  fixtures. The write-side reversal is recorded in issue #157 (design signed off
-  2026-12-18, Brandon) and shipped as the opt-in `cquarry.writenotes` tier in v2.15.0:
-  writes delegate through Calibre's own interpreter because the `notes_fts` tokenizer
-  ships only inside Calibre; no native stdlib writer exists.
+Shipped reversals, collapsed 2026-12-20 (issue #225) to one line each; the ledger
+above and patchnotes.md carry the dated records: the notes writer is the opt-in
+`cquarry.writenotes` tier (v2.15.0, issue #157); highlight and bookmark import
+and removal shipped in v2.6.0; native library creation, clone, and OPF recovery
+shipped in v2.8.0; the native OPF sidecar writer shipped in v2.7.0.
+
 - **`embed_metadata` into format files**: stdlib-violating (needs per-format metadata
   writers); a frontend concern that shells to `ebook-meta`/`calibredb` where needed
   (O-lane).
-- **Annotation and reading-position writers**: declined 2026-09-15.
-  Brandon reopened highlight and bookmark import and removal on 2026-12-16.
-  Those writes shipped in v2.6.0. Reading-position writes remain declined.
-- **Native library clone and restoration**: Brandon reopened creation,
-  clone, and OPF recovery on 2026-12-16. They shipped in v2.8.0.
-  Dump-and-restore and whole-library export remain orchestrated.
-- **OPF sidecar generation**: Brandon reopened headless OPF backup and exchange
-  on 2026-12-16. The native writer, trash sidecars, and export shipped in
-  v2.7.0. Calibre still owns its background backup daemon.
+- **Reading-position writes**: declined (the 2026-09-15 posture; the 2026-12-16
+  reopening covered highlights and bookmarks only).
+- **Whole-library dump-and-restore and export**: orchestrated (O-lane); the
+  2026-12-16 opening covered creation, clone, and OPF recovery only.
+- **Calibre's background backup daemon**: Calibre's own surface; cquarry ships the
+  headless OPF writer, not a resident daemon.
 - **Composite/GPM template evaluation**: spec §7 permanent non-goal (search, reads,
   and categories all reference the same boundary); **AMENDED 2026-12-01 (Brandon)**:
   §7 moves to the SCOPED cquarry.template commitment -- the minimal read-only subset

@@ -54,6 +54,14 @@ def _release_snapshot(conn: sqlite3.Connection, tmp: str | None) -> None:
     _discard_snapshot(tmp)
 
 
+def _release_sidecar_cell(cell: list) -> None:
+    """The GC half for the lazily acquired sidecar snapshots (issue #221,
+    issue #198's ownership model): drain whatever snapshot copies remain."""
+    pairs, cell[:] = cell[:], []
+    for conn, tmp in pairs:
+        _close_ro_handle(conn, tmp)
+
+
 class CalibreDB(
     _HydrationMixin,
     _AnnotationsMixin,
@@ -94,6 +102,12 @@ class CalibreDB(
             self._snapshot_finalizer = weakref.finalize(
                 self, _release_snapshot, self.conn, self._tmp_path
             )
+        # Lazily acquired sidecar snapshots ride the same ownership model
+        # (issue #221): the cell survives refresh (which drains it through
+        # _close_sidecars) and the finalizer registers on the first
+        # snapshot a sidecar takes.
+        self._sidecar_cell: list = []
+        self._sidecar_finalizer = None
         # Prime the staleness baseline eagerly (issue #191): the first
         # external write after open must be reportable, so the first poll
         # compares against the state at open instead of priming on
@@ -184,6 +198,17 @@ class CalibreDB(
         assert conn is not None
         return conn
 
+    def _track_sidecar_snapshot(self, conn: sqlite3.Connection, tmp: str) -> None:
+        """Issue #221: a sidecar's lock-escape snapshot copy joins the GC
+        cell (issue #198's ownership model, registered lazily). refresh()
+        and close() drain the cell through _close_sidecars(); a reader
+        dropped without close() releases what remains."""
+        if self._sidecar_finalizer is None:
+            self._sidecar_finalizer = weakref.finalize(
+                self, _release_sidecar_cell, self._sidecar_cell
+            )
+        self._sidecar_cell.append((conn, tmp))
+
     def _close_sidecars(self) -> None:
         notes = self._notes_conn, self._notes_tmp_path
         fts = self._fts_conn, self._fts_tmp_path
@@ -193,6 +218,9 @@ class CalibreDB(
             _close_ro_handle(*notes)
         finally:
             _close_ro_handle(*fts)
+        # Drained here rather than re-created so the finalizer's captured
+        # cell keeps its identity across refreshes (issue #221).
+        self._sidecar_cell.clear()
 
     def close(self) -> None:
         try:
@@ -200,12 +228,15 @@ class CalibreDB(
         finally:
             self._tmp_path = None
             self._close_sidecars()
-        # The GC finalizer must not double-close after a real close
-        # (issue #198): detach it idempotently (finalize() on a dead or
+        # The GC finalizers must not double-close after a real close
+        # (issue #198): detach them idempotently (finalize() on a dead or
         # detached finalizer is a no-op).
         if self._snapshot_finalizer is not None:
             self._snapshot_finalizer()
             self._snapshot_finalizer = None
+        if self._sidecar_finalizer is not None:
+            self._sidecar_finalizer()
+            self._sidecar_finalizer = None
 
     def backup_to(
         self,

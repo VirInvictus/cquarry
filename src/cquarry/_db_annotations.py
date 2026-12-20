@@ -54,6 +54,43 @@ def _annotation_scope(
     return conditions, params
 
 
+def _annotation_match_filter(
+    table: str,
+    query: str,
+    *,
+    book_id: int | None,
+    book_ids: Iterable[int] | None,
+    user_type: str | None,
+    user: str | None,
+    annotation_type: str | None,
+    ignore_removed: bool,
+) -> tuple[str, list[Any]]:
+    """The shared WHERE half of the FTS5 annotation row search and count
+    (issue #226): FROM..JOIN..MATCH plus the book scope, user/type, and
+    removed filters. One implementation, so a one-sided filter change can
+    never split the count from the rows."""
+    sql = f" FROM {table} f JOIN annotations a ON a.id = f.rowid WHERE {table} MATCH ?"
+    params: list[Any] = [query]
+    conditions, scope_params = _annotation_scope(book_id, book_ids, "a.book")
+    params.extend(scope_params)
+    for name, value in (
+        ("user_type", user_type),
+        ("user", user),
+        ("annot_type", annotation_type),
+    ):
+        if value is not None:
+            conditions.append(f"a.{name} = ?")
+            params.append(value)
+    if ignore_removed:
+        conditions.append(
+            "CASE WHEN json_valid(a.annot_data) THEN "
+            "COALESCE(json_extract(a.annot_data, '$.removed'), 0) = 0 ELSE 1 END"
+        )
+    if conditions:
+        sql += " AND " + " AND ".join(conditions)
+    return sql, params
+
+
 def _extract_folded_snippet(
     text: str,
     query: str,
@@ -141,6 +178,9 @@ class _AnnotationsMixin:
             leash=self.SNAPSHOT_LEASH,
             optional=True,
         )
+        if self._notes_tmp_path is not None:
+            # Issue #221: the snapshot copy joins the GC ownership cell.
+            self._track_sidecar_snapshot(self._notes_conn, self._notes_tmp_path)
         return self._notes_conn
 
     def get_entity_notes(
@@ -952,6 +992,9 @@ class _AnnotationsMixin:
             locked_notice="NOTE: full-text-search.db is locked (Calibre is running). Reading from a snapshot copy.",
             optional=True,
         )
+        if self._fts_tmp_path is not None:
+            # Issue #221: the snapshot copy joins the GC ownership cell.
+            self._track_sidecar_snapshot(self._fts_conn, self._fts_tmp_path)
         self._fts_missing = self._fts_conn is None
         return self._fts_conn
 
@@ -1161,31 +1204,27 @@ class _AnnotationsMixin:
             "SELECT a.id, a.book, a.format, a.user_type, a.user,"
             " a.timestamp, a.annot_id, a.annot_type, a.annot_data, rank"
         )
-        params: list[Any] = []
+        head_params: list[Any] = []
         if include_snippets:
             if not 1 <= snippet_size <= 64:
                 raise ValueError("snippet_size must be from 1 to 64")
             select += f", snippet({table}, 0, ?, ?, '…', ?) AS snippet"
-            params.extend((highlight_start, highlight_end, snippet_size))
-        sql = f"{select} FROM {table} f JOIN annotations a ON a.id = f.rowid WHERE {table} MATCH ?"
-        params.append(query)
-        conditions, scope_params = _annotation_scope(book_id, book_ids, "a.book")
-        params.extend(scope_params)
-        for name, value in (
-            ("user_type", user_type),
-            ("user", user),
-            ("annot_type", annotation_type),
-        ):
-            if value is not None:
-                conditions.append(f"a.{name} = ?")
-                params.append(value)
-        if ignore_removed:
-            conditions.append(
-                "CASE WHEN json_valid(a.annot_data) THEN "
-                "COALESCE(json_extract(a.annot_data, '$.removed'), 0) = 0 ELSE 1 END"
-            )
-        if conditions:
-            sql += " AND " + " AND ".join(conditions)
+            head_params.extend((highlight_start, highlight_end, snippet_size))
+        # Issue #226: the WHERE half is the shared builder, so the row
+        # search and the count can never diverge; the row path keeps its
+        # projection, ranking, and limit.
+        filter_sql, filter_params = _annotation_match_filter(
+            table,
+            query,
+            book_id=book_id,
+            book_ids=book_ids,
+            user_type=user_type,
+            user=user,
+            annotation_type=annotation_type,
+            ignore_removed=ignore_removed,
+        )
+        sql = select + filter_sql
+        params = head_params + filter_params
         sql += " ORDER BY rank"
         if limit is not None:
             sql += " LIMIT ?"
@@ -1226,26 +1265,19 @@ class _AnnotationsMixin:
         if not (query or "").strip():
             return 0
         table = "annotations_fts_stemmed" if stemmed else "annotations_fts"
-        sql = f"SELECT COUNT(*) FROM {table} f JOIN annotations a ON a.id = f.rowid"
-        params: list[Any] = [query]
-        sql += f" WHERE {table} MATCH ?"
-        conditions, scope_params = _annotation_scope(book_id, book_ids, "a.book")
-        params.extend(scope_params)
-        for name, value in (
-            ("user_type", user_type),
-            ("user", user),
-            ("annot_type", annotation_type),
-        ):
-            if value is not None:
-                conditions.append(f"a.{name} = ?")
-                params.append(value)
-        if ignore_removed:
-            conditions.append(
-                "CASE WHEN json_valid(a.annot_data) THEN "
-                "COALESCE(json_extract(a.annot_data, '$.removed'), 0) = 0 ELSE 1 END"
-            )
-        if conditions:
-            sql += " AND " + " AND ".join(conditions)
+        # Issue #226: one WHERE builder with the row search; COUNT(*) with
+        # no ranking or row materialization.
+        sql, params = _annotation_match_filter(
+            table,
+            query,
+            book_id=book_id,
+            book_ids=book_ids,
+            user_type=user_type,
+            user=user,
+            annotation_type=annotation_type,
+            ignore_removed=ignore_removed,
+        )
+        sql = "SELECT COUNT(*)" + sql
         try:
             return self.conn.execute(sql, params).fetchone()[0]
         except sqlite3.OperationalError as e:

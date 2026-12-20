@@ -19,7 +19,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from cquarry.helpers import _WINDOWS_RESERVED_NAMES, _ascii_filename, _contained_path
+from cquarry.helpers import (
+    _WINDOWS_RESERVED_NAMES,
+    _ascii_filename,
+    _contained_path,
+    _publish_no_clobber,
+)
 from cquarry.template import evaluate_template
 
 if TYPE_CHECKING:
@@ -38,8 +43,50 @@ class ExportFile:
     data: bytes | None = None
 
 
+def _component_budget(root: Path) -> int:
+    """The destination's per-component byte budget for generated names
+    (issue #230): the filesystem's own PC_NAME_MAX where the platform
+    reports it, else the common 255-byte limit. A fresh destination does
+    not exist yet, so the probe walks to the nearest existing ancestor
+    (the #220 review pass): the volume that will hold the files answers,
+    not the ENOENT fallback."""
+    probe_path = os.fspath(root)
+    while not os.path.exists(probe_path):
+        parent = os.path.dirname(probe_path)
+        if parent == probe_path:
+            break
+        probe_path = parent
+    budget = 255
+    try:
+        probed = os.pathconf(probe_path, "PC_NAME_MAX")
+    except AttributeError, OSError, ValueError:
+        return budget
+    if isinstance(probed, int) and probed > 0:
+        budget = probed
+    return budget
+
+
+def _fit_bytes(value: str, budget: int) -> str:
+    """Shorten to at most ``budget`` UTF-8 bytes on a character boundary."""
+    encoded = value.encode("utf-8", "surrogatepass")
+    if len(encoded) <= budget:
+        return value
+    cut = encoded[: max(budget, 0)]
+    while cut:
+        try:
+            return cut.decode("utf-8", "strict")
+        except UnicodeDecodeError:
+            cut = cut[:-1]
+    return ""
+
+
 def _export_component(
-    value: str, *, asciiize: bool, lowercase: bool, replace_whitespace: bool
+    value: str,
+    *,
+    asciiize: bool,
+    lowercase: bool,
+    replace_whitespace: bool,
+    byte_budget: int | None = None,
 ) -> str:
     if asciiize:
         value = _ascii_filename(value)
@@ -54,6 +101,12 @@ def _export_component(
     value = value[:100].strip(" .") or "Unknown"
     if value.split(".", 1)[0].lower() in _WINDOWS_RESERVED_NAMES:
         value = "_" + value
+    if byte_budget is not None:
+        # Issue #230: the 100-CHARACTER cap above lets one CJK character
+        # cost three encoded bytes, so a supported non-ASCII name could
+        # pass planning and fail at open() with ENAMETOOLONG. Generated
+        # components also fit the destination's byte budget.
+        value = _fit_bytes(value, byte_budget).strip(" .") or "Unknown"
     return value
 
 
@@ -92,6 +145,7 @@ def plan_export(
     plan = []
     occupied = set()
     parent_keys = set()
+    component_budget = _component_budget(root)
 
     def add(book_id, relative, source=None, data=None):
         target = _export_target(root, library, relative)
@@ -130,19 +184,43 @@ def plan_export(
             if "#" in template
             else {}
         )
-        components = [
-            _export_component(
-                evaluate_template(part, book, custom),
-                asciiize=asciiize,
-                lowercase=lowercase,
-                replace_whitespace=replace_whitespace,
-            )
+        raw_parts = [
+            evaluate_template(part, book, custom)
             for part in template.split("/")
             if part
         ]
-        if not components:
+        if not raw_parts:
             raise ValueError("Export template needs a filename")
-        base = Path(*(components[-1:] if single_dir else components))
+        parts = [
+            _export_component(
+                part,
+                asciiize=asciiize,
+                lowercase=lowercase,
+                replace_whitespace=replace_whitespace,
+                byte_budget=component_budget,
+            )
+            for part in raw_parts[:-1]
+        ]
+        # Issue #230: the generated base reserves room for its longest
+        # suffix before the byte fit, so a fitted name still carries its
+        # extension within the destination's component budget.
+        extras = db.list_data_files(book_id) if save_extra_files else []
+        suffixes = [4]  # ".opf" and ".jpg"
+        for fmt in book["formats"]:
+            if wanted is None or fmt.upper() in wanted:
+                suffixes.append(len(fmt) + 1)
+        if single_dir and extras:
+            suffixes.append(len(" - data"))
+        parts.append(
+            _export_component(
+                raw_parts[-1],
+                asciiize=asciiize,
+                lowercase=lowercase,
+                replace_whitespace=replace_whitespace,
+                byte_budget=max(1, component_budget - max(suffixes)),
+            )
+        )
+        base = Path(*(parts[-1:] if single_dir else parts))
         for fmt in book["formats"]:
             if wanted is None or fmt.upper() in wanted:
                 source = db.get_format_path(book_id, fmt)
@@ -163,7 +241,21 @@ def plan_export(
                 if single_dir
                 else base.parent / "data"
             )
-            for extra in db.list_data_files(book_id):
+            for extra in extras:
+                # Caller-supplied names are preserved, never fitted: an
+                # extra that cannot exist within the destination's budget
+                # is reported before any write begins.
+                oversized = [
+                    part
+                    for part in Path(extra["relpath"]).parts
+                    if len(part.encode("utf-8", "surrogatepass")) > component_budget
+                ]
+                if oversized:
+                    raise ValueError(
+                        f"Extra file name exceeds the destination's "
+                        f"{component_budget}-byte component limit: "
+                        f"{extra['relpath']}"
+                    )
                 add(book_id, data_dir / extra["relpath"], extra["path"])
     return tuple(plan)
 
@@ -210,7 +302,10 @@ def export_books(
                     shutil.copyfile(source, staged)
                 else:
                     staged.write_bytes(entry.data or b"")
-                os.link(staged, target)
+                # Issue #220: the no-clobber publication fallback keeps
+                # link-less destination volumes working; the staged temp
+                # directory still cleans itself either way.
+                _publish_no_clobber(os.fspath(staged), os.fspath(target))
                 rollback.callback(target.unlink)
         rollback.pop_all()
     return plan
