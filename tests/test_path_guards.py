@@ -18,7 +18,7 @@ from cquarry.db import CalibreDB
 from cquarry.export import plan_export
 from cquarry.helpers import is_safe_book_path, is_safe_file_name
 from cquarry.integrity import find_missing_cover_files, find_missing_format_files
-from cquarry.write import WritableCalibreDB, create_library
+from cquarry.write import WritableCalibreDB, create_library, register_udfs
 
 CANARY = b"outside-the-library"
 
@@ -277,3 +277,242 @@ class TestCataloguePathGuards(unittest.TestCase):
             self.assertTrue(is_safe_file_name(safe))
         for unsafe in (None, 5, "", "..", ".", "a/b", "a\\b", "a:b"):
             self.assertFalse(is_safe_file_name(unsafe), repr(unsafe))
+
+
+class TestWritePathContainment(unittest.TestCase):
+    """Issue #179: negative containment tests for the write-core verbs
+    hardened in #93/#97/#143. A symlinked parent directory, a symlinked
+    cover/format/original file, and a traversal ``books.path`` or
+    ``data.name`` row must each be refused with ValueError, and every
+    outside canary stays byte-identical after every refused call."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.temp_dir, True)
+        self.lib = os.path.join(self.temp_dir, "lib")
+        os.makedirs(self.lib)
+        create_library(self.lib)
+        self.db_path = os.path.join(self.lib, "metadata.db")
+        epub = os.path.join(self.temp_dir, "seed.epub")
+        with open(epub, "wb") as f:
+            f.write(b"EPUB-BYTES")
+        with WritableCalibreDB(self.db_path) as wdb:
+            self.book_id = wdb.add_book("Guard Book", ["Guard Author"], formats=[epub])
+            wdb.set_cover(
+                self.book_id, b"\xff\xd8\xff\xe0" + b"\x00" * 32 + b"\xff\xd9"
+            )
+        self.canary_dir = os.path.join(self.temp_dir, "outside")
+        os.makedirs(self.canary_dir)
+        # The write-side stem is Title - Author (add_book's rule); the
+        # canary names mirror the real files the guards resolve.
+        self.stem = "Guard Book - Guard Author"
+        self.canaries = {}
+        for name in (
+            "cover.jpg",
+            "cover.png",
+            f"{self.stem}.epub",
+            f"{self.stem}.original_epub",
+            f"{self.stem}.pdf",
+            "replacement.epub",
+        ):
+            path = os.path.join(self.canary_dir, name)
+            with open(path, "wb") as f:
+                f.write(b"CANARY:" + name.encode())
+            self.canaries[name] = path
+        # The traversal flavor's escape target, like the read-side class.
+        esc_dir = os.path.join(self.temp_dir, "esc", "Esc (2)")
+        os.makedirs(esc_dir)
+        self.traversal_canary = os.path.join(esc_dir, "Esc Book.epub")
+        with open(self.traversal_canary, "wb") as f:
+            f.write(b"CANARY:esc")
+
+    def _assert_canaries(self, *names):
+        for name in names:
+            with open(self.canaries[name], "rb") as f:
+                self.assertEqual(f.read(), b"CANARY:" + name.encode(), name)
+
+    def _link_author_dir(self):
+        """Replace the real author directory with a symlink to an outside
+        target that still holds the book's real files: the dangerous
+        shape, where a followed symlink deletes real books."""
+        author = os.path.join(self.lib, "Guard Author")
+        target = os.path.join(self.canary_dir, "author-target")
+        os.rename(author, target)
+        os.symlink(target, author)
+        return os.path.join(target, "Guard Book (1)", f"{self.stem}.epub")
+
+    def _link_book_file(self, name):
+        link = os.path.join(self.lib, "Guard Author", "Guard Book (1)", name)
+        if os.path.lexists(link):
+            os.unlink(link)
+        os.symlink(self.canaries[name], link)
+        return link
+
+    def _assert_target_epub_intact(self, target_epub):
+        with open(target_epub, "rb") as f:
+            self.assertEqual(f.read(), b"EPUB-BYTES")
+
+    # --- symlinked parent directory --------------------------------------
+
+    def test_parent_symlink_refused_by_remove_book(self):
+        target_epub = self._link_author_dir()
+        with WritableCalibreDB(self.db_path) as wdb:
+            for mode in ("trash", "permanent"):
+                with self.subTest(mode=mode), self.assertRaises(ValueError):
+                    wdb.remove_book(self.book_id, delete_files=mode)
+        self._assert_target_epub_intact(target_epub)
+
+    def test_parent_symlink_refused_by_cover_verbs(self):
+        target_epub = self._link_author_dir()
+        replacement = self.canaries["cover.jpg"]
+        with WritableCalibreDB(self.db_path) as wdb:
+            with self.assertRaises(ValueError):
+                wdb.set_cover(self.book_id, replacement)
+            with self.assertRaises(ValueError):
+                wdb.remove_cover(self.book_id)
+        self._assert_target_epub_intact(target_epub)
+        self._assert_canaries("cover.jpg")
+
+    def test_parent_symlink_refused_by_update_path(self):
+        target_epub = self._link_author_dir()
+        # update_path returns False without resolving anything while the
+        # layout rows agree; a retitled row forces the acting path, where
+        # the symlinked parent must be refused.
+        con = sqlite3.connect(self.db_path)
+        register_udfs(con)  # the books UPDATE trigger calls title_sort()
+        con.execute("UPDATE books SET title = 'Renamed Guard' WHERE id = 1")
+        con.commit()
+        con.close()
+        with (
+            WritableCalibreDB(self.db_path) as wdb,
+            self.assertRaises(ValueError),
+        ):
+            wdb.update_path(self.book_id)
+        self._assert_target_epub_intact(target_epub)
+
+    def test_parent_symlink_refused_by_format_verbs(self):
+        # An ORIGINAL_ row must exist or restore_original_format honestly
+        # returns False before resolving any path.
+        con = sqlite3.connect(self.db_path)
+        register_udfs(con)
+        con.execute(
+            "INSERT INTO data (book, format, name, uncompressed_size) "
+            "VALUES (1, 'ORIGINAL_EPUB', ?, 12)",
+            (self.stem,),
+        )
+        con.commit()
+        con.close()
+        target_epub = self._link_author_dir()
+        replacement = self.canaries["replacement.epub"]
+        refusals = (
+            lambda wdb: wdb.replace_format_file(self.book_id, "EPUB", replacement),
+            lambda wdb: wdb.add_format_file(
+                self.book_id, "PDF", self.canaries[f"{self.stem}.pdf"]
+            ),
+            lambda wdb: wdb.add_format_file(
+                self.book_id,
+                "PDF",
+                self.canaries[f"{self.stem}.pdf"],
+                adopt_untracked=True,
+            ),
+            lambda wdb: wdb.save_original_format(self.book_id, "EPUB"),
+            lambda wdb: wdb.restore_original_format(self.book_id, "ORIGINAL_EPUB"),
+            lambda wdb: wdb.remove_format(self.book_id, "EPUB", delete_files="trash"),
+        )
+        for refused in refusals:
+            with (
+                WritableCalibreDB(self.db_path) as wdb,
+                self.assertRaises(ValueError),
+            ):
+                refused(wdb)
+        self._assert_target_epub_intact(target_epub)
+        self._assert_canaries("replacement.epub", f"{self.stem}.pdf")
+
+    # --- symlinked files inside a real book directory ---------------------
+
+    def test_symlinked_cover_refused(self):
+        for name in ("cover.jpg", "cover.png"):
+            with self.subTest(name=name):
+                link = self._link_book_file(name)
+                with WritableCalibreDB(self.db_path) as wdb:
+                    with self.assertRaises(ValueError):
+                        wdb.set_cover(self.book_id, b"not-a-path")
+                    with self.assertRaises(ValueError):
+                        wdb.remove_cover(self.book_id)
+                self._assert_canaries(name)
+                self.assertTrue(os.path.islink(link))
+
+    def test_symlinked_format_refused(self):
+        link = self._link_book_file(f"{self.stem}.epub")
+        pdf_link = self._link_book_file(f"{self.stem}.pdf")
+        with WritableCalibreDB(self.db_path) as wdb:
+            with self.assertRaises(ValueError):
+                wdb.replace_format_file(
+                    self.book_id, "EPUB", self.canaries["replacement.epub"]
+                )
+            # The PDF has no data row, so the adopt path reaches the
+            # linked destination instead of refusing up front.
+            with self.assertRaises(ValueError):
+                wdb.add_format_file(
+                    self.book_id,
+                    "PDF",
+                    self.canaries["replacement.epub"],
+                    adopt_untracked=True,
+                )
+            with self.assertRaises(ValueError):
+                wdb.remove_format(self.book_id, "EPUB", delete_files="trash")
+        self._assert_canaries(
+            f"{self.stem}.epub", f"{self.stem}.pdf", "replacement.epub"
+        )
+        self.assertTrue(os.path.islink(link))
+        self.assertTrue(os.path.islink(pdf_link))
+
+    def test_symlinked_original_refused(self):
+        link = self._link_book_file(f"{self.stem}.original_epub")
+        # An ORIGINAL_ row must exist or restore_original_format honestly
+        # returns False before resolving any path.
+        con = sqlite3.connect(self.db_path)
+        register_udfs(con)
+        con.execute(
+            "INSERT INTO data (book, format, name, uncompressed_size) "
+            "VALUES (1, 'ORIGINAL_EPUB', ?, 12)",
+            (self.stem,),
+        )
+        con.commit()
+        con.close()
+        with WritableCalibreDB(self.db_path) as wdb, self.assertRaises(ValueError):
+            wdb.save_original_format(self.book_id, "EPUB")
+        with WritableCalibreDB(self.db_path) as wdb, self.assertRaises(ValueError):
+            wdb.restore_original_format(self.book_id, "ORIGINAL_EPUB")
+        self._assert_canaries(f"{self.stem}.original_epub")
+        self.assertTrue(os.path.islink(link))
+
+    # --- traversal catalogue rows -----------------------------------------
+
+    def test_traversal_book_path_refused(self):
+        con = sqlite3.connect(self.db_path)
+        con.execute("UPDATE books SET path = '../../esc/Esc (2)' WHERE id = 1")
+        con.commit()
+        con.close()
+        with WritableCalibreDB(self.db_path) as wdb:
+            with self.assertRaises(ValueError):
+                wdb.book_dir_path(self.book_id)
+            with self.assertRaises(ValueError):
+                wdb.catalogued_format_path(self.book_id, "EPUB")
+            with self.assertRaises(ValueError):
+                wdb.update_path(self.book_id)
+            with self.assertRaises(ValueError):
+                wdb.set_cover(self.book_id, b"not-a-path")
+            with self.assertRaises(ValueError):
+                wdb.remove_book(self.book_id, delete_files="permanent")
+        with open(self.traversal_canary, "rb") as f:
+            self.assertEqual(f.read(), b"CANARY:esc")
+
+    def test_traversal_format_name_refused(self):
+        con = sqlite3.connect(self.db_path)
+        con.execute("UPDATE data SET name = '../../evil' WHERE book = 1")
+        con.commit()
+        con.close()
+        with WritableCalibreDB(self.db_path) as wdb, self.assertRaises(ValueError):
+            wdb.catalogued_format_path(self.book_id, "EPUB")
+        self._assert_canaries(f"{self.stem}.epub")

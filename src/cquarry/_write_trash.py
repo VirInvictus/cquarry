@@ -50,15 +50,38 @@ class _TrashMixin:
     def _trash_root(self) -> str:
         return os.path.join(os.path.dirname(self.db_path), self._TRASH_DIR_NAME)
 
+    def _trash_category_dir(self, category: str) -> str:
+        """The category directory through ``_contained_path``, so a
+        symlinked ``.caltrash`` root or category raises like every
+        single-entry verb does instead of pointing the bulk verbs at an
+        outside tree (issue #170). A missing trash tree passes the link
+        check and the callers see it as absent, exactly as before."""
+        if category not in self._TRASH_CATEGORIES:
+            raise ValueError(
+                f"category must be 'b' (books) or 'f' (formats), got {category!r}"
+            )
+        return _contained_path(
+            os.path.dirname(self.db_path), self._TRASH_DIR_NAME, category
+        )
+
     def _trash_entries(self, category: str) -> list[tuple[str, float]]:
-        """The ``<book_id>, mtime`` entries of one trash category."""
-        base = os.path.join(self._trash_root(), category)
+        """The ``<book_id>, mtime`` entries of one trash category.
+
+        Entries are probed without following links (upstream's
+        ``follow_symlinks=False``): a symlinked entry inside a real
+        category is invisible to the bulk verbs, while the single-entry
+        verbs keep their own ``_contained_path`` refusal."""
+        base = self._trash_category_dir(category)
         out: list[tuple[str, float]] = []
         if not os.path.isdir(base):
             return out
         for name in sorted(os.listdir(base)):
             path = os.path.join(base, name)
-            if os.path.isdir(path):
+            if (
+                os.path.isdir(path)
+                and not os.path.islink(path)
+                and not os.path.isjunction(path)
+            ):
                 try:
                     mtime = os.stat(path).st_mtime
                 except OSError:
@@ -83,7 +106,11 @@ class _TrashMixin:
         call :meth:`list_trash` first if review is wanted. Returns the
         number of trash entries removed."""
         self._require_live_writer()
-        root = self._trash_root()
+        # Validate the root and both categories through _contained_path
+        # before anything is counted or removed (issue #170): a symlinked
+        # .caltrash tree raises here, with the outside directories
+        # untouched, instead of rmtree following it out of the library.
+        root = _contained_path(os.path.dirname(self.db_path), self._TRASH_DIR_NAME)
         count = len(self._trash_entries("b")) + len(self._trash_entries("f"))
         existed = os.path.isdir(root)
         if existed:
@@ -110,9 +137,13 @@ class _TrashMixin:
             age = float(older_than)
         now = datetime.now(UTC).timestamp()
         removed = 0
-        root = self._trash_root()
+        root = _contained_path(os.path.dirname(self.db_path), self._TRASH_DIR_NAME)
         for category in self._TRASH_CATEGORIES:
-            base = os.path.join(root, category)
+            # The category path is validated (and its entries link-refused)
+            # by _trash_entries; the base here is that same validated path
+            # so rmtree cannot ride a symlinked parent outside the library
+            # (issue #170).
+            base = self._trash_category_dir(category)
             for name, mtime in self._trash_entries(category):
                 if age <= 0 or mtime + age <= now:
                     try:

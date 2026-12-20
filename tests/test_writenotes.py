@@ -24,6 +24,7 @@ from cquarry.writenotes import (
     GcResources,
     NotesDispatchError,
     NotesPlanError,
+    NotesSnapshotError,
     NotesVerifyError,
     NotesWritePlan,
     NotesWriter,
@@ -632,6 +633,31 @@ class TestApplyStdlib(_NotesFixture):
             conn.close()
             writer.restore(os.path.join(self.temp_dir, ".calnotes-snapshots", snapshot))
         self.assertEqual(len(self._note_rows()), 4)
+
+    def test_restore_refuses_backup_roots_and_incomplete_snapshots(self):
+        # Issue #205: restore() used to accept any directory. Passing the
+        # backup ROOT (which holds snapshot directories, not notes.db)
+        # renamed the live sidecar aside, "restored" a directory that
+        # cannot answer a note, and returned success. The validation must
+        # fire BEFORE the live tree is displaced.
+        with self._reader() as reader:
+            writer = self._writer(reader)
+            writer._make_snapshot()
+            backup_root = os.path.join(self.temp_dir, ".calnotes-snapshots")
+            self.assertTrue(os.path.isdir(backup_root))
+            with self.assertRaises(NotesSnapshotError):
+                writer.restore(backup_root)
+            empty = os.path.join(self.temp_dir, "empty-snapshot")
+            os.makedirs(empty)
+            with self.assertRaises(NotesSnapshotError):
+                writer.restore(empty)
+        self.assertEqual(len(self._note_rows()), 4)
+        self.assertTrue(os.path.isfile(self.notes_path))
+        # The live sidecar never moved aside.
+        self.assertEqual(
+            [name for name in os.listdir(self.temp_dir) if ".pre-restore-" in name],
+            [],
+        )
 
 
 def _kind(op) -> str:

@@ -18,7 +18,13 @@ from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 from cquarry.db import CalibreDB
-from cquarry.write import WritableCalibreDB, _read_trash_opf, register_udfs, title_sort
+from cquarry.write import (
+    WritableCalibreDB,
+    _read_trash_opf,
+    create_library,
+    register_udfs,
+    title_sort,
+)
 
 
 class TestTitleSort(unittest.TestCase):
@@ -9873,6 +9879,198 @@ class TestDataFilesValidationAndPruning(unittest.TestCase):
             self.assertIsNone(res["top/file.txt"])
             self.assertFalse(os.path.exists(os.path.join(data_dir, "top")))
             self.assertTrue(os.path.isdir(data_dir))
+
+
+class TestTrashSymlinkContainment(unittest.TestCase):
+    """Issue #170: the bulk trash verbs must refuse a symlinked .caltrash
+    root or category the same way the single-entry verbs already do
+    through _contained_path, and must never follow a symlinked entry.
+    The outside canary must survive every refused call byte-identical."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.temp_dir, True)
+        lib = os.path.join(self.temp_dir, "lib")
+        os.makedirs(lib)
+        self.db_path = os.path.join(lib, "metadata.db")
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT)")
+        conn.commit()
+        conn.close()
+        self.trash = os.path.join(lib, ".caltrash")
+        self.outside = os.path.join(self.temp_dir, "outside_important")
+        self.canary = os.path.join(self.outside, "victim", "important.txt")
+        os.makedirs(os.path.dirname(self.canary))
+        with open(self.canary, "wb") as f:
+            f.write(b"DO NOT DELETE")
+
+    def _canary_intact(self):
+        with open(self.canary, "rb") as f:
+            self.assertEqual(f.read(), b"DO NOT DELETE")
+
+    def _wdb(self):
+        return WritableCalibreDB(self.db_path)
+
+    def test_expire_trash_refuses_symlinked_category(self):
+        os.makedirs(self.trash)
+        os.symlink(self.outside, os.path.join(self.trash, "b"))
+        with self._wdb() as wdb, self.assertRaises(ValueError):
+            wdb.expire_trash(0)
+        self._canary_intact()
+
+    def test_expire_trash_refuses_symlinked_root(self):
+        os.symlink(self.outside, self.trash)
+        with self._wdb() as wdb, self.assertRaises(ValueError):
+            wdb.expire_trash(0)
+        self._canary_intact()
+
+    def test_empty_trash_refuses_symlinked_category(self):
+        os.makedirs(self.trash)
+        os.symlink(self.outside, os.path.join(self.trash, "f"))
+        with self._wdb() as wdb, self.assertRaises(ValueError):
+            wdb.empty_trash()
+        self._canary_intact()
+
+    def test_empty_trash_refuses_symlinked_root(self):
+        os.symlink(self.outside, self.trash)
+        with self._wdb() as wdb, self.assertRaises(ValueError):
+            wdb.empty_trash()
+        self._canary_intact()
+
+    def test_symlinked_entry_is_never_followed_or_removed(self):
+        os.makedirs(os.path.join(self.trash, "b"))
+        os.symlink(self.outside, os.path.join(self.trash, "b", "9"))
+        with self._wdb() as wdb:
+            # Neither the expiry sweep nor the entry inventory sees the
+            # linked directory as a trash entry (upstream's
+            # follow_symlinks=False); nothing outside is touched.
+            self.assertEqual(wdb.list_trash(), [])
+            self.assertEqual(wdb.expire_trash(0), 0)
+        self._canary_intact()
+        self.assertTrue(os.path.islink(os.path.join(self.trash, "b", "9")))
+
+
+class TestBatchAutoRollbackPoisoning(unittest.TestCase):
+    """Issue #171: when SQLite auto-rolls back the whole transaction
+    under a batch (the SQLITE_FULL/IOERR class), the savepoint release
+    must not mask the original error, and a caller who catches it must
+    find the batch poisoned: no commit, no queued filesystem flush, both
+    metadata.db and the book directory left in their pre-batch state."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.temp_dir, True)
+        lib = os.path.join(self.temp_dir, "lib")
+        os.makedirs(lib)
+        create_library(lib)
+        self.db_path = os.path.join(lib, "metadata.db")
+        epub = os.path.join(self.temp_dir, "a.epub")
+        with open(epub, "wb") as f:
+            f.write(b"EPUB-BYTES")
+        with WritableCalibreDB(self.db_path) as wdb:
+            self.book_id = wdb.add_book(
+                "Original Title", ["Test Author"], formats=[epub]
+            )
+
+    @staticmethod
+    def _auto_rollback_conn(real):
+        class AutoRollbackConn:
+            def __init__(self, real):
+                self._real = real
+                self._triggered = False
+
+            def __getattr__(self, name):
+                return getattr(self._real, name)
+
+            def execute(self, sql, *args):
+                if not self._triggered and "INSERT INTO comments" in sql:
+                    self._triggered = True
+                    self._real.rollback()
+                    raise sqlite3.OperationalError("database or disk is full")
+                return self._real.execute(sql, *args)
+
+        return AutoRollbackConn(real)
+
+    def _assert_pre_batch_state(self, db_path, book_id, old_dir):
+        row = (
+            sqlite3.connect(db_path)
+            .execute("SELECT title, path FROM books WHERE id=?", (book_id,))
+            .fetchone()
+        )
+        self.assertEqual(row[0], "Original Title")
+        self.assertTrue(os.path.isdir(old_dir))
+        self.assertFalse(
+            os.path.isdir(os.path.join(os.path.dirname(old_dir), "Renamed Title (1)"))
+        )
+
+    def test_caught_auto_rollback_poisons_and_flushes_nothing(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            old_dir = wdb.book_dir_path(self.book_id)
+            real_conn = wdb.conn
+            wdb.conn = self._auto_rollback_conn(real_conn)
+            try:
+                caught = None
+                with wdb.batch():
+                    wdb.update_title(self.book_id, "Renamed Title")
+                    try:
+                        wdb.set_comments(self.book_id, "trigger auto-rollback")
+                    except sqlite3.OperationalError as exc:
+                        caught = exc
+                    # The ORIGINAL error surfaced, not "no such savepoint",
+                    # and the poison must stick while the batch is still
+                    # open (the outermost exit resets the flag after its
+                    # rollback).
+                    self.assertIsNotNone(caught)
+                    self.assertIn("disk is full", str(caught))
+                    self.assertNotIn("no such savepoint", str(caught))
+                    self.assertTrue(wdb._batch_poisoned)
+            finally:
+                wdb.conn = real_conn
+        self._assert_pre_batch_state(self.db_path, self.book_id, old_dir)
+
+    def test_uncaught_auto_rollback_propagates_the_real_error(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            old_dir = wdb.book_dir_path(self.book_id)
+            real_conn = wdb.conn
+            wdb.conn = self._auto_rollback_conn(real_conn)
+            try:
+                with (
+                    self.assertRaisesRegex(sqlite3.OperationalError, "disk is full"),
+                    wdb.batch(),
+                ):
+                    wdb.update_title(self.book_id, "Renamed Title")
+                    wdb.set_comments(self.book_id, "trigger auto-rollback")
+                self.assertEqual(wdb._pending_post_commit, [])
+            finally:
+                wdb.conn = real_conn
+        self._assert_pre_batch_state(self.db_path, self.book_id, old_dir)
+
+    def test_commit_after_auto_rollback_poisons_instead_of_releasing(self):
+        # The commit half of #171: a setter body that suppresses a severe
+        # sqlite3.Error around its write returns normally with the savepoint
+        # gone; _commit() must skip the impossible RELEASE, trim the queues
+        # to their batch-entry watermarks, and poison the pass.
+        with WritableCalibreDB(self.db_path) as wdb:
+            with wdb.batch():
+                wdb.conn.execute("SAVEPOINT cq_sp_probe")
+                wdb._savepoint_stack.append(
+                    (
+                        "cq_sp_probe",
+                        len(wdb._pending_post_commit),
+                        len(wdb._pending_file_changes),
+                    )
+                )
+                wdb.conn.rollback()  # SQLite killed the transaction under us
+                wdb._commit()  # must not raise "no such savepoint"
+                self.assertTrue(wdb._batch_poisoned)
+                self.assertEqual(wdb._savepoint_stack, [])
+            self.assertEqual(wdb._pending_post_commit, [])
+        row = (
+            sqlite3.connect(self.db_path)
+            .execute("SELECT title FROM books WHERE id=?", (self.book_id,))
+            .fetchone()
+        )
+        self.assertEqual(row[0], "Original Title")
 
 
 if __name__ == "__main__":

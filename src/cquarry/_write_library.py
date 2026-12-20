@@ -8,6 +8,7 @@ import os
 import re
 import sqlite3
 import tempfile
+from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -144,30 +145,41 @@ class _RecoveredBook:
 
 
 def _scan_books(library: Path) -> tuple[list[_RecoveredBook], list[dict]]:
-    found = {}
-    seen_ids = set()
-    errors = []
-    for author in sorted(library.iterdir()):
-        if (
-            author.name.startswith(".")
-            or author.is_symlink()
-            or author.is_junction()
-            or not author.is_dir()
-        ):
-            continue
+    found: dict[int, _RecoveredBook] = {}
+    seen_ids: set[int] = set()
+    errors: list[dict] = []
+    # Upstream's restore walk (db/restore.py scan_library): book
+    # directories are discovered at EVERY depth, a recognized book folder
+    # stops the descent so its own files cannot count as further books,
+    # and a pattern-named directory WITHOUT its OPF is reported but still
+    # walked into (issue #207: the old two-level loop silently dropped
+    # valid nested books and reported success for the shrunken set).
+    pending: deque[Path] = deque([library])
+    while pending:
+        current = pending.popleft()
         try:
-            shelves = sorted(author.iterdir())
+            children = sorted(current.iterdir())
         except OSError as error:
-            errors.append({"book_id": None, "path": author.name, "error": str(error)})
+            errors.append(
+                {
+                    "book_id": None,
+                    "path": current.relative_to(library).as_posix() or ".",
+                    "error": str(error),
+                }
+            )
             continue
-        for path in shelves:
+        for path in children:
+            if path.is_symlink() or path.is_junction() or not path.is_dir():
+                continue
+            if current == library and path.name.startswith("."):
+                # Administrative trees (.caltrash, .calnotes, .calnotes-
+                # snapshots, the restore scratch dirs) live at the library
+                # root; deeper hidden names keep the old two-level scan's
+                # eligibility.
+                continue
             match = _BOOK_DIR.fullmatch(path.name)
-            if (
-                not match
-                or path.is_symlink()
-                or path.is_junction()
-                or not path.is_dir()
-            ):
+            if match is None:
+                pending.append(path)
                 continue
             book_id = int(match[1])
             relpath = path.relative_to(library).as_posix()
@@ -190,12 +202,24 @@ def _scan_books(library: Path) -> tuple[list[_RecoveredBook], list[dict]]:
                 )
                 continue
             seen_ids.add(book_id)
-            try:
-                opf_path = Path(
-                    _contained_path(
-                        os.fspath(library), author.name, path.name, "metadata.opf"
-                    )
+            opf_path = Path(
+                _contained_path(
+                    os.fspath(library),
+                    *path.relative_to(library).parts,
+                    "metadata.opf",
                 )
+            )
+            if not opf_path.is_file():
+                errors.append(
+                    {
+                        "book_id": book_id,
+                        "path": relpath,
+                        "error": "Book directory has no metadata.opf",
+                    }
+                )
+                pending.append(path)
+                continue
+            try:
                 opf = opf_path.read_bytes()
                 meta = parse_opf(opf)
                 formats = {}
@@ -227,6 +251,10 @@ def _scan_books(library: Path) -> tuple[list[_RecoveredBook], list[dict]]:
                 errors.append(
                     {"book_id": book_id, "path": relpath, "error": str(error)}
                 )
+                # An unreadable or unparseable OPF is an error row, but the
+                # folder still does not stop the walk: a valid nested book
+                # beneath it must stay discoverable (issue #207).
+                pending.append(path)
     return list(found.values()), errors
 
 
@@ -271,7 +299,10 @@ def _recover_preferences(
 
 
 def _restore_rows(
-    database: Path, books: Sequence[_RecoveredBook], errors: list[dict]
+    database: Path,
+    books: Sequence[_RecoveredBook],
+    errors: list[dict],
+    editable_flags: Mapping[str, bool] | None = None,
 ) -> int:
     from cquarry.write import WritableCalibreDB
 
@@ -317,6 +348,21 @@ def _restore_rows(
                 errors.append(
                     {"book_id": book.book_id, "path": book.relpath, "error": str(error)}
                 )
+        if editable_flags:
+            # Restore the stored editability on the staged catalogue
+            # (issue #208): the columns were staged editable so the OPF
+            # replay's normal edit path accepted their values, and the
+            # published library must carry the original flags again. The
+            # live writer's own editability check keeps refusing edits on
+            # the restored library; computed columns were never imported
+            # (the same datatype exclusion as before, so no stored values
+            # appear for them either way).
+            with writer.batch():
+                for label, editable in editable_flags.items():
+                    writer.conn.execute(
+                        "UPDATE custom_columns SET editable = ? WHERE label = ?",
+                        (1 if editable else 0, label),
+                    )
         outcome = [row[0] for row in writer.conn.execute("PRAGMA integrity_check")]
         if outcome != ["ok"]:
             raise ValueError(f"Recovered catalogue failed integrity check: {outcome}")
@@ -342,6 +388,16 @@ def restore_database(
         raise ValueError(f"Invalid library directory: {library}")
     books, errors = _scan_books(library)
     prefs, custom = _recover_preferences(library, books, errors)
+    # Non-editable stored columns are staged EDITABLE so the OPF replay's
+    # normal edit path accepts the values their sidecars carry, and the
+    # stored flags go back on the staged catalogue before it publishes
+    # (issue #208): recovery previously recreated the column with its
+    # flag and silently dropped every value.
+    editable_flags = {
+        field["label"]: bool(field.get("editable", field.get("is_editable", True)))
+        for field in custom
+    }
+    staged_columns = [{**field, "editable": True} for field in custom]
     result = {
         "dry_run": dry_run,
         "recoverable": len(books),
@@ -367,7 +423,7 @@ def restore_database(
     original = _identity(source)
     with tempfile.TemporaryDirectory(dir=library, prefix=".cquarry-restore-") as tmp:
         database = Path(tmp, "metadata.db")
-        _init_database(database, prefs, custom)
+        _init_database(database, prefs, staged_columns)
         if original is not None:
             # Retain the previous identity when the old catalogue can still report it.
             with contextlib.suppress(sqlite3.Error):
@@ -378,7 +434,7 @@ def restore_database(
                 if row is not None:
                     with contextlib.closing(sqlite3.connect(database)) as conn, conn:
                         conn.execute("UPDATE library_id SET uuid = ?", (row[0],))
-        restored = _restore_rows(database, books, errors)
+        restored = _restore_rows(database, books, errors, editable_flags)
         result["restored"] = restored
         result["failed"] = sum(error["book_id"] is not None for error in errors)
         if not restored:
