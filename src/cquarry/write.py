@@ -45,7 +45,11 @@ from cquarry._write_entities import _EntitiesMixin
 from cquarry._write_extras import _ExtrasMixin
 from cquarry._write_library import clone_library, create_library, restore_database
 from cquarry._write_opf import _OpfWrite, _OpfWritesMixin
-from cquarry._write_paths import _ascii_filename, _PathRepair, _PathsMixin
+from cquarry._write_paths import (
+    _ascii_filename,  # noqa: F401 -- explicit-import surface (issue #165)
+    _PathRepair,
+    _PathsMixin,
+)
 from cquarry._write_prefs import _PrefsMixin
 from cquarry._write_preview import (
     ChangePlan,
@@ -54,7 +58,10 @@ from cquarry._write_preview import (
     SetDiff,
     _dry_run,
 )
-from cquarry._write_trash import _read_trash_opf, _TrashMixin
+from cquarry._write_trash import (  # noqa: F401 -- explicit-import surface (issue #165)
+    _read_trash_opf,
+    _TrashMixin,
+)
 from cquarry._write_tx import _TxMixin, register_udfs, uuid4
 from cquarry.helpers import title_sort
 
@@ -64,8 +71,6 @@ __all__ = [
     "FileOperation",
     "SetDiff",
     "WritableCalibreDB",
-    "_ascii_filename",
-    "_read_trash_opf",
     "clone_library",
     "create_library",
     "register_udfs",

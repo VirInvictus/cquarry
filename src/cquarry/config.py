@@ -5,13 +5,23 @@ Carries the version constant, the auto-discovery candidate paths, and the
 resolution chain sits on.
 """
 
+__all__ = [
+    "CONFIG_FILE",
+    "DEFAULT_DB_PATHS",
+    "VERSION",
+    "get_db_path",
+    "load_config",
+    "save_config",
+    "set_db_path",
+]
+
 import json
 import os
 import sys
 
 from cquarry._atomic_files import _atomic_output
 
-VERSION = "2.17.2"
+VERSION = "2.18.0"
 
 DEFAULT_DB_PATHS = [
     "metadata.db",

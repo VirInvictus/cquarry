@@ -1,3 +1,59 @@
+## v2.18.0 (2026-12-20): Audit enhancements, split test suites, and package metadata
+
+- `WritableCalibreDB.backup_to()` takes `leash=` (issue #186) and the
+  lock-escape snapshot leash counts from the constructor's start with a
+  short busy timeout and a measured elapsed-time message (issue #187) --
+  shipped in 2.17.2; 2.18.0 makes the explicit `leash=None` opt-out
+  reachable through a sentinel default (review pass).
+- `external_changes_detected()` primes its baseline at open and
+  `refresh()` (issue #191, shipped 2.17.2); 2.18.0 pins the
+  write-without-close snapshot cleanup with a `weakref.finalize` (issue
+  #198), so an instance dropped without `close()` no longer leaks its
+  lock-escape snapshot copy.
+- `CalibreDB()` raises `IsADirectoryError` for a directory path and the
+  hot rollback journal surfaces in the message instead of a bare I/O or
+  readonly-database text (issue #197).
+- The OPF recovery scan reports and skips a copied sidecar whose OPF
+  carries a Calibre book ID that disagrees with the folder suffix
+  (issue #211, Brandon's call); `parse_opf()` exposes the sidecar's
+  `calibre_book_id`. OPFs without the ID stay accepted.
+- New `detect_series_gap_runs()` (issue #184, shipped 2.17.2) is the
+  documented compact companion of the capped gap list.
+- `get_entity_book_ids()` folds both sides through the engine's fold, so
+  an NFD spelling that `search()` matches answers here too (issue #194).
+- `tag_rollup_ids()` and `facet_counts_for_ids()` normalize their id
+  restriction to a set once (issue #200): a 20,000-id list costs one
+  conversion instead of a scan per book.
+- The first composite-column read on a fresh handle no longer hydrates
+  the whole library: a single-book row memo answers one-book reads, and
+  the search-view sweep fills the whole-library composite cache when a
+  composite column exists, so library-wide composite evaluation rides
+  the bulk hydration instead of one query per book (issue #202).
+- The writer and reader custom-column location maps share one pure
+  translation (datatype map, multi-value promotion, and the
+  `#label_index` collision guard) (issue #210); each side keeps its own
+  schema read and transaction semantics.
+- `annotation_search_count()` gained `book_ids`, `user_type`, `user`,
+  `annotation_type`, and `ignore_removed` keywords sharing the row
+  search's filter construction, so a scoped count answers without
+  fetching rows (issue #212).
+- Every importable module declares `__all__`, no entry is
+  underscore-prefixed, and a drift test star-imports each module
+  (issue #165). The explicit `_backup_into`/`_discard_snapshot`/
+  `_snapshot_copy`/`_read_trash_opf`/`_ascii_filename` test imports keep
+  working; the underscore names just left the star surface.
+- Wheel metadata: a `Programming Language :: Python :: 3.15` classifier
+  joins 3.14, and the PEP 639-redundant license classifier is dropped
+  (issue #168).
+- The two giant test files split along source-module boundaries (issue
+  #166, Brandon's call): tests/test_write.py (63 classes) and
+  tests/test_db.py (59 classes) became per-module files with shared
+  fixtures in `tests/_write_fixtures.py`, every test method name kept,
+  and the (class, method) inventory verified identical to the pre-split
+  files.
+- `tests/test_hierarchy_separators.py` no longer leaks six scratch
+  libraries per suite run (issue #164).
+
 ## v2.17.2 (2026-12-20): Write, read, and docs fix sweep
 
 The 33-issue audit sweep, cluster by cluster. Every behavioral decision

@@ -1,0 +1,508 @@
+"""WritableCalibreDB write_custom_columns tests (split from tests/test_write.py, issue #166; method names kept)."""
+
+from _write_fixtures import (
+    _ADD_BOOK_SCHEMA,
+)
+
+"""Tests for the opt-in write module (cquarry.write).
+
+The fixture recreates the trigger hazards that make blind writes fail against
+a real Calibre library: books_insert_trg calls the title_sort() and uuid4()
+SQL functions, which only exist after register_udfs().
+"""
+
+import json
+import os
+import shutil
+import sqlite3
+import tempfile
+import unittest
+
+from cquarry.db import CalibreDB
+from cquarry.write import (
+    WritableCalibreDB,
+    register_udfs,
+)
+
+
+class TestCustomColumnMetadata(unittest.TestCase):
+    """set_custom_column_metadata (1.24, Phase 14): name/editable/display
+    edits on an existing column, upstream backend.py:1407's shape. The
+    headline use case: populating an enumeration's enum_values without
+    Calibre open."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.db_path = os.path.join(self.temp_dir, "metadata.db")
+        conn = sqlite3.connect(self.db_path)
+        register_udfs(conn)
+        conn.executescript(_ADD_BOOK_SCHEMA)
+        conn.execute("INSERT INTO books (id, title) VALUES (1, 'One')")
+        conn.commit()
+        conn.close()
+
+    def tearDown(self):
+        shutil.rmtree(self.temp_dir)
+
+    def _sql_rows(self, sql):
+        conn = sqlite3.connect(self.db_path)
+        try:
+            return [tuple(r) for r in conn.execute(sql).fetchall()]
+        finally:
+            conn.close()
+
+    def test_enum_values_populate_unlock_the_write_path(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            num = wdb.create_custom_column("shelf", "Shelf", "enumeration")
+            # An empty enumeration rejects every value...
+            with self.assertRaises(ValueError):
+                wdb.set_custom_column(1, "#shelf", "Read")
+            # ...until the metadata verb populates it.
+            self.assertTrue(
+                wdb.set_custom_column_metadata(
+                    "#shelf", display={"enum_values": ["Read", "TBR"]}
+                )
+            )
+            self.assertTrue(wdb.set_custom_column(1, "#shelf", "Read"))
+        conn = sqlite3.connect(self.db_path)
+        try:
+            display = conn.execute(
+                "SELECT display FROM custom_columns WHERE label = 'shelf'"
+            ).fetchone()[0]
+            self.assertEqual(json.loads(display), {"enum_values": ["Read", "TBR"]})
+            # Pattern A: the value lives in the value table, the book in
+            # the link table (the shared fixture seeds columns 1-3, so the
+            # created column's number comes from the call).
+            value = conn.execute(
+                f"SELECT c.value FROM custom_column_{num} c "
+                f"JOIN books_custom_column_{num}_link l ON l.value = c.id "
+                "WHERE l.book = 1"
+            ).fetchone()[0]
+            self.assertEqual(value, "Read")
+        finally:
+            conn.close()
+
+    def test_name_and_editable_changes(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.create_custom_column("shelf", "Shelf", "text", editable=True)
+            self.assertTrue(wdb.set_custom_column_metadata("#shelf", name="Shelving"))
+            self.assertTrue(wdb.set_custom_column_metadata("#shelf", editable=False))
+        self.assertEqual(
+            self._sql_rows(
+                "SELECT name, editable FROM custom_columns WHERE label = 'shelf'"
+            ),
+            [("Shelving", 0)],
+        )
+
+    def test_honest_no_ops(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.create_custom_column("shelf", "Shelf", "text")
+            self.assertFalse(wdb.set_custom_column_metadata("#shelf"))
+            self.assertFalse(wdb.set_custom_column_metadata("#shelf", name="Shelf"))
+            self.assertFalse(wdb.set_custom_column_metadata("#shelf", display={}))
+        # Exactly the one row create_custom_column wrote: a metadata no-op
+        # does not touch the refresh pref.
+        self.assertEqual(
+            self._sql_rows(
+                "SELECT val FROM preferences WHERE key = "
+                "'update_all_last_mod_dates_on_start'"
+            ),
+            [("true",)],
+        )
+
+    def test_change_sets_the_calibre_refresh_pref(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.create_custom_column("shelf", "Shelf", "text")
+            wdb.set_custom_column_metadata("#shelf", name="Shelving")
+        self.assertEqual(
+            self._sql_rows(
+                "SELECT val FROM preferences WHERE key = "
+                "'update_all_last_mod_dates_on_start'"
+            ),
+            [("true",)],
+        )
+
+    def test_rejections(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.create_custom_column("shelf", "Shelf", "text")
+            with self.assertRaises(ValueError):
+                wdb.set_custom_column_metadata("#nope", name="X")
+            with self.assertRaises(ValueError):
+                wdb.set_custom_column_metadata("#shelf", name="   ")
+            with self.assertRaises(TypeError):
+                wdb.set_custom_column_metadata("#shelf", display=["a"])
+
+    def test_a_fresh_reader_sees_the_new_metadata(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.create_custom_column("shelf", "Shelf", "enumeration")
+            wdb.set_custom_column_metadata("#shelf", display={"enum_values": ["A"]})
+        with CalibreDB(self.db_path) as db:
+            meta = db.find_custom_column("#shelf")
+            self.assertEqual(meta["display"], {"enum_values": ["A"]})
+
+
+class TestCustomColumnSchema(unittest.TestCase):
+    """C.7: create_custom_column / delete_custom_column (1.20).
+
+    The acceptance is the full round trip: create, write through
+    set_custom_column, read through a fresh CalibreDB (load/field/search),
+    then flag-delete and confirm the faithful not-yet-purged state."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.db_path = os.path.join(self.temp_dir, "metadata.db")
+        conn = sqlite3.connect(self.db_path)
+        register_udfs(conn)
+        conn.executescript(_ADD_BOOK_SCHEMA)
+        # The real schema's custom_columns carries mark_for_delete (the
+        # delete verb records it); the shared fixture omits it.
+        conn.execute(
+            "ALTER TABLE custom_columns ADD COLUMN mark_for_delete INTEGER DEFAULT 0"
+        )
+        conn.execute("INSERT INTO books (id, title) VALUES (1, 'One')")
+        conn.execute("INSERT INTO books (id, title) VALUES (2, 'Two')")
+        conn.commit()
+        conn.close()
+
+    def tearDown(self):
+        shutil.rmtree(self.temp_dir)
+
+    def _sql_rows(self, sql):
+        conn = sqlite3.connect(self.db_path)
+        try:
+            return [tuple(r) for r in conn.execute(sql).fetchall()]
+        finally:
+            conn.close()
+
+    def test_create_text_multiple_round_trip(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            num = wdb.create_custom_column(
+                "audience", "Audience", "text", is_multiple=True
+            )
+            self.assertGreaterEqual(num, 1)
+            wdb.set_custom_column(1, "#audience", ["Fantasy", "Young Adult"])
+        # Pattern A storage exists: value table + link table + triggers.
+        self.assertEqual(
+            self._sql_rows(f"SELECT value FROM custom_column_{num}"),
+            [("Fantasy",), ("Young Adult",)],
+        )
+        self.assertGreaterEqual(
+            self._sql_rows(
+                "SELECT count(*) FROM sqlite_master WHERE type='trigger'"
+                f" AND name LIKE 'fkc_%books_custom_column_{num}_link'"
+            )[0][0],
+            2,
+        )
+        # A fresh reader sees the column and its values end to end.
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(
+                db.load_custom_column("#audience"), {1: ["Fantasy", "Young Adult"]}
+            )
+            self.assertEqual(db.search("#audience:Fantasy"), {1})
+
+    def test_create_series_column_carries_the_extra_index(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            num = wdb.create_custom_column("saga", "Saga", "series")
+            wdb.set_custom_column(1, "#saga", "The Saga")
+            wdb.conn.execute(
+                f"UPDATE books_custom_column_{num}_link SET extra = 2.5 WHERE book = 1"
+            )
+        with CalibreDB(self.db_path) as db:
+            # A.3's derived index location works on created columns too.
+            self.assertEqual(db.field(1, "#saga_index"), 2.5)
+
+    def test_create_custom_column_rejects_invalid_name_and_display(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            for name, display in (("", {}), ("  ", {}), (None, {}), ("Name", [])):
+                with (
+                    self.subTest(name=name, display=display),
+                    self.assertRaises((TypeError, ValueError)),
+                ):
+                    wdb.create_custom_column("invalid", name, "text", display=display)
+            self.assertIsNone(
+                wdb.conn.execute(
+                    "SELECT id FROM custom_columns WHERE label = 'invalid'"
+                ).fetchone()
+            )
+
+    def test_single_valued_columns_reject_multiple_values_and_nan(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.create_custom_column("single_value", "Single value", "text")
+            wdb.create_custom_column("float_value", "Float value", "float")
+            wdb.create_custom_column("series_value", "Series value", "series")
+            with self.assertRaises(ValueError):
+                wdb.set_custom_column(1, "single_value", ["One", "Two"])
+            with self.assertRaises(ValueError):
+                wdb.set_custom_column(1, "float_value", float("nan"))
+            wdb.set_custom_column(1, "series_value", "Saga")
+            with self.assertRaises(ValueError):
+                wdb.set_custom_series_index(1, "series_value", float("nan"))
+
+    def test_create_bool_direct_storage(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            num = wdb.create_custom_column("flagged", "Flagged", "bool")
+            self.assertTrue(wdb.set_custom_column(1, "#flagged", True))
+            # Direct storage upserts: the second write flips in place.
+            self.assertTrue(wdb.set_custom_column(1, "#flagged", False))
+        self.assertEqual(
+            self._sql_rows(f"SELECT book, value FROM custom_column_{num}"),
+            [(1, 0)],
+        )
+
+    def test_create_validation(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            with self.assertRaises(ValueError):
+                wdb.create_custom_column("2bad", "X", "text")
+            with self.assertRaises(ValueError):
+                wdb.create_custom_column("Bad Upper", "X", "text")
+            with self.assertRaises(ValueError):
+                wdb.create_custom_column("ok", "X", "notatype")
+            wdb.create_custom_column("ok", "X", "text")
+            with self.assertRaises(ValueError):
+                wdb.create_custom_column("ok", "Y", "text")  # duplicate label
+
+    def test_composite_creates_storage_like_upstream_but_writes_raise(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            num = wdb.create_custom_column(
+                "calc",
+                "Calc",
+                "composite",
+                display={"composite_template": "{title}"},
+            )
+            self.assertGreaterEqual(num, 1)
+            self.assertEqual(
+                self._sql_rows(
+                    "SELECT count(*) FROM sqlite_master WHERE type='table'"
+                    f" AND name='custom_column_{num}'"
+                )[0][0],
+                1,
+            )
+            with self.assertRaises(ValueError):
+                wdb.set_custom_column(1, "#calc", "x")  # no storage writes
+
+    def test_delete_flags_but_never_drops(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            num = wdb.create_custom_column("gone", "Gone", "text")
+            self.assertTrue(wdb.delete_custom_column("#gone"))
+            with self.assertRaises(ValueError):
+                wdb.delete_custom_column("#nope")
+        self.assertEqual(
+            self._sql_rows("SELECT mark_for_delete FROM custom_columns")[0][0], 1
+        )
+        # Faithful to the reader: the column still works until Calibre
+        # performs the physical purge at its next startup.
+        tables = self._sql_rows(
+            "SELECT count(*) FROM sqlite_master WHERE type='table'"
+            f" AND name IN ('custom_column_{num}',"
+            f" 'books_custom_column_{num}_link')"
+        )[0][0]
+        self.assertEqual(tables, 2)
+
+    def test_delete_on_schema_without_the_flag_raises(self):
+        # A schema predating mark_for_delete cannot record the deletion.
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.create_custom_column("gone", "Gone", "text")
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute(
+                "CREATE TABLE cc_old AS SELECT id, label, name, datatype,"
+                " is_multiple FROM custom_columns"
+            )
+            conn.execute("DROP TABLE custom_columns")
+            conn.execute("ALTER TABLE cc_old RENAME TO custom_columns")
+            conn.commit()
+        finally:
+            conn.close()
+        wdb = WritableCalibreDB(self.db_path)
+        with self.assertRaises(ValueError):
+            wdb.delete_custom_column("#gone")
+        wdb.close()
+
+
+class TestSetFormatSizeCast(unittest.TestCase):
+    """set_format stores sizes as integers, mirroring add_format (L2.2):
+    a float size used to land a REAL in uncompressed_size."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.db_path = os.path.join(self.temp_dir, "metadata.db")
+        conn = sqlite3.connect(self.db_path)
+        conn.executescript(
+            """
+            CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, sort TEXT,
+                timestamp TEXT, last_modified TEXT, path TEXT);
+            CREATE TABLE data (id INTEGER PRIMARY KEY, book INTEGER,
+                format TEXT, uncompressed_size INTEGER, name TEXT);
+            """
+        )
+        conn.execute("INSERT INTO books (id, title) VALUES (1, 'One')")
+        conn.commit()
+        conn.close()
+
+    def tearDown(self):
+        shutil.rmtree(self.temp_dir)
+
+    def test_float_size_stores_an_integer_row(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            self.assertTrue(wdb.add_format(1, "EPUB", "stem", 1234))
+            self.assertTrue(wdb.set_format(1, "EPUB", "stem2", 2048.0))
+            row = wdb.conn.execute(
+                "SELECT uncompressed_size, typeof(uncompressed_size) FROM data"
+            ).fetchone()
+        self.assertEqual(row[0], 2048)
+        self.assertEqual(row[1], "integer")
+
+
+class TestCustomColumnBoolVocabulary(unittest.TestCase):
+    """The writer accepts the engine's exact tristate vocabulary (L2.3):
+    `_blank` reads as false in search but used to raise on write."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.db_path = os.path.join(self.temp_dir, "metadata.db")
+        conn = sqlite3.connect(self.db_path)
+        conn.executescript(
+            """
+            CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, sort TEXT,
+                timestamp TEXT, last_modified TEXT, path TEXT);
+            CREATE TABLE custom_columns (id INTEGER PRIMARY KEY, label TEXT,
+                name TEXT, datatype TEXT, is_multiple INTEGER,
+                editable INTEGER, display TEXT);
+            CREATE TABLE custom_column_2 (id INTEGER PRIMARY KEY,
+                book INTEGER, value INTEGER, UNIQUE(book));
+            """
+        )
+        conn.execute("INSERT INTO books (id, title) VALUES (1, 'One')")
+        conn.execute(
+            "INSERT INTO custom_columns VALUES (2, 'flag', 'Flag', 'bool', 0, 1, '{}')"
+        )
+        conn.commit()
+        conn.close()
+
+    def tearDown(self):
+        shutil.rmtree(self.temp_dir)
+
+    def test_every_engine_word_round_trips(self):
+        from cquarry.search import BOOL_FALSE_WORDS, BOOL_TRUE_WORDS
+
+        with WritableCalibreDB(self.db_path) as wdb:
+
+            def stored():
+                return wdb.conn.execute(
+                    "SELECT value FROM custom_column_2 WHERE book = 1"
+                ).fetchone()[0]
+
+            for word in sorted(BOOL_TRUE_WORDS):
+                # Flip first: every word must land as a real write, not an
+                # equal-value honest no-op (the writer returns False then).
+                wdb.set_custom_column(1, "flag", "false")
+                self.assertTrue(wdb.set_custom_column(1, "flag", word), word)
+                self.assertEqual(stored(), 1, word)
+            for word in sorted(BOOL_FALSE_WORDS):
+                wdb.set_custom_column(1, "flag", "true")
+                self.assertTrue(wdb.set_custom_column(1, "flag", word), word)
+                self.assertEqual(stored(), 0, word)
+
+    def test_unknown_word_still_raises(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            self.assertRaises(ValueError, wdb.set_custom_column, 1, "flag", "maybe")
+
+
+class TestCustomColumnMetaOldSchema(unittest.TestCase):
+    """_custom_column_meta raises the house ValueError on schemas predating
+    the editable/display columns (L2.6), not a raw OperationalError."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.db_path = os.path.join(self.temp_dir, "metadata.db")
+        conn = sqlite3.connect(self.db_path)
+        conn.executescript(
+            """
+            CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, sort TEXT,
+                timestamp TEXT, last_modified TEXT, path TEXT);
+            CREATE TABLE custom_columns (id INTEGER PRIMARY KEY, label TEXT,
+                name TEXT, datatype TEXT, is_multiple INTEGER);
+            INSERT INTO custom_columns VALUES (2, 'flag', 'Flag', 'bool', 0);
+            """
+        )
+        conn.execute("INSERT INTO books (id, title) VALUES (1, 'One')")
+        conn.commit()
+        conn.close()
+
+    def tearDown(self):
+        shutil.rmtree(self.temp_dir)
+
+    def test_write_raises_house_valueerror(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            with self.assertRaises(ValueError) as cm:
+                wdb.set_custom_column(1, "flag", "true")
+            self.assertIn("predates", str(cm.exception))
+
+
+class TestCustomSeriesIndex(unittest.TestCase):
+    """The custom-series index writer + the fresh-assignment seed
+    (1.26, Phase 17's D2)."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.db_path = os.path.join(self.temp_dir, "metadata.db")
+        conn = sqlite3.connect(self.db_path)
+        conn.executescript(
+            """
+            CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, sort TEXT,
+                author_sort TEXT, timestamp TEXT, pubdate TEXT, last_modified TEXT,
+                series_index REAL, path TEXT, has_cover INTEGER);
+            INSERT INTO books (id, title) VALUES (1, 'One'), (2, 'Two');
+            CREATE TABLE custom_columns (id INTEGER PRIMARY KEY, label TEXT UNIQUE,
+                name TEXT, datatype TEXT, editable BOOL DEFAULT 1,
+                display TEXT DEFAULT '{}', is_multiple BOOL DEFAULT 0,
+                normalized BOOL DEFAULT 0);
+            INSERT INTO custom_columns VALUES (1,'sag','Saga','series',1,'{}',0,1);
+            CREATE TABLE custom_column_1 (id INTEGER PRIMARY KEY, value TEXT UNIQUE, link TEXT DEFAULT '');
+            CREATE TABLE books_custom_column_1_link (book INTEGER, value INTEGER, extra REAL, UNIQUE(book, value));
+            CREATE TABLE metadata_dirtied (id INTEGER PRIMARY KEY, book INTEGER NOT NULL, UNIQUE(book));
+            """
+        )
+        conn.commit()
+        conn.close()
+
+    def tearDown(self):
+        shutil.rmtree(self.temp_dir)
+
+    def _sql(self, query):
+        conn = sqlite3.connect(self.db_path)
+        try:
+            return [tuple(r) for r in conn.execute(query).fetchall()]
+        finally:
+            conn.close()
+
+    def test_fresh_assignment_seeds_extra_10(self):
+        # Upstream seeds a fresh series assignment's extra at 1.0; the 1.25
+        # writer left it NULL, making #sag_index permanently unreadable.
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.set_custom_column(1, "#sag", "Saga")
+        extra = self._sql("SELECT extra FROM books_custom_column_1_link")[0][0]
+        self.assertEqual(extra, 1.0)
+
+    def test_set_custom_series_index_updates_and_noops(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.set_custom_column(1, "#sag", "Saga")
+            self.assertTrue(wdb.set_custom_series_index(1, "#sag", 3.5))
+            self.assertFalse(wdb.set_custom_series_index(1, "#sag", 3.5))
+            self.assertEqual(
+                self._sql("SELECT extra FROM books_custom_column_1_link"),
+                [(3.5,)],
+            )
+            # None writes the schema's no-index value 1.0.
+            self.assertTrue(wdb.set_custom_series_index(1, "#sag", None))
+            self.assertEqual(
+                self._sql("SELECT extra FROM books_custom_column_1_link"),
+                [(1.0,)],
+            )
+
+    def test_unassigned_book_and_non_series_raise(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            with self.assertRaises(ValueError):
+                wdb.set_custom_series_index(2, "#sag", 2.0)
+            with self.assertRaises(ValueError):
+                wdb.set_custom_series_index(1, "title", 2.0)

@@ -285,3 +285,29 @@ class TestNativeLibrary(unittest.TestCase):
                 ),
                 {book: {"EPUB": "Fresh [café] text"}},
             )
+
+    def test_recovery_reports_a_copied_sidecar_identity_mismatch(self):
+        # Issue #211 (Brandon's call: report and skip): a sidecar whose
+        # OPF carries a Calibre book ID that disagrees with the folder
+        # suffix is a COPIED sidecar -- applying it would restore a
+        # different entry under this id, so recovery reports the
+        # mismatch and skips the directory. OPFs without the ID stay
+        # accepted (legacy and portable sidecars).
+        epub = self.root / "seed.epub"
+        epub.write_bytes(b"fixture")
+        with WritableCalibreDB(self.source) as wdb:
+            book = wdb.add_book("Matched", ["Identity Author"], formats=[epub])
+            self.assertEqual(wdb.backup_metadata([book])["written"], [book])
+        author_dir = self.source.parent / "Identity Author"
+        donor_dir = author_dir / "Matched (1)"
+        stolen = author_dir / "Stolen (7)"
+        shutil.copytree(donor_dir, stolen)
+        # The copied OPF carries Calibre id 1; the folder suffix says 7.
+        self.source.write_bytes(b"damaged catalogue")
+        report = restore_database(self.source.parent, dry_run=True)
+        mismatch = [e for e in report["errors"] if "ID mismatch" in e.get("error", "")]
+        self.assertEqual(len(mismatch), 1)
+        self.assertEqual(mismatch[0]["book_id"], 7)
+        # The original directory (sidecar matches its suffix) stays
+        # recoverable; only the copied sidecar is reported and skipped.
+        self.assertEqual(report["recoverable"], 1)

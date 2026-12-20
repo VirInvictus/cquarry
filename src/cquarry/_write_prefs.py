@@ -12,30 +12,13 @@ from collections.abc import Iterable
 from typing import Any
 
 from cquarry._atomic_files import _atomic_output
-from cquarry._db_search_provider import _canonical_pref_name
+from cquarry._db_search_provider import (
+    _canonical_pref_name,
+    _custom_locations_from_columns,
+)
 from cquarry.search import (
-    DT_BOOL,
-    DT_DATE,
-    DT_FLOAT,
-    DT_INT,
-    DT_RATING,
-    DT_TEXT,
-    DT_TEXT_MULTI,
     SearchEngine,
 )
-
-_WRITE_CUSTOM_DT_MAP = {
-    "text": DT_TEXT,
-    "comments": DT_TEXT,
-    "enumeration": DT_TEXT,
-    "series": DT_TEXT,
-    "composite": DT_TEXT,
-    "int": DT_INT,
-    "float": DT_FLOAT,
-    "rating": DT_RATING,
-    "bool": DT_BOOL,
-    "datetime": DT_DATE,
-}
 
 
 class _WriteValidationProvider:
@@ -97,6 +80,9 @@ class _WriteValidationProvider:
         return entries[key] if key is not None else None
 
     def custom_locations(self) -> dict[str, str]:
+        # The writer's own in-transaction schema read (uncommitted
+        # create_custom_column definitions must be visible here), through
+        # the ONE shared translation (#210).
         try:
             rows = self._conn.execute(
                 "SELECT label, datatype, is_multiple FROM custom_columns"
@@ -104,17 +90,7 @@ class _WriteValidationProvider:
         except sqlite3.OperationalError:
             return {}
         by_label = {str(r[0]).lower(): (r[1], bool(r[2])) for r in rows}
-        out: dict[str, str] = {}
-        for label, (dt, is_multi) in by_label.items():
-            engine_dt = _WRITE_CUSTOM_DT_MAP.get(dt)
-            if engine_dt is None:
-                continue
-            if dt in ("text", "composite") and is_multi:
-                engine_dt = DT_TEXT_MULTI
-            out["#" + label] = engine_dt
-            if dt == "series" and label + "_index" not in by_label:
-                out["#" + label + "_index"] = DT_FLOAT
-        return out
+        return _custom_locations_from_columns(by_label)
 
     def grouped_search_terms(self) -> dict[str, list[str]]:
         return self._pref_dict("grouped_search_terms")

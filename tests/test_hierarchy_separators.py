@@ -166,9 +166,14 @@ class TestHierarchySeparatorSearch(unittest.TestCase):
 class TestHierarchySeparatorProviderAndWriter(unittest.TestCase):
     def setUp(self):
         import os
+        import shutil
         import tempfile
 
-        self.root = os.path.join(tempfile.mkdtemp(), "lib")
+        tmp = tempfile.mkdtemp()
+        # Issue #164: nothing removed this scratch library before, so
+        # every suite run leaked one ~404 KiB directory per test.
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        self.root = os.path.join(tmp, "lib")
         create_library(self.root)
 
     def test_provider_map_filters_and_defaults(self):

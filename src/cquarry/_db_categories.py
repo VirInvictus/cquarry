@@ -77,7 +77,13 @@ class _CategoriesMixin:
                 + ", ".join(self._FACET_LOCATIONS)
                 + "; custom columns by #label"
             )
-        wanted = ids
+        # One O(len(ids)) normalization instead of a list scan per book
+        # (issue #200): a set/frozenset passes through as-is.
+        wanted = (
+            ids
+            if isinstance(ids, (set, frozenset))
+            else (set(ids) if ids is not None else None)
+        )
         # One pass over the rows tallies every requested location at once
         # (1.30.0, issue #36): the old shape walked the whole cache once
         # PER location, L x N row visits on an L-facet shelf. Duplicate

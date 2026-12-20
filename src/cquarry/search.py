@@ -59,6 +59,33 @@ Deliberate, documented deviations from Calibre (dependency-bound):
     long-standing cquarry invariant; see the project's AGENTS.md.
 """
 
+__all__ = [
+    "ACCENT",
+    "BOOL_FALSE_WORDS",
+    "BOOL_TRUE_WORDS",
+    "CONTAINS",
+    "DEFAULT_HIERARCHY_SEPARATOR",
+    "DT_ALL",
+    "DT_BOOL",
+    "DT_DATE",
+    "DT_FLOAT",
+    "DT_HIER",
+    "DT_IDENTIFIERS",
+    "DT_INT",
+    "DT_RATING",
+    "DT_TEXT",
+    "DT_TEXT_MULTI",
+    "DT_VL",
+    "EQUALS",
+    "REGEXP",
+    "SENTINEL_DATE_PREFIXES",
+    "CompiledQuery",
+    "MetadataProvider",
+    "ParseException",
+    "SearchEngine",
+    "canonical_language",
+]
+
 import functools
 import re
 import unicodedata
