@@ -3997,12 +3997,9 @@ class TestWriteValidationGaps(unittest.TestCase):
             conn.commit()
             conn.close()
             self.assertTrue(wdb.update_path(book))
-            self.assertEqual(
-                sqlite3.connect(self.db_path)
-                .execute("SELECT path FROM books WHERE id=?", (book,))
-                .fetchone()[0],
-                f"Author/Deep Book ({book})",
-            )
+            with closing(sqlite3.connect(self.db_path)) as reader:
+                row = reader.execute("SELECT path FROM books WHERE id=?", (book,)).fetchone()
+            self.assertEqual(row[0], f"Author/Deep Book ({book})")
             self.assertTrue(os.path.isfile(wdb.catalogued_format_path(book, "EPUB")))
             self.assertFalse(os.path.exists(old_dir))
             # Traversal rows stay refused.
@@ -4029,11 +4026,8 @@ class TestWriteValidationGaps(unittest.TestCase):
             self.assertEqual(plan["tags"], ["SciFi", "A B"])
             book = wdb.add_book("T2", ["A"], tags=["  SciFi  ", "", "A  B"])
             self.assertIsNotNone(book)
-        stored = (
-            sqlite3.connect(self.db_path)
-            .execute("SELECT name FROM tags ORDER BY name")
-            .fetchall()
-        )
+        with closing(sqlite3.connect(self.db_path)) as reader:
+            stored = reader.execute("SELECT name FROM tags ORDER BY name").fetchall()
         self.assertEqual([r[0] for r in stored], ["A B", "SciFi"])
 
     def test_dossier_guards_poisoned_rows(self):

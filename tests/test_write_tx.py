@@ -18,6 +18,7 @@ import shutil
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 from cquarry.write import (
@@ -1073,11 +1074,10 @@ class TestBatchAutoRollbackPoisoning(unittest.TestCase):
         return AutoRollbackConn(real)
 
     def _assert_pre_batch_state(self, db_path, book_id, old_dir):
-        row = (
-            sqlite3.connect(db_path)
-            .execute("SELECT title, path FROM books WHERE id=?", (book_id,))
-            .fetchone()
-        )
+        with closing(sqlite3.connect(db_path)) as reader:
+            row = reader.execute(
+                "SELECT title, path FROM books WHERE id=?", (book_id,)
+            ).fetchone()
         self.assertEqual(row[0], "Original Title")
         self.assertTrue(os.path.isdir(old_dir))
         self.assertFalse(
@@ -1146,9 +1146,8 @@ class TestBatchAutoRollbackPoisoning(unittest.TestCase):
                 self.assertTrue(wdb._batch_poisoned)
                 self.assertEqual(wdb._savepoint_stack, [])
             self.assertEqual(wdb._pending_post_commit, [])
-        row = (
-            sqlite3.connect(self.db_path)
-            .execute("SELECT title FROM books WHERE id=?", (self.book_id,))
-            .fetchone()
-        )
+        with closing(sqlite3.connect(self.db_path)) as reader:
+            row = reader.execute(
+                "SELECT title FROM books WHERE id=?", (self.book_id,)
+            ).fetchone()
         self.assertEqual(row[0], "Original Title")
