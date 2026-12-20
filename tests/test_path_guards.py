@@ -516,3 +516,22 @@ class TestWritePathContainment(unittest.TestCase):
         with WritableCalibreDB(self.db_path) as wdb, self.assertRaises(ValueError):
             wdb.catalogued_format_path(self.book_id, "EPUB")
         self._assert_canaries(f"{self.stem}.epub")
+
+    def test_list_trash_refuses_symlinked_trash(self):
+        # Read-side sibling of #170 (issue #185): the inventory must
+        # refuse a symlinked .caltrash root or category instead of
+        # walking it, exactly like the destructive verbs.
+        outside = os.path.join(self.canary_dir, "outside-trash", "7")
+        os.makedirs(outside)
+        with open(os.path.join(outside, "metadata.opf"), "wb") as f:
+            f.write(b"<package><metadata/></package>")
+        os.makedirs(os.path.join(self.lib, ".caltrash"))
+        os.symlink(os.path.dirname(outside), os.path.join(self.lib, ".caltrash", "b"))
+        with CalibreDB(self.db_path) as db, self.assertRaises(ValueError):
+            db.list_trash()
+        # A real category below a real root still inventories normally.
+        os.unlink(os.path.join(self.lib, ".caltrash", "b"))
+        os.makedirs(os.path.join(self.lib, ".caltrash", "b", "5"))
+        with CalibreDB(self.db_path) as db:
+            entries = db.list_trash()
+        self.assertEqual([e["book_id"] for e in entries], [5])

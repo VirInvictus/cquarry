@@ -18,6 +18,7 @@ import itertools
 from typing import TYPE_CHECKING, Any
 
 from cquarry.helpers import (
+    DEFAULT_HIERARCHY_SEPARATOR,
     SENTINEL_DATE_PREFIXES,
     _tag_prefixes,
     normalize_author_display,
@@ -101,23 +102,60 @@ def author_stats(db: CalibreDB) -> list[dict[str, Any]]:
     return out
 
 
-def genre_distribution(db: CalibreDB) -> dict[str, float]:
+class GenreDistribution(dict):
+    """The genre report mapping with the synthetic no-tags bucket kept
+    separate (issue #214).
+
+    The mapping itself carries the real tag-path nodes in tree order,
+    exactly like the pre-2.17.2 plain dict, so existing mapping consumers
+    keep working. ``.untagged`` carries the share of books with no tags
+    at all (``None`` when every book has tags), and ``.total`` the book
+    denominator. The legacy ``"untagged"`` string KEY stays available
+    through the migration window: when no real tag holds that path it is
+    written with the synthetic share as before, and when a literal
+    ``untagged`` tag exists the mapping's ``"untagged"`` value is that
+    REAL node's share -- the old behavior overwrote it with the synthetic
+    bucket and lost the tag's share, which is exactly what ``.untagged``
+    now carries instead.
+    """
+
+    def __init__(
+        self,
+        nodes: dict[str, float],
+        untagged: float | None = None,
+        total: int = 0,
+    ):
+        super().__init__(nodes)
+        self.untagged = untagged
+        self.total = total
+
+
+def genre_distribution(db: CalibreDB, sep: str | None = None) -> GenreDistribution:
     """Share of the library per genre node, tree order, ``"untagged"`` last.
 
-    Genre means the dot-path hierarchy of the tags: every node of every
-    tag path carries its subtree total (``Fic.Fantasy.Epic`` contributes
-    to ``Fic``, ``Fic.Fantasy``, and ``Fic.Fantasy.Epic``), the same
-    rollup :func:`cquarry.helpers.tag_rollup` performs on link counts.
+    Genre means the tag-path hierarchy: every node of every tag path
+    carries its subtree total (``Fic.Fantasy.Epic`` contributes to
+    ``Fic``, ``Fic.Fantasy``, and ``Fic.Fantasy.Epic``), the same rollup
+    :func:`cquarry.helpers.tag_rollup` performs on link counts.
     Shares are fractions of every book in the library, not of the tagged
     subset, and a book counts once per node even when several of its tags
     share an ancestor — so a multi-genre book lands in several roots and
     the shares can sum over 1.0; renderers should say so. Nodes come back
     depth-first, parents before children, siblings share-descending then
-    name; books with no tags count under the ``"untagged"`` string key,
-    last. Unlike :meth:`CalibreDB.get_tag_counts` (flat per-tag link
-    counts), this owns the rollup, the denominator, and the untagged
-    bucket.
+    name; books with no tags count under the synthetic no-tags bucket
+    (``GenreDistribution.untagged``, and the legacy ``"untagged"`` string
+    key when no real tag holds that path), last. Unlike
+    :meth:`CalibreDB.get_tag_counts` (flat per-tag link counts), this
+    owns the rollup, the denominator, and the untagged bucket.
+
+    ``sep`` (issue #183, completing #147's reach) is the tags category's
+    hierarchy separator; ``None`` reads the library's
+    ``categories_hierarchy_separators`` preference like the engine and
+    :meth:`CalibreDB.tag_rollup_ids` do, so a library configured for
+    ``" / "`` gets its real tree instead of a dot-mangled flat list.
     """
+    if sep is None:
+        sep = db.get_hierarchy_separators().get("tags", DEFAULT_HIERARCHY_SEPARATOR)
     counts: dict[str, int] = {}
     total = 0
     untagged = 0
@@ -128,16 +166,16 @@ def genre_distribution(db: CalibreDB) -> dict[str, float]:
             continue
         seen: set[str] = set()
         for tag in b["tags"]:
-            seen.update(_tag_prefixes(tag))
+            seen.update(_tag_prefixes(tag, sep))
         for key in seen:
             counts[key] = counts.get(key, 0) + 1
 
     if total == 0:
-        return {}
+        return GenreDistribution({}, None, 0)
     share = {key: n / total for key, n in counts.items()}
     children: dict[str, list[str]] = {}
     for key in share:
-        children.setdefault(key.rpartition(".")[0], []).append(key)
+        children.setdefault(key.rpartition(sep)[0], []).append(key)
 
     ordered: dict[str, float] = {}
 
@@ -159,9 +197,10 @@ def genre_distribution(db: CalibreDB) -> dict[str, float]:
         )
         if parent:
             ordered[parent] = share[parent]
-    if untagged:
-        ordered["untagged"] = untagged / total
-    return ordered
+    untagged_share: float | None = untagged / total if untagged else None
+    if untagged_share is not None and "untagged" not in ordered:
+        ordered["untagged"] = untagged_share
+    return GenreDistribution(ordered, untagged_share, total)
 
 
 def rating_distribution(db: CalibreDB) -> dict[float | str, int]:

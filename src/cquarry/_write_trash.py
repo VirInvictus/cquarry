@@ -14,6 +14,8 @@ from cquarry._write_paths import (
     _construct_file_name,
     _construct_path_name,
     _place_bytes,
+    _place_stream,
+    _reject_unsafe_format_parts,
 )
 from cquarry._write_tx import _normalize_pubdate
 from cquarry.helpers import (
@@ -188,7 +190,12 @@ class _TrashMixin:
         absolute path is returned. The trash entry stores files under their
         bare extension (``.caltrash/f/<book_id>/<fmt>``), so ``fmt`` is
         case-insensitive. Raises ValueError when the entry or the format
-        file is missing."""
+        file is missing.
+
+        The placement is atomic (issue #180): the copy goes through
+        ``_place_stream`` (temp file, fsync, ``os.replace``), so a
+        mid-copy failure leaves a pre-existing destination untouched
+        instead of truncating it."""
         self._require_live_writer()
         fmt = _trash_format_code(fmt)
         src = _contained_path(self._trash_entry_path("f", book_id), fmt.lower())
@@ -198,7 +205,7 @@ class _TrashMixin:
         parent = os.path.dirname(dest)
         if parent:
             os.makedirs(parent, exist_ok=True)
-        shutil.copyfile(src, dest)
+        _place_stream(src, dest)
         return dest
 
     def copy_book_from_trash(self, book_id: int, dest: str | os.PathLike[str]) -> str:
@@ -208,7 +215,12 @@ class _TrashMixin:
         ``copy_book_from_trash``): no database involvement, the whole entry
         (OPF sidecar, covers, format files) is copied to ``dest`` (created
         when missing, merged over an existing directory) and returned as an
-        absolute path. Raises ValueError when the trash entry is missing."""
+        absolute path. Raises ValueError when the trash entry is missing.
+
+        Each file is placed atomically through ``_place_stream`` (issue
+        #180): a whole-tree atomic merge is not possible, but per-file
+        placement means a mid-copy failure leaves every not-yet-touched
+        file of a pre-existing destination exactly as it was."""
         self._require_live_writer()
         src = self._trash_entry_path("b", book_id)
         if not os.path.isdir(src):
@@ -216,16 +228,27 @@ class _TrashMixin:
         dest = os.path.abspath(os.path.expanduser(dest))
         os.makedirs(dest, exist_ok=True)
 
-        def ignore_junctions(directory, names):
-            return [
+        for root, dirs, files in os.walk(src):
+            dirs[:] = [
                 name
-                for name in names
-                if os.path.isjunction(os.path.join(directory, name))
+                for name in dirs
+                if not os.path.isjunction(os.path.join(root, name))
             ]
-
-        shutil.copytree(
-            src, dest, symlinks=True, ignore=ignore_junctions, dirs_exist_ok=True
-        )
+            rel = os.path.relpath(root, src)
+            target_dir = dest if rel == "." else os.path.join(dest, rel)
+            os.makedirs(target_dir, exist_ok=True)
+            for name in dirs + files:
+                source = os.path.join(root, name)
+                target = os.path.join(target_dir, name)
+                if os.path.islink(source):
+                    with contextlib.suppress(OSError):
+                        os.symlink(os.readlink(source), target)
+                    continue
+                if os.path.isjunction(source):
+                    continue
+                if os.path.isdir(source):
+                    continue  # dirs were created above
+                _place_stream(source, target)
         return dest
 
     def delete_trash_entry(self, book_id: int, category: str) -> bool:
@@ -438,6 +461,14 @@ class _TrashMixin:
                 stem, dot_ext = os.path.splitext(name)
                 fmt = dot_ext[1:].upper()
                 if not fmt or fmt in seen_formats:
+                    continue
+                try:
+                    _reject_unsafe_format_parts(fmt, stem)
+                except ValueError:
+                    # Skip files whose extension cannot form a resolvable
+                    # format (issue #174): a stray bad.ep:ub in a trashed
+                    # folder must not abort the book's recovery, and a row
+                    # built from it would fail catalogued_format_path().
                     continue
                 seen_formats.add(fmt)
                 self.conn.execute(

@@ -56,6 +56,13 @@ def _op_set_note(ctx, op):
     item = int(op["item"])
     doc = op["doc"]
     if doc == "":
+        if op.get("orphan"):
+            # A stored orphan has no display value for Calibre's
+            # entity-resolving delete path (the resolver raises KeyError
+            # and the dispatch exits 3); retire it directly, exactly like
+            # the repoint path's orphan cleanup (issue #206).
+            _retire_orphan(conn, ctx["notes"], colname, item)
+            return {"note_id": -1, "deleted": True}
         note_id = ctx["cache"].set_notes_for(colname, item, doc)
         return {"note_id": note_id, "deleted": note_id == -1}
     existing = [

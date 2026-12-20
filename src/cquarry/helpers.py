@@ -667,7 +667,12 @@ def strip_html(html: str | None) -> str:
     # whole body if only the paired-tag form is removed.
     text = re.sub(r"(?is)<(script|style)\b[^>]*>.*\Z", " ", text)
     text = re.sub(r"(?i)<\s*(br|/p|/div|/h[1-6]|/li|/tr)\s*/?\s*>", "\n", text)
-    text = re.sub(r"<[^>]+>", " ", text)
+    # A tag NAME is required (issue #195): the old <[^>]+> treated a
+    # literal "<" as markup opener and dropped the text through the next
+    # ">" ("I <3 this book" lost "3 this"). A real tag starts with a
+    # letter, /, !, or ? -- anything else is text and survives, the way
+    # a browser renders it.
+    text = re.sub(r"</?[a-zA-Z!][^>]*>|<\?[^>]*>", " ", text)
     text = unescape(text)
     # Calibre comments sometimes embed literal <br> as text or bare &nbsp;
     lines = [re.sub(r"[ \t\xa0]+", " ", line).strip() for line in text.splitlines()]
@@ -686,14 +691,17 @@ def tags_to_tree(tags: list[str], sep: str = ".") -> dict[str, Any]:
     tree: dict[str, Any] = {}
     for tag in tags or []:
         node = tree
-        parts = [p for p in str(tag).split(sep) if p]
+        # The clean-hierarchy rule (issue #196): a value that does not
+        # form a clean hierarchy under sep is one opaque node, exactly
+        # what hierarchy_components (the shared splitter) returns.
+        parts = hierarchy_components(str(tag), sep)
         for part in parts:
             node = node.setdefault(part, {})
     return tree
 
 
 def _tag_prefixes(tag: str, sep: str = ".") -> Iterator[str]:
-    parts = [part for part in str(tag).split(sep) if part]
+    parts = hierarchy_components(str(tag), sep)
     for end in range(1, len(parts) + 1):
         yield sep.join(parts[:end])
 
@@ -1019,16 +1027,24 @@ def identifier_link(id_type: str, value: str | None) -> tuple[str, str] | None:
     return (label, template.format(value or ""))
 
 
-def detect_series_gaps(indices_str: str, max_index: float | None) -> list[int]:
-    """Detect missing entries in a series based on index numbers.
+_SERIES_GAP_CAP = 1000
 
-    The gaps come from walking the sorted present indices (issue #31):
-    the old `set(range(1, max + 1))` materialized the whole expected set
-    up front, which a year-indexed series (2025.0) turned into a 2000-
-    entry set and bad metadata (99999999.0) into a hundred-million-entry
-    one, and a non-finite max_index crashed int(). The walk allocates
-    only the actual gaps; a non-finite max_index returns no gaps rather
-    than crashing (there is no finite top to compare against).
+
+def detect_series_gap_runs(
+    indices_str: str, max_index: float | None
+) -> list[tuple[int, int]]:
+    """The compact truth behind :func:`detect_series_gaps` (issue #184):
+    ``[(start, end)]`` missing runs, ascending, end inclusive.
+
+    A series with indices "1,10000000" reports ``[(2, 9999999)]`` --
+    two integers -- where the list form caps at :data:`1000` entries and
+    the old walk materialized every integer between. The walk itself
+    never expands a range: runs accumulate as pairs, so even a
+    pathological index costs O(present indices) work. The below-range
+    run (indices below the lowest present index) is not a gap: a
+    year-indexed lone book reports nothing. A non-finite ``max_index``
+    returns no runs (issue #31's shape), and present indices above the
+    declared max stay ignored.
     """
     if not indices_str or max_index is None:
         return []
@@ -1043,7 +1059,7 @@ def detect_series_gaps(indices_str: str, max_index: float | None) -> list[int]:
         except ValueError, OverflowError:
             continue
     top = int(max_index)
-    missing: list[int] = []
+    runs: list[tuple[int, int]] = []
     expect = 1
     for idx in sorted(indices):
         if idx > top:
@@ -1052,10 +1068,37 @@ def detect_series_gaps(indices_str: str, max_index: float | None) -> list[int]:
             # (review pass: the walk must not report gaps past the top).
             continue
         if idx > expect:
-            missing.extend(range(expect, idx))
+            runs.append((expect, idx - 1))
         expect = max(expect, idx + 1)
     if top >= expect:
-        missing.extend(range(expect, top + 1))
+        runs.append((expect, top))
+    return runs
+
+
+def detect_series_gaps(
+    indices_str: str, max_index: float | None, *, cap: int = _SERIES_GAP_CAP
+) -> list[int]:
+    """Detect missing entries in a series based on index numbers.
+
+    The gaps come from walking the sorted present indices (issue #31):
+    the old `set(range(1, max + 1))` materialized the whole expected set
+    up front, which a year-indexed series (2025.0) turned into a 2000-
+    entry set and bad metadata (99999999.0) into a hundred-million-entry
+    one, and a non-finite max_index crashed int(). The walk allocates
+    runs as pairs (issue #184): the returned list is the flattened runs
+    CAPPED at ``cap`` entries -- 1000 by default -- because one bad row
+    (a lone book at 99999999) used to build a 3.75 GB list before any
+    consumer touched it. Callers that need the compact truth take
+    :func:`detect_series_gap_runs`; :func:`cquarry.integrity.
+    find_series_gaps` reports the runs form alongside. A non-finite
+    max_index returns no gaps rather than crashing (there is no finite
+    top to compare against).
+    """
+    missing: list[int] = []
+    for start, end in detect_series_gap_runs(indices_str, max_index):
+        missing.extend(range(start, end + 1))
+        if len(missing) >= cap:
+            return missing[:cap]
     return missing
 
 

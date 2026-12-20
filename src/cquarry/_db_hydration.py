@@ -26,6 +26,7 @@ from cquarry.helpers import (
     _data_directory,
     _format_file_path,
     _tag_prefixes,
+    hierarchy_components,
     is_safe_book_path,
     is_safe_file_name,
     isbn_normalize,
@@ -113,17 +114,36 @@ def _trash_json_summary(json_path: str) -> tuple[str | None, str | None]:
     return title, author
 
 
+def _is_schema_error(exc: sqlite3.OperationalError) -> bool:
+    """True when an OperationalError is the documented degrade shape: the
+    statement hit a schema that predates the table or column it names.
+
+    The degrade arms exist for ancient schemas only (spec section 3.1:
+    reads never crash on them). A locked or I/O error is NOT a schema
+    shape -- swallowing it silently cached empty uuids and identifiers
+    for every book (issue #190) -- so anything else propagates."""
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code is not None:
+        return code == sqlite3.SQLITE_ERROR
+    message = str(exc).lower()
+    return "no such table" in message or "no such column" in message
+
+
 def _list_trash_entries(db_path: str, conn: sqlite3.Connection) -> list[dict[str, Any]]:
     """Shared read-only inventory of ``.caltrash/b`` and ``.caltrash/f``.
 
     Returns rich entries sorted newest-first (``-mtime``):
     ``{category, book_id, mtime, files, title, author, formats, restorable}``.
     """
-    trash_root = os.path.join(
-        os.path.dirname(os.path.abspath(db_path)), _TRASH_DIR_NAME
-    )
+    library_dir = os.path.dirname(os.path.abspath(db_path))
+    trash_root = os.path.join(library_dir, _TRASH_DIR_NAME)
     if not os.path.isdir(trash_root):
         return []
+    # Refuse a symlinked root or category exactly like the write verbs
+    # (#170/#185): os.path.isdir() follows links, so without the
+    # containment check the inventory would walk whatever the link
+    # points at outside the library.
+    _contained_path(library_dir, _TRASH_DIR_NAME)
 
     live_books: dict[int, tuple[str | None, str | None]] = {}
     try:
@@ -143,7 +163,7 @@ def _list_trash_entries(db_path: str, conn: sqlite3.Connection) -> list[dict[str
 
     out: list[dict[str, Any]] = []
     for category, label in zip(_TRASH_CATEGORIES, ("book", "format")):
-        base = os.path.join(trash_root, category)
+        base = _contained_path(library_dir, _TRASH_DIR_NAME, category)
         if not os.path.isdir(base):
             continue
         for name in sorted(os.listdir(base)):
@@ -301,15 +321,22 @@ class _HydrationMixin:
         try:
             for row in self.conn.execute("SELECT id, uuid FROM books"):
                 uuidmap[row["id"]] = row["uuid"] or ""
-        except sqlite3.OperationalError:
-            pass  # schema predates the uuid column
+        except sqlite3.OperationalError as exc:
+            if not _is_schema_error(exc):
+                # A locked or I/O error must surface, not silently cache
+                # empty uuids for every book (issue #190).
+                raise
+        # Schema predates the uuid column.
         # Identifiers (EAV store: one value per type per book).
         imap: dict[int, dict[str, str]] = {}
         try:
             for row in self.conn.execute("SELECT book, type, val FROM identifiers"):
                 imap.setdefault(row["book"], {})[row["type"]] = row["val"]
-        except sqlite3.OperationalError:
-            pass  # schema predates the identifiers table
+        except sqlite3.OperationalError as exc:
+            if not _is_schema_error(exc):
+                # Same narrowing as the uuid arm (issue #190).
+                raise
+        # Schema predates the identifiers table: reads degrade to {}.
 
         # Authors with their secondary columns (true sort key, link URL) as
         # arrays parallel to `authors` — link-table order throughout. Ancient
@@ -378,7 +405,11 @@ class _HydrationMixin:
             # inside its book directory only comes from a damaged or
             # malicious metadata.db (upstream 9.21's data-table guard,
             # 934dbc1af3): skip the row instead of exposing the escape.
-            if form and not is_safe_file_name(f"x.{form}"):
+            # An empty value is not a safe file name either (issue #189):
+            # the old falsy carve-out let a hand-written '' row into
+            # formats and its size into the sum, hiding the book from
+            # find_formatless().
+            if not isinstance(form, str) or not is_safe_file_name(f"x.{form}"):
                 continue
             fmap.setdefault(book_id, []).append(form)
             if size is not None:
@@ -566,7 +597,10 @@ class _HydrationMixin:
             ]
 
         def _kept(row):
-            return not row["format"] or is_safe_file_name(f"x.{row['format']}")
+            # No falsy carve-out (issue #189): '' is not a safe file name.
+            return isinstance(row["format"], str) and is_safe_file_name(
+                f"x.{row['format']}"
+            )
 
         b["formats"] = [r["format"] for r in fmt_rows if _kept(r)]
         kept_sizes = [
@@ -580,7 +614,9 @@ class _HydrationMixin:
                 "SELECT uuid FROM books WHERE id = ?", (book_id,)
             ).fetchone()
             b["uuid"] = (urow["uuid"] or "") if urow is not None else ""
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not _is_schema_error(exc):
+                raise  # a locked or I/O error surfaces (issue #190)
             b["uuid"] = ""  # schema predates the uuid column
         b["identifiers"] = self.get_identifiers(book_id)
         b["pages"] = self._page_counts().get(book_id)
@@ -1458,10 +1494,23 @@ class _HydrationMixin:
         book = self.get_book(book_id)
         if book is None:
             return None
+        # The composed read behaves like the cache/export surfaces it is
+        # documented to compose (issue #188): a poisoned row renders the
+        # metadata with no file section instead of aborting the whole
+        # batch, exactly export_rows' guard shape. The per-book getters
+        # keep their own documented ValueError (spec section 5.23).
+        try:
+            cover_path = self.get_cover_path(book_id)
+        except ValueError:
+            cover_path = None
+        try:
+            formats = self.get_formats(book_id)
+        except ValueError:
+            formats = {}
         dossier: dict[str, Any] = {
             "book": book,
-            "cover_path": self.get_cover_path(book_id),
-            "formats": self.get_formats(book_id),
+            "cover_path": cover_path,
+            "formats": formats,
             "custom_columns": {},
             "annotations": self.get_annotations(book_id),
             "reading_positions": self.get_last_read_positions(book_id),
@@ -1859,6 +1908,15 @@ class _HydrationMixin:
                 and val.startswith(SENTINEL_DATE_PREFIXES)
             ):
                 return None
+            if row_key in ("title", "title_sort", "author_sort", "publisher", "series"):
+                # One fold for every text key (issue #182: the other text
+                # branches already folded), and a blank value is an absent
+                # key like every other blank (issue #201): '' must not lead
+                # the ascending pass from the builtin columns while blank
+                # custom columns sort last.
+                if not isinstance(val, str) or not val.strip():
+                    return None
+                return _fold(val)
             return val
 
         # Stable passes from the last key to the first preserve the
@@ -2028,7 +2086,12 @@ class _HydrationMixin:
                     "tags", DEFAULT_HIERARCHY_SEPARATOR
                 )
                 if any(
-                    v.lower() == low or v.lower().startswith(low + sep) for v in values
+                    v.lower() == low
+                    or (
+                        v.lower().startswith(low + sep)
+                        and len(hierarchy_components(v, sep)) > 1
+                    )
+                    for v in values
                 ):
                     out.add(b["id"])
             elif any(v.lower() == low for v in values):

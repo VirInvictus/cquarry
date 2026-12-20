@@ -18,6 +18,7 @@ from cquarry.helpers import (
     title_sort,
     unpipe_author,
 )
+from cquarry.search import canonical_language
 
 
 class _CategoriesMixin:
@@ -384,8 +385,11 @@ class _CategoriesMixin:
         still round-trip. Where results overlap
         :meth:`get_tag_browser_counts`, counts and average ratings agree
         (same data, same rule); two documented naming differences remain:
-        rating nodes surface STARS -- ``"4.0"``, matching ``field()`` and
-        ``facet_counts`` -- where the views name the internal 0-10 text,
+        rating nodes surface STARS -- the node name is the ``:g``-format
+        star float, ``"4"`` for four stars and ``"4.5"`` for half stars
+        (``field()`` returns the float ``4.0``; compare through
+        ``float(node["name"])`` or ``f"{field(...):g}"``, issue #203) --
+        where the views name the internal 0-10 text,
         and unlinked entity rows (the views' zero-count entries) appear
         here only when a book actually holds them, upstream's
         ``get_categories`` behavior. ``book_ids=None`` means the whole
@@ -438,6 +442,14 @@ class _CategoriesMixin:
         def _escape(value: str) -> str:
             # Backslash first, then the quote: the lexer's escape pairs.
             return value.replace("\\", "\\\\").replace('"', '\\"')
+
+        def _expressible_key(key: str) -> bool:
+            # True when the unquoted ``identifiers:=<key>:true`` form can
+            # express the key: no whitespace, quote, or backslash (issue
+            # #192). Upstream's identifier cleaning strips colons and
+            # commas but not these, so such keys are ordinary data the
+            # grammar has no form for.
+            return not any(ch.isspace() or ch in '"\\' for ch in key)
 
         def _node(
             node_id: int | None,
@@ -511,6 +523,17 @@ class _CategoriesMixin:
                         buckets.setdefault(
                             display(one) if display else str(one), set()
                         ).add(b["id"])
+            if location == "languages":
+                # Bucket by the CANONICAL code (issue #193): the engine
+                # canonicalizes language queries (#60), so a node named
+                # after a non-canonical stored code ("en", "English")
+                # would carry an id_set its own expression cannot
+                # reproduce -- canonical codes Calibre writes bucket
+                # identically, so canonical libraries see no change.
+                canonical: dict[str, set[int]] = {}
+                for name, ids in buckets.items():
+                    canonical.setdefault(canonical_language(name), set()).update(ids)
+                buckets = canonical
             nodes: list[dict[str, Any]] = []
             for name, ids in buckets.items():
                 stored_sort = (meta.get(name, {}) or {}).get("sort")
@@ -565,7 +588,13 @@ class _CategoriesMixin:
                 # (upstream's identifier cleaning strips them), so the
                 # unquoted keypair is unambiguous; the = prefix makes the
                 # key match exact, so isbn13 never answers for isbn.
-                f"identifiers:={key}:true",
+                # A key the unquoted keypair cannot express (whitespace, a
+                # quote, a backslash -- upstream's cleaning strips only
+                # colons and commas) gets an EMPTY expression instead of
+                # one that answers empty or raises (issue #192): the node
+                # contract promises the expression reproduces the node, or
+                # the node carries none.
+                f"identifiers:={key}:true" if _expressible_key(key) else "",
             )
             for key, ids in ident_buckets.items()
         ]

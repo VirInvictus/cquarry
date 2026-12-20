@@ -85,6 +85,7 @@ Standing rules for any lane, unchanged by the reopen:
 | Write-handle directory reader | `book_dir_path()` public book-directory reader on the write handle (#156) | 2026-12-19 | v2.16.0 |
 | Annotation reindex scoping | Real book scoping in `reindex_annotations` via the `*_docsize` presence oracle (#160) | 2026-12-19 | v2.17.0 |
 | Trash, batch, and recovery hotfixes | Trash symlink containment, auto-rollback poisoning, depth-full recovery scan, non-editable column value recovery, notes restore validation (#170, #171, #179, #205, #207, #208) | 2026-12-19 | v2.17.1 |
+| Audit fix sweep | Trash rescue atomicity and format-code validation, batch queue watermarks, folded sort keys, hierarchy clean-rule agreement, genre bucket split, gap runs API, read guards, snapshot leash, safe regex screen, notes orphan retirement, docs completion (#163-#178, #180-#184, #188-#196, #201, #206, #209, #213, #214) | 2026-12-20 | v2.17.2 |
 
 ## The parity program (defined 2026-09-29)
 
@@ -166,7 +167,7 @@ the known deviations.
 
 - [ ] **`find_orphan_custom_column_links`** (design-time waiver, Phase 9 expansion).
   Schema-probing integrity predicate for link rows pointing at purged columns; needs
-  its own fixture work. Trigger: an integrity consumer asks (the bindery OPF audits
+  its own fixture work. Trigger: an integrity consumer asks (the bindery-cli OPF audits
   are the plausible asker). Size S.
 - [ ] **`ratings.link`** read (waived at the v1.4.0 entity-columns ship). No consumer
   need yet. Trigger: on demand. Size XS.
@@ -247,12 +248,12 @@ the queue. cquarry's half of every item is phased above.
   read-only by construction and `reading_status` is reserved to Brandon alone.
 - **Hermitage reading-status write dropdown**: waived with its recorded read-mostly
   posture.
-- **Bindery format write-back**: conditional-future waiver, reworded 2026-09-29.
+- **bindery-cli format write-back**: conditional-future waiver, reworded 2026-09-29.
   The original trigger ("if its repair flow ever writes metadata.db rows") fired long
-  ago in the sanctioned sense: bindery has updated `data` rows through
+  ago in the sanctioned sense: bindery-cli has updated `data` rows through
   `WritableCalibreDB.set_format` since v0.24.0. What the waiver actually guards is a
-  bindery-side book-metadata write-back convenience (pushing repaired-file metadata
-  into title/authors/comments rows); that stays declined unless bindery's repair flow
+  bindery-cli-side book-metadata write-back convenience (pushing repaired-file metadata
+  into title/authors/comments rows); that stays declined unless bindery-cli's repair flow
   grows one.
 - **App-experience surfaces, no automation pull (declined 2026-09-29, the parity
   split)**: TTS read-aloud (`gui2/tts/`), store plugins (43 shipped), the LLM suite
@@ -265,6 +266,13 @@ the queue. cquarry's half of every item is phased above.
 
 ## Records kept from the minimized blocks
 
+- **Pre-PyPI release boundary** (recorded 2026-12-20, issue #167): tags and GitHub
+  Releases begin at `v1.9.0`, the first PyPI release. `v1.0.0` through `v1.8.0` were
+  pre-publication versions and stay untagged by decision; their patchnotes entries are
+  the record. Backfilling them would push `v*.*.*` tags that trigger
+  `.github/workflows/publish.yml` (a PyPI publish run for 2026-08 code), so any
+  backfill must disable that workflow first and verify the disable took effect before
+  pushing.
 - The v1.16.x/v1.17.0 release tags carry blank-line-stripped messages (historical
   `git tag -F` behavior); the subjects are correct and the tags were deliberately left
   alone rather than force-pushed.

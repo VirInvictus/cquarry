@@ -229,7 +229,10 @@ class TestListBooks(unittest.TestCase):
         # the test only passed because the cache arrives title-sorted.
         # Here the INSERTION order (1, 2, 3) differs from the title order.
         rows = self.db.list_books(sort="title")
-        self.assertEqual([r["id"] for r in rows], [2, 1, 3])
+        # Folded order (issue #182): the case-insensitive keys sort
+        # apple(3) < mango(2) < zebra(1) instead of the raw code-point
+        # [2, 1, 3] the old assertion baked in.
+        self.assertEqual([r["id"] for r in rows], [3, 2, 1])
         rows = self.db.list_books(sort="sort", descending=True)
         self.assertEqual([r["id"] for r in rows], [1, 2, 3])
 
@@ -2746,7 +2749,7 @@ class TestExternalChangesAndBackup(unittest.TestCase):
         prior_bytes = dest.read_bytes()
         paths_before = set(dest.parent.iterdir())
 
-        def interrupt_copy(_src, target):
+        def interrupt_copy(_src, target, *, leash=None):
             target.execute("CREATE TABLE partial (value TEXT)")
             raise KeyboardInterrupt
 
@@ -6742,6 +6745,84 @@ class TestBatch2ReadParity(unittest.TestCase):
         self.assertIn("[Café]", hits[0]["snippet"])
         with self.assertRaises(ValueError):
             self.db.search_notes_text("   ")
+
+
+class TestListBooksTextKeyFolding(unittest.TestCase):
+    """Issues #182 and #201: one fold for every builtin text sort key,
+    and a blank builtin value sorts last like every other blank."""
+
+    _SCHEMA = """
+    CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, sort TEXT,
+        author_sort TEXT, timestamp TEXT, pubdate TEXT, last_modified TEXT,
+        series_index REAL, path TEXT, has_cover INTEGER, uuid TEXT);
+    CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT, sort TEXT, link TEXT);
+    CREATE TABLE books_authors_link (id INTEGER PRIMARY KEY, book INT, author INT);
+    CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT);
+    CREATE TABLE books_tags_link (id INTEGER PRIMARY KEY, book INT, tag INT);
+    CREATE TABLE languages (id INTEGER PRIMARY KEY, lang_code TEXT);
+    CREATE TABLE books_languages_link (id INTEGER PRIMARY KEY, book INT, lang_code INT);
+    CREATE TABLE series (id INTEGER PRIMARY KEY, name TEXT);
+    CREATE TABLE books_series_link (id INTEGER PRIMARY KEY, book INT, series INT);
+    CREATE TABLE publishers (id INTEGER PRIMARY KEY, name TEXT);
+    CREATE TABLE books_publishers_link (id INTEGER PRIMARY KEY, book INT, publisher INT);
+    CREATE TABLE ratings (id INTEGER PRIMARY KEY, rating INT);
+    CREATE TABLE books_ratings_link (id INTEGER PRIMARY KEY, book INT, rating INT);
+    CREATE TABLE data (id INTEGER PRIMARY KEY, book INT, format TEXT,
+        uncompressed_size INT, name TEXT);
+    CREATE TABLE identifiers (id INTEGER PRIMARY KEY, book INT, type TEXT, val TEXT);
+    CREATE TABLE comments (id INTEGER PRIMARY KEY, book INT, text TEXT);
+    CREATE TABLE preferences (id INTEGER PRIMARY KEY, key TEXT, val TEXT);
+    """
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.temp_dir, True)
+        p = os.path.join(self.temp_dir, "metadata.db")
+        c = sqlite3.connect(p)
+        c.executescript(self._SCHEMA)
+        # Same author_sort everywhere so the title drives the order;
+        # "Émile" pins the accent folding (Option A, the engine's _fold).
+        c.executemany(
+            "INSERT INTO books (id, title, sort, author_sort) VALUES (?,?,?,?)",
+            [
+                (1, "Zebra", "Zebra", "Same, A"),
+                (2, "apple", "apple", "Same, A"),
+                (3, "Émile", "Émile", "Same, A"),
+                (4, "Blank", "Blank", "Same, A"),
+            ],
+        )
+        c.executemany(
+            "INSERT INTO publishers (id, name) VALUES (?,?)",
+            [(1, ""), (2, "Ace"), (3, "Zed"), (4, "Éd")],
+        )
+        c.executemany(
+            "INSERT INTO books_publishers_link (book, publisher) VALUES (?,?)",
+            [(4, 1), (1, 2), (2, 3), (3, 4)],
+        )
+        c.commit()
+        c.close()
+        self.db = CalibreDB(p)
+        self.addCleanup(self.db.close)
+
+    def test_title_keys_fold_case_and_accents(self):
+        titles = [r["title"] for r in self.db.list_books(sort="title")]
+        # Folded: apple < blank < emile < zebra; the raw code-point order
+        # was [Zebra, apple, Blank, Emile] with É after Z (issue #182).
+        self.assertEqual(titles, ["apple", "Blank", "Émile", "Zebra"])
+        rows = self.db.list_books(sort="sort")
+        self.assertEqual(rows[0]["title"], "apple")
+
+    def test_blank_builtin_key_sorts_last_both_directions(self):
+        # Issue #201: the empty-string publisher used to lead the
+        # ascending pass and sit just before the no-value group descending.
+        # Folded publisher names: ace < ed < zed, and the '' row sinks
+        # last in both directions like every other blank key.
+        asc = [r["title"] for r in self.db.list_books(sort="publisher")]
+        self.assertEqual(asc, ["Zebra", "Émile", "apple", "Blank"])
+        desc = [
+            r["title"] for r in self.db.list_books(sort="publisher", descending=True)
+        ]
+        self.assertEqual(desc, ["apple", "Émile", "Zebra", "Blank"])
 
 
 if __name__ == "__main__":

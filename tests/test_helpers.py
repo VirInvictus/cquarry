@@ -13,6 +13,7 @@ from cquarry.helpers import (
     calibre_rating_to_stars,
     color,
     db_uri_ro,
+    detect_series_gap_runs,
     detect_series_gaps,
     format_stars,
     get_image_size,
@@ -492,11 +493,32 @@ class TestDetectSeriesGapsBounds(unittest.TestCase):
     def test_year_indexed_series(self):
         gaps = detect_series_gaps("1,3,5", 2025.0)
         self.assertEqual(gaps[:3], [2, 4, 6])
-        self.assertEqual(len(gaps), 2022)
+        # Capped at 1000 entries (issue #184): the year tail used to
+        # materialize all 2022; the runs form carries the full truth.
+        self.assertEqual(len(gaps), 1000)
+        runs = detect_series_gap_runs("1,3,5", 2025.0)
+        self.assertEqual(runs[0], (2, 2))
+        self.assertEqual(runs[1], (4, 4))
+        self.assertEqual(runs[-1], (6, 2025))
+        self.assertEqual(sum(end - start + 1 for start, end in runs), 2022)
 
     def test_non_finite_max_index_returns_no_gaps(self):
         self.assertEqual(detect_series_gaps("1,2", float("inf")), [])
         self.assertEqual(detect_series_gaps("1,2", float("nan")), [])
+
+    def test_title_sort_quote_corners(self):
+        # Issue #204, spec section 5 item 24: a wrapping quote pair stays,
+        # an unbalanced opening quote stays, and the Dutch article `'n`
+        # still moves under its language -- where upstream's own output
+        # drops or strays a quote.
+        from cquarry.helpers import title_sort
+
+        self.assertEqual(title_sort("'n Boeke"), "'n Boeke")
+        self.assertEqual(title_sort('"The Foo'), '"The Foo')
+        # Quotes wrapping only part of the title keep both: only a pair
+        # wrapping the WHOLE title strips (the rule the helpers implement).
+        self.assertEqual(title_sort('"Wrapped" Title'), '"Wrapped" Title')
+        self.assertEqual(title_sort("'n Boeke", lang="nld"), "Boeke, 'n")
 
     def test_present_index_above_max_is_ignored(self):
         # Review pass: the walk must not report gaps past the declared

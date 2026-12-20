@@ -99,8 +99,13 @@ with WritableCalibreDB("~/Calibre Library/metadata.db") as wdb:
     wdb.set_identifier(42, "isbn", "9780123456789")
     wdb.clear_identifier(42, "mobi-asin")  # honest no-op when absent
 
-# A multi-book curation pass commits exactly once; any failure (a Ctrl-C
-# included) rolls the whole pass back, directories created inside it too:
+# A multi-book curation pass commits exactly once: an exception inside
+# the with block (a Ctrl-C included) rolls the whole pass back, and
+# directories created inside it are removed too. Two failure shapes do
+# NOT roll the pass back: a setter failure you catch inside the block
+# discards only that setter's savepoint and the pass continues, and a
+# post-commit filesystem flush error raises after the rows committed
+# (its retry tail stays queued for the next flush to complete):
 with WritableCalibreDB("~/Calibre Library/metadata.db") as wdb:
     with wdb.batch():
         wdb.set_pubdate(42, "1991-10-01")
@@ -154,6 +159,8 @@ The full per-method reference lives in [API.md](API.md). One line per module:
 | `cquarry.annotations` | Pure-stdlib EPUB CFI reading-order sort keys (`cfi_sort_key`, `annotation_sort_key`, `sort_annotations`) and `ChapterGroup` Markdown/plain-text annotation export. |
 | `cquarry.template` | Scoped minimal read-only composite/template evaluator (`{field}`, `{field:format}`, `ifempty`/`strcat`/`list_union`/`switch`), also wired into composite custom-column searches. |
 | `cquarry.writenotes` | The opt-in notes-sidecar write tier (since 2.15.0): stdlib plan/snapshot/verify around a shipped runner dispatched through `calibre-debug -e`; colname normalization, note set/update/delete-and-retire, orphan re-points, and resource GC. |
+| `cquarry.opf` (since 2.7.0) | OPF metadata render and parse for the backup/exchange/recovery lanes. |
+| `cquarry.export` (since 2.7.0) | Collision-checked outside-library export planning over the scoped template evaluator. |
 | `cquarry.config` | Saved database-path configuration (`~/.config/cquarry/config.json`). |
 
 The opt-in write module also exposes `create_library()`, `clone_library()`,

@@ -570,7 +570,10 @@ def find_series_gaps(db: CalibreDB) -> dict[str, list[int]]:
 
     Composes :meth:`CalibreDB.get_all_series` with
     :func:`cquarry.helpers.detect_series_gaps`; empty for fully collected or
-    singleton series.
+    singleton series. The lists are CAPPED at 1000 entries per series
+    (issue #184): one bad row used to build a hundred-million-entry list
+    here; :func:`cquarry.helpers.detect_series_gap_runs` carries the
+    compact ``(start, end)`` runs for callers that need the full truth.
     """
     out: dict[str, list[int]] = {}
     for s in db.get_all_series():

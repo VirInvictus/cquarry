@@ -109,12 +109,17 @@ def plan_export(
         book = db.get_book(book_id)
         if book is None:
             raise ValueError(f"No book with id {book_id}")
+        # Any '#' anywhere in the template segment can be a custom
+        # reference -- a direct {#field} or an argument to a supported
+        # function ({#ifempty(#shelf,...)}) -- so the substring trigger
+        # is the reference character itself, not the '{#' pair (issue
+        # #213). Ordinary templates without a '#' hydrate nothing.
         custom = (
             {
                 "#" + col["label"]: db.field(book_id, "#" + col["label"])
                 for col in db.get_custom_columns().values()
             }
-            if "{#" in template
+            if "#" in template
             else {}
         )
         components = [
