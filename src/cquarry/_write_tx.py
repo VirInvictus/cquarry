@@ -178,6 +178,12 @@ class _TxMixin:
         ok = False
         try:
             if self._batch_depth == 1:
+                # Watermarks for the auto-rollback arm of _rollback()
+                # (issue #171): everything queued since this line dies
+                # when SQLite aborts the batch's transaction underneath
+                # it, pre-batch queue entries survive.
+                self._batch_queue_mark = len(self._pending_post_commit)
+                self._batch_swap_mark = len(self._pending_file_changes)
                 # Raw call on purpose: the batch is the transaction owner.
                 self.conn.execute("BEGIN IMMEDIATE")
             yield self
@@ -352,12 +358,25 @@ class _TxMixin:
 
         Inside a batch() this releases the setter's savepoint instead
         (issue #18): the writes stay pending for the batch's one commit,
-        and the savepoint slot is freed."""
+        and the savepoint slot is freed. When SQLite has already
+        auto-rolled back the transaction (a setter body can swallow a
+        severe ``sqlite3.Error`` around its write, so the body returns
+        normally with the savepoint gone), the impossible RELEASE is
+        skipped and the pass is poisoned exactly like ``_rollback``'s
+        auto-rollback arm (issue #171): queue watermarks trim, the stack
+        clears, and the exit can never flush the dead transaction's
+        filesystem work."""
         if self._batch_depth:
             if self._savepoint_stack:
-                name, _, _ = self._savepoint_stack[-1]
-                self.conn.execute(f"RELEASE SAVEPOINT {name}")
-                self._savepoint_stack.pop()
+                if self.conn.in_transaction:
+                    name, _, _ = self._savepoint_stack[-1]
+                    self.conn.execute(f"RELEASE SAVEPOINT {name}")
+                    self._savepoint_stack.pop()
+                else:
+                    self._savepoint_stack.clear()
+                    del self._pending_post_commit[self._batch_queue_mark :]
+                    del self._pending_file_changes[self._batch_swap_mark :]
+                    self._batch_poisoned = True
             return
         self.conn.commit()
 
@@ -372,14 +391,33 @@ class _TxMixin:
         a harmless release. The queue is trimmed to the savepoint's
         watermark (issue #28): entries appended since it opened die with
         the rolled-back SQL, entries queued by earlier clean setters
-        stay."""
+        stay.
+
+        When SQLite has already auto-rolled back the whole transaction
+        (the SQLITE_FULL/IOERR/NOMEM class destroys every savepoint and
+        clears ``in_transaction``), the savepoint release would raise
+        ``no such savepoint`` and MASK the original error (issue #171).
+        There is nothing left to roll back, so the savepoint is dropped
+        without SQL, both queues trim to their batch-entry watermarks
+        (everything queued inside the batch died with the transaction),
+        the remaining savepoints come off the stack (fresh names issue
+        from the fresh transaction), and the pass is poisoned so the
+        outermost exit can never commit a silent no-op and flush the
+        rolled-back batch's filesystem mutations against resurrected
+        rows."""
         if self._batch_depth:
             if self._savepoint_stack:
                 name, queue_mark, swap_mark = self._savepoint_stack.pop()
                 del self._pending_post_commit[queue_mark:]
                 del self._pending_file_changes[swap_mark:]
-                self.conn.execute(f"ROLLBACK TO SAVEPOINT {name}")
-                self.conn.execute(f"RELEASE SAVEPOINT {name}")
+                if self.conn.in_transaction:
+                    self.conn.execute(f"ROLLBACK TO SAVEPOINT {name}")
+                    self.conn.execute(f"RELEASE SAVEPOINT {name}")
+                else:
+                    del self._pending_post_commit[self._batch_queue_mark :]
+                    del self._pending_file_changes[self._batch_swap_mark :]
+                    self._savepoint_stack.clear()
+                    self._batch_poisoned = True
             return
         self.conn.rollback()
 

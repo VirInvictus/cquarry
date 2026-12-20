@@ -1,3 +1,46 @@
+## v2.17.1 (2026-12-19): Trash containment, batch rollback, and recovery-integrity hotfixes
+
+- `WritableCalibreDB.expire_trash()` and `empty_trash()` validate the
+  `.caltrash` root and both category directories through
+  `_contained_path()` before counting or removing anything (issue #170),
+  so a symlinked trash tree raises `ValueError` with the outside
+  directories untouched instead of `shutil.rmtree()` following it out of
+  the library. Trash entry enumeration probes links without following
+  them (upstream's `follow_symlinks=False`): a symlinked entry inside a
+  real category is invisible to the bulk verbs, exactly as the
+  single-entry verbs already refused linked entries.
+- `batch()` no longer masks a SQLite auto-rollback (issue #171): when a
+  severe SQLite error (the `SQLITE_FULL`/`IOERR`/`NOMEM` class) aborts
+  the whole transaction under the batch's savepoints, the savepoint
+  rollback detects the dead transaction, skips the now-impossible
+  savepoint SQL (the original `sqlite3.Error` propagates instead of
+  `no such savepoint`), trims both deferred-op queues to their
+  batch-entry watermarks, and poisons the pass so the outermost exit
+  cannot commit a silent no-op and flush the aborted transaction's
+  filesystem mutations against resurrected rows.
+- `restore_database()` scans book directories at every depth (issue
+  #207, mirroring upstream's restore walk): a recognized book folder
+  stops the descent, a pattern-named directory without its OPF is
+  reported and still walked, so a valid nested book directory is
+  recovered to its original relative path instead of silently dropped
+  while apply reported zero failures. Duplicate ids and missing-OPF
+  folders keep surfacing.
+- `restore_database()` recovers the stored values of non-editable custom
+  columns (issue #208): the columns are staged editable so the OPF
+  replay's normal edit path accepts their values, and the stored
+  editability flags go back on the staged catalogue before it publishes,
+  keeping the live writer's refusal intact. Computed columns stay
+  excluded from stored-value recovery.
+- `NotesWriter.restore()` validates its input before displacing the live
+  sidecar (issue #205): a backup root or any directory without
+  `notes.db` raises `NotesSnapshotError` with the live sidecar
+  untouched, and the staged replacement is re-checked after the copy.
+- New regression net (issue #179): write-side path-traversal and
+  symlink-containment tests for the #93 guards across the book, cover,
+  format, original-format, and trash verbs, plus regression tests for
+  each fix above, in `tests/test_path_guards.py`, `tests/test_write.py`,
+  `tests/test_library.py`, and `tests/test_writenotes.py`.
+
 ## v2.17.0 (2026-12-19): Real book scoping for the annotation reindex
 
 - `WritableCalibreDB.reindex_annotations(book_ids)` now scopes the

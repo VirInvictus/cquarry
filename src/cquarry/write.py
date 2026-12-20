@@ -162,6 +162,13 @@ class WritableCalibreDB(
         # failure left its relayout/cover op queued and the batch's commit
         # executed it against resurrected rows.
         self._savepoint_stack: list[tuple[str, int, int]] = []
+        # The queue watermarks at the OUTERMOST batch() entry (issue #171):
+        # when SQLite auto-rolls back the whole transaction mid-batch, every
+        # savepoint dies and the queue entries queued since the batch began
+        # die with it, so both queues trim to these marks and the pass is
+        # poisoned instead of flushing against resurrected rows.
+        self._batch_queue_mark = 0
+        self._batch_swap_mark = 0
         # The duplicate-check candidate map (1.29.8, issue #26): one
         # snapshot of every data row keyed (format-upper, size) ->
         # [(book, name)], built on the first add_book probe and then

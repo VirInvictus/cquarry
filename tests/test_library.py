@@ -1,5 +1,6 @@
 """Native library lifecycle tests on disposable v28 catalogues."""
 
+import shutil
 import sqlite3
 import tempfile
 import unittest
@@ -86,6 +87,122 @@ class TestNativeLibrary(unittest.TestCase):
             self.assertEqual(
                 Path(db.get_format_path(book, "EPUB")).read_bytes(), b"fixture"
             )
+
+    def test_recovery_scans_nested_book_directories(self):
+        # Issue #207: the scan used to look at exactly two levels, so a
+        # valid book directory nested deeper was silently omitted from
+        # both the preview and the rebuilt catalogue (apply reported 0
+        # failures for a library missing whole books).
+        epub = self.root / "seed.epub"
+        epub.write_bytes(b"fixture")
+        second_epub = self.root / "second.epub"
+        second_epub.write_bytes(b"second fixture")
+        with WritableCalibreDB(self.source) as wdb:
+            first = wdb.add_book("Nested One", ["Shared Author"], formats=[epub])
+            second = wdb.add_book(
+                "Nested Two", ["Shared Author"], formats=[second_epub]
+            )
+            self.assertEqual(wdb.backup_metadata([first, second])["written"], [1, 2])
+        author_dir = self.source.parent / "Shared Author"
+        second_dir = author_dir / "Nested Two (2)"
+        nested = author_dir / "archive" / second_dir.name
+        nested.parent.mkdir()
+        second_dir.rename(nested)
+        # A pattern-shaped decoy without its OPF and a duplicated id keep
+        # surfacing while the walk continues past them.
+        decoy = author_dir / "No OPF (3)"
+        decoy.mkdir()
+        (decoy / "Nested Three.epub").write_bytes(b"fixture")
+        shutil.copytree(author_dir / "Nested One (1)", author_dir / "Duplicated (1)")
+        before = {
+            p.relative_to(self.source.parent): p.read_bytes()
+            for p in self.source.parent.rglob("*")
+            if p.is_file()
+        }
+        report = restore_database(self.source.parent, dry_run=True)
+        self.assertEqual(report["recoverable"], 1)
+        self.assertEqual(sorted(e["book_id"] for e in report["errors"]), [1, 1, 3])
+        self.assertEqual(
+            {
+                p.relative_to(self.source.parent): p.read_bytes()
+                for p in self.source.parent.rglob("*")
+                if p.is_file()
+            },
+            before,
+        )
+        self.source.write_bytes(b"damaged catalogue")
+        report = restore_database(self.source.parent)
+        self.assertEqual((report["restored"], report["failed"]), (1, 3))
+        with CalibreDB(self.source) as db:
+            self.assertIsNone(db.get_book(first))
+            row = db.get_book(second)
+            self.assertEqual(row["path"], "Shared Author/archive/Nested Two (2)")
+            self.assertEqual(
+                Path(db.get_format_path(second, "EPUB")).read_bytes(), b"second fixture"
+            )
+        # The retained backup is the damaged catalogue that prompted the
+        # recovery, byte for byte.
+        self.assertEqual(
+            Path(report["pre_restore_path"]).read_bytes(), b"damaged catalogue"
+        )
+
+    def test_recovery_keeps_non_editable_column_values(self):
+        # Issue #208: recovery recreated a non-editable column with its
+        # flag and then replayed the OPF through the edit path, which
+        # skips non-editable destinations -- the value was dropped while
+        # apply reported zero failed books.
+        lib = Path(
+            create_library(
+                self.root / "noneditable",
+                custom_columns=[
+                    {"label": "catalog", "name": "Catalog", "datatype": "text"}
+                ],
+            )
+        )
+        with WritableCalibreDB(lib) as wdb:
+            book = wdb.add_book("Kept Value", ["Test Author"])
+            wdb.set_custom_column(book, "catalog", "curated value")
+            wdb.set_custom_column_metadata("catalog", editable=False)
+            self.assertEqual(wdb.backup_metadata([book])["written"], [book])
+            wdb.write_metadata_db_prefs_backup()
+        with CalibreDB(lib) as db:
+            self.assertEqual(db.field(book, "#catalog"), "curated value")
+        lib.write_bytes(b"damaged catalogue")
+        report = restore_database(lib.parent)
+        self.assertEqual((report["restored"], report["failed"]), (1, 0))
+        self.assertEqual(report["custom_columns"], ["catalog"])
+        with CalibreDB(lib) as db:
+            self.assertEqual(db.field(book, "#catalog"), "curated value")
+            # get_custom_columns() is keyed by display name.
+            self.assertFalse(db.get_custom_columns()["Catalog"]["editable"])
+        # The published catalogue keeps the live writer's editability
+        # refusal for the same column.
+        with self.assertRaises(ValueError), WritableCalibreDB(lib) as wdb:
+            wdb.set_custom_column(book, "catalog", "live edit refused")
+
+    def test_recovery_descends_past_a_corrupt_opf_folder(self):
+        # Issue #207: the walk stops only inside a RECOGNIZED book folder.
+        # A pattern-shaped folder whose OPF exists but cannot be parsed is
+        # an error row that still gets walked, so a valid nested book
+        # beneath it stays recoverable.
+        epub = self.root / "seed.epub"
+        epub.write_bytes(b"fixture")
+        with WritableCalibreDB(self.source) as wdb:
+            inner = wdb.add_book("Inner Book", ["Nested Author"], formats=[epub])
+            self.assertEqual(wdb.backup_metadata([inner])["written"], [inner])
+        author_dir = self.source.parent / "Nested Author"
+        parent = author_dir / "Corrupt (5)"
+        parent.mkdir()
+        (parent / "metadata.opf").write_bytes(b"<not an opf>")
+        (author_dir / "Inner Book (1)").rename(parent / "Inner Book (1)")
+        self.source.write_bytes(b"damaged catalogue")
+        report = restore_database(self.source.parent)
+        self.assertEqual((report["restored"], report["failed"]), (1, 1))
+        self.assertEqual(sorted(e["book_id"] for e in report["errors"]), [5])
+        with CalibreDB(self.source) as db:
+            row = db.get_book(inner)
+            self.assertIsNotNone(row)
+            self.assertEqual(row["path"], "Nested Author/Corrupt (5)/Inner Book (1)")
 
     def test_reserved_label_refusal_and_legacy_rebuild_verbs(self):
         # Issue #146: creation is refused outright (upstream 9.21 parity).

@@ -84,6 +84,7 @@ Standing rules for any lane, unchanged by the reopen:
 | Notes-sidecar writer | Opt-in `cquarry.writenotes` tier: plan/snapshot/verify in stdlib, writes delegated through `calibre-debug` (#157) | 2026-12-18 | v2.15.0 |
 | Write-handle directory reader | `book_dir_path()` public book-directory reader on the write handle (#156) | 2026-12-19 | v2.16.0 |
 | Annotation reindex scoping | Real book scoping in `reindex_annotations` via the `*_docsize` presence oracle (#160) | 2026-12-19 | v2.17.0 |
+| Trash, batch, and recovery hotfixes | Trash symlink containment, auto-rollback poisoning, depth-full recovery scan, non-editable column value recovery, notes restore validation (#170, #171, #179, #205, #207, #208) | 2026-12-19 | v2.17.1 |
 
 ## The parity program (defined 2026-09-29)
 

@@ -629,10 +629,21 @@ class NotesWriter:
         removed only after the copy succeeds; a mid-copy failure puts
         the aside path in the error so the good copy is never lost
         unnamed.
-        """
+
+        A snapshot is validated BEFORE the live tree is displaced
+        (issue #205): it must be a directory holding ``notes.db``, the
+        one file every ``_make_snapshot`` product carries -- passing a
+        backup ROOT (which holds snapshot directories, not the sidecar)
+        raises instead of renaming the good sidecar aside and replacing
+        it with a directory that cannot answer a single note. The staged
+        replacement is re-checked after the copy for the same reason."""
         calnotes = os.path.join(self._library_dir, ".calnotes")
         if not os.path.isdir(snapshot_dir):
             raise NotesSnapshotError(f"Snapshot directory missing: {snapshot_dir}")
+        if not os.path.isfile(os.path.join(snapshot_dir, "notes.db")):
+            raise NotesSnapshotError(
+                f"Not a notes snapshot -- no notes.db inside: {snapshot_dir}"
+            )
         aside = f"{calnotes}.pre-restore-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}"
         try:
             if os.path.exists(calnotes):
@@ -656,6 +667,30 @@ class NotesWriter:
                 f"previous sidecar is preserved UNNAMED at {aside} -- "
                 f"move it back by hand: {exc}"
             ) from exc
+        if not os.path.isfile(os.path.join(calnotes, "notes.db")):
+            # The staged replacement cannot answer a note read; remove it
+            # and put the live sidecar back rather than leave the library
+            # notesless (the copy already succeeded, so the staged tree is
+            # whole and safe to drop whole).
+            with contextlib.suppress(OSError):
+                shutil.rmtree(calnotes)
+            if os.path.exists(aside) and not os.path.exists(calnotes):
+                try:
+                    os.rename(aside, calnotes)
+                except OSError as exc:
+                    raise NotesSnapshotError(
+                        f"Restore from {snapshot_dir} produced no notes.db; "
+                        f"the previous sidecar is preserved UNNAMED at "
+                        f"{aside} -- move it back by hand: {exc}"
+                    ) from exc
+                raise NotesSnapshotError(
+                    f"Restore from {snapshot_dir} produced no notes.db; "
+                    f"the live .calnotes/ was put back from {aside}"
+                )
+            raise NotesSnapshotError(
+                f"Restore from {snapshot_dir} produced no notes.db and "
+                f"there was no previous sidecar to put back"
+            )
         shutil.rmtree(aside, ignore_errors=True)
 
     # -- dispatch --
