@@ -117,6 +117,11 @@ class GenreDistribution(dict):
     REAL node's share -- the old behavior overwrote it with the synthetic
     bucket and lost the tag's share, which is exactly what ``.untagged``
     now carries instead.
+
+    Deprecation (issue #228, 2.19.0): the synthetic ``"untagged"`` mapping
+    key is scheduled for removal in 3.0.0. Read the synthetic share from
+    ``.untagged``; after the removal the mapping carries only real tag
+    paths (a literal ``untagged`` tag keeps its own node entry).
     """
 
     def __init__(

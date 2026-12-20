@@ -10,12 +10,12 @@ import threading
 import time
 import unittest
 
-from test_db_search_provider import TestReadApis
+import test_db_search_provider
 
 from cquarry.db import CalibreDB
 
 
-class TestRefreshBoundary(TestReadApis):
+class TestRefreshBoundary(test_db_search_provider.TestReadApis):
     """refresh(): the coherence boundary for long-lived holders (the :919
     sweep repro -- caches populate at different moments, so one connection
     contradicts itself after an external write)."""
@@ -457,3 +457,105 @@ class TestSnapshotGcFinalizer(unittest.TestCase):
         del db
         gc.collect()
         self.assertFalse(os.path.exists(tmp))
+
+
+class TestSidecarSnapshotGcFinalizer(unittest.TestCase):
+    """Issue #221: a lazily acquired sidecar snapshot must not outlive a
+    reader dropped without close() -- the #198 ownership model extended
+    to the FTS and notes sidecars."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.temp_dir, True)
+
+    def _sidecar_library(self, sidecar: str) -> None:
+        """A scratch library whose minimal FTS sidecar holds one known row."""
+        from cquarry.write import create_library
+
+        create_library(self.temp_dir)
+        conn = sqlite3.connect(sidecar)
+        conn.execute(
+            "CREATE TABLE books_text (book INTEGER, format TEXT, format_size INTEGER, "
+            "format_hash TEXT, searchable_text TEXT, text_size INTEGER, text_hash TEXT, "
+            "err_msg TEXT, timestamp TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO books_text (book, format, searchable_text) "
+            "VALUES (1, 'EPUB', 'known text')"
+        )
+        conn.commit()
+        conn.close()
+
+    def _lock_sidecar(self, sidecar: str, seconds: float):
+        """Hold BEGIN EXCLUSIVE on the sidecar in a subprocess for a short
+        window, returning once the lock is really held (the reader's own
+        probes race the subprocess start; the snapshot retry needs the
+        window to cover the 250 ms probe but release before the leash)."""
+        import subprocess
+        import sys
+
+        holder = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import sqlite3,time,sys;"
+                    "c=sqlite3.connect(sys.argv[1],isolation_level=None);"
+                    f"c.execute('BEGIN EXCLUSIVE');time.sleep({seconds});"
+                    "c.execute('COMMIT')"
+                ),
+                sidecar,
+            ]
+        )
+        self.addCleanup(holder.kill)
+        self.addCleanup(holder.wait)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            probe = sqlite3.connect(
+                "file:" + sidecar + "?mode=ro", uri=True, timeout=0.05
+            )
+            try:
+                probe.execute("SELECT 1 FROM books_text LIMIT 1")
+            except sqlite3.OperationalError:
+                return holder
+            finally:
+                probe.close()
+            time.sleep(0.05)
+        self.fail("the sidecar lock never settled")
+
+    def test_dropped_reader_removes_the_fts_snapshot_copy(self):
+        import gc
+
+        sidecar = os.path.join(self.temp_dir, "full-text-search.db")
+        self._sidecar_library(sidecar)
+        self._lock_sidecar(sidecar, 1.5)
+        db = CalibreDB(os.path.join(self.temp_dir, "metadata.db"))
+        row = db.get_book_text(1, "EPUB")
+        self.assertEqual(row["searchable_text"], "known text")
+        # Positive proof the snapshot exists before checking the cleanup.
+        tmp = db._fts_tmp_path
+        self.assertIsNotNone(tmp, "expected a lock-escape sidecar snapshot")
+        self.assertTrue(os.path.exists(tmp))
+        del db
+        gc.collect()
+        self.assertFalse(os.path.exists(tmp))
+
+    def test_refresh_and_close_recycle_reopened_sidecar_snapshots(self):
+        sidecar = os.path.join(self.temp_dir, "full-text-search.db")
+        self._sidecar_library(sidecar)
+        self._lock_sidecar(sidecar, 1.5)
+        db = CalibreDB(os.path.join(self.temp_dir, "metadata.db"))
+        self.assertIsNotNone(db.get_book_text(1, "EPUB"))
+        first = db._fts_tmp_path
+        self.assertIsNotNone(first)
+        self.assertTrue(os.path.exists(first))
+        db.refresh()
+        self.assertFalse(os.path.exists(first))
+        # A second lock window takes a fresh copy; explicit close removes it.
+        self._lock_sidecar(sidecar, 1.5)
+        self.assertIsNotNone(db.get_book_text(1, "EPUB"))
+        second = db._fts_tmp_path
+        self.assertIsNotNone(second)
+        self.assertNotEqual(first, second)
+        db.close()
+        self.assertFalse(os.path.exists(second))

@@ -42,6 +42,7 @@ __all__ = [
     "unpipe_author",
 ]
 
+import contextlib
 import functools
 import math
 import ntpath
@@ -52,6 +53,7 @@ import os
 # form; both compare before every real date).
 SENTINEL_DATE_PREFIXES = ("0101-01-01", "0100-01-01")
 import re
+import shutil
 import struct
 import sys
 import unicodedata
@@ -541,6 +543,41 @@ def _book_directory(library: str, book_path: str) -> str:
 
 def _book_file(library: str, book_path: str, filename: str) -> str:
     return _contained_path(_book_directory(library, book_path), filename)
+
+
+def _publish_no_clobber(source: str, target: str) -> None:
+    """Install one staged file at a verified-absent target, never clobbering.
+
+    The ``os.link`` fast path is atomic. Filesystems without hard links
+    (exFAT, SMB, FUSE -- issue #220, the publication cousins of #173's
+    format-write fallback) fall back to an exclusive-create copy: still
+    no-clobber, a late appearance at the target refuses through the "xb"
+    open, but visibility is not atomic against a concurrent creator."""
+    try:
+        os.link(source, target)
+    except FileExistsError:
+        raise
+    except OSError:
+        try:
+            with open(target, "xb") as output, open(source, "rb") as fin:
+                shutil.copyfileobj(fin, output, length=1024 * 1024)
+                output.flush()
+                os.fsync(output.fileno())
+            shutil.copystat(source, target)
+        except FileExistsError:
+            # A concurrent creator landed the target after the failed
+            # link (the exclusive open refused it): foreign, complete
+            # data the call never wrote -- re-raised without cleanup,
+            # exactly like the link arm above.
+            raise
+        except BaseException:
+            # A partial copy must never survive (the #220 review pass):
+            # callers register their compensation only after a clean
+            # return, so residue here would block the retry with a false
+            # collision -- and a recovery retry would back up the garbage.
+            with contextlib.suppress(OSError):
+                os.unlink(target)
+            raise
 
 
 def _format_file_path(directory: str, name: str, fmt: str) -> str:

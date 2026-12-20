@@ -424,6 +424,51 @@ class TestAddBook(_WriteSideFixture, unittest.TestCase):
                 wdb.conn.execute("UPDATE books SET path = 'Gamma (3)' WHERE id = 1")
                 self.assertTrue(wdb.book_dir_path(1).endswith("Gamma (3)"))
 
+    def test_add_book_refuses_occupied_directory(self):
+        # Issue #229: a directory already sitting at the computed book path
+        # is refused, never adopted -- the old absorb-and-register shape let
+        # a later rollback delete files the batch never created.
+        notes = Path(self.temp_dir, "Ann Leckie", "The Fifth Head of Data (3)")
+        notes.mkdir(parents=True)
+        kept = notes / "existing-notes.txt"
+        kept.write_bytes(b"pre-batch bytes")
+        with (
+            self._wdb() as wdb,
+            wdb.batch(),
+            self.assertRaisesRegex(ValueError, r"Book directory is already occupied"),
+        ):
+            wdb.add_book("The Fifth Head of Data", ["Ann Leckie"])
+        # The refusal fired inside the batch, so the pass rolled back: no
+        # row, and the pre-existing directory keeps its own bytes.
+        self.assertEqual(self._count("SELECT COUNT(*) FROM books WHERE id = 3"), 0)
+        self.assertTrue(notes.is_dir())
+        self.assertEqual(kept.read_bytes(), b"pre-batch bytes")
+        # Parity (the review pass): the dry run refuses the same predicted
+        # path -- a plan never contradicts its own apply.
+        with (
+            self._wdb() as wdb,
+            self.assertRaisesRegex(ValueError, r"Book directory is already occupied"),
+        ):
+            wdb.add_book("The Fifth Head of Data", ["Ann Leckie"], dry_run=True)
+        self.assertTrue(kept.read_bytes(), b"pre-batch bytes")
+
+    def test_add_book_occupied_refusal_rolls_back_earlier_siblings(self):
+        # The refusal composes with the batch like any pre-validation
+        # error: letting it escape the batch rolls the pass back and
+        # compensates the earlier sibling's batch-created directory away.
+        occupied = Path(self.temp_dir, "Zed A. Writer", "Occupied (4)")
+        occupied.mkdir(parents=True)
+        with (
+            self._wdb() as wdb,
+            self.assertRaisesRegex(ValueError, "already occupied"),
+            wdb.batch(),
+        ):
+            wdb.add_book("Survivor", ["Zed A. Writer"])
+            wdb.add_book("Occupied", ["Zed A. Writer"])
+        self.assertEqual(self._count("SELECT COUNT(*) FROM books"), 2)
+        self.assertFalse(Path(self.temp_dir, "Zed A. Writer", "Survivor (3)").exists())
+        self.assertTrue(occupied.is_dir())
+
     def test_add_book_merges_formats_with_explicit_target(self):
         epub = self._epub(b"first")
         pdf = Path(self.temp_dir, "source.pdf")
@@ -665,6 +710,123 @@ class TestAddBook(_WriteSideFixture, unittest.TestCase):
             self.assertEqual(
                 parse_opf(exported[0].destination.read_bytes())["title"], "The Sample"
             )
+
+    def test_export_publishes_without_hard_links(self):
+        # Issue #220: a destination volume without hard-link support used
+        # to refuse the whole export after planning succeeded (errno 95).
+        # The no-clobber copy fallback publishes instead, and the staging
+        # temp directories leave no residue.
+        import errno
+        from unittest import mock
+
+        from cquarry.export import export_books
+
+        with self._wdb() as wdb:
+            book_id = wdb.add_book(
+                "The Sample", ["Named Author"], formats=[self._epub()]
+            )
+        with tempfile.TemporaryDirectory() as output:
+            with (
+                CalibreDB(self.db_path) as db,
+                mock.patch(
+                    "os.link",
+                    side_effect=OSError(errno.EOPNOTSUPP, "hard links unavailable"),
+                ),
+            ):
+                exported = export_books(db, [book_id], output, template="{title}")
+            self.assertEqual(len(exported), 2)
+            self.assertTrue(Path(output, "The Sample.opf").is_file())
+            self.assertTrue(Path(output, "The Sample.epub").is_file())
+            self.assertEqual(
+                Path(output, "The Sample.epub").read_bytes(), b"EPUBPAYLOAD"
+            )
+            self.assertEqual(
+                [p.name for p in Path(output).rglob("*") if p.is_dir()], []
+            )
+
+    def test_export_plans_unicode_names_within_component_budget(self):
+        # Issue #230: a CJK title of 90 characters encodes to ~270 bytes,
+        # past the common 255-byte component limit; the old 100-CHARACTER
+        # cap let planning succeed and the write fail with ENAMETOOLONG.
+        # Generated names now fit the destination's byte budget with the
+        # extension intact.
+        from cquarry.export import export_books, plan_export
+
+        with self._wdb() as wdb:
+            book_id = wdb.add_book("文" * 90, ["作者"], formats=[self._epub()])
+        with tempfile.TemporaryDirectory() as output, CalibreDB(self.db_path) as db:
+            exported = plan_export(
+                db, [book_id], output, template="{title}", asciiize=False
+            )
+            names = [entry.destination.name for entry in exported]
+            for name in names:
+                self.assertLessEqual(len(name.encode("utf-8")), 255)
+            opf_name = next(name for name in names if name.endswith(".opf"))
+            self.assertTrue(opf_name.endswith(".opf"))
+            written = export_books(
+                db, [book_id], output, template="{title}", asciiize=False
+            )
+            self.assertEqual(len(written), len(exported))
+            for entry in written:
+                self.assertTrue(entry.destination.is_file())
+
+    def test_export_truncation_collision_refuses_in_planning(self):
+        # Issue #230: titles that only differ past the byte cut plan to
+        # the same destinations; the collision must surface in planning,
+        # before anything is written.
+        from cquarry.export import export_books
+
+        with self._wdb() as wdb:
+            wdb.add_book("文" * 90 + "甲", ["作者"], formats=[self._epub()])
+            wdb.add_book(
+                "文" * 90 + "乙", ["作者"], formats=[self._epub(payload=b"other")]
+            )
+        with tempfile.TemporaryDirectory() as output, CalibreDB(self.db_path) as db:
+            with self.assertRaises(FileExistsError):
+                export_books(db, [3, 4], output, template="{title}", asciiize=False)
+            self.assertEqual(list(Path(output).iterdir()), [])
+
+    def test_export_budget_probe_walks_to_an_existing_ancestor(self):
+        # The #230 review pass: a fresh destination does not exist yet, so
+        # the PC_NAME_MAX probe must answer from the nearest existing
+        # ancestor rather than silently degrading to the fallback.
+        import os as _os
+        from unittest import mock as _mock
+
+        from cquarry.export import _component_budget
+
+        with tempfile.TemporaryDirectory() as base:
+            fresh = Path(base, "not-yet", "dest")
+            seen = []
+            real_conf = _os.pathconf
+            with _mock.patch(
+                "os.pathconf",
+                lambda p, n: seen.append(_os.fspath(p)) or real_conf(p, n),
+            ):
+                budget = _component_budget(fresh)
+            self.assertGreater(budget, 0)
+            self.assertEqual(seen, [base])
+
+    def test_export_reports_oversized_extra_names_in_planning(self):
+        # The #230 review pass: caller-supplied extra names are preserved,
+        # never fitted; one that cannot fit the destination's budget is
+        # reported before any write begins.
+        from unittest import mock
+
+        from cquarry.export import plan_export
+
+        with self._wdb() as wdb:
+            book_id = wdb.add_book("With Extras", ["Author"])
+            data_dir = Path(wdb.book_dir_path(book_id), "data")
+            data_dir.mkdir()
+            (data_dir / ("x" * 100)).write_bytes(b"payload")
+        with tempfile.TemporaryDirectory() as output, CalibreDB(self.db_path) as db:
+            with (
+                mock.patch("cquarry.export._component_budget", return_value=64),
+                self.assertRaisesRegex(ValueError, "component limit"),
+            ):
+                plan_export(db, [book_id], output, template="{title}")
+            self.assertEqual(list(Path(output).iterdir()), [])
 
     def test_trash_round_trip_keeps_changed_custom_metadata_and_annotations(self):
         from cquarry.opf import parse_opf
@@ -1114,18 +1276,25 @@ class TestAddBook(_WriteSideFixture, unittest.TestCase):
         )
 
     def test_add_book_failure_removes_rows_and_directory(self):
-        # A directory squatting on the format-file path makes the atomic
-        # replace fail AFTER the row was inserted: the batch must undo the
-        # SQL and the tracked rmtree must take the whole directory (and the
-        # squatter) with it.
+        # A format placement failing AFTER the row was inserted must undo
+        # the SQL and take the created directory with it. (Issue #229: the
+        # old squatter-on-the-destination construction is now refused
+        # outright -- an occupied book directory never reaches placement
+        # -- so the failure arm is exercised at the placement primitive.)
+        from unittest import mock
+
+        import cquarry._write_books as write_books
+
         book_dir = os.path.join(
             self.temp_dir, "Ann Leckie", "The Fifth Head of Data (3)"
         )
-        squatter = os.path.join(book_dir, "The Fifth Head of Data - Ann Leckie.epub")
-        os.makedirs(squatter)
-        with open(os.path.join(squatter, "sentinel.txt"), "w") as f:
-            f.write("planted")
-        with self._wdb() as wdb, self.assertRaises(OSError):
+        with (
+            self._wdb() as wdb,
+            self.assertRaises(OSError),
+            mock.patch.object(
+                write_books, "_place_stream", side_effect=OSError(95, "injected")
+            ),
+        ):
             wdb.add_book(
                 "The Fifth Head of Data", ["Ann Leckie"], formats=[self._epub()]
             )
@@ -1140,10 +1309,19 @@ class TestAddBook(_WriteSideFixture, unittest.TestCase):
         # its files (inner compensation) while the outer batch undoes the
         # SQL. An outer failure AFTER a successful add is the documented
         # orphan window instead (the risks note in the roadmap).
+        from unittest import mock
+
+        import cquarry._write_books as write_books
+
         book_dir = os.path.join(self.temp_dir, "Ann Leckie", "Doomed (3)")
-        squatter = os.path.join(book_dir, "Doomed - Ann Leckie.epub")
-        os.makedirs(squatter)
-        with self._wdb() as wdb, self.assertRaises(OSError), wdb.batch():
+        with (
+            self._wdb() as wdb,
+            self.assertRaises(OSError),
+            wdb.batch(),
+            mock.patch.object(
+                write_books, "_place_stream", side_effect=OSError(95, "injected")
+            ),
+        ):
             wdb.add_book("Doomed", ["Ann Leckie"], formats=[self._epub()])
         self.assertEqual(self._count("SELECT COUNT(*) FROM books"), 2)
         self.assertEqual(self._count("SELECT COUNT(*) FROM authors"), 1)
@@ -1154,12 +1332,22 @@ class TestAddBook(_WriteSideFixture, unittest.TestCase):
         # Two books in one shared batch; the second one fails on its format
         # placement. The SQL rollback used to strand the FIRST book's
         # directory on disk as an orphan that looks like a real book while
-        # no row points at it; the outermost failed exit now removes every
+        # no row points at it; the outermost failed exit removes every
         # directory created inside the pass.
+        from unittest import mock
+
+        import cquarry._write_books as write_books
+
         kept_dir = os.path.join(self.temp_dir, "Ann Leckie", "Kept (3)")
         doomed_dir = os.path.join(self.temp_dir, "Ann Leckie", "Doomed (4)")
-        os.makedirs(os.path.join(doomed_dir, "Doomed - Ann Leckie.epub"))
-        with self._wdb() as wdb, self.assertRaises(OSError), wdb.batch():
+        with (
+            self._wdb() as wdb,
+            self.assertRaises(OSError),
+            wdb.batch(),
+            mock.patch.object(
+                write_books, "_place_stream", side_effect=OSError(95, "injected")
+            ),
+        ):
             wdb.add_book("Kept", ["Ann Leckie"])
             wdb.add_book("Doomed", ["Ann Leckie"], formats=[self._epub()])
         self.assertEqual(self._count("SELECT COUNT(*) FROM books"), 2)
@@ -3997,12 +4185,11 @@ class TestWriteValidationGaps(unittest.TestCase):
             conn.commit()
             conn.close()
             self.assertTrue(wdb.update_path(book))
-            self.assertEqual(
-                sqlite3.connect(self.db_path)
-                .execute("SELECT path FROM books WHERE id=?", (book,))
-                .fetchone()[0],
-                f"Author/Deep Book ({book})",
-            )
+            with contextlib.closing(sqlite3.connect(self.db_path)) as conn:
+                stored = conn.execute(
+                    "SELECT path FROM books WHERE id=?", (book,)
+                ).fetchone()[0]
+            self.assertEqual(stored, f"Author/Deep Book ({book})")
             self.assertTrue(os.path.isfile(wdb.catalogued_format_path(book, "EPUB")))
             self.assertFalse(os.path.exists(old_dir))
             # Traversal rows stay refused.
@@ -4029,11 +4216,8 @@ class TestWriteValidationGaps(unittest.TestCase):
             self.assertEqual(plan["tags"], ["SciFi", "A B"])
             book = wdb.add_book("T2", ["A"], tags=["  SciFi  ", "", "A  B"])
             self.assertIsNotNone(book)
-        stored = (
-            sqlite3.connect(self.db_path)
-            .execute("SELECT name FROM tags ORDER BY name")
-            .fetchall()
-        )
+        with contextlib.closing(sqlite3.connect(self.db_path)) as conn:
+            stored = conn.execute("SELECT name FROM tags ORDER BY name").fetchall()
         self.assertEqual([r[0] for r in stored], ["A B", "SciFi"])
 
     def test_dossier_guards_poisoned_rows(self):

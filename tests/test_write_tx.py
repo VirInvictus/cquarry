@@ -1,10 +1,10 @@
 """WritableCalibreDB write_tx tests (split from tests/test_write.py, issue #166; method names kept)."""
 
+import test_write_entities
 from _write_fixtures import (
     _BATCH3_SCHEMA,
     _JPEG_1295,
 )
-from test_write_entities import TestMetadataDirtied
 
 """Tests for the opt-in write module (cquarry.write).
 
@@ -13,6 +13,7 @@ a real Calibre library: books_insert_trg calls the title_sort() and uuid4()
 SQL functions, which only exist after register_udfs().
 """
 
+import contextlib
 import os
 import shutil
 import sqlite3
@@ -27,7 +28,7 @@ from cquarry.write import (
 )
 
 
-class TestRollbackOnBaseException(TestMetadataDirtied):
+class TestRollbackOnBaseException(test_write_entities.TestMetadataDirtied):
     """The commit window: BaseException mid-write must not commit a torn edit.
 
     Setters used to self-heal only on ``Exception`` and ``__exit__`` committed
@@ -1073,11 +1074,10 @@ class TestBatchAutoRollbackPoisoning(unittest.TestCase):
         return AutoRollbackConn(real)
 
     def _assert_pre_batch_state(self, db_path, book_id, old_dir):
-        row = (
-            sqlite3.connect(db_path)
-            .execute("SELECT title, path FROM books WHERE id=?", (book_id,))
-            .fetchone()
-        )
+        with contextlib.closing(sqlite3.connect(db_path)) as conn:
+            row = conn.execute(
+                "SELECT title, path FROM books WHERE id=?", (book_id,)
+            ).fetchone()
         self.assertEqual(row[0], "Original Title")
         self.assertTrue(os.path.isdir(old_dir))
         self.assertFalse(
@@ -1146,9 +1146,8 @@ class TestBatchAutoRollbackPoisoning(unittest.TestCase):
                 self.assertTrue(wdb._batch_poisoned)
                 self.assertEqual(wdb._savepoint_stack, [])
             self.assertEqual(wdb._pending_post_commit, [])
-        row = (
-            sqlite3.connect(self.db_path)
-            .execute("SELECT title FROM books WHERE id=?", (self.book_id,))
-            .fetchone()
-        )
+        with contextlib.closing(sqlite3.connect(self.db_path)) as conn:
+            row = conn.execute(
+                "SELECT title FROM books WHERE id=?", (self.book_id,)
+            ).fetchone()
         self.assertEqual(row[0], "Original Title")

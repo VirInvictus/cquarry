@@ -146,6 +146,106 @@ class TestNativeLibrary(unittest.TestCase):
             Path(report["pre_restore_path"]).read_bytes(), b"damaged catalogue"
         )
 
+    def test_recovery_decoy_id_does_not_block_valid_book(self):
+        # Issue #219: an empty folder sharing a book's ID used to claim the
+        # recovery slot before any OPF validation, so the real book with
+        # that suffix was reported as a duplicate and dropped from the
+        # rebuilt catalogue. ID ownership now belongs to a validated
+        # candidate regardless of scan order; the decoy keeps its own
+        # scan error.
+        epub = self.root / "seed.epub"
+        epub.write_bytes(b"fixture")
+        second_epub = self.root / "second.epub"
+        second_epub.write_bytes(b"second fixture")
+        with WritableCalibreDB(self.source) as wdb:
+            first = wdb.add_book("Book A", ["Author"], formats=[epub])
+            second = wdb.add_book("Book B", ["Author"], formats=[second_epub])
+            self.assertEqual(wdb.backup_metadata([first, second])["written"], [1, 2])
+        decoy = self.source.parent / "Author" / f"Z Empty ({first})"
+        decoy.mkdir()
+        report = restore_database(self.source.parent, dry_run=True)
+        self.assertEqual(report["recoverable"], 2)
+        self.assertEqual(
+            sorted((e["book_id"], e["error"]) for e in report["errors"]),
+            [(first, "Book directory has no metadata.opf")],
+        )
+        self.source.write_bytes(b"damaged catalogue")
+        report = restore_database(self.source.parent)
+        self.assertEqual((report["restored"], report["failed"]), (2, 1))
+        with CalibreDB(self.source) as db:
+            self.assertEqual(db.get_book(first)["title"], "Book A")
+            self.assertEqual(db.get_book(second)["title"], "Book B")
+
+    def test_recovery_reports_conflicting_entity_links(self):
+        # Issue #224: backups carrying different nonempty links for one
+        # shared entity used to resolve silently by folder scan order.
+        # Preview and apply now report the conflict and agree with the
+        # installed winner; the first-wins selection policy is unchanged.
+        epub = self.root / "seed.epub"
+        epub.write_bytes(b"fixture")
+        with WritableCalibreDB(self.source) as wdb:
+            earlier = wdb.add_book(
+                "A Earlier", ["Author"], tags=["Shared"], formats=[epub]
+            )
+            later = wdb.add_book("Z Later", ["Author"], tags=["Shared"])
+            wdb.set_link_map("tags", {"Shared": "https://example.org/old"})
+            wdb.backup_metadata([earlier])
+            wdb.set_link_map("tags", {"Shared": "https://example.org/new"})
+            wdb.backup_metadata([later])
+        self.source.write_bytes(b"damaged catalogue")
+        preview = restore_database(self.source.parent, dry_run=True)
+        self.assertEqual(len(preview["conflicts"]), 1)
+        row = preview["conflicts"][0]
+        self.assertEqual((row["kind"], row["name"]), ("tags", "Shared"))
+        self.assertEqual(
+            set(row["values"]),
+            {"https://example.org/old", "https://example.org/new"},
+        )
+        self.assertEqual(row["selected"], row["values"][0])
+        self.assertEqual(len(row["book_ids"]), 2)
+        report = restore_database(self.source.parent)
+        self.assertEqual((report["restored"], report["failed"]), (2, 0))
+        self.assertEqual(preview["conflicts"], report["conflicts"])
+        with CalibreDB(self.source) as db:
+            installed = db.conn.execute(
+                "SELECT link FROM tags WHERE name = 'Shared'"
+            ).fetchone()[0]
+        self.assertEqual(installed, row["selected"])
+
+    def test_lifecycle_publishes_without_hard_links(self):
+        # Issue #220: create/clone/restore publication went through
+        # os.link and refused whole operations on volumes without hard
+        # links despite usable space and write access (#173 fixed the
+        # format-write cousins). The no-clobber copy fallback publishes
+        # instead, with the staged-backup rule intact for recovery.
+        import errno
+        from unittest import mock
+
+        with mock.patch(
+            "os.link",
+            side_effect=OSError(errno.EOPNOTSUPP, "hard links unavailable"),
+        ):
+            created = Path(
+                create_library(
+                    self.root / "nolink", prefs={"new_book_tags": ["Default"]}
+                )
+            )
+            self.assertTrue(created.is_file())
+            with CalibreDB(created) as source:
+                cloned = Path(clone_library(source, self.root / "nolink-copy"))
+            self.assertTrue(cloned.is_file())
+            epub = self.root / "seed.epub"
+            epub.write_bytes(b"fixture")
+            with WritableCalibreDB(created) as wdb:
+                book = wdb.add_book("Recovered", ["Author"], formats=[epub])
+                wdb.backup_metadata([book])
+            created.write_bytes(b"damaged catalogue")
+            report = restore_database(created.parent)
+        self.assertEqual((report["restored"], report["failed"]), (1, 0))
+        self.assertTrue(Path(report["pre_restore_path"]).is_file())
+        with CalibreDB(created) as db:
+            self.assertEqual(db.count_books(), 1)
+
     def test_recovery_keeps_non_editable_column_values(self):
         # Issue #208: recovery recreated a non-editable column with its
         # flag and then replayed the OPF through the edit path, which
