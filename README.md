@@ -11,6 +11,8 @@
 
 This library powers [CalibreQuarry](https://github.com/VirInvictus/CalibreQuarry) (CLI/TUI), [Hermitage](https://github.com/VirInvictus/Hermitage) (GTK4 gallery), [Carrel-calibre-web](https://github.com/VirInvictus/Carrel-calibre-web) (web reader), and [bindery-cli](https://github.com/VirInvictus/bindery-cli) (EPUB repair & audit). By centralizing the search grammar parser and metadata access, cquarry evaluates virtual library definitions and search queries consistently across frontends.
 
+Not sure which of these a job needs? [Which Calibre tool do I need?](https://virinvictus.github.io/calibre-tools/) compares them.
+
 ## Installation
 
 Requires Python 3.14 or newer. In a virtual environment:
