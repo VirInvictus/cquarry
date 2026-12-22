@@ -233,3 +233,41 @@ class TestConversionOptionsPayload(unittest.TestCase):
         wdb = WritableCalibreDB(self.db_path)
         self.assertIsNone(wdb.conversion_options_payload(1, "EVIL"))
         wdb.close()
+
+
+class TestSavedSearchCaseCollisions(unittest.TestCase):
+    """Issue #251: the engine resolves saved-search names
+    case-insensitively, so an add re-cases the existing entry instead of
+    shadowing it, and a rename onto a case-variant of a DIFFERENT entry
+    is the same overwrite refusal."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.temp_dir, True)
+        lib = os.path.join(self.temp_dir, "lib")
+        os.makedirs(lib)
+        from cquarry.write import create_library
+
+        create_library(lib)
+        self.db_path = os.path.join(lib, "metadata.db")
+
+    def test_add_re_cases_instead_of_shadowing(self):
+        from cquarry.db import CalibreDB
+        from cquarry.write import WritableCalibreDB
+
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.saved_search_add("MySearch", "tags:SF")
+            wdb.saved_search_add("mysearch", "tags:Fantasy")
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(db.get_saved_searches(), {"mysearch": "tags:Fantasy"})
+
+    def test_rename_onto_case_variant_of_another_entry_refuses(self):
+        from cquarry.write import WritableCalibreDB
+
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.saved_search_add("Alpha", "tags:A")
+            wdb.saved_search_add("Beta", "tags:B")
+            with self.assertRaises(ValueError):
+                wdb.saved_search_rename("Alpha", "beta")
+            # A case-only re-case of the SAME entry stays allowed.
+            self.assertTrue(wdb.saved_search_rename("Alpha", "ALPHA"))

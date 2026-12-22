@@ -912,6 +912,13 @@ class _PrefsMixin:
         with self._write_tx():
             searches = self._read_pref_map("saved_searches")
             updated = dict(searches)
+            # The engine resolves saved-search names case-insensitively,
+            # so a case-variant spelling REPLACES the existing entry
+            # (re-casing it) instead of shadowing it (issue #251, the
+            # virtual_library_add rule).
+            stored = next((n for n in searches if n.lower() == name.lower()), None)
+            if stored is not None and stored != name:
+                del updated[stored]
             updated[name] = expression
             if validate:
                 seen = frozenset(
@@ -920,7 +927,11 @@ class _PrefsMixin:
                 self._validate_search_expression(
                     expression, ss_override=updated, initial_seen=seen
                 )
-            if searches.get(name) == expression:
+            if (
+                stored is not None
+                and stored == name
+                and searches.get(name) == expression
+            ):
                 return False
             self.conn.execute(
                 "INSERT OR REPLACE INTO preferences(key, val) VALUES (?, ?)",
@@ -973,7 +984,13 @@ class _PrefsMixin:
                     raise ValueError(f"No saved search named {old_name!r}")
             if stored == new_name:
                 return False
-            if new_name in searches:
+            # The collision probe folds case (issue #251): a rename onto
+            # a case-variant of a DIFFERENT entry is the same overwrite
+            # refusal, while re-casing the entry itself stays allowed.
+            existing = next(
+                (n for n in searches if n.lower() == new_name.lower()), None
+            )
+            if existing is not None and existing != stored:
                 raise ValueError(
                     f"A saved search named {new_name!r} already exists; "
                     "renaming would overwrite it (upstream does overwrite; "

@@ -92,6 +92,7 @@ Standing rules for any lane, unchanged by the reopen:
 | Notes snapshot and restore safety | Typed runner failures with rollback, unique backups, staged restore, and resource path checks (#241) | 2026-12-22 | v2.19.1 |
 | Read-path grammar and template fixes | Hierarchy-component genre parenting and contains agreement, identifier-node expression honesty, safe_regex alternation/class/comment coverage plus stored-body screening, export template splitting with ordered component guards and casefold labels, quoted-paren/sentinel/list_union template edges, packaging metadata (#235, #237, #245-#247, #249, #252) | 2026-12-22 | v2.19.2 |
 | OPF round-trip and recovery integrity | XML 1.0 sanitization, language-less round-trip, custom-column key normalization and restore extras guards, batch-queue trash-OPF and duplicate-probe path resolution, restore unsafe-stem skip with create_library backup honesty, trash symlink refusal, v28-strict fixtures with the latent BINARY-probe re-case fix and negative-test fill (#238, #243, #244, #248, #255) | 2026-12-22 | v2.19.3 |
+| Write-edge value and preview parity fixes | Custom-series re-case index preservation with numeric bool/non-finite refusals and merge renumbering, identifier stringification with saved-search case-collision rules, notes verification plan-awareness (combined plans, image-only notes, bool and contradictory directives), and dry-run disk-preflight parity (#242, #250, #251, #253) | 2026-12-22 | v2.19.4 |
 
 ## The parity program (defined 2026-09-29)
 

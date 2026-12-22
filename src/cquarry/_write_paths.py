@@ -453,6 +453,25 @@ class _PathsMixin:
                 (old_rel, new_rel, book_id),
             ).fetchone():
                 raise ValueError(f"Book directory is already occupied: {new_rel}")
+        if repair:
+            # Disk preflight (issue #253): the same occupation and
+            # missing-source refusals _PathRepair.install raises, checked
+            # read-only at plan time, so a dry run never reports a move
+            # the apply would refuse. Pathless books are covered too: a
+            # blanked path with catalogued formats raises the same
+            # missing-source refusal at install (the read side's own
+            # escape guard produces exactly that shape, issue #143).
+            repair_root = os.path.dirname(self.db_path)
+            old_dir = Path(_book_directory(repair_root, old_rel)) if old_rel else None
+            new_dir = Path(_book_directory(repair_root, new_rel))
+            if os.path.lexists(new_dir) and (
+                old_dir is None or not old_dir.exists() or not old_dir.samefile(new_dir)
+            ):
+                raise ValueError(f"Book directory is already occupied: {new_dir}")
+            if (old_dir is None or not old_dir.is_dir()) and (
+                formats or (old_dir is not None and os.path.lexists(old_dir))
+            ):
+                raise ValueError(f"Book directory is missing or invalid: {old_dir}")
         self._relayout_directories(old_rel, new_rel, renames, new_stem)
         # Update the rows in the transaction, so a failed pass rolls them back.
         self.conn.execute("UPDATE books SET path = ? WHERE id = ?", (new_rel, book_id))

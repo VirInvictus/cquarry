@@ -164,3 +164,90 @@ class TestDryRunGuards(unittest.TestCase):
             wdb.dry_run(),
         ):
             pass
+
+
+class TestPreviewLivePreflightParity(unittest.TestCase):
+    """Issue #253: the preview refuses the disk preconditions the live
+    verbs refuse, before reporting a plan."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.temp_dir, True)
+        lib = os.path.join(self.temp_dir, "lib")
+        os.makedirs(lib)
+        create_library(lib)
+        self.lib = lib
+        self.db_path = os.path.join(lib, "metadata.db")
+
+    def test_dry_run_update_path_refuses_occupied_destination(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            bid = wdb.add_book("Old Title", ["Alice"])
+            wrong = os.path.join(self.lib, "Alice", "Wrong Dir (1)")
+            os.rename(os.path.join(self.lib, "Alice", "Old Title (1)"), wrong)
+            os.makedirs(os.path.join(self.lib, "Alice", "Old Title (1)"))
+            wdb.conn.execute(
+                "UPDATE books SET path = 'Alice/Wrong Dir (1)' WHERE id = ?",
+                (bid,),
+            )
+            wdb.conn.commit()
+            with self.assertRaises(ValueError), wdb.dry_run() as (preview, _plan):
+                preview.update_path(bid)
+
+    def test_dry_run_trash_refuses_symlinked_calthrash(self):
+        outside = os.path.join(self.temp_dir, "outside")
+        os.makedirs(outside)
+        os.symlink(outside, os.path.join(self.lib, ".caltrash"))
+        with WritableCalibreDB(self.db_path) as wdb:
+            bid = wdb.add_book("Book", ["Alice"])
+            with self.assertRaises(ValueError), wdb.dry_run() as (preview, _plan):
+                preview.remove_book(bid, delete_files="trash")
+
+    def test_automerge_dry_run_refuses_invalid_format_code(self):
+        # The live loop's format-code validation runs at plan time too
+        # (issue #253 review fix): a plan must not carry ORIGINAL_-prefixed
+        # work the apply refuses.
+        bad = os.path.join(self.temp_dir, "x.ORIGINAL_EPUB")
+        with open(bad, "wb") as handle:
+            handle.write(b"PK")
+        with WritableCalibreDB(self.db_path) as wdb:
+            bid = wdb.add_book("Book", ["Alice"])
+            with self.assertRaises(ValueError):
+                wdb.add_book(
+                    "Book",
+                    ["Alice"],
+                    formats=[bad],
+                    automerge="overwrite",
+                    merge_into=bid,
+                    dry_run=True,
+                )
+
+    def test_dry_run_update_path_refuses_pathless_book_with_formats(self):
+        # A blanked path holding catalogued formats raises the same
+        # missing-source refusal install raises, at plan time (issue
+        # #253 review fix; the read side's escape guard produces the
+        # shape).
+        source = os.path.join(self.temp_dir, "b.epub")
+        with open(source, "wb") as handle:
+            handle.write(b"PK")
+        with WritableCalibreDB(self.db_path) as wdb:
+            bid = wdb.add_book("Book", ["Alice"], formats=[source])
+            wdb.conn.execute("UPDATE books SET path = '' WHERE id = ?", (bid,))
+            wdb.conn.commit()
+            with self.assertRaises(ValueError), wdb.dry_run() as (preview, _plan):
+                preview.update_path(bid)
+
+    def test_automerge_dry_run_refuses_empty_source(self):
+        empty = os.path.join(self.temp_dir, "empty.epub")
+        with open(empty, "wb"):
+            pass
+        with WritableCalibreDB(self.db_path) as wdb:
+            bid = wdb.add_book("Book", ["Alice"])
+            with self.assertRaises(ValueError):
+                wdb.add_book(
+                    "Book",
+                    ["Alice"],
+                    formats=[empty],
+                    automerge="overwrite",
+                    merge_into=bid,
+                    dry_run=True,
+                )

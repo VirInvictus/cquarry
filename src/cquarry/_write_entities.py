@@ -17,7 +17,15 @@ def _clean_identifier(id_type: str, value: str | None) -> tuple[str, str | None]
     id_type = (id_type or "").lower().replace(":", "").replace(",", "").strip()
     if not id_type:
         raise ValueError("Identifier type must not be empty")
-    return id_type, value.strip().replace(",", "|") if isinstance(value, str) else value
+    if value is None:
+        return id_type, None
+    if isinstance(value, bool):
+        raise TypeError("Identifier value must not be a bool")
+    # The column stores TEXT, and the falsy-delete probe treats "" and
+    # None as removal (issue #251): a raw 0 used to delete the row
+    # instead of storing "0", and a raw 123 never no-opped against the
+    # stored "123" because "123" != 123.
+    return id_type, str(value).strip().replace(",", "|")
 
 
 class _EntitiesMixin:

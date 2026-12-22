@@ -374,6 +374,61 @@ class _BooksMixin:
             for change in self._pending_file_changes
         )
 
+    def _preflight_format_install(self, book_id: int, fmt: str, source: str) -> None:
+        """The read-only half of add_format_file's refusals (issue #253).
+
+        Dry-run plans run this instead of the verb itself: the layout
+        work, source-file, pathless-destination, and untracked-target
+        preconditions surface at plan time without touching disk or
+        rows. The catalogued-replacement path (an existing format row)
+        needs no disk preflight here -- replace_format_file's own
+        validation runs live and the dry run's `replaces` flag already
+        names it.
+        """
+        fmt = fmt.strip().upper()
+        # The same format-code validation add_format_file applies
+        # (issue #253 review): a plan must not carry a code the live
+        # loop refuses.
+        if not fmt or not fmt.replace("_", "").isalnum() or fmt.startswith("ORIGINAL_"):
+            raise ValueError(f"Invalid format: {fmt!r}")
+        if self._has_deferred_layout_work(book_id, fmt) or any(
+            isinstance(change, _PathRepair) and change.book_id == book_id
+            for change in self._pending_file_changes
+        ):
+            raise ValueError("Add the format in a separate batch from file layout work")
+        source_path = Path(source).resolve(strict=True)
+        if not source_path.is_file() or not source_path.stat().st_size:
+            raise ValueError(f"Source must be a nonempty regular file: {source}")
+        book = self.conn.execute(
+            "SELECT path, title FROM books WHERE id = ?", (book_id,)
+        ).fetchone()
+        if book is None:
+            raise ValueError(f"Book {book_id} not found")
+        author = self._first_author_name(book_id)
+        relpath = book["path"]
+        if not relpath:
+            relpath = construct_book_path(book["title"], [author], book_id)
+        directory = _book_directory(os.fspath(Path(self.db_path).parent), relpath)
+        if not book["path"] and os.path.exists(directory):
+            raise ValueError(f"Book directory already exists: {directory}")
+        catalogued = self.conn.execute(
+            "SELECT COUNT(*) FROM data WHERE book = ? AND upper(format) = ?",
+            (book_id, fmt),
+        ).fetchone()[0]
+        if not catalogued:
+            stem = self.conn.execute(
+                "SELECT name FROM data WHERE book = ? AND name != '' ORDER BY id LIMIT 1",
+                (book_id,),
+            ).fetchone()
+            name = (
+                stem["name"]
+                if stem
+                else _construct_file_name(book["title"], author, len(fmt) + 1)
+            )
+            target = _format_file_path(directory, name, fmt)
+            if os.path.lexists(target):
+                raise ValueError(f"Untracked file occupies the format path: {target}")
+
     def add_format_file(
         self,
         book_id: int,
@@ -1276,6 +1331,12 @@ class _BooksMixin:
                         if fmt not in registered or automerge == "overwrite"
                     ]
                     if dry_run:
+                        # Preview/live parity (issue #253): the
+                        # add_format_file preconditions the live loop
+                        # below would hit, checked read-only so the
+                        # plan never describes work the apply refuses.
+                        for fmt, src in selected:
+                            self._preflight_format_install(merge_into, fmt, src)
                         return {
                             "dry_run": True,
                             "merge_into": merge_into,
@@ -1943,6 +2004,15 @@ class _BooksMixin:
             if self._has_pending_format_swap(book_id):
                 raise ValueError(
                     "Remove the book in a separate batch from its format replacement"
+                )
+            if delete_files == "trash":
+                # Containment probe at plan time (issue #253): the same
+                # refusal the post-commit trash move raises when
+                # .caltrash/b is a symlink, surfaced before the rows go
+                # so a dry run never reports a trash op the apply would
+                # refuse.
+                _contained_path(
+                    os.path.dirname(self.db_path), self._TRASH_DIR_NAME, "b"
                 )
             # Capture the directory before the cascade: the row (and its
             # path) must exist to resolve it, and the fs step only runs

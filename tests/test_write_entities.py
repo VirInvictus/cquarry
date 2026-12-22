@@ -744,3 +744,34 @@ class TestVirtualLibraryCrudAndValidation(unittest.TestCase):
                     validate=True,
                 )
             )
+
+
+class TestIdentifierValueNormalization(unittest.TestCase):
+    """Issue #251: the identifiers column stores TEXT, so a raw 0 stores
+    "0" instead of tripping the falsy-delete probe, a repeated raw 123
+    is an honest no-op, and a bool is refused outright."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.temp_dir, True)
+        lib = os.path.join(self.temp_dir, "lib")
+        os.makedirs(lib)
+        from cquarry.write import create_library
+
+        create_library(lib)
+        self.db_path = os.path.join(lib, "metadata.db")
+
+    def test_zero_stores_and_repeat_int_no_ops(self):
+        from cquarry.db import CalibreDB
+        from cquarry.write import WritableCalibreDB
+
+        with WritableCalibreDB(self.db_path) as wdb:
+            bid = wdb.add_book("Book 1", ["Alice"])
+            wdb.set_identifier(bid, "goodreads", "42")
+            self.assertTrue(wdb.set_identifier(bid, "goodreads", 0))
+            self.assertTrue(wdb.set_identifier(bid, "num", 123))
+            self.assertFalse(wdb.set_identifier(bid, "num", 123))
+            with self.assertRaises(TypeError):
+                wdb.set_identifier(bid, "flag", True)
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(db.get_identifiers(bid), {"goodreads": "0", "num": "123"})
