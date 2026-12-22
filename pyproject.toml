@@ -4,12 +4,12 @@ build-backend = "hatchling.build"
 
 [project]
 name = "cquarry"
-version = "2.19.1"
-description = "Canonical Calibre database layer and search grammar engine: read-only access by design, with an explicit opt-in write module for sanctioned mutations."
+version = "2.19.2"
+description = "Canonical Calibre database layer and search grammar engine: strictly read-only access by design, with opt-in write modules for sanctioned metadata.db and notes-sidecar mutations."
 readme = "README.md"
 requires-python = ">=3.14"
 license = "MIT"
-keywords = ["calibre", "database", "sqlite", "search", "parser"]
+keywords = ["calibre", "database", "sqlite", "search", "parser", "metadata", "virtual-libraries", "ebook-library"]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",

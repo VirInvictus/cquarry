@@ -21,6 +21,7 @@ from cquarry.helpers import (
     DEFAULT_HIERARCHY_SEPARATOR,
     SENTINEL_DATE_PREFIXES,
     _tag_prefixes,
+    hierarchy_components,
     normalize_author_display,
     normalize_rating,
     unpipe_author,
@@ -180,7 +181,13 @@ def genre_distribution(db: CalibreDB, sep: str | None = None) -> GenreDistributi
     share = {key: n / total for key, n in counts.items()}
     children: dict[str, list[str]] = {}
     for key in share:
-        children.setdefault(key.rpartition(sep)[0], []).append(key)
+        # Parents come from hierarchy_components, not a raw partition
+        # (issue #245, the last #196 survivor): a non-clean tag like
+        # "A..B" is one opaque root, so rpartition's "A." parent key
+        # existed nowhere and the DFS silently dropped the node.
+        parts = hierarchy_components(key, sep)
+        parent = sep.join(parts[:-1]) if len(parts) > 1 else ""
+        children.setdefault(parent, []).append(key)
 
     ordered: dict[str, float] = {}
 

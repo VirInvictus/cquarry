@@ -397,5 +397,51 @@ class TestGenreDistributionShape(unittest.TestCase):
         self.assertAlmostEqual(dist.untagged, 2 / 3)
 
 
+class TestGenreDistributionHierarchySurvivors(unittest.TestCase):
+    """Issue #245: parents come from hierarchy_components, so non-clean
+    tags are opaque ROOT nodes in the distribution instead of silently
+    dropped (the raw-rpartition parent key "A." existed nowhere, and the
+    DFS never visited the node)."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.temp_dir, True)
+        lib = os.path.join(self.temp_dir, "lib")
+        os.makedirs(lib)
+        from cquarry.write import WritableCalibreDB, create_library
+
+        create_library(lib)
+        self.db_path = os.path.join(lib, "metadata.db")
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.add_book("B1", ["Author"], tags=["A..B"])
+            wdb.add_book("B2", ["Author"], tags=[".foo.bar"])
+            wdb.add_book("B3", ["Author"], tags=["Valid.Sub"])
+
+    def test_non_clean_tags_surface_as_roots(self):
+        with CalibreDB(self.db_path) as db:
+            dist = genre_distribution(db)
+            self.assertAlmostEqual(dist["A..B"], 1 / 3)
+            self.assertAlmostEqual(dist[".foo.bar"], 1 / 3)
+            # The opaque node contributes nothing to a non-existent "A."
+            # or ".foo" parent: the only parent nodes present are real.
+            self.assertNotIn("A.", dist)
+            self.assertNotIn(".foo", dist)
+            self.assertNotIn("A", dist)
+            self.assertAlmostEqual(dist["Valid"], 1 / 3)
+            self.assertAlmostEqual(dist["Valid.Sub"], 1 / 3)
+            self.assertIsNone(dist.untagged)
+
+    def test_clean_rollup_unchanged(self):
+        from cquarry.write import WritableCalibreDB
+
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.add_book("B4", ["Author"], tags=["Valid.Sub.Deep"])
+        with CalibreDB(self.db_path) as db:
+            dist = genre_distribution(db)
+            self.assertAlmostEqual(dist["Valid"], 2 / 4)
+            self.assertAlmostEqual(dist["Valid.Sub"], 2 / 4)
+            self.assertAlmostEqual(dist["Valid.Sub.Deep"], 1 / 4)
+
+
 if __name__ == "__main__":
     unittest.main()

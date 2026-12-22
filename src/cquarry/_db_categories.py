@@ -6,7 +6,7 @@ import contextlib
 import re
 import sqlite3
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from datetime import datetime
 from typing import Any
 
@@ -454,13 +454,26 @@ class _CategoriesMixin:
             # Backslash first, then the quote: the lexer's escape pairs.
             return value.replace("\\", "\\\\").replace('"', '\\"')
 
-        def _expressible_key(key: str) -> bool:
+        def _expressible_key(key: str, all_keys: Iterable[str]) -> bool:
             # True when the unquoted ``identifiers:=<key>:true`` form can
-            # express the key: no whitespace, quote, or backslash (issue
-            # #192). Upstream's identifier cleaning strips colons and
-            # commas but not these, so such keys are ordinary data the
-            # grammar has no form for.
-            return not any(ch.isspace() or ch in '"\\' for ch in key)
+            # express the key (issue #192, extended by issue #246): no
+            # whitespace, quote, backslash, parenthesis, or colon (the
+            # lexer splits on all of these), no leading dot (the engine
+            # reads operator dots before the comparison), and no OTHER
+            # identifier key in the library sharing this key's accent/
+            # case fold (the exact-keypair form matches on the fold, so
+            # "ISBN"/"isbn" would each answer for both books -- the same
+            # whole-library collision rule _text_node_expression applies
+            # under issue #227). Upstream's identifier cleaning strips
+            # colons and commas but not these, so such keys are ordinary
+            # data the grammar has no form for; the node keeps its id_set
+            # and carries an empty expression instead.
+            if any(ch.isspace() or ch in '"\\():' for ch in key):
+                return False
+            if key.startswith("."):
+                return False
+            probe = _fold(key)
+            return not any(other != key and _fold(other) == probe for other in all_keys)
 
         def _text_node_expression(location: str, name: str, spellings: set[str]) -> str:
             # Issue #227 (the #192 empty-expression convention for text
@@ -617,13 +630,16 @@ class _CategoriesMixin:
                 # (upstream's identifier cleaning strips them), so the
                 # unquoted keypair is unambiguous; the = prefix makes the
                 # key match exact, so isbn13 never answers for isbn.
-                # A key the unquoted keypair cannot express (whitespace, a
-                # quote, a backslash -- upstream's cleaning strips only
-                # colons and commas) gets an EMPTY expression instead of
-                # one that answers empty or raises (issue #192): the node
-                # contract promises the expression reproduces the node, or
-                # the node carries none.
-                f"identifiers:={key}:true" if _expressible_key(key) else "",
+                # A key the unquoted keypair cannot express (whitespace,
+                # a quote, a backslash, a parenthesis, a colon, a leading
+                # dot, or a fold collision with another key -- issue #246
+                # extends #192's list) gets an EMPTY expression instead
+                # of one that answers empty, answers over-broad, or
+                # raises: the node contract promises the expression
+                # reproduces the node, or the node carries none.
+                f"identifiers:={key}:true"
+                if _expressible_key(key, ident_buckets)
+                else "",
             )
             for key, ids in ident_buckets.items()
         ]

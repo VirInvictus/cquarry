@@ -7,6 +7,7 @@ temporary SQLite fixture shaped like a Calibre metadata.db.
 """
 
 import os
+import shutil
 import sqlite3
 import tempfile
 import unittest
@@ -2097,6 +2098,138 @@ class TestCompiledQuery(unittest.TestCase):
                     expected,
                     f"search({expr!r}, candidates={subset!r})",
                 )
+
+
+class TestSafeRegexStoredBodies(unittest.TestCase):
+    """Issue #235: the safe_regex screen covers regex inside expanded
+    saved-search and virtual-library bodies, not only the typed
+    expression. Without the flag nothing changes."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.temp_dir, True)
+        lib = os.path.join(self.temp_dir, "lib")
+        os.makedirs(lib)
+        from cquarry.write import WritableCalibreDB, create_library
+
+        create_library(lib)
+        self.db_path = os.path.join(lib, "metadata.db")
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.add_book("Safe", ["Author"], tags=["ok"])
+            wdb.add_book("Trap", ["Author"], tags=["ok"])
+            # (o|k)+ matches the tags, so the no-flag control returns
+            # books; the same shape is what the screen rejects (#249's
+            # alternation rule) and #235 extends to stored bodies.
+            wdb.set_preference("saved_searches", {"BadName": 'tags:~"(o|k)+"'})
+            wdb.set_preference("virtual_libraries", {"Evil": 'tags:~"(o|k)+"'})
+
+    def _db(self):
+        return CalibreDB(self.db_path)
+
+    def test_saved_search_body_is_screened(self):
+        with self._db() as db:
+            engine = SearchEngine(db, safe_regex=True)
+            with self.assertRaises(ParseException):
+                engine.search('search:"BadName"')
+
+    def test_vl_body_is_screened(self):
+        with self._db() as db:
+            engine = SearchEngine(db, safe_regex=True)
+            with self.assertRaises(ParseException):
+                engine.search("vl:Evil")
+
+    def test_literal_looking_body_is_not_screened(self):
+        # The screen is operand-scoped (2.19.2 review fix): a stored
+        # body whose quoted literal merely LOOKS like a pattern
+        # (title:"(a|b)+" as a CONTAINS term, no ~ anywhere) must
+        # evaluate, agreeing with compile_search and with the same
+        # literal typed directly.
+        with self._db() as db:
+            from cquarry.write import WritableCalibreDB
+
+            with WritableCalibreDB(self.db_path) as wdb:
+                wdb.set_preference("saved_searches", {"Lit": 'title:"(a|b)+"'})
+            engine = SearchEngine(db, safe_regex=True)
+            self.assertEqual(engine.search('search:"Lit"'), set())
+
+    def test_screen_matches_the_compile_walk(self):
+        with self._db() as db:
+            engine = SearchEngine(db, safe_regex=True)
+            with self.assertRaises(ParseException):
+                engine.search('search:"BadName"')
+            # Same refusal on the static path: compile must agree with
+            # evaluate so a validated query never raises later.
+            with self.assertRaises(ParseException):
+                db.compile_search('search:"BadName"', safe_regex=True)
+
+    def test_without_the_flag_references_still_evaluate(self):
+        with self._db() as db:
+            engine = SearchEngine(db)
+            self.assertEqual(engine.search('search:"BadName"'), {1, 2})
+            self.assertEqual(engine.search("vl:Evil"), {1, 2})
+
+
+class TestHierarchyContainsCleanRule(unittest.TestCase):
+    """Issue #245: plain contains applies the clean-hierarchy rule so
+    ``tags:A`` agrees with ``tags:=.A``, ``tag_rollup_ids()``, and
+    ``get_entity_book_ids()`` on opaque tags like ``A..B``."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.temp_dir, True)
+        lib = os.path.join(self.temp_dir, "lib")
+        os.makedirs(lib)
+        from cquarry.write import WritableCalibreDB, create_library
+
+        create_library(lib)
+        self.db_path = os.path.join(lib, "metadata.db")
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.add_book("Clean", ["Author"], tags=["A.B.C"])
+            wdb.add_book("Opaque", ["Author"], tags=["A..B"])
+
+    def test_contains_refuses_opaque_node(self):
+        with CalibreDB(self.db_path) as db:
+            engine = SearchEngine(db)
+            self.assertEqual(engine.search("tags:A"), {1})
+            self.assertEqual(engine.search("tags:=.A"), {1})
+            self.assertEqual(db.get_entity_book_ids("tags", "A"), {1})
+
+    def test_contains_matches_descendants_and_exact(self):
+        with CalibreDB(self.db_path) as db:
+            engine = SearchEngine(db)
+            self.assertEqual(engine.search("tags:A.B"), {1})
+            self.assertEqual(engine.search("tags:A.B.C"), {1})
+            self.assertEqual(engine.search("tags:A..B"), {2})
+
+    def test_contains_with_custom_separator(self):
+        # The rule travels with the field's configured separator: under
+        # " / " a clean child matches its root and an opaque tag stays
+        # opaque, the same verdicts the rollup yields. The opaque value
+        # arrives by raw SQL: the write path's whitespace normalization
+        # would collapse the empty " / " level into a clean hierarchy.
+        with CalibreDB(self.db_path) as db:
+            from cquarry.write import WritableCalibreDB
+
+            with WritableCalibreDB(self.db_path) as wdb:
+                wdb.set_preference("categories_using_hierarchy", ["tags"])
+                wdb.set_preference("categories_hierarchy_separators", {"tags": " / "})
+                clean = wdb.add_book("Sep Clean", ["Author"], tags=["A / B"])
+                opaque = wdb.add_book("Sep Opaque", ["Author"])
+                root = wdb.add_book("Sep Root", ["Author"], tags=["A"])
+                opaque_tag = wdb.conn.execute(
+                    "INSERT INTO tags (name) VALUES (?)", ("A /  / B",)
+                ).lastrowid
+                wdb.conn.execute(
+                    "INSERT INTO books_tags_link (book, tag) VALUES (?, ?)",
+                    (opaque, opaque_tag),
+                )
+                wdb.conn.commit()
+            db.refresh()
+            engine = SearchEngine(db)
+            self.assertEqual(engine.search("tags:A"), {root, clean})
+            self.assertNotIn(opaque, engine.search("tags:A"))
+            self.assertEqual(engine.search("tags:=.A"), {root, clean})
+            self.assertEqual(db.get_entity_book_ids("tags", "A"), {root, clean})
 
 
 if __name__ == "__main__":

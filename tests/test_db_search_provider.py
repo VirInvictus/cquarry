@@ -794,6 +794,71 @@ class TestCompositeTemplate(unittest.TestCase):
             "",
         )
 
+    def test_template_quoted_parens_sentinel_and_union_strings(self):
+        # Issue #252: three evaluator edges. Quoted literals may carry
+        # parentheses; sentinel dates suppress without a % spec (the
+        # ifempty probe agrees with the %Y form); list_union splits
+        # string arguments on the separator like every list field.
+        from cquarry.template import evaluate_template
+
+        sentinel = {"pubdate": "0101-01-01 00:00:00+00:00"}
+        self.assertEqual(
+            evaluate_template("{ifempty(series, '(standalone)')}", {"series": ""}),
+            "(standalone)",
+        )
+        self.assertEqual(
+            evaluate_template("{strcat(title, ' (2nd ed)')}", {"title": "T"}),
+            "T (2nd ed)",
+        )
+        self.assertEqual(evaluate_template("{pubdate}", sentinel), "")
+        self.assertEqual(
+            evaluate_template("{ifempty(pubdate, 'Undated')}", sentinel), "Undated"
+        )
+        # A real date still renders unformatted, and a text value that
+        # merely starts like the sentinel is not a date.
+        self.assertEqual(
+            evaluate_template("{pubdate}", {"pubdate": "2024-06-15 00:00:00+00:00"}),
+            "2024-06-15 00:00:00+00:00",
+        )
+        self.assertEqual(
+            evaluate_template("{notes}", {"notes": "0101-01-01 was the deadline"}),
+            "0101-01-01 was the deadline",
+        )
+        self.assertEqual(
+            evaluate_template(
+                "{list_union(tags, 'sci-fi, fantasy', ', ')}", {"tags": ["sci-fi"]}
+            ),
+            "sci-fi, fantasy",
+        )
+        self.assertEqual(
+            evaluate_template(
+                "{list_union(tags, authors, ', ')}",
+                {"tags": ["sci-fi"], "authors": ["X"]},
+            ),
+            "sci-fi, X",
+        )
+
+    def test_template_args_pattern_fails_linearly(self):
+        # 2.19.2 review fix: the args branches must stay first-char
+        # DISJOINT. A catch-all that also matched quote characters made
+        # every '' pair decompose two ways -- exponentially slow on a
+        # malformed template (hostile stored composite templates are
+        # the same threat model as the safe_regex screen). 60 quotes
+        # cost ~hours under the exponential shape and microseconds
+        # under the disjoint one; the coarse bound only has to
+        # separate those two worlds.
+        import time
+
+        from cquarry.template import evaluate_template
+
+        template = "{ifempty(" + "'" * 60 + "}"
+        start = time.monotonic()
+        # The malformed shape falls to the field branch and renders ""
+        # (safe degradation); what must never happen is the exponential
+        # re-scan.
+        self.assertEqual(evaluate_template(template, {}), "")
+        self.assertLess(time.monotonic() - start, 5.0, "args scan went exponential")
+
     def test_format_spec(self):
         self.assertEqual(self.db.composite_value(1, "{series_index:06.1f}"), "0002.0")
 

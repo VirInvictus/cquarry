@@ -1,3 +1,35 @@
+## v2.19.2 (2026-12-22): Read-path grammar and template fixes
+
+- `genre_distribution()` parents nodes through `hierarchy_components()`,
+  so a non-clean tag like `A..B` surfaces as its own root instead of
+  silently vanishing, and `tags:` contains matching applies the same
+  clean-hierarchy rule as `=`, the rollup helpers, and
+  `get_entity_book_ids()` (#245).
+- Identifier category nodes carry `identifiers:=<key>:true` only when
+  the expression reproduces the node exactly: keys holding parentheses,
+  colons, leading dots, or a case/accent fold shared with another key
+  get the empty expression instead of one that raises or answers
+  over-broad (#246, extending #192's convention).
+- The `safe_regex` screen rejects quantified groups with top-level
+  alternation (`(a|ab)+`), honors `]` in first position inside
+  character classes and `(?#...)` comments, and now screens the regex
+  operands of expanded saved-search and virtual-library bodies, not
+  only typed patterns; quoted literals that merely look like patterns
+  still evaluate (#249, #235). The `@category:` token keeps upstream's
+  exact lexer shape; the whitespace-span quirk is verified parity
+  (programmer contracts).
+- `plan_export()` splits templates on `/` only outside `{...}`, so
+  `{pubdate:%Y/%m}/{title}` and quoted `Fic/SF` literals plan cleanly;
+  Windows reserved-name guarding runs after byte truncation and the
+  `"Unknown"` fallback fits the byte budget; `#label` template
+  references resolve case-insensitively as a fallback (#247).
+- `evaluate_template()` accepts quoted literals with parentheses,
+  suppresses undefined-date sentinels without a `%` spec so
+  `{pubdate}` and `ifempty` probes agree with `{pubdate:%Y}`, and
+  `list_union` splits string arguments on the separator (#252).
+- Packaging description names both opt-in write modules and the
+  keyword list gains retrieval terms (#237).
+
 ## v2.19.1 (2026-12-22): Make notes snapshot and restore failures safe
 
 - Notes writes restore their snapshot after runner startup failures or
