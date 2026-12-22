@@ -6,6 +6,7 @@ resolution chain sits on.
 """
 
 __all__ = [
+    "CALIBRE_RATING_SCALE",
     "CONFIG_FILE",
     "DEFAULT_DB_PATHS",
     "VERSION",

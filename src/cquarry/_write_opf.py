@@ -63,8 +63,16 @@ class _OpfWritesMixin:
         view._init_caches()
         return view
 
-    def _book_opf_for_write(self, book_id: int) -> bytes:
-        reader = self._opf_reader()
+    def _book_opf_for_write(
+        self, book_id: int, reader: CalibreDB | None = None
+    ) -> bytes:
+        # A caller rendering many books in one pass (backup_metadata,
+        # issue #260) passes ONE shared reader: a fresh facade per book
+        # re-hydrated the whole library per render, O(N^2) on
+        # all_books=True. Single-render callers keep the fresh-reader
+        # default so queue-time state stays current.
+        if reader is None:
+            reader = self._opf_reader()
         try:
             data = reader.book_to_opf(book_id, include_annotations=True)
         except sqlite3.OperationalError as error:
@@ -162,6 +170,11 @@ class _OpfWritesMixin:
                 ids = selected
         result = {"written": [], "failed": {}, "skipped": []}
         library = os.path.dirname(self.db_path)
+        # ONE hydration for the whole pass (issue #260): the loop only
+        # deletes metadata_dirtied rows between renders, so the shared
+        # reader's caches stay current while the fresh-facade-per-book
+        # shape re-ran the 6-JOIN per book.
+        reader = self._opf_reader()
         for book_id in ids:
             try:
                 with self.batch():
@@ -174,7 +187,7 @@ class _OpfWritesMixin:
                             book_id,
                             library,
                             os.path.relpath(directory, library),
-                            self._book_opf_for_write(book_id),
+                            self._book_opf_for_write(book_id, reader),
                         )
                     )
                     if dirty_table:

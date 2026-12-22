@@ -2234,3 +2234,76 @@ class TestHierarchyContainsCleanRule(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestCompiledQueryCombinators(unittest.TestCase):
+    """Issue #258: CompiledQuery composes at the AST level with &/|/~,
+    no re-parsing, cross-engine composition refused, and the
+    introspection metadata unions across operands."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.temp_dir, True)
+        lib = os.path.join(self.temp_dir, "lib")
+        os.makedirs(lib)
+        from cquarry.write import WritableCalibreDB, create_library
+
+        create_library(lib)
+        self.db_path = os.path.join(lib, "metadata.db")
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.add_book("Sci", ["Alice"], tags=["SF"])
+            wdb.add_book("Rom", ["Bob"], tags=["Romance"])
+            wdb.add_book("Both", ["Carol"], tags=["SF", "Romance"])
+
+    def _engine(self, db):
+        return SearchEngine(db)
+
+    def test_and_or_invert_match_the_string_forms(self):
+        with CalibreDB(self.db_path) as db:
+            engine = self._engine(db)
+            q1 = engine.compile("tags:SF")
+            q2 = engine.compile("tags:Romance")
+            self.assertEqual(sorted((q1 & q2).evaluate()), [3])
+            self.assertEqual(sorted((q1 | q2).evaluate()), [1, 2, 3])
+            self.assertEqual(sorted((~q1).evaluate()), [2])
+            self.assertEqual(
+                sorted((q1 & q2).evaluate()),
+                sorted(engine.search("tags:SF and tags:Romance")),
+            )
+            self.assertEqual(
+                sorted((q1 | q2).evaluate()),
+                sorted(engine.search("tags:SF or tags:Romance")),
+            )
+
+    def test_metadata_unions_and_expressions(self):
+        with CalibreDB(self.db_path) as db:
+            engine = self._engine(db)
+            combined = engine.compile("tags:SF") & engine.compile("title:Rom")
+            self.assertEqual(combined.expression, "(tags:SF) and (title:Rom)")
+            self.assertEqual(combined.locations, frozenset({"tags", "title"}))
+            inverted = ~engine.compile("tags:SF")
+            self.assertEqual(inverted.expression, "not (tags:SF)")
+
+    def test_empty_query_identity_and_complement(self):
+        with CalibreDB(self.db_path) as db:
+            engine = self._engine(db)
+            empty = engine.compile("")
+            q1 = engine.compile("tags:SF")
+            self.assertEqual(sorted((q1 & empty).evaluate()), sorted(q1.evaluate()))
+            self.assertEqual(sorted((q1 | empty).evaluate()), [1, 2, 3])
+            self.assertEqual(sorted((~empty).evaluate()), [])
+
+    def test_cross_engine_composition_raises(self):
+        with CalibreDB(self.db_path) as db:
+            q1 = self._engine(db).compile("tags:SF")
+            q2 = self._engine(db).compile("tags:Romance")
+            with self.assertRaises(ValueError):
+                _ = q1 & q2
+            with self.assertRaises(ValueError):
+                _ = q1 | q2
+
+    def test_non_query_operand_returns_not_implemented(self):
+        with CalibreDB(self.db_path) as db:
+            q1 = self._engine(db).compile("tags:SF")
+            self.assertIs(q1.__and__(object()), NotImplemented)
+            self.assertIs(q1.__or__(object()), NotImplemented)

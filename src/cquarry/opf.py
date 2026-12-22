@@ -200,6 +200,36 @@ def parse_opf(xml: str | bytes) -> dict[str, Any]:
                 out["annotations"].append(annotation)
         elif tag == "reference" and el.get("type") == "cover":
             out["cover_href"] = el.get("href")
+    # Every <metadata> child the parser did not consume, by name (issue
+    # #257, Rulibre's unrecognized scan): new Calibre calibre:* fields,
+    # plugin <meta> entries, and non-author <dc:creator> roles land
+    # here, so recovery and downstream tools can see what will not
+    # survive a round-trip. Recognized: the dc:* set below and every
+    # calibre:-prefixed / link_maps <meta> name.
+    recognized_dc = {
+        "title",
+        "creator",
+        "description",
+        "publisher",
+        "date",
+        "identifier",
+        "language",
+        "subject",
+    }
+    unrecognized: list[str] = []
+    for el in metadata:
+        local = _opf_localname(el.tag)
+        if local == "meta":
+            name = el.get("name", "")
+            if not name.startswith("calibre:") and name != "link_maps":
+                unrecognized.append(f"meta:{name}" if name else "meta")
+        elif local in recognized_dc:
+            continue
+        elif el.tag.startswith(f"{{{DC}}}"):
+            unrecognized.append(f"dc:{local}")
+        else:
+            unrecognized.append(local)
+    out["unrecognized"] = sorted(set(unrecognized))
     return out
 
 

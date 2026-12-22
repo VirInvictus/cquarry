@@ -12,10 +12,9 @@ from typing import Any
 from cquarry._db_hydration import _list_trash_entries
 from cquarry._write_paths import (
     _construct_file_name,
-    _construct_path_name,
-    _place_bytes,
     _place_stream,
     _reject_unsafe_format_parts,
+    construct_book_path,
 )
 from cquarry._write_tx import _normalize_pubdate
 from cquarry.helpers import (
@@ -68,9 +67,6 @@ class _TrashMixin:
     _TRASH_CATEGORIES = ("b", "f")
 
     _TRASH_DEFAULT_EXPIRY_SECONDS = 14 * 86400  # upstream defs.py default
-
-    def _trash_root(self) -> str:
-        return os.path.join(os.path.dirname(self.db_path), self._TRASH_DIR_NAME)
 
     def _trash_category_dir(self, category: str) -> str:
         """The category directory through ``_contained_path``, so a
@@ -314,8 +310,10 @@ class _TrashMixin:
             src = _contained_path(trash_dir, fmt.lower())
             if not os.path.isfile(src):
                 raise ValueError(f"No {fmt} format in the trash for book {book_id}")
-            with open(src, "rb") as f:
-                data = f.read()
+            # Streaming (issue #254): the trash file stays put until the
+            # queued move runs (the entry sweep is queued after it), so
+            # the closure carries the path, never whole-file bytes.
+            size = os.path.getsize(src)
             # All of a book's formats share one filename stem (data.name);
             # a book with no formats left gets the add_book stem.
             row = self.conn.execute(
@@ -338,11 +336,11 @@ class _TrashMixin:
             if book_dir is None:
                 raise ValueError(f"Book {book_id} has no path to place a format in")
             dest = _format_file_path(book_dir, stem, fmt)
-            self.set_format(book_id, fmt, stem, len(data))
+            self.set_format(book_id, fmt, stem, size)
 
-            def _place(dest=dest, data=data):
+            def _place(dest=dest, src=src):
                 os.makedirs(os.path.dirname(dest), exist_ok=True)
-                _place_bytes(data, dest)
+                _place_stream(src, dest)
 
             self._pending_post_commit.append(("book_fs_op", (book_id, fmt, _place)))
 
@@ -416,7 +414,7 @@ class _TrashMixin:
             first_author = authors[0] if authors else ""
             # The entry dir carries the original id, so the recomputed
             # layout is the layout it left with.
-            rel_path = _construct_path_name(book_id, title, first_author)
+            rel_path = construct_book_path(title, [first_author], book_id)
             self.conn.execute(
                 "INSERT INTO books (id, title, author_sort, series_index, "
                 "pubdate, timestamp, path, last_modified) VALUES "

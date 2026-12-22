@@ -17,7 +17,11 @@ from typing import Any
 from cquarry._write_paths import _reject_unsafe_format_parts
 from cquarry._write_schema import initialize_schema
 from cquarry.db import CalibreDB
-from cquarry.helpers import _contained_path, _publish_no_clobber
+from cquarry.helpers import (
+    _contained_path,
+    _publish_no_clobber,
+    read_preferences_map,
+)
 from cquarry.integrity import _looks_like_ebook_file
 from cquarry.opf import parse_opf
 
@@ -129,12 +133,7 @@ def clone_library(
     destination = _directory(dest_dir).resolve()
     if destination == source_dir or destination.is_relative_to(source_dir):
         raise ValueError("Clone destination must be outside the source library")
-    prefs = {}
-    for key, raw in source.conn.execute("SELECT key, val FROM preferences"):
-        try:
-            prefs[key] = json.loads(raw)
-        except ValueError, TypeError:
-            prefs[key] = raw
+    prefs = read_preferences_map(source.conn)
     prefs.pop("field_metadata", None)
     columns = sorted(
         (
@@ -494,6 +493,13 @@ def restore_database(
         for field in custom
     }
     staged_columns = [{**field, "editable": True} for field in custom]
+    # Every OPF tag the parser did not consume, aggregated by name with
+    # the books carrying it (issue #257): an operator sees what a
+    # rebuild will not restore before committing to it.
+    unrecognized_meta: dict[str, list[int]] = {}
+    for book in books:
+        for tag in book.metadata.get("unrecognized") or ():
+            unrecognized_meta.setdefault(tag, []).append(book.book_id)
     result = {
         "dry_run": dry_run,
         "recoverable": len(books),
@@ -503,6 +509,9 @@ def restore_database(
         "conflicts": conflicts,
         "pre_restore_path": None,
         "custom_columns": [field["label"] for field in custom],
+        "unrecognized_meta": {
+            tag: sorted(ids) for tag, ids in sorted(unrecognized_meta.items())
+        },
     }
     if dry_run or not books:
         return result

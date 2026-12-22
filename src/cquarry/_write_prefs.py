@@ -16,6 +16,7 @@ from cquarry._db_search_provider import (
     _canonical_pref_name,
     _custom_locations_from_columns,
 )
+from cquarry.helpers import read_preferences_map
 from cquarry.search import (
     SearchEngine,
 )
@@ -210,18 +211,7 @@ class _PrefsMixin:
         return path
 
     def _write_preferences_dump(self) -> dict[str, Any]:
-        rows = self.conn.execute("SELECT key, val FROM preferences").fetchall()
-        prefs: dict[str, Any] = {}
-        for row in rows:
-            raw = row["val"]
-            if isinstance(raw, str) and raw.strip():
-                try:
-                    prefs[row["key"]] = json.loads(raw)
-                    continue
-                except json.JSONDecodeError:
-                    pass
-            prefs[row["key"]] = raw
-        return prefs
+        return read_preferences_map(self.conn)
 
     def set_plugin_data(self, book_id: int, name: str, val: Any | None) -> bool:
         """Upsert one ``books_plugin_data`` row (upstream

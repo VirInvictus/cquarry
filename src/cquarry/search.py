@@ -293,6 +293,10 @@ class CompiledQuery:
             cand = set(all_ids)
         else:
             cand = set(candidates) & all_ids
+        if self._tree == "EMPTY":
+            # The complement of an unfiltered query (issue #258): it
+            # matches nothing by construction.
+            return set()
         if self._tree is None or not cand:
             return cand if self._tree is None else set()
         try:
@@ -301,6 +305,84 @@ class CompiledQuery:
             raise ParseException(
                 f"Failed to parse query, recursion limit reached: {self.expression!r}"
             ) from e
+
+    def _same_engine(self, other: CompiledQuery) -> None:
+        if other._engine is not self._engine:
+            raise ValueError(
+                "Cannot compose queries compiled against different engines"
+            )
+
+    def __and__(self, other: CompiledQuery) -> CompiledQuery:
+        """Intersect two compiled queries at the AST level (issue #258,
+        beets' composable-query shape): no re-parsing, no string
+        concatenation. An unfiltered operand is the identity."""
+        if not isinstance(other, CompiledQuery):
+            return NotImplemented
+        self._same_engine(other)
+        if self._tree == "EMPTY" or other._tree == "EMPTY":
+            tree, expr = "EMPTY", ""
+        elif self._tree is None:
+            tree, expr = other._tree, other.expression
+        elif other._tree is None:
+            tree, expr = self._tree, self.expression
+        else:
+            tree = ("and", self._tree, other._tree)
+            expr = f"({self.expression}) and ({other.expression})"
+        return CompiledQuery(
+            expression=expr,
+            locations=self.locations | other.locations,
+            vl_refs=self.vl_refs | other.vl_refs,
+            saved_search_refs=self.saved_search_refs | other.saved_search_refs,
+            uses_all=self.uses_all or other.uses_all,
+            uses_lazy_fields=self.uses_lazy_fields or other.uses_lazy_fields,
+            _engine=self._engine,
+            _tree=tree,
+        )
+
+    def __or__(self, other: CompiledQuery) -> CompiledQuery:
+        """Union two compiled queries at the AST level (issue #258). An
+        unfiltered operand makes the union unfiltered."""
+        if not isinstance(other, CompiledQuery):
+            return NotImplemented
+        self._same_engine(other)
+        if self._tree is None or other._tree is None:
+            tree, expr = None, ""
+        elif self._tree == "EMPTY":
+            tree, expr = other._tree, other.expression
+        elif other._tree == "EMPTY":
+            tree, expr = self._tree, self.expression
+        else:
+            tree = ("or", self._tree, other._tree)
+            expr = f"({self.expression}) or ({other.expression})"
+        return CompiledQuery(
+            expression=expr,
+            locations=self.locations | other.locations,
+            vl_refs=self.vl_refs | other.vl_refs,
+            saved_search_refs=self.saved_search_refs | other.saved_search_refs,
+            uses_all=self.uses_all or other.uses_all,
+            uses_lazy_fields=self.uses_lazy_fields or other.uses_lazy_fields,
+            _engine=self._engine,
+            _tree=tree,
+        )
+
+    def __invert__(self) -> CompiledQuery:
+        """Complement of a compiled query at the AST level (issue #258):
+        candidates minus the operand's matches. The complement of an
+        unfiltered query matches nothing (the ``EMPTY`` sentinel), and
+        the introspection metadata stays the operand's (the swept
+        locations still decide matching)."""
+        tree = "EMPTY" if self._tree is None else ("not", self._tree)
+        expr = "" if self._tree is None else f"not ({self.expression})"
+        return CompiledQuery(
+            expression=expr,
+            locations=self.locations,
+            vl_refs=self.vl_refs,
+            saved_search_refs=self.saved_search_refs,
+            uses_all=self.uses_all,
+            uses_lazy_fields=self.uses_lazy_fields,
+            _engine=self._engine,
+            _tree=tree,
+        )
 
 
 class MetadataProvider(Protocol):
@@ -1472,10 +1554,11 @@ class SearchEngine:
         if not expr:
             return set(all_ids)
         if self._safe_regex:
-            # The fast parse+evaluate path below skips compile()'s
-            # validators, so the flag re-validates here (issue #169):
-            # the screen runs before any book is touched.
-            self.compile(expr)
+            # The flag must run compile()'s validators before any book
+            # is touched (issue #169); since #260 the compiled query is
+            # the evaluation too -- the old shape compiled, discarded
+            # the result, and re-parsed the same expression.
+            return self.compile(expr).evaluate(all_ids)
         try:
             tree = _Parser(self.locations).parse(expr)
             return self._evaluate(tree, set(all_ids), set())
