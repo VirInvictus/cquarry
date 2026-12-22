@@ -204,8 +204,10 @@ def parse_opf(xml: str | bytes) -> dict[str, Any]:
     # #257, Rulibre's unrecognized scan): new Calibre calibre:* fields,
     # plugin <meta> entries, and non-author <dc:creator> roles land
     # here, so recovery and downstream tools can see what will not
-    # survive a round-trip. Recognized: the dc:* set below and every
-    # calibre:-prefixed / link_maps <meta> name.
+    # survive a round-trip (the author filter silently drops editors
+    # and translators; the role lands in the scan so the loss is at
+    # least visible). Recognized: the dc:* set below, author-role
+    # creators, and every calibre:-prefixed / link_maps <meta> name.
     recognized_dc = {
         "title",
         "creator",
@@ -223,6 +225,10 @@ def parse_opf(xml: str | bytes) -> dict[str, Any]:
             name = el.get("name", "")
             if not name.startswith("calibre:") and name != "link_maps":
                 unrecognized.append(f"meta:{name}" if name else "meta")
+        elif local == "creator":
+            role = el.get("role") or el.get(f"{{{OPF}}}role") or "aut"
+            if str(role).strip().lower() not in ("aut", "author"):
+                unrecognized.append(f"dc:creator (role={role})")
         elif local in recognized_dc:
             continue
         elif el.tag.startswith(f"{{{DC}}}"):

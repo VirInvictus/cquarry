@@ -369,10 +369,17 @@ class CompiledQuery:
         """Complement of a compiled query at the AST level (issue #258):
         candidates minus the operand's matches. The complement of an
         unfiltered query matches nothing (the ``EMPTY`` sentinel), and
-        the introspection metadata stays the operand's (the swept
-        locations still decide matching)."""
-        tree = "EMPTY" if self._tree is None else ("not", self._tree)
-        expr = "" if self._tree is None else f"not ({self.expression})"
+        the complement of that matches everything again -- inverting
+        EMPTY returns the unfiltered query rather than nesting the
+        sentinel into a tree no evaluator could read (issue #258
+        review). The introspection metadata stays the operand's (the
+        swept locations still decide matching)."""
+        if self._tree is None:
+            tree, expr = "EMPTY", ""
+        elif self._tree == "EMPTY":
+            tree, expr = None, ""
+        else:
+            tree, expr = ("not", self._tree), f"not ({self.expression})"
         return CompiledQuery(
             expression=expr,
             locations=self.locations,

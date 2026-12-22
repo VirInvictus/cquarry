@@ -4671,6 +4671,20 @@ class TestPostCommitQueueSurface(unittest.TestCase):
             self.assertEqual(attempts, [1, 1])
             _ = book
 
+    def test_pending_accessor_passes_cover_previews_through(self):
+        cover = os.path.join(self.temp_dir, "cover.jpg")
+        with open(cover, "wb") as handle:
+            handle.write(b"\xff\xd8\xff\xe0fake")
+        with WritableCalibreDB(self.db_path) as wdb:
+            book = wdb.add_book("Covered", ["Author"], cover=cover)
+            with wdb.batch():
+                wdb.remove_cover(book)
+                ops = wdb.pending_file_operations()
+                self.assertEqual(
+                    [(op.action, op.book_id) for op in ops],
+                    [("delete_cover", book)],
+                )
+
     def test_flush_refuses_inside_a_batch(self):
         with (
             WritableCalibreDB(self.db_path) as wdb,
@@ -4742,6 +4756,27 @@ class TestUnrecognizedOpfTags(unittest.TestCase):
         self.assertEqual(parsed["title"], "T")
         self.assertEqual(parsed["authors"], ["A"])
         self.assertEqual(parsed["timestamp"], "2024-01-01")
+
+    def test_non_author_creator_roles_surface(self):
+        # The author filter silently drops editors and translators; the
+        # scan flags the role so the loss is visible (issue #257 review
+        # fix: a bare dc:creator continue used to skip them).
+        from cquarry.opf import parse_opf
+
+        xml = (
+            "<?xml version='1.0' encoding='utf-8'?>"
+            '<package xmlns="http://www.idpf.org/2007/opf" version="2.0"'
+            ' unique-identifier="uuid_id">'
+            '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"'
+            ' xmlns:opf="http://www.idpf.org/2007/opf">'
+            "<dc:title>T</dc:title>"
+            '<dc:creator opf:role="aut">A</dc:creator>'
+            '<dc:creator opf:role="edt">Ed</dc:creator>'
+            "</metadata></package>"
+        )
+        parsed = parse_opf(xml)
+        self.assertEqual(parsed["unrecognized"], ["dc:creator (role=edt)"])
+        self.assertEqual(parsed["authors"], ["A"])
 
     def test_restore_report_aggregates_by_name(self):
         from cquarry.write import WritableCalibreDB, restore_database

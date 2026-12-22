@@ -6,7 +6,7 @@ import contextlib
 import os
 import shutil
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from cquarry._atomic_files import _atomic_output
@@ -574,8 +574,13 @@ class _PathsMixin:
                 book_id, old_rel, new_rel, _renames, _stem = op
                 out.append(FileOperation("relayout", book_id, old_rel, new_rel))
             elif kind == "cover":
-                book_dir, _apply = op
-                out.append(FileOperation("cover", 0, destination=book_dir))
+                book_dir, queued = op
+                # The queued wrapper carries the real preview (write vs
+                # delete and the book id); only the destination is
+                # re-anchored to the directory this tail entry targets
+                # (issue #254 review).
+                preview = replace(queued.preview_file_operation, destination=book_dir)
+                out.append(preview)
             elif kind == "book_fs_op":
                 book_id, fmt, callable_ = op
                 preview = getattr(callable_, "preview_file_operation", None)

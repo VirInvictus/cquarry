@@ -2293,6 +2293,19 @@ class TestCompiledQueryCombinators(unittest.TestCase):
             self.assertEqual(sorted((q1 | empty).evaluate()), [1, 2, 3])
             self.assertEqual(sorted((~empty).evaluate()), [])
 
+    def test_double_inversion_is_an_involution(self):
+        # Issue #258 review fix: ~~q == q for every operand, including
+        # the unfiltered query whose complement is the EMPTY sentinel;
+        # nesting the sentinel into a tree would mis-parse.
+        with CalibreDB(self.db_path) as db:
+            engine = self._engine(db)
+            empty = engine.compile("")
+            q1 = engine.compile("tags:SF")
+            self.assertEqual(sorted((~~empty).evaluate()), [1, 2, 3])
+            self.assertEqual((~~empty).expression, "")
+            self.assertEqual(sorted((~~~empty).evaluate()), [])
+            self.assertEqual(sorted((~~q1).evaluate()), sorted(q1.evaluate()))
+
     def test_cross_engine_composition_raises(self):
         with CalibreDB(self.db_path) as db:
             q1 = self._engine(db).compile("tags:SF")
