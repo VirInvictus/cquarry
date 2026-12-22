@@ -4304,3 +4304,96 @@ class TestWriteValidationGaps(unittest.TestCase):
             self.assertTrue(wdb.copy_format_from_trash(book, "EPUB", dest))
             with open(dest, "rb") as f:
                 self.assertEqual(f.read()[:4], b"PK\x03\x04")
+
+    # --- #247: export component ordering, template split, label lookup ----
+
+    def test_export_reserved_name_guard_runs_after_truncation(self):
+        from cquarry.export import _export_component
+
+        # "CON" + 50 accented chars fits the 4-byte budget to raw "CON"
+        # -- a reserved device name -- when the guard runs before the
+        # byte fit. Guarding after truncation prefixes it instead.
+        self.assertEqual(
+            _export_component(
+                "CON" + "é" * 50,
+                asciiize=False,
+                lowercase=False,
+                replace_whitespace=False,
+                byte_budget=4,
+            ),
+            "_CON",
+        )
+        # A reserved stem with an extension: the prefixed form exceeds a
+        # tight budget and re-fits inside it, keeping the underscore.
+        fitted = _export_component(
+            "CON.txt",
+            asciiize=False,
+            lowercase=False,
+            replace_whitespace=False,
+            byte_budget=6,
+        )
+        self.assertEqual(fitted, "_CON.t")
+        self.assertLessEqual(len(fitted.encode("utf-8")), 6)
+
+    def test_export_fallback_respects_byte_budget(self):
+        from cquarry.export import _export_component
+
+        # A 4-byte emoji behind a 3-byte budget truncates to "" and the
+        # old 7-byte "Unknown" fallback escaped the budget.
+        self.assertEqual(
+            _export_component(
+                "😀",
+                asciiize=False,
+                lowercase=False,
+                replace_whitespace=False,
+                byte_budget=3,
+            ),
+            "Unk",
+        )
+
+    def test_export_template_splits_outside_braces(self):
+        from cquarry.export import plan_export
+
+        with self._wdb() as wdb:
+            book_id = wdb.add_book("Dated Book", ["Author"], pubdate="2024-06-15")
+        with tempfile.TemporaryDirectory() as output, CalibreDB(self.db_path) as db:
+            # A strftime spec containing "/" stays inside its segment; the
+            # RENDERED slash still sanitizes to "_" per _export_component,
+            # so the spec plans one "2024_06" directory instead of
+            # crashing with an unbalanced-brace TemplateError.
+            exported = plan_export(
+                db, [book_id], output, template="{pubdate:%Y/%m}/{title}"
+            )
+            relatives = [entry.destination.relative_to(output) for entry in exported]
+            self.assertTrue(
+                any(str(rel).startswith("2024_06/") for rel in relatives),
+                relatives,
+            )
+            # A quoted literal containing "/" survives the split the same
+            # way and sanitizes in the component.
+            exported = plan_export(
+                db,
+                [book_id],
+                output,
+                template="{ifempty(tags, 'Fic/SF')}/{title}",
+            )
+            relatives = [
+                str(entry.destination.relative_to(output)) for entry in exported
+            ]
+            self.assertTrue(any("Fic_SF/" in rel for rel in relatives), relatives)
+
+    def test_export_custom_label_lookup_is_case_insensitive(self):
+        from cquarry.export import plan_export
+
+        with self._wdb() as wdb:
+            book_id = wdb.add_book("Shelved", ["Author"])
+            wdb.create_custom_column("shelf", "Shelf", "text")
+            wdb.set_custom_column(book_id, "shelf", "SF")
+        with tempfile.TemporaryDirectory() as output, CalibreDB(self.db_path) as db:
+            # The template spells the label with a different case; the
+            # engine matches #labels case-insensitively everywhere else.
+            exported = plan_export(db, [book_id], output, template="{#Shelf}/{title}")
+            relatives = [
+                str(entry.destination.relative_to(output)) for entry in exported
+            ]
+            self.assertTrue(any(rel.startswith("SF/") for rel in relatives), relatives)

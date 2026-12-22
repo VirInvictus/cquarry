@@ -524,16 +524,38 @@ class _Parser:
 _UNBOUNDED_QUANT = re.compile(r"\*|\+|\{\d+,\}")
 
 
+def _skip_regex_class(pattern: str, i: int, n: int) -> int:
+    """Index just past a ``[...]`` class whose ``[`` sits at ``i - 1``.
+
+    Honors ``re``'s first-position rule (issue #249): a ``]`` immediately
+    after ``[`` or ``[^`` is a literal member, so ``([^]a+])+`` is one
+    class plus a quantifier, not a class the scanner misreads as open.
+    """
+    if i < n and pattern[i] == "^":
+        i += 1
+    if i < n and pattern[i] == "]":
+        i += 1
+    while i < n and pattern[i] != "]":
+        if pattern[i] == "\\":
+            i += 1
+        i += 1
+    return i + 1
+
+
 def _regex_has_nested_unbounded_quantifier(pattern: str) -> bool:
     """The safe_regex screen (issue #169): True when an unbounded
     quantifier is applied to a group whose own body contains an unbounded
     quantifier -- the textbook catastrophic-backtracking shape
-    (``(a+)+``, ``(a|b*)+``, ``(x+y)+``). A scanner, not a regex: it
-    walks the pattern honoring ``\\`` escapes and ``[...]`` classes, so
-    quantifier characters inside a class never count and escaped
-    metacharacters never lie. A heuristic, not a proof: it stops the
-    textbook shapes, which is what the flag promises (a real deadline is
-    impossible while the match holds the GIL)."""
+    (``(a+)+``, ``(a|b*)+``, ``(x+y)+``) -- or, since issue #249, whose
+    body carries a top-level alternation (``(a|a)+``: the repeated group
+    can re-split the same text two ways, which backtracks exponentially
+    even with every quantifier bounded). A scanner, not a regex: it
+    walks the pattern honoring ``\\`` escapes and ``[...]`` classes
+    (including ``]`` in first position and ``(?#...)`` comments), so
+    quantifier characters inside a class or comment never count and
+    escaped metacharacters never lie. A heuristic, not a proof: it stops
+    the textbook shapes, which is what the flag promises (a real deadline
+    is impossible while the match holds the GIL)."""
     n = len(pattern)
 
     def unbounded_at(at: int) -> bool:
@@ -554,10 +576,19 @@ def _regex_has_nested_unbounded_quantifier(pattern: str) -> bool:
                 i += 2
                 continue
             if c == "[":
-                i += 1
-                while i < length and body[i] != "]":
+                i = _skip_regex_class(body, i + 1, length)
+                continue
+            if body[i : i + 3] == "(?#":
+                # Comments are inert here too (issue #249): the outer
+                # close re-scans this body text, and a quantifier inside
+                # a comment must not count.
+                i += 3
+                while i < length:
                     if body[i] == "\\":
-                        i += 1
+                        i += 2
+                        continue
+                    if body[i] == ")":
+                        break
                     i += 1
                 i += 1
                 continue
@@ -570,6 +601,9 @@ def _regex_has_nested_unbounded_quantifier(pattern: str) -> bool:
     nested: list[bool] = [
         False
     ]  # parallel to stack: does this level's body carry an unbounded quantifier
+    alternated: list[bool] = [
+        False
+    ]  # parallel to stack: top-level ``|`` at this level (issue #249)
     i = 0
     while i < n:
         c = pattern[i]
@@ -577,10 +611,19 @@ def _regex_has_nested_unbounded_quantifier(pattern: str) -> bool:
             i += 2
             continue
         if c == "[":
-            i += 1
-            while i < n and pattern[i] != "]":
+            i = _skip_regex_class(pattern, i + 1, n)
+            continue
+        if c == "(" and pattern[i : i + 3] == "(?#":
+            # Inline comment (issue #249): everything through its closing
+            # paren is inert text (an escaped ``)`` does not close it),
+            # so quantifier characters inside never count.
+            i += 3
+            while i < n:
                 if pattern[i] == "\\":
-                    i += 1
+                    i += 2
+                    continue
+                if pattern[i] == ")":
+                    break
                 i += 1
             i += 1
             continue
@@ -589,17 +632,26 @@ def _regex_has_nested_unbounded_quantifier(pattern: str) -> bool:
             marker = re.match(r"\((?:\?:|\?P<[^>]*>|\?<[^>]*>)?", pattern[i:])
             stack.append(i)
             nested.append(False)
+            alternated.append(False)
             i += len(marker.group(0)) if marker else 1
             continue
         if c == ")":
             if stack:
                 start = stack.pop()
                 has = nested.pop()
+                has_alt = alternated.pop()
                 quantified = unbounded_at(i + 1)
-                if quantified and (has or body_has_unbounded(pattern[start + 1 : i])):
+                if quantified and (
+                    has or has_alt or body_has_unbounded(pattern[start + 1 : i])
+                ):
                     return True
                 if (has or quantified) and nested:
                     nested[-1] = True
+            i += 1
+            continue
+        if c == "|":
+            if stack:
+                alternated[-1] = True
             i += 1
             continue
         if unbounded_at(i) and nested:
@@ -714,7 +766,11 @@ def _match_hier(
 
     Default (contains): anchored — ``Foo`` matches ``Foo`` and its
     subcategories, where the child boundary is the field's hierarchy
-    separator (issue #147). ``=`` exact: strict equality, with Calibre's
+    separator (issue #147), and a value that is not a clean hierarchy
+    under the separator is one opaque node, a child of nothing (issue
+    #245: raw ``startswith`` let ``tags:A`` answer for ``A..B`` while
+    ``tags:=.A``, the rollup helpers, and ``get_entity_book_ids`` all
+    refused it). ``=`` exact: strict equality, with Calibre's
     leading-``.`` / ``..`` rules over the same separator. ``~`` regex /
     ``^`` accent: applied to the tag name directly.
     """
@@ -723,6 +779,7 @@ def _match_hier(
         return any(pat.search(v) is not None for v in values)
 
     q = _fold(query) if folded_query is None else folded_query
+    qparts = hierarchy_components(q, sep)
     for v in values:
         fv = _fold(v)
         if kind == EQUALS:
@@ -732,7 +789,8 @@ def _match_hier(
             if q in fv:
                 return True
         else:  # CONTAINS -> anchored hierarchical (cquarry invariant)
-            if fv == q or fv.startswith(q + sep):
+            fparts = hierarchy_components(fv, sep)
+            if fparts[: len(qparts)] == qparts:
                 return True
     return False
 
@@ -1934,10 +1992,35 @@ class SearchEngine:
             return not can_skip or query[:2] not in ("#=", "#<", "#>", "#!")
         return not can_skip
 
+    def _screen_tree_regexes(self, tree: Any) -> None:
+        """Screen every REGEXP operand of one parsed tree (issue #235).
+
+        The stored-body half of the safe_regex contract: an expanded
+        saved-search or virtual-library body passes through the same
+        operand-level screen a typed expression gets. Screening the RAW
+        body text would false-positive quoted literals that merely look
+        like patterns (`title:"(a|b)+"`), so this walks the parsed tree
+        exactly like the compile walk's `_validate`; nested reference
+        bodies screen through their own `_evaluate_reference` call.
+        """
+        op = tree[0]
+        if op in ("and", "or"):
+            self._screen_tree_regexes(tree[1])
+            self._screen_tree_regexes(tree[2])
+            return
+        if op == "not":
+            self._screen_tree_regexes(tree[1])
+            return
+        kind, q = _matchkind(tree[2] or "")
+        if kind == REGEXP:
+            self._screen_regex(q)
+
     def _evaluate_reference(
         self, expr: str, candidates: set[int], seen: set[str]
     ) -> set[int]:
         tree = _Parser(self.locations).parse(expr.strip())
+        if self._safe_regex:
+            self._screen_tree_regexes(tree)
         if self._reference_can_narrow(tree):
             return self._evaluate(tree, candidates, seen)
         # A narrower set can skip a fallible branch that ran on the whole

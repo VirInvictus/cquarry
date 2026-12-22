@@ -344,12 +344,14 @@ class TestEmptyHierarchyLevelAgreement(unittest.TestCase):
             self.assertEqual(rollup["A.B"], frozenset({1}))
             # The opaque node keeps only its own book.
             self.assertEqual(rollup["A..B"], frozenset({2}))
-            # The opaque node contributes nothing to A's subtree; the
-            # plain contains search still answers on text, which is not
-            # the subtree rule.
+            # The opaque node contributes nothing to A's subtree, and
+            # since issue #245 plain contains agrees: raw startswith used
+            # to let "tags:A" answer for the opaque "A..B" while =.A,
+            # the rollup, and get_entity_book_ids all refused it, so the
+            # contains search now applies the same clean-hierarchy rule.
             self.assertEqual(rollup["A"], frozenset({1}))
             self.assertEqual(sorted(db.search('tags:="A.B"')), [1])
-            self.assertEqual(sorted(db.search("tags:A")), [1, 2])
+            self.assertEqual(sorted(db.search("tags:A")), [1])
             self.assertEqual(sorted(db.search("tags:=.A")), [1])
         tree = tags_to_tree(["A.B", "A..B"])
         self.assertEqual(sorted(tree), ["A", "A..B"])

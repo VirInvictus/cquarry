@@ -42,24 +42,23 @@ class TestSafeRegexScreen(unittest.TestCase):
         for pattern in (
             "a+",
             ".*",
-            "(a|b)+",  # alternation of literals: linear
+            # (a|b)+ moved to the reject table with issue #249: any
+            # top-level alternation inside an unbounded quantifier is
+            # flagged conservatively (the reparse-overlap vector), even
+            # disjoint literals; the safe rephrase is a class, [ab]+.
             "(?:abc)+",
             "[a*]+",  # quantifier chars inside a class
+            r"([^]a+])+",  # ] in first position is a literal member (#249)
             r"a\*",  # escaped star
             "(a{2}){3}",  # bounded quantifiers only
-            "(a+b)+c",  # flagged? NO -- (a+b)+ IS unsafe; move to rejects
+            "(?:x(?#note*x))+",  # a quantifier char inside a comment is inert
         ):
-            # (a+b)+ IS catastrophic; it belongs to the reject table.
-            if pattern == "(a+b)+c":
-                self.assertTrue(_regex_has_nested_unbounded_quantifier(pattern))
-            else:
-                self.assertFalse(
-                    _regex_has_nested_unbounded_quantifier(pattern), pattern
-                )
+            self.assertFalse(_regex_has_nested_unbounded_quantifier(pattern), pattern)
 
     def test_scanner_rejects_catastrophic_shapes(self):
         for pattern in (
             "(a+)+",
+            "(a|b)+",  # issue #249: unbounded group with top-level |
             "(a*)*",
             "(a+)*$",
             "(?:a+)+",  # non-capturing group marker handled

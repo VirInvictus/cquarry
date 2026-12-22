@@ -45,9 +45,24 @@ class TemplateError(ValueError):
 
 
 _TOKEN_RE = re.compile(
-    r"\{(?:(?P<function>ifempty|strcat|list_union|switch)\((?P<args>[^()]*)\)"
+    r"\{(?:(?P<function>ifempty|strcat|list_union|switch)\("
+    # Issue #252, review-hardened: the three branches are first-char
+    # DISJOINT (quoted literals vs everything else minus quotes and
+    # parens). A catch-all that also matched quote characters would let
+    # every '' pair decompose two ways -- an ambiguously-quantified
+    # alternation, exponential backtracking on failure, the exact shape
+    # issue #249 screens for elsewhere in this repo.
+    r"(?P<args>(?:'[^']*'|\"[^\"]*\"|[^()'\"()])*)\)"
     r"|(?P<field>[^{}:]+)(?::(?P<spec>[^{}]*))?)\}"
 )
+
+
+def _parses_iso(value: str) -> bool:
+    try:
+        datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
 
 
 def evaluate_template(
@@ -66,7 +81,17 @@ def evaluate_template(
     def _field_value(name: str) -> Any:
         name = name.strip()
         if name.startswith("#"):
-            return custom.get(name)
+            if name in custom:
+                return custom[name]
+            # #label references resolve case-insensitively as a fallback
+            # (issue #247): the engine's own custom-column lookups match
+            # the label case-insensitively, so {#Shelf} answers for a
+            # column stored as "#shelf" instead of silently rendering "".
+            folded = name.casefold()
+            for key, val in custom.items():
+                if key.casefold() == folded:
+                    return val
+            return None
         value = row.get(name)
         if name == "rating" and isinstance(value, (int, float)):
             return normalize_rating(value)
@@ -79,8 +104,22 @@ def evaluate_template(
                 return unpipe_author(value)
         return value
 
+    def _is_sentinel_date(value: Any) -> bool:
+        # The undefined-date sentinels render empty regardless of spec
+        # (issue #252): {pubdate} and ifempty probes must agree with
+        # {pubdate:%Y}, which already suppressed them. Only values that
+        # actually parse as the ISO sentinel strings count -- an ordinary
+        # text field that happens to start with the prefix is data.
+        return (
+            isinstance(value, str)
+            and value.startswith(SENTINEL_DATE_PREFIXES)
+            and _parses_iso(value)
+        )
+
     def _render(value: Any, spec: str | None) -> str:
         if value is None:
+            return ""
+        if _is_sentinel_date(value):
             return ""
         if isinstance(value, (list, tuple)):
             parts = [str(v) for v in value if v is not None]
@@ -94,11 +133,7 @@ def evaluate_template(
                 except ValueError:
                     pass
                 else:
-                    return (
-                        ""
-                        if value.startswith(SENTINEL_DATE_PREFIXES)
-                        else date.strftime(spec)
-                    )
+                    return date.strftime(spec)
             if isinstance(value, float) and value.is_integer() and spec[-1] in "bcdoxX":
                 value = int(value)
             try:
@@ -138,6 +173,11 @@ def evaluate_template(
             value = _argument(a)
             if isinstance(value, (list, tuple)):
                 items.extend(str(v) for v in value if v is not None and v != "")
+            elif isinstance(value, str):
+                # String arguments are lists in the engine's comma
+                # convention (issue #252): 'sci-fi, fantasy' unions as
+                # two items, not one comma-glued literal.
+                items.extend(part.strip() for part in value.split(sep) if part.strip())
             elif value is not None and value != "":
                 items.append(str(value))
         return sep.join(dict.fromkeys(items))

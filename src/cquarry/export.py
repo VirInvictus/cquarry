@@ -98,16 +98,61 @@ def _export_component(
         value = value.lower()
     if replace_whitespace:
         value = "_".join(value.split())
-    value = value[:100].strip(" .") or "Unknown"
-    if value.split(".", 1)[0].lower() in _WINDOWS_RESERVED_NAMES:
-        value = "_" + value
+    value = value[:100].strip(" .")
     if byte_budget is not None:
         # Issue #230: the 100-CHARACTER cap above lets one CJK character
         # cost three encoded bytes, so a supported non-ASCII name could
         # pass planning and fail at open() with ENAMETOOLONG. Generated
         # components also fit the destination's byte budget.
-        value = _fit_bytes(value, byte_budget).strip(" .") or "Unknown"
+        value = _fit_bytes(value, byte_budget).strip(" .")
+    value = value or "Unknown"
+    if byte_budget is not None and len(value.encode("utf-8")) > byte_budget:
+        # Issue #247: the fallback is bounded too -- a 7-byte "Unknown"
+        # behind a 3-byte budget is exactly the ENAMETOOLONG #230 closed.
+        value = _fit_bytes(value, byte_budget) or "_"
+    if value.split(".", 1)[0].lower() in _WINDOWS_RESERVED_NAMES:
+        # Issue #247: the reserved-name guard runs AFTER truncation, or
+        # "CONé..." fits to raw "CON" and escapes guarded. The prefix
+        # costs one byte, so the prefixed form re-fits inside the budget.
+        value = "_" + value
+        if byte_budget is not None:
+            value = _fit_bytes(value, byte_budget)
     return value
+
+
+def _split_template_segments(template: str) -> list[str]:
+    """Split the export template on ``/`` at brace depth 0 only
+    (issue #247): a slash inside ``{...}`` -- a strftime spec like
+    ``%Y/%m`` or a quoted literal like ``'Fic/SF'`` -- belongs to its
+    segment, so ``{pubdate:%Y/%m}/{title}`` yields two segments, not
+    three broken ones. Quotes are tracked inside braces only; outside
+    them a quote is ordinary filename text. Unbalanced braces still
+    surface as ``TemplateError`` from the per-segment evaluation."""
+    segments: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    quote: str | None = None
+    for char in template:
+        if quote is not None:
+            buf.append(char)
+            if char == quote:
+                quote = None
+            continue
+        if char in ("'", '"') and depth:
+            quote = char
+            buf.append(char)
+            continue
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth = max(0, depth - 1)
+        if char == "/" and depth == 0:
+            segments.append("".join(buf))
+            buf = []
+            continue
+        buf.append(char)
+    segments.append("".join(buf))
+    return segments
 
 
 def _export_target(root: Path, library: Path, relative: Path) -> Path:
@@ -186,7 +231,7 @@ def plan_export(
         )
         raw_parts = [
             evaluate_template(part, book, custom)
-            for part in template.split("/")
+            for part in _split_template_segments(template)
             if part
         ]
         if not raw_parts:

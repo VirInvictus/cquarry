@@ -786,3 +786,69 @@ class TestIsNamesAndCategoriesParity(unittest.TestCase):
         self.db.refresh()
         hier = self.db.get_categories()["tags"]
         self.assertEqual([n["name"] for n in hier], ["Foo.Bar", "Foo A.Bar", "Zeta"])
+
+
+class TestIdentifierNodeExpressions(unittest.TestCase):
+    """Issue #246: an identifier node carries ``identifiers:=<key>:true``
+    only when the grammar can reproduce its id_set exactly -- no parens,
+    colons, leading dots, or fold collisions with another key; everything
+    else carries the empty expression (#192's convention)."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.temp_dir, True)
+        lib = os.path.join(self.temp_dir, "lib")
+        os.makedirs(lib)
+        from cquarry.write import WritableCalibreDB, create_library
+
+        create_library(lib)
+        self.db_path = os.path.join(lib, "metadata.db")
+        with WritableCalibreDB(self.db_path) as wdb:
+            b1 = wdb.add_book("B1", ["Author"])
+            b2 = wdb.add_book("B2", ["Author"])
+            # Raw rows: upstream's identifier cleaning strips several of
+            # these shapes, so they only reach the library through a
+            # damaged or hand-edited database -- exactly the rows the
+            # node contract still has to answer for honestly.
+            for key, val, book in (
+                ("foo(bar)", "1", b1),
+                ("foo(", "2", b1),
+                (".isbn", "3", b1),
+                ("a:b", "4", b1),
+                ("ISBN", "5", b1),
+                ("isbn", "6", b2),
+                ("goodreads", "7", b2),
+            ):
+                wdb.conn.execute(
+                    "INSERT INTO identifiers (book, type, val) VALUES (?, ?, ?)",
+                    (book, key, val),
+                )
+            wdb.conn.commit()
+
+    def _nodes(self, db):
+        return {n["name"]: n for n in db.get_categories()["identifiers"]}
+
+    def test_grammar_breaking_keys_carry_empty_expressions(self):
+        with CalibreDB(self.db_path) as db:
+            nodes = self._nodes(db)
+            for key in ("foo(bar)", "foo(", ".isbn", "a:b", "ISBN", "isbn"):
+                self.assertEqual(nodes[key]["search_expression"], "", key)
+                # The node keeps its own id_set even without an expression.
+                self.assertTrue(nodes[key]["id_set"], key)
+
+    def test_fold_collision_yields_on_both_spellings(self):
+        with CalibreDB(self.db_path) as db:
+            nodes = self._nodes(db)
+            # "ISBN" and "isbn" collide on the fold: either keypair form
+            # would answer for both books, so both yield.
+            self.assertEqual(nodes["ISBN"]["search_expression"], "")
+            self.assertEqual(nodes["isbn"]["search_expression"], "")
+            self.assertEqual(set(nodes["ISBN"]["id_set"]), {1})
+            self.assertEqual(set(nodes["isbn"]["id_set"]), {2})
+
+    def test_ordinary_keys_keep_expressions_that_reproduce(self):
+        with CalibreDB(self.db_path) as db:
+            nodes = self._nodes(db)
+            expr = nodes["goodreads"]["search_expression"]
+            self.assertEqual(expr, "identifiers:=goodreads:true")
+            self.assertEqual(db.search(expr), set(nodes["goodreads"]["id_set"]))
