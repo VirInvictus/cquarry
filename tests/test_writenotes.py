@@ -21,6 +21,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from cquarry.db import CalibreDB
+from cquarry.write import WritableCalibreDB, create_library
 from cquarry.writenotes import (
     ApplyResult,
     CalibreUnavailable,
@@ -1210,3 +1211,93 @@ class TestWritenotesLiveSeam(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestVerifyOpPlanAwareness(unittest.TestCase):
+    """Issue #242: read-back verification reads POST-ALL-OPS state, so
+    same-plan deletes/repoints legitimately remove items a rename moved,
+    an image-only note derives an empty searchable_text, and bools or
+    contradictory directives are refused at plan time."""
+
+    def _memory_writer(self, rows):
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        conn.execute(
+            "CREATE TABLE notes (item INTEGER, colname TEXT, doc TEXT,"
+            " searchable_text TEXT)"
+        )
+        conn.execute("CREATE TABLE notes_searchable (id INTEGER PRIMARY KEY)")
+        for item, colname, doc, searchable in rows:
+            conn.execute(
+                "INSERT INTO notes VALUES (?, ?, ?, ?)",
+                (item, colname, doc, searchable),
+            )
+        writer = NotesWriter.__new__(NotesWriter)
+        writer._db_path = ":memory:"
+        return writer, conn
+
+    def test_rename_expectation_subtracts_later_removals(self):
+        from cquarry.writenotes import RenameColname, SetNote
+
+        writer, conn = self._memory_writer(
+            [(1, "authors", "<p>A</p>", "A"), (99, "authors", "<p>O</p>", "O")]
+        )
+        rename = RenameColname("Authors", "authors", [1, 99], [])
+        delete = SetNote("authors", 99, "", True)
+        ops = [rename, delete]
+        # The delete ran after the rename, so item 99's absence is the
+        # expected post-plan state; the old spelling must still be gone.
+        self.assertEqual(writer._verify_op(rename, {"status": "ok"}, conn, ops, 0), [])
+
+    def test_delete_then_repoint_landing_is_expected(self):
+        from cquarry.writenotes import RepointNote, SetNote
+
+        writer, conn = self._memory_writer([])
+        delete = SetNote("authors", 7, "", False)
+        repoint = RepointNote("authors", 9, 7, "Zed", "<p>Orphan</p>")
+        ops = [delete, repoint]
+        # Set ran first and the repoint lands on the same item: the row
+        # exists afterward and that is the repoint branch's truth to
+        # check, not a delete failure.
+        self.assertEqual(writer._verify_op(delete, {"status": "ok"}, conn, ops, 0), [])
+
+    def test_image_only_note_passes_and_text_note_still_fails(self):
+        from cquarry.writenotes import SetNote
+
+        doc = '<p><img src="calres://sha256/abc"/></p>'
+        writer, conn = self._memory_writer([(1, "authors", doc, "")])
+        op = SetNote("authors", 1, doc, True)
+        self.assertEqual(writer._verify_op(op, {"status": "ok"}, conn, [op]), [])
+        writer, conn = self._memory_writer([(1, "authors", "<p>Real</p>", "")])
+        op = SetNote("authors", 1, "<p>Real</p>", True)
+        self.assertEqual(
+            writer._verify_op(op, {"status": "ok"}, conn, [op]),
+            [
+                "set_note authors[1]: searchable_text is empty (FTS derivation did not run)"
+            ],
+        )
+
+    def test_bool_ids_refused_at_plan_time(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.temp_dir, True)
+        lib = os.path.join(self.temp_dir, "lib")
+        os.makedirs(lib)
+        create_library(lib)
+        with WritableCalibreDB(os.path.join(lib, "metadata.db")) as wdb:
+            book = wdb.add_book("B1", ["Alice"])
+        with CalibreDB(os.path.join(lib, "metadata.db")) as db:
+            writer = NotesWriter(db)
+            with self.assertRaises(NotesPlanError):
+                writer.plan_notes(
+                    set_notes=[{"colname": "authors", "item": True, "doc": "<p>x</p>"}]
+                )
+            with self.assertRaises(NotesPlanError):
+                writer.plan_notes(
+                    repoints=[
+                        {
+                            "colname": "authors",
+                            "from_item": True,
+                            "to_item": book,
+                        }
+                    ]
+                )

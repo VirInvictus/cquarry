@@ -161,6 +161,17 @@ class _CustomColumnsMixin:
                 if row is None:
                     # Another spelling in the same split may have just inserted this item.
                     row = self._resolve_entity_row(table, "value", value)
+                if row is not None and row["id"] == source_id and row["value"] != value:
+                    # A split spelling that nocase-resolves to the source
+                    # row re-cases it, exactly like the single-value
+                    # branch (issue #250): "sci-fi" -> "Sci-Fi, Fantasy"
+                    # must not leave the row storing the old spelling.
+                    self.conn.execute(
+                        f"UPDATE {table} SET value = ? WHERE id = ?",
+                        (value, source_id),
+                    )
+                    for book_id in linked:
+                        self._touch_book(book_id)
                 target_id = (
                     row["id"]
                     if row is not None
@@ -187,25 +198,49 @@ class _CustomColumnsMixin:
                             (book_id, source_id),
                         )
                 else:
+                    target = next(iter(targets))
+                    # Pre-delete a colliding (book, target) row so the
+                    # repoint cannot fight the link table's UNIQUE
+                    # (issue #250, matching builtin rename_entity).
+                    self.conn.execute(
+                        f"DELETE FROM {links} WHERE book = ? AND value = ?",
+                        (book_id, target),
+                    )
                     self.conn.execute(
                         f"UPDATE {links} SET value = ? WHERE book = ? AND value = ?",
-                        (next(iter(targets)), book_id, source_id),
+                        (target, book_id, source_id),
                     )
                 if self.conn.total_changes != before:
                     self._touch_book(book_id)
                     changed += 1
-            if (
-                datatype == "series"
-                and use_series_preference
-                and any(row is not None for row in resolved.values())
+            if datatype == "series" and any(
+                row is not None for row in resolved.values()
             ):
-                self._renumber_series_items(
-                    links,
-                    "value",
-                    next(iter(targets)),
-                    books,
-                    self._series_write_preference(),
-                )
+                if use_series_preference:
+                    self._renumber_series_items(
+                        links,
+                        "value",
+                        next(iter(targets)),
+                        books,
+                        self._series_write_preference(),
+                    )
+                else:
+                    # The default merge renumbers incoming books to
+                    # max+1 over the survivor's others (issue #250,
+                    # matching builtin rename_entity("series", ...)'s
+                    # no-preference arm): leaving colliding indices
+                    # silently reordered series reading order.
+                    survivor = next(iter(targets))
+                    for book_id in books:
+                        nxt = self.conn.execute(
+                            "SELECT COALESCE(MAX(l.extra), 0) + 1 AS nxt "
+                            f"FROM {links} l WHERE l.value = ? AND l.book != ?",
+                            (survivor, book_id),
+                        ).fetchone()["nxt"]
+                        self.conn.execute(
+                            f"UPDATE {links} SET extra = ? WHERE book = ? AND value = ?",
+                            (nxt, book_id, survivor),
+                        )
             self._prune_entity_item(table, links, "value", source_id)
             return changed
 
@@ -368,6 +403,8 @@ class _CustomColumnsMixin:
             # UNIQUE value rows) but the API takes stars, exactly like
             # set_rating, so one library never carries two conventions.
             # 0 stars means unrated: Calibre purges 0-rating rows.
+            if isinstance(value, bool):
+                raise TypeError(f"#{meta['label']} does not accept bool values")
             stars = float(value)
             if not 0 <= stars <= 5:
                 raise ValueError(f"Rating must be within 0-5 stars, got {stars:g}")
@@ -426,6 +463,60 @@ class _CustomColumnsMixin:
             new_vals = [collapsed]
         if new_vals == old_rows:
             return False
+        if datatype == "series" and len(old_rows) == 1 and len(new_vals) == 1:
+            # Case-only re-case of the book's series (issue #250): the
+            # clear-and-reinsert path would prune the value row and
+            # reseed extra at 1.0, so resolve the requested spelling
+            # first. An exact row (v28's NOCASE fold is ASCII-only, so
+            # a non-ASCII case variant can coexist as its own row)
+            # relinks instead of colliding; the book's own row re-cases
+            # IN PLACE with its stored index untouched; a genuinely new
+            # spelling falls through to the normal path. An explicit
+            # series_index argument still lands through
+            # set_custom_column's post-write step and wins.
+            own = self.conn.execute(
+                f"SELECT l.value FROM {link_table} l WHERE l.book = ?",
+                (book_id,),
+            ).fetchone()[0]
+            exact = self.conn.execute(
+                f"SELECT id FROM {value_table} WHERE value = ? COLLATE BINARY",
+                (new_vals[0],),
+            ).fetchone()
+            if exact is not None:
+                target = exact[0]
+                if target == own:
+                    return False
+                self.conn.execute(
+                    f"UPDATE {link_table} SET value = ? WHERE book = ?",
+                    (target, book_id),
+                )
+                self._touch_book(book_id)
+                return True
+            folded = self.conn.execute(
+                f"SELECT id, value FROM {value_table} WHERE value = ? COLLATE NOCASE",
+                (new_vals[0],),
+            ).fetchone()
+            if folded is not None and folded["id"] == own:
+                self.conn.execute(
+                    f"UPDATE {value_table} SET value = ? WHERE id = ?",
+                    (new_vals[0], own),
+                )
+                # Every book showing this series shows the new spelling:
+                # the shared row rewrite is a metadata change for all of
+                # them (the sibling arm's all-linked touch, issue #250).
+                for linked in self.conn.execute(
+                    f"SELECT book FROM {link_table} WHERE value = ?",
+                    (own,),
+                ).fetchall():
+                    self._touch_book(linked["book"])
+                return True
+            if folded is not None:
+                self.conn.execute(
+                    f"UPDATE {link_table} SET value = ? WHERE book = ?",
+                    (folded["id"], book_id),
+                )
+                self._touch_book(book_id)
+                return True
         self._clear_pattern_a(link_table, value_table, book_id)
         link_cols = {
             r[1] for r in self.conn.execute(f"PRAGMA table_info({link_table})")
@@ -435,8 +526,8 @@ class _CustomColumnsMixin:
                 datatype, link_table, value_table, val
             )
             if datatype == "series" and "extra" in link_cols:
-                # Upstream seeds a fresh series assignment's index at 1.0
-                # (db/write.py:365-368); leaving extra NULL made the
+                # Upstream seeds a fresh series assignment's index at
+                # 1.0 (db/write.py:365-368); leaving extra NULL made the
                 # #label_index location permanently unreadable.
                 self.conn.execute(
                     f"INSERT INTO {link_table} (book, value, extra) VALUES (?, ?, 1.0)",
@@ -469,11 +560,18 @@ class _CustomColumnsMixin:
             else:
                 stored = 1 if value else 0
         elif datatype == "int":
+            if isinstance(value, bool):
+                raise TypeError(f"#{meta['label']} does not accept bool values")
             stored = int(value)
         elif datatype == "float":
+            if isinstance(value, bool):
+                raise TypeError(f"#{meta['label']} does not accept bool values")
             stored = float(value)
-            if math.isnan(stored):
-                raise ValueError(f"#{meta['label']} does not accept NaN")
+            # Non-finite floats cannot round-trip: SQLite stores them
+            # but the OPF sidecar's JSON gains invalid Infinity (issue
+            # #250; isfinite subsumes the old NaN-only refusal).
+            if not math.isfinite(stored):
+                raise ValueError(f"#{meta['label']} does not accept non-finite floats")
         elif datatype == "datetime":
             # The set_pubdate convention: ISO text in UTC, never a naive
             # str() without the offset (Calibre reads these as timestamps).

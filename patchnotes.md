@@ -1,3 +1,34 @@
+## v2.19.4 (2026-12-22): Write-edge value and preview parity fixes
+
+- Case-only re-casing of a custom series keeps the book's stored
+  index (an in-place value re-case instead of the delete-and-reinsert
+  that reseeded it to 1.0); an explicit `series_index` argument still
+  wins, and custom `int`/`float`/`rating` columns refuse `bool` and
+  non-finite floats. `rename_entity("#series", ...)` now renumbers
+  merged books to max+1 without the series preference, pre-deletes
+  colliding link rows, and re-cases a split spelling that resolves to
+  the source row (#250).
+- `set_identifier(book_id, type, 0)` stores `"0"` instead of deleting
+  the identifier, repeated integer values are an honest no-op, and a
+  bool value raises `TypeError` (#251).
+- `saved_search_add()` re-cases an existing entry instead of creating
+  a case-variant shadow, and `saved_search_rename()` refuses a rename
+  onto a case-variant of a different entry while still allowing a
+  case-only re-case of the same one (#251).
+- Notes read-back verification reads post-all-ops state: same-plan
+  deletes and repoints subtract from a rename's expected survivors, a
+  repoint landing on a just-deleted item is expected, image-only HTML
+  notes pass the searchable-text check while text-bearing notes with
+  an empty derivation still fail, `plan_notes()` refuses bool entity
+  ids, and a plan that deletes an item a same-plan repoint sources
+  from is rejected outright (#242).
+- `dry_run()` and `add_book(automerge=..., dry_run=True)` now run the
+  same read-only disk preflights the live verbs apply: an occupied
+  repair destination, a missing source directory, a symlinked
+  `.caltrash`, an empty merge source, and an untracked file occupying
+  a format path all refuse at plan time instead of planning work the
+  apply would refuse (#253).
+
 ## v2.19.3 (2026-12-22): OPF round-trip and recovery integrity
 
 - `metadata_to_opf()` strips XML 1.0 illegal control characters and

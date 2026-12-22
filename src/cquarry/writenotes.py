@@ -82,7 +82,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from cquarry.helpers import _NOTE_RESOURCE_HASH, _note_resource_path
+from cquarry.helpers import (
+    _NOTE_RESOURCE_HASH,
+    _note_resource_path,
+    strip_html,
+)
 
 if TYPE_CHECKING:
     from cquarry.db import CalibreDB
@@ -460,7 +464,9 @@ class NotesWriter:
                 colname = str(directive.get("colname", ""))
                 item = directive.get("item")
                 doc = directive.get("doc")
-                if not isinstance(item, int):
+                # bool is an int subclass but True/False are not entity
+                # ids (issue #242, matching the trash verbs' refusal).
+                if not isinstance(item, int) or isinstance(item, bool):
                     raise NotesPlanError("set_notes directive needs an integer item")
                 if not isinstance(doc, str):
                     raise NotesPlanError("set_notes directive needs a string doc")
@@ -502,7 +508,12 @@ class NotesWriter:
                 self._require_canon(colname, canon)
                 from_item = directive.get("from_item")
                 to_item = directive.get("to_item")
-                if not isinstance(from_item, int) or not isinstance(to_item, int):
+                if (
+                    not isinstance(from_item, int)
+                    or isinstance(from_item, bool)
+                    or not isinstance(to_item, int)
+                    or isinstance(to_item, bool)
+                ):
                     raise NotesPlanError(
                         "repoints directive needs integer from_item and to_item"
                     )
@@ -559,6 +570,20 @@ class NotesWriter:
         ops: tuple[Any, ...] = (
             tuple(renames) + tuple(deduped.values()) + tuple(repoint_ops) + tuple(gc_op)
         )
+        # Contradictory same-plan directives (issue #242): a delete of
+        # an item that a repoint in the SAME plan sources from runs the
+        # delete first, starving the repoint -- the caller must choose
+        # one.
+        delete_items = {
+            (op.colname.lower(), op.item) for op in deduped.values() if op.doc == ""
+        }
+        for repoint in repoint_ops:
+            if (repoint.colname.lower(), repoint.from_item) in delete_items:
+                raise NotesPlanError(
+                    f"Plan deletes and repoints {repoint.colname} item "
+                    f"{repoint.from_item} at once; the delete would run first "
+                    "and starve the repoint -- issue one op or the other"
+                )
         return NotesWritePlan(
             ops=ops,
             drifted_colnames=tuple(drift),
@@ -862,13 +887,18 @@ class NotesWriter:
                         f"from the runner ({row!r})"
                     )
                     continue
-                mismatches.extend(self._verify_op(op, row, conn))
+                mismatches.extend(self._verify_op(op, row, conn, plan.ops, index))
         finally:
             conn.close()
         return mismatches
 
     def _verify_op(
-        self, op: Any, row: dict[str, Any], conn: sqlite3.Connection
+        self,
+        op: Any,
+        row: dict[str, Any],
+        conn: sqlite3.Connection,
+        plan_ops: list[Any],
+        op_index: int = 0,
     ) -> list[str]:
         if isinstance(op, RenameColname):
             # Post-all-ops state is what verification reads, so the new
@@ -894,6 +924,19 @@ class NotesWriter:
             if old:
                 return [f"rename {op.old!r} -> {op.new!r}: old spelling still present"]
             expected_items = set(op.item_ids) | set(op.existing_new_items)
+            # Same-plan later ops legitimately remove items from the new
+            # spelling (issue #242): a following set_note delete or a
+            # repoint's from_item move means the item is ABSENT after
+            # the whole plan, and the superset check must expect that.
+            for later in plan_ops[op_index + 1 :]:
+                if isinstance(later, SetNote) and later.doc == "":
+                    removed = later.item
+                elif isinstance(later, RepointNote):
+                    removed = later.from_item
+                else:
+                    continue
+                if later.colname.lower() == op.new.lower():
+                    expected_items.discard(removed)
             if not expected_items.issubset(new_items):
                 return [
                     (
@@ -909,7 +952,18 @@ class NotesWriter:
                 (op.colname, op.item),
             ).fetchone()
             if op.doc == "":
-                if found is not None:
+                # A later same-plan repoint may legitimately LAND on this
+                # item (issue #242: set runs first, repoint second), so
+                # the row's absence is only expected when nothing
+                # repoints onto it; the repoint branch verifies its own
+                # landing either way.
+                repointed_onto = any(
+                    isinstance(later, RepointNote)
+                    and later.colname.lower() == op.colname.lower()
+                    and later.to_item == op.item
+                    for later in plan_ops[op_index + 1 :]
+                )
+                if found is not None and not repointed_onto:
                     return [
                         (
                             f"set_note {op.colname}[{op.item}]: delete did not "
@@ -927,7 +981,15 @@ class NotesWriter:
                     )
                 ]
             has_searchable = _notes_has_searchable(conn)
-            if has_searchable and not (found["searchable_text"] or "").strip():
+            # An HTML note with no visible text (an image-only note,
+            # issue #242) derives an empty searchable_text in Calibre;
+            # only a note whose dispatched HTML carries plain text
+            # proves the FTS derivation ran.
+            if (
+                has_searchable
+                and strip_html(op.doc).strip()
+                and not (found["searchable_text"] or "").strip()
+            ):
                 return [
                     (
                         f"set_note {op.colname}[{op.item}]: searchable_text is "

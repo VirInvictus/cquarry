@@ -21,6 +21,7 @@ import unittest
 from cquarry.db import CalibreDB
 from cquarry.write import (
     WritableCalibreDB,
+    create_library,
     register_udfs,
 )
 
@@ -504,3 +505,103 @@ class TestCustomSeriesIndex(unittest.TestCase):
                 wdb.set_custom_series_index(2, "#sag", 2.0)
             with self.assertRaises(ValueError):
                 wdb.set_custom_series_index(1, "title", 2.0)
+
+
+class TestCustomSeriesReCaseAndNumericGuards(unittest.TestCase):
+    """Issue #250: a case-only custom-series re-case keeps the stored
+    index, and the numeric writers refuse bool and non-finite floats."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.temp_dir, True)
+        lib = os.path.join(self.temp_dir, "lib")
+        os.makedirs(lib)
+        create_library(lib)
+        self.db_path = os.path.join(lib, "metadata.db")
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.create_custom_column("myseries", "My Series", "series")
+            wdb.create_custom_column("score", "Score", "float")
+            wdb.create_custom_column("count", "Count", "int")
+            self.book = wdb.add_book("Book 1", ["Alice"])
+            wdb.set_custom_column(self.book, "#myseries", "my series", series_index=5.0)
+
+    def test_case_only_re_case_preserves_series_index(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.set_custom_column(self.book, "#myseries", "My Series")
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(db.field(self.book, "#myseries"), "My Series")
+            self.assertEqual(db.field(self.book, "#myseries_index"), 5.0)
+
+    def test_shared_series_re_case_touches_every_linked_book(self):
+        # The value row is shared: every book showing the series shows
+        # the new spelling, so all of them queue for OPF resync (the
+        # sibling arm's all-linked touch, issue #250 review fix).
+        with WritableCalibreDB(self.db_path) as wdb:
+            second = wdb.add_book("Book 2", ["Bob"])
+            wdb.set_custom_column(second, "#myseries", "my series", series_index=2.0)
+            wdb.conn.execute("DELETE FROM metadata_dirtied")
+            wdb.conn.commit()
+            wdb.set_custom_column(self.book, "#myseries", "My Series")
+            dirty = sorted(
+                r[0] for r in wdb.conn.execute("SELECT book FROM metadata_dirtied")
+            )
+        self.assertEqual(dirty, sorted([self.book, second]))
+
+    def test_non_ascii_case_variant_relinks_to_the_existing_row(self):
+        # v28's NOCASE UNIQUE folds ASCII only, so a non-ASCII case
+        # variant can coexist as its own row: re-casing onto its exact
+        # spelling relinks instead of raising a raw IntegrityError
+        # (issue #250 review fix).
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.set_custom_column(self.book, "#myseries", "eclair", series_index=1.0)
+            wdb.set_custom_column(self.book, "#myseries", "Éclair")
+            wdb.set_custom_column(self.book, "#myseries", "éclair")
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(db.field(self.book, "#myseries"), "éclair")
+            self.assertEqual(db.field(self.book, "#myseries_index"), 1.0)
+
+    def test_explicit_series_index_still_wins_after_re_case(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.set_custom_column(self.book, "#myseries", "My Series", series_index=9.0)
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(db.field(self.book, "#myseries_index"), 9.0)
+
+    def test_numeric_columns_refuse_bool_and_nonfinite(self):
+        bad_values = [
+            ("#score", float("inf")),
+            ("#score", float("-inf")),
+            ("#score", float("nan")),
+            ("#score", True),
+            ("#count", False),
+        ]
+        with WritableCalibreDB(self.db_path) as wdb:
+            for label, bad in bad_values:
+                with (
+                    self.subTest(label=label, value=bad),
+                    self.assertRaises((ValueError, TypeError)),
+                ):
+                    wdb.set_custom_column(self.book, label, bad)
+
+    def test_series_merge_renumbers_by_default(self):
+        # Renaming onto an EXISTING series item renumbers the incoming
+        # books to max+1 over the survivor's others, without needing the
+        # series preference (issue #250, matching builtin
+        # rename_entity("series", ...)'s no-preference arm).
+        with WritableCalibreDB(self.db_path) as wdb:
+            survivor = wdb.add_book("Book 0", ["Zed"])
+            wdb.set_custom_column(survivor, "#myseries", "Keep", series_index=1.0)
+            second = wdb.add_book("Book 2", ["Bob"])
+            wdb.set_custom_column(second, "#myseries", "my series", series_index=1.0)
+            with wdb.batch():
+                wdb.rename_entity("#myseries", "my series", "Keep")
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(db.field(self.book, "#myseries"), "Keep")
+            self.assertEqual(db.field(second, "#myseries"), "Keep")
+            # Sequential max+1 over the survivor's other books (the
+            # builtin's renumber shape): each incoming book's stale
+            # index does not count toward its own next, so the first
+            # lands at 2.0 (max of survivor 1.0 and the other incoming
+            # 1.0 + 1) and the second at 3.0.
+            self.assertEqual(db.field(self.book, "#myseries_index"), 2.0)
+            self.assertEqual(db.field(second, "#myseries_index"), 3.0)
+            self.assertEqual(db.field(survivor, "#myseries_index"), 1.0)
