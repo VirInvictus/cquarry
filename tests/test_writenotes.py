@@ -16,6 +16,9 @@ import sqlite3
 import subprocess
 import tempfile
 import unittest
+from datetime import UTC, datetime
+from pathlib import Path
+from unittest.mock import patch
 
 from cquarry.db import CalibreDB
 from cquarry.writenotes import (
@@ -601,6 +604,163 @@ class TestApplyStdlib(_NotesFixture):
         snapshots = os.path.join(self.temp_dir, ".calnotes-snapshots")
         self.assertTrue(os.path.isdir(snapshots))
         self.assertTrue(os.listdir(snapshots))
+
+    def test_subprocess_errors_restore_the_snapshot(self):
+        original = self._note_rows()
+        cases = (
+            (PermissionError("cannot start"), "cannot start"),
+            (OSError("runner unavailable"), "runner unavailable"),
+            (subprocess.CompletedProcess([], 0, b"\xff", b""), "UTF-8"),
+        )
+        with self._reader() as reader:
+            writer = self._writer(reader)
+            plan = writer.plan_notes(normalize_colnames=True)
+
+            for failure, message in cases:
+                with self.subTest(message=message):
+
+                    def fail(*args, failure=failure, **kwargs):
+                        with sqlite3.connect(self.notes_path) as conn:
+                            conn.execute("DELETE FROM notes")
+                        conn.close()
+                        if isinstance(failure, OSError):
+                            raise failure
+                        if kwargs.get("text"):
+                            failure.stdout.decode("utf-8")
+                        return failure
+
+                    with (
+                        patch("cquarry.writenotes.subprocess.run", side_effect=fail),
+                        self.assertRaisesRegex(NotesDispatchError, message),
+                    ):
+                        writer.apply(plan)
+                    self.assertEqual(self._note_rows(), original)
+
+    def test_dispatch_error_keeps_runner_error_and_stderr_warning(self):
+        completed = subprocess.CompletedProcess(
+            [],
+            3,
+            b'{"index":0,"status":"error","error":"Could not save the note"}\n',
+            b"An unrelated Calibre warning\n",
+        )
+
+        def run(*args, **kwargs):
+            if kwargs.get("text"):
+                return subprocess.CompletedProcess(
+                    [], 3, completed.stdout.decode(), completed.stderr.decode()
+                )
+            return completed
+
+        with self._reader() as reader:
+            writer = self._writer(reader)
+            plan = writer.plan_notes(normalize_colnames=True)
+            with (
+                patch("cquarry.writenotes.subprocess.run", side_effect=run),
+                self.assertRaises(NotesDispatchError) as caught,
+            ):
+                writer.apply(plan)
+        self.assertIn("Could not save the note", str(caught.exception))
+        self.assertIn("An unrelated Calibre warning", str(caught.exception))
+
+    def test_same_second_snapshots_and_restores_keep_distinct_paths(self):
+        fixed = datetime(2026, 12, 22, 12, 0, tzinfo=UTC)
+        with patch("cquarry.writenotes.datetime") as clock, self._reader() as reader:
+            clock.now.return_value = fixed
+            first = self._writer(reader)
+            second = self._writer(reader)
+            first._dispatch = second._dispatch = self._fake_dispatcher()
+            plan = first.plan_notes(
+                set_notes=[{"colname": "authors", "item": 1, "doc": "<p>v2</p>"}]
+            )
+            first_snapshot = first.apply(plan).snapshot_dir
+            second_snapshot = second.apply(plan).snapshot_dir
+            self.assertNotEqual(first_snapshot, second_snapshot)
+            self.assertTrue(Path(first_snapshot, "notes.db").is_file())
+            self.assertTrue(Path(second_snapshot, "notes.db").is_file())
+
+            prior_aside = Path(self.temp_dir, ".calnotes.pre-restore-20261222T120000Z")
+            prior_aside.mkdir()
+            (prior_aside / "previous.txt").write_text("keep this", encoding="utf-8")
+            first.restore(first_snapshot)
+            second.restore(second_snapshot)
+            self.assertEqual(
+                (prior_aside / "previous.txt").read_text(encoding="utf-8"), "keep this"
+            )
+            self.assertEqual(
+                list(Path(self.temp_dir).glob(".calnotes.pre-restore-*")),
+                [
+                    prior_aside,
+                ],
+            )
+
+    def test_snapshot_and_restore_refuse_links_in_or_at_the_root_of_trees(self):
+        calnotes = Path(self.notes_path).parent
+        original = self._note_rows()
+        with self._reader() as reader:
+            writer = self._writer(reader)
+            snapshot = Path(writer._make_snapshot())
+            for tree in (calnotes, snapshot):
+                with self.subTest(tree=tree):
+                    # A harmless alias within the disposable sidecar still
+                    # cannot be represented as a link in a notes backup.
+                    link = tree / "alias"
+                    link.symlink_to("notes.db")
+                    with self.assertRaisesRegex(NotesSnapshotError, "Linked path"):
+                        if tree == calnotes:
+                            writer._make_snapshot()
+                        else:
+                            writer.restore(snapshot)
+                    link.unlink()
+
+            linked_snapshot = Path(self.temp_dir, "linked-snapshot")
+            linked_snapshot.symlink_to(snapshot, target_is_directory=True)
+            with self.assertRaisesRegex(NotesSnapshotError, "Linked path"):
+                writer.restore(linked_snapshot)
+            writer._snapshot_dir = linked_snapshot
+            with self.assertRaisesRegex(NotesSnapshotError, "Linked path"):
+                writer._make_snapshot()
+            writer._snapshot_dir = snapshot.parent
+            saved = calnotes.with_name("ordinary-sidecar")
+            calnotes.rename(saved)
+            calnotes.symlink_to(saved, target_is_directory=True)
+            with self.assertRaisesRegex(NotesSnapshotError, "Linked path"):
+                writer._make_snapshot()
+            with self.assertRaisesRegex(NotesSnapshotError, "Linked path"):
+                writer.restore(snapshot)
+            calnotes.unlink()
+            saved.rename(calnotes)
+        self.assertEqual(self._note_rows(), original)
+
+    def test_gc_refuses_a_malformed_resource_before_dispatch(self):
+        with self._reader() as reader:
+            writer = self._writer(reader)
+            plan = NotesWritePlan(ops=(GcResources(unreferenced=("not-a-hash",)),))
+            with (
+                patch.object(writer, "_dispatch") as dispatch,
+                self.assertRaisesRegex(NotesPlanError, "Invalid Calibre note resource"),
+            ):
+                writer.apply(plan)
+            dispatch.assert_not_called()
+
+    def test_failed_restore_install_puts_the_previous_sidecar_back(self):
+        original = self._note_rows()
+        rename = Path.rename
+
+        def fail_install(source, target):
+            if source.name == "replacement":
+                raise OSError("cannot install staged sidecar")
+            return rename(source, target)
+
+        with self._reader() as reader:
+            writer = self._writer(reader)
+            snapshot = writer._make_snapshot()
+            with (
+                patch.object(Path, "rename", fail_install),
+                self.assertRaisesRegex(NotesSnapshotError, "cannot install"),
+            ):
+                writer.restore(snapshot)
+        self.assertEqual(self._note_rows(), original)
+        self.assertEqual(list(Path(self.temp_dir).glob(".calnotes.pre-restore-*")), [])
 
     def test_verify_mismatch_keeps_snapshot_and_reports(self):
         with self._reader() as reader:

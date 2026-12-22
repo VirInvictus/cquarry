@@ -89,6 +89,7 @@ Standing rules for any lane, unchanged by the reopen:
 | Audit enhancements and test-suite split | Snapshot GC finalizer, precise open errors, copied-sidecar identity check, NFD-folded entity lookups, set-normalized restrictions, single-book composite path, shared custom-column translation, scoped annotation count, module __all__, 3.15 classifier, and the giant test files split per module (#164, #165, #166, #168, #194, #197, #198, #199, #200, #202, #210, #211, #212) | 2026-12-20 | v2.18.0 |
 
 | Write-path safety, recovery reporting, and export budgets | Occupied-destination refusal with dry-run parity, validated-ID recovery claim, link-conflict report, no-clobber publication fallback with partial-copy cleanup, export byte budgets, fold-empty category expressions, sidecar snapshot GC cell, shared annotation filter builder, untagged-key 3.0.0 deprecation, collection dedupe and handle hygiene (#219-#228, #230, #231) | 2026-12-20 | v2.19.0 |
+| Notes snapshot and restore safety | Typed runner failures with rollback, unique backups, staged restore, and resource path checks (#241) | 2026-12-22 | v2.19.1 |
 
 ## The parity program (defined 2026-09-29)
 
