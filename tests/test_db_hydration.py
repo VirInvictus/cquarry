@@ -3743,3 +3743,41 @@ class TestDecompositionIsolation(unittest.TestCase):
             check=False,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
+
+
+class TestBackupPathIndexSymlinks(unittest.TestCase):
+    """Issue #255: the sidecar path map stats what it maps, and a
+    symlinked directory or sidecar is not a real sidecar."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.temp_dir, True)
+        self.db_path = os.path.join(self.temp_dir, "metadata.db")
+        conn = sqlite3.connect(self.db_path)
+        conn.execute(
+            "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, sort TEXT,"
+            " author_sort TEXT, timestamp TEXT, pubdate TEXT, last_modified TEXT,"
+            " series_index REAL, path TEXT, has_cover INTEGER)"
+        )
+        conn.executemany(
+            "INSERT INTO books (id, title, sort, path, has_cover) VALUES (?,?,?,?,0)",
+            [
+                (1, "Link Dir Book", "Link Dir Book", "Auth/Link Dir Book (1)"),
+                (2, "Link Opf Book", "Link Opf Book", "Auth/Link Opf Book (2)"),
+            ],
+        )
+        conn.commit()
+        conn.close()
+
+    def test_symlinked_directory_and_sidecar_are_omitted(self):
+        real = os.path.join(self.temp_dir, "real-opf.txt")
+        with open(real, "wb") as f:
+            f.write(b"not an opf")
+        link_dir = os.path.join(self.temp_dir, "Auth", "Link Dir Book (1)")
+        os.makedirs(os.path.join(self.temp_dir, "Auth"))
+        os.symlink(real, link_dir)
+        opf_dir = os.path.join(self.temp_dir, "Auth", "Link Opf Book (2)")
+        os.makedirs(opf_dir)
+        os.symlink(real, os.path.join(opf_dir, "metadata.opf"))
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(db.backup_path_index(), {})

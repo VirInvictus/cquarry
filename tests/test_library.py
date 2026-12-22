@@ -1,5 +1,6 @@
 """Native library lifecycle tests on disposable v28 catalogues."""
 
+import os
 import shutil
 import sqlite3
 import tempfile
@@ -411,3 +412,60 @@ class TestNativeLibrary(unittest.TestCase):
         # The original directory (sidecar matches its suffix) stays
         # recoverable; only the copied sidecar is reported and skipped.
         self.assertEqual(report["recoverable"], 1)
+
+
+class TestLibraryLifecycleGuards(unittest.TestCase):
+    """Issue #248: restore scans apply the same safe-format-parts guard
+    as the trash restore (dry_run agrees with apply), and the
+    preferences backup records is_editable the way _init_database
+    reads it."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.temp_dir, True)
+        lib = os.path.join(self.temp_dir, "lib")
+        os.makedirs(lib)
+        create_library(lib)
+        self.lib = lib
+        self.db_path = os.path.join(lib, "metadata.db")
+
+    def test_restore_skips_unsafe_format_stems_and_still_recovers(self):
+        from cquarry.write import WritableCalibreDB, restore_database
+
+        with WritableCalibreDB(self.db_path) as wdb:
+            bid = wdb.add_book("Book", ["Alice"])
+            wdb.backup_metadata(book_ids=[bid])
+        book_dir = os.path.join(self.lib, "Alice", "Book (1)")
+        # Colon stems cannot form a resolvable catalogued format; the
+        # file stays on disk untouched, the book still recovers.
+        with open(os.path.join(book_dir, "a:b.epub"), "wb") as handle:
+            handle.write(b"data")
+        with open(os.path.join(book_dir, "..epub"), "wb") as handle:
+            handle.write(b"data")
+        os.unlink(self.db_path)
+        dry = restore_database(self.lib, dry_run=True)
+        self.assertEqual((dry["recoverable"], dry["failed"]), (1, 0))
+        applied = restore_database(self.lib)
+        self.assertEqual((applied["restored"], applied["failed"]), (1, 0))
+
+    def test_create_library_backup_records_is_editable(self):
+        import json
+
+        from cquarry.write import create_library as create
+
+        second = os.path.join(self.temp_dir, "second")
+        create(
+            second,
+            custom_columns=[
+                {
+                    "label": "ro",
+                    "name": "RO",
+                    "datatype": "text",
+                    "is_editable": False,
+                }
+            ],
+        )
+        backup = json.loads(
+            Path(second, "metadata_db_prefs_backup.json").read_text(encoding="utf-8")
+        )
+        self.assertFalse(backup["field_metadata"]["#ro"]["is_editable"])

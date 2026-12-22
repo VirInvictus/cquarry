@@ -297,8 +297,16 @@ class _CustomColumnsMixin:
         self, datatype, link_table, value_table, value
     ) -> int:
         """Reuse an exact value or apply the text-family case-change rule."""
+        # The exact probe is explicitly BINARY (issue #255's fixture
+        # tightening caught this): a bare ``value = ?`` inherits the
+        # v28 column's COLLATE NOCASE, matched case-insensitively, and
+        # the re-case arm below became unreachable -- a requested
+        # spelling differing only by case silently kept the stored one
+        # instead of re-casing the shared row (the change_case contract
+        # since 1.28, issue #6). Numeric comparisons ignore collation.
         row = self.conn.execute(
-            f"SELECT id, value FROM {value_table} WHERE value = ?", (value,)
+            f"SELECT id, value FROM {value_table} WHERE value = ? COLLATE BINARY",
+            (value,),
         ).fetchone()
         if row is None and datatype not in ("enumeration", "rating"):
             row = self.conn.execute(

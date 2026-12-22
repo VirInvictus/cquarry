@@ -1,3 +1,38 @@
+## v2.19.3 (2026-12-22): OPF round-trip and recovery integrity
+
+- `metadata_to_opf()` strips XML 1.0 illegal control characters and
+  non-characters from every text node and attribute it writes, so a
+  scraped description can no longer produce a sidecar no parser can
+  re-open; backup -> restore round-trips books carrying them (#238).
+- Language-less books emit no `<dc:language>` at all and a legacy bare
+  `C` parses as the absence it was, so backup -> restore no longer
+  plants a bogus language that `find_bad_language_codes()` flags
+  (#243, Brandon's option).
+- OPF round-trips normalize `#`-prefixed and bare custom-column keys
+  before dedup (no duplicate `<meta>` tags or dropped values), refuse
+  non-finite `series_index`, guard custom-column link maps behind
+  editability, skip is_multiple-mismatched column imports, and enforce
+  the same annotation envelope validation `merge_annotations()`
+  applies (#243).
+- `update_path()` + `remove_book(trash)` inside one batch keeps the
+  fresh trash OPF (a pending path repair moves the directory before
+  the queued OPF write installs), and `add_book()`'s byte-identical
+  duplicate probe resolves the live on-disk location across pending
+  relayouts and repairs, including staged format-swap sources (#244).
+- `restore_database()` skips unsafe format stems the same way the
+  trash restore does, so the dry run agrees with apply and valid
+  books still recover; `create_library()` records `is_editable` in
+  the preferences backup from the same key chain the schema reader
+  uses; `move_book_from_trash()` refuses a trash entry carrying a
+  symlink or junction anywhere beneath it (#248, Brandon's option).
+- Test fixtures carry the v28 constraints and cascade/update triggers
+  (the strict shapes masked a real latent bug: the custom-column
+  exact probe now pins COLLATE BINARY so case-only changes re-case
+  the shared row on real catalogues), the dropped-reader GC probe
+  isolates its expected ResourceWarning, and the negative tests for
+  the OPF, export, preview, restore, and sidecar-path surfaces land
+  (#255).
+
 ## v2.19.2 (2026-12-22): Read-path grammar and template fixes
 
 - `genre_distribution()` parents nodes through `hierarchy_components()`,

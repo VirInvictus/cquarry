@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from cquarry._write_paths import _reject_unsafe_format_parts
 from cquarry._write_schema import initialize_schema
 from cquarry.db import CalibreDB
 from cquarry.helpers import _contained_path, _publish_no_clobber
@@ -78,7 +79,13 @@ def create_library(
             field_metadata = {
                 "#" + column["label"]: {
                     **column,
-                    "is_editable": column.get("editable", True),
+                    # The same chain _init_database reads (issue #248):
+                    # OPF-style dicts carry is_editable without
+                    # "editable", and the backup used to record True
+                    # while SQLite stored editable=0.
+                    "is_editable": bool(
+                        column.get("editable", column.get("is_editable", True))
+                    ),
                 }
                 for column in columns
             }
@@ -267,6 +274,18 @@ def _scan_books(library: Path) -> tuple[list[_RecoveredBook], list[dict]]:
                         continue
                     if _looks_like_ebook_file(candidate.name):
                         fmt = candidate.suffix[1:].upper()
+                        # The same safe-format-parts guard
+                        # move_book_from_trash applies (issue #248): an
+                        # unsafe stem ("a:b.epub"; a leading-dot name
+                        # like "..epub" never reaches here, the
+                        # structural classifier already refuses it)
+                        # used to pass the dry run and then abort the
+                        # whole book's restore rows; it skips like
+                        # every other non-format file instead.
+                        try:
+                            _reject_unsafe_format_parts(fmt, candidate.stem)
+                        except ValueError:
+                            continue
                         formats.setdefault(
                             fmt, (fmt, candidate.stem, candidate.stat().st_size)
                         )

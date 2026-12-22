@@ -154,11 +154,9 @@ class TestCustomColumnSchema(unittest.TestCase):
         conn = sqlite3.connect(self.db_path)
         register_udfs(conn)
         conn.executescript(_ADD_BOOK_SCHEMA)
-        # The real schema's custom_columns carries mark_for_delete (the
-        # delete verb records it); the shared fixture omits it.
-        conn.execute(
-            "ALTER TABLE custom_columns ADD COLUMN mark_for_delete INTEGER DEFAULT 0"
-        )
+        # The shared fixture is v28-shaped since issue #255, so
+        # custom_columns already carries mark_for_delete (the delete
+        # verb records it); the old ALTER here became a duplicate.
         conn.execute("INSERT INTO books (id, title) VALUES (1, 'One')")
         conn.execute("INSERT INTO books (id, title) VALUES (2, 'Two')")
         conn.commit()

@@ -1,5 +1,7 @@
 """Batch previews use real setters without touching source bytes."""
 
+import os
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -131,3 +133,34 @@ class TestWritePreview(unittest.TestCase):
                 preview.set_comments(self.one, "Planned")
             self.assertEqual(plan.books[self.one]["comments"].old, "Uncheckpointed")
             self.assertEqual(self._snapshot(), before)
+
+
+class TestDryRunGuards(unittest.TestCase):
+    """Issue #255 negative tests: the preview refuses the states that
+    would make its plan a lie."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.temp_dir, True)
+        lib = os.path.join(self.temp_dir, "lib")
+        os.makedirs(lib)
+        create_library(lib)
+        self.db_path = os.path.join(lib, "metadata.db")
+
+    def test_dry_run_inside_an_active_batch_raises(self):
+        with (
+            WritableCalibreDB(self.db_path) as wdb,
+            wdb.batch(),
+            self.assertRaises(RuntimeError),
+            wdb.dry_run(),
+        ):
+            pass
+
+    def test_reentrant_dry_run_raises(self):
+        with (
+            WritableCalibreDB(self.db_path) as wdb,
+            wdb.dry_run(),
+            self.assertRaises(RuntimeError),
+            wdb.dry_run(),
+        ):
+            pass

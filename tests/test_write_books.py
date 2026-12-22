@@ -135,17 +135,24 @@ class TestAddBook(_WriteSideFixture, unittest.TestCase):
             "INSERT INTO books_authors_link (book, author) VALUES (?, 1)", [(1,), (2,)]
         )
         # The shared expansion tests exercise the custom-column writers
-        # against this trigger schema too, so it seeds the same columns.
+        # against this trigger schema too, so it seeds the same columns
+        # (named columns: the fixture is v28-shaped with mark_for_delete,
+        # issue #255).
         conn.execute(
-            "INSERT INTO custom_columns VALUES "
-            "(1,'status','Status','enumeration',1,?,0,1)",
+            "INSERT INTO custom_columns "
+            "(id, label, name, datatype, editable, display, is_multiple, normalized) "
+            "VALUES (1,'status','Status','enumeration',1,?,0,1)",
             ('{"enum_values": ["Read", "Reading", "To Read"]}',),
         )
         conn.execute(
-            "INSERT INTO custom_columns VALUES (2,'liked','Liked','bool',1,'{}',0,0)"
+            "INSERT INTO custom_columns "
+            "(id, label, name, datatype, editable, display, is_multiple, normalized) "
+            "VALUES (2,'liked','Liked','bool',1,'{}',0,0)"
         )
         conn.execute(
-            "INSERT INTO custom_columns VALUES (3,'audience','Audience','text',1,'{}',1,1)"
+            "INSERT INTO custom_columns "
+            "(id, label, name, datatype, editable, display, is_multiple, normalized) "
+            "VALUES (3,'audience','Audience','text',1,'{}',1,1)"
         )
         conn.commit()
         conn.close()
@@ -1702,6 +1709,17 @@ class TestPathRelaying(_WriteSideFixture, unittest.TestCase):
             ("set_authors", "Ann Leckie/Old Title (1)"),
         ):
             with self.subTest(setter=setter):
+                # Each iteration seeds the same (book, format) row; the
+                # v28-strict fixture's UNIQUE(book, format) (issue #255)
+                # surfaced the previous iteration's surviving seed, so
+                # the layout resets here.
+                conn = sqlite3.connect(self.db_path)
+                conn.execute("DELETE FROM data WHERE book = 1")
+                conn.commit()
+                conn.close()
+                shutil.rmtree(
+                    self._dir("Zed A. Writer/Old Title (1)"), ignore_errors=True
+                )
                 self._seed_layout(
                     1,
                     "Zed A. Writer/Old Title (1)",
@@ -2343,7 +2361,19 @@ class TestAuthorSortNameAndLinkMap(_WriteSideFixture, unittest.TestCase):
     def test_tag_link_and_removal_resolve_exact_case_before_fallback(self):
         with self._wdb() as wdb:
             wdb.add_tag(1, "Fiction")
-            wdb.conn.execute("INSERT INTO tags (name) VALUES ('FICTION')")
+            # The case-variant duplicate needs a case-sensitive UNIQUE
+            # (issue #255): real v28's COLLATE NOCASE forbids the pair,
+            # so the tags table is rebuilt in the pre-v28 shape this
+            # resolution scenario repairs.
+            wdb.conn.executescript(
+                """
+                DROP TABLE tags;
+                CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+                    link TEXT NOT NULL DEFAULT '');
+                INSERT INTO tags (id, name, link) VALUES (1, 'Fiction', '');
+                INSERT INTO tags (id, name, link) VALUES (2, 'FICTION', '');
+                """
+            )
             wdb.conn.execute(
                 "INSERT INTO books_tags_link (book, tag) "
                 "SELECT 2, id FROM tags WHERE name = 'FICTION'"
@@ -2938,6 +2968,33 @@ class TestCaseChangeParity(_WriteSideFixture, unittest.TestCase):
     reuse-as-is shape spec §5 deviation 12 used to document. Every book
     linked to the renamed row is touched and queued for OPF resync; authors
     additionally recompute sorts and re-lay their books' on-disk layout."""
+
+    def setUp(self):
+        super().setUp()
+        # Several tests here resolve rows AMONG case-variant duplicates --
+        # a state a real v28 catalogue cannot hold (COLLATE NOCASE
+        # UNIQUE), which is why the shared fixture is v28-strict now
+        # (issue #255). The rows only legacy or external SQL can produce
+        # are exactly what these resolvers exist to repair, so the name
+        # tables carry a pre-v28, case-sensitive UNIQUE for this class,
+        # with the base seed re-applied.
+        conn = sqlite3.connect(self.db_path)
+        conn.executescript(
+            """
+            DROP TABLE authors;
+            CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+                sort TEXT COLLATE NOCASE, link TEXT NOT NULL DEFAULT '');
+            DROP TABLE series;
+            CREATE TABLE series (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+                sort TEXT COLLATE NOCASE, link TEXT NOT NULL DEFAULT '');
+            DROP TABLE publishers;
+            CREATE TABLE publishers (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+                sort TEXT COLLATE NOCASE, link TEXT NOT NULL DEFAULT '');
+            INSERT INTO authors VALUES (1, 'Zed A. Writer', 'Writer, Zed A.', '');
+            """
+        )
+        conn.commit()
+        conn.close()
 
     def _seed_publisher(self, name: str = "Daw Books") -> None:
         conn = sqlite3.connect(self.db_path)
@@ -4397,3 +4454,168 @@ class TestWriteValidationGaps(unittest.TestCase):
                 str(entry.destination.relative_to(output)) for entry in exported
             ]
             self.assertTrue(any(rel.startswith("SF/") for rel in relatives), relatives)
+
+
+class TestOpfRoundTripGuards(unittest.TestCase):
+    """Issues #238/#243: every emitted OPF is well-formed XML 1.0, and
+    the round-trip preserves what the rows actually hold -- language-less
+    books stay language-less, custom-column keys normalize, non-finite
+    series indexes yield None, and restore extras refuse to mutate
+    non-editable columns or hostile annotation envelopes."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.temp_dir, True)
+        lib = os.path.join(self.temp_dir, "lib")
+        os.makedirs(lib)
+        create_library(lib)
+        self.db_path = os.path.join(lib, "metadata.db")
+        self.lib = lib
+
+    def test_metadata_to_opf_strips_xml_illegal_characters(self):
+        from cquarry.opf import metadata_to_opf, parse_opf
+
+        xml = metadata_to_opf(
+            {
+                "id": 1,
+                "title": "Book\x0cTitle",
+                "authors": ["Author\x1fName"],
+                "comments": "Line1\x0bLine2",
+                "tags": ["Tag\x00Gone"],
+            },
+        )
+        parsed = parse_opf(xml)  # a non-well-formed sidecar raised before
+        self.assertEqual(parsed["title"], "BookTitle")
+        self.assertEqual(parsed["comments"], "Line1Line2")
+        self.assertEqual(parsed["tags"], ["TagGone"])
+        # Legal whitespace and valid Unicode survive untouched.
+        kept = parse_opf(
+            metadata_to_opf(
+                {"id": 1, "title": "A\tB\nC Dashé", "authors": ["X"]},
+            )
+        )
+        self.assertEqual(kept["title"], "A\tB\nC Dashé")
+
+    def test_backup_restore_round_trips_control_characters(self):
+        from cquarry.write import WritableCalibreDB, restore_database
+
+        with WritableCalibreDB(self.db_path) as wdb:
+            bid = wdb.add_book("Scraped Book", ["Alice"])
+            wdb.set_comments(bid, "<p>Hello\x0cWorld</p>")
+            wdb.add_tag(bid, "Tag\x0bSplit")
+            wdb.backup_metadata(book_ids=[bid])
+        os.unlink(self.db_path)
+        result = restore_database(self.lib)
+        self.assertEqual(result["restored"], 1)
+        self.assertEqual(result["failed"], 0)
+
+    def test_languageless_book_round_trips_empty(self):
+        from cquarry.db import CalibreDB
+        from cquarry.integrity import find_bad_language_codes
+        from cquarry.write import WritableCalibreDB, restore_database
+
+        with WritableCalibreDB(self.db_path) as wdb:
+            bid = wdb.add_book("No Lang Book", ["Alice"])
+            wdb.backup_metadata(book_ids=[bid])
+        os.unlink(self.db_path)
+        restore_database(self.lib)
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(db.get_book(bid)["languages"], [])
+            self.assertEqual(find_bad_language_codes(db), [])
+
+    def test_custom_column_defs_prefix_mismatch_no_dup_or_drop(self):
+        from cquarry.opf import metadata_to_opf, parse_opf
+
+        # A "#" key against a bare def and the reverse: one emitted
+        # <meta> per column, the value found either way (issue #243).
+        xml = metadata_to_opf(
+            {"id": 1, "title": "T", "custom_columns": {"#shelf": "SF"}},
+            custom_column_defs={"shelf": {"datatype": "text", "colnum": 1}},
+        )
+        self.assertEqual(xml.count("calibre:user_metadata:#shelf"), 1)
+        self.assertEqual(parse_opf(xml)["custom_columns"]["#shelf"]["#value#"], "SF")
+        xml = metadata_to_opf(
+            {"id": 1, "title": "T", "custom_columns": {"shelf": "SF"}},
+            custom_column_defs={"#shelf": {"datatype": "text", "colnum": 1}},
+        )
+        self.assertEqual(xml.count("calibre:user_metadata:#shelf"), 1)
+        self.assertEqual(parse_opf(xml)["custom_columns"]["#shelf"]["#value#"], "SF")
+
+    def test_parse_opf_rejects_nonfinite_series_index(self):
+        from cquarry.opf import metadata_to_opf, parse_opf
+
+        for bad in (float("inf"), float("nan")):
+            xml = metadata_to_opf(
+                {
+                    "id": 1,
+                    "title": "T",
+                    "series": "S",
+                    "series_index": bad,
+                    "authors": ["A"],
+                },
+            )
+            self.assertIsNone(parse_opf(xml)["series_index"], bad)
+
+    def test_restore_rejects_hostile_annotation_envelope(self):
+        from cquarry.write import WritableCalibreDB, restore_database
+
+        with WritableCalibreDB(self.db_path) as wdb:
+            bid = wdb.add_book("Annotated", ["Alice"])
+            wdb.backup_metadata(book_ids=[bid])
+        backup = os.path.join(self.lib, "Alice", "Annotated (1)", "metadata.opf")
+        # A hand-edited sidecar carrying an envelope merge_annotations()
+        # would refuse: the restore path must enforce the same rule
+        # instead of merging rows directly (issue #243).
+        text = (
+            Path(backup)
+            .read_text(encoding="utf-8")
+            .replace(
+                "</metadata>",
+                '<meta name="calibre:annotation" content="{&quot;format&quot;: '
+                "&quot;EPUB&quot;, &quot;user_type&quot;: &quot;../evil&quot;, "
+                "&quot;user&quot;: &quot;x&quot;, &quot;annotation&quot;: "
+                '{&quot;type&quot;: &quot;highlight&quot;}}"/></metadata>',
+            )
+        )
+        Path(backup).write_text(text, encoding="utf-8")
+        os.unlink(self.db_path)
+        restore_database(self.lib)  # must not crash the restore
+        with WritableCalibreDB(self.db_path) as wdb:
+            rows = wdb.conn.execute(
+                "SELECT COUNT(*) FROM annotations WHERE user_type = '../evil'"
+            ).fetchone()[0]
+        self.assertEqual(rows, 0)
+
+
+class TestExportPlanNegatives(unittest.TestCase):
+    """Issue #255 negatives for plan_export's rejection paths."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.temp_dir, True)
+        lib = os.path.join(self.temp_dir, "lib")
+        os.makedirs(lib)
+        create_library(lib)
+        self.db_path = os.path.join(lib, "metadata.db")
+        with WritableCalibreDB(self.db_path) as wdb:
+            self.book_id = wdb.add_book("Export Me", ["Author"])
+
+    def test_file_destination_raises(self):
+        from cquarry.export import plan_export
+
+        blocker = Path(self.temp_dir, "blocker.txt")
+        blocker.write_text("not a directory", encoding="utf-8")
+        with CalibreDB(self.db_path) as db, self.assertRaises(ValueError):
+            plan_export(db, [self.book_id], blocker)
+
+    def test_slash_only_template_raises(self):
+        from cquarry.export import plan_export
+
+        with CalibreDB(self.db_path) as db, self.assertRaises(ValueError):
+            plan_export(db, [self.book_id], Path(self.temp_dir, "out"), template="/")
+
+    def test_unknown_book_id_raises(self):
+        from cquarry.export import plan_export
+
+        with CalibreDB(self.db_path) as db, self.assertRaises(ValueError):
+            plan_export(db, [9999], Path(self.temp_dir, "out"))

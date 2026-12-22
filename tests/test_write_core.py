@@ -353,10 +353,10 @@ class TestRemoveBook(unittest.TestCase):
             INSERT INTO books_ratings_link (book, rating) VALUES (1, 1);
             INSERT INTO languages (lang_code) VALUES ('eng');
             INSERT INTO books_languages_link (book, lang_code) VALUES (1, 1);
-            INSERT INTO custom_columns VALUES (1,'aud','Audience','text',1,'{}',1,1);
+            INSERT INTO custom_columns (id, label, name, datatype, editable, display, is_multiple, normalized) VALUES (1,'aud','Audience','text',1,'{}',1,1);
             INSERT INTO custom_column_1 (value) VALUES ('Rin');
             INSERT INTO books_custom_column_1_link (book, value) VALUES (1, 1);
-            INSERT INTO custom_columns VALUES (2,'flag','Flag','bool',1,'{}',0,0);
+            INSERT INTO custom_columns (id, label, name, datatype, editable, display, is_multiple, normalized) VALUES (2,'flag','Flag','bool',1,'{}',0,0);
             INSERT INTO custom_column_2 (book, value) VALUES (1, 1);
             INSERT INTO metadata_dirtied (book) VALUES (1);
             """
@@ -886,7 +886,7 @@ class _WriteSideTests:
             CREATE TABLE books_custom_column_4_link (
                 book INTEGER, value INTEGER, UNIQUE(book, value)
             );
-            INSERT INTO custom_columns VALUES
+            INSERT INTO custom_columns (id, label, name, datatype, editable, display, is_multiple, normalized) VALUES
                 (4,'myrat','My Rat','rating',1,'{}',0,1);
             """
         )
@@ -900,7 +900,7 @@ class _WriteSideTests:
             CREATE TABLE custom_column_5 (
                 id INTEGER PRIMARY KEY, book INTEGER UNIQUE, value TIMESTAMP
             );
-            INSERT INTO custom_columns VALUES
+            INSERT INTO custom_columns (id, label, name, datatype, editable, display, is_multiple, normalized) VALUES
                 (5,'when','When','datetime',1,'{}',0,0);
             """
         )
@@ -961,7 +961,7 @@ class _WriteSideTests:
             CREATE TABLE books_custom_column_6_link (
                 book INTEGER, value INTEGER, UNIQUE(book, value)
             );
-            INSERT INTO custom_columns VALUES
+            INSERT INTO custom_columns (id, label, name, datatype, editable, display, is_multiple, normalized) VALUES
                 (6,'shelf','Shelf','text',1,'{}',0,1);
             """
         )
@@ -978,7 +978,7 @@ class _WriteSideTests:
             CREATE TABLE books_custom_column_7_link (
                 book INTEGER, value INTEGER, extra REAL, UNIQUE(book, value)
             );
-            INSERT INTO custom_columns VALUES
+            INSERT INTO custom_columns (id, label, name, datatype, editable, display, is_multiple, normalized) VALUES
                 (7,'myseries','My Series','series',1,'{}',0,1);
             """
         )
@@ -1096,7 +1096,7 @@ class _WriteSideTests:
             CREATE TABLE books_custom_column_8_link (
                 book INTEGER, value INTEGER, UNIQUE(book, value)
             );
-            INSERT INTO custom_columns VALUES
+            INSERT INTO custom_columns (id, label, name, datatype, editable, display, is_multiple, normalized) VALUES
                 (8,'crowd','Crowd','text',1,'{}',1,1);
             """
         )
@@ -1148,7 +1148,7 @@ class _WriteSideTests:
             CREATE TABLE custom_column_6 (
                 id INTEGER PRIMARY KEY, book INTEGER UNIQUE, value TEXT
             );
-            INSERT INTO custom_columns VALUES
+            INSERT INTO custom_columns (id, label, name, datatype, editable, display, is_multiple, normalized) VALUES
                 (6,'weird','Weird','weird',1,'{}',0,0);
             """
         )
@@ -1171,7 +1171,7 @@ class _WriteSideTests:
             CREATE TABLE books_custom_column_6_link (
                 book INTEGER, value INTEGER, UNIQUE(book, value)
             );
-            INSERT INTO custom_columns VALUES
+            INSERT INTO custom_columns (id, label, name, datatype, editable, display, is_multiple, normalized) VALUES
                 (6,'gap','Gap','enumeration',1,'{}',0,1);
             """
         )

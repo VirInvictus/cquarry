@@ -10,6 +10,8 @@ __all__ = [
 
 
 import json
+import math
+import re
 from collections.abc import Iterable, Mapping
 from typing import Any
 from xml.etree import ElementTree
@@ -18,6 +20,21 @@ from cquarry.helpers import unpipe_author
 
 OPF = "http://www.idpf.org/2007/opf"
 DC = "http://purl.org/dc/elements/1.1/"
+
+# XML 1.0 forbids control characters below 0x20 except tab/LF/CR, plus
+# the non-characters U+FFFE/U+FFFF and every surrogate. ElementTree
+# happily serializes them anyway, producing a sidecar no XML parser can
+# re-open, so metadata_to_opf strips them before writing (issue #238;
+# mirrors upstream's prepare_string_for_xml control filter).
+_XML_ILLEGAL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
+
+
+def _sanitize_xml_text(value: object) -> str:
+    """Every string metadata_to_opf writes, text nodes and attributes
+    alike, passes through here: the output is guaranteed well-formed
+    XML 1.0 while valid whitespace (\\t \\n \\r), astral characters,
+    and NBSP are preserved verbatim."""
+    return _XML_ILLEGAL.sub("", str(value))
 
 
 def _opf_localname(tag: str) -> str:
@@ -57,9 +74,12 @@ def parse_opf(xml: str | bytes) -> dict[str, Any]:
         if raw is None:
             return None
         try:
-            return float(raw)
+            value = float(raw)
         except ValueError:
             return None
+        # Non-finite series indexes ("nan"/"inf") fail set_series() and
+        # crash a restore's books.series_index insert (issue #243).
+        return value if math.isfinite(value) else None
 
     out: dict[str, Any] = {
         "title": _text_of("title"),
@@ -138,7 +158,11 @@ def parse_opf(xml: str | bytes) -> dict[str, Any]:
         if _opf_localname(el.tag) != "language":
             continue
         code = "".join(el.itertext()).strip()
-        if code:
+        # A bare "C" is the Qt-locale artifact older sidecars carried
+        # for language-less books (issue #243): it parses as a language
+        # but integrity's bad-code check flags it, so the parse treats
+        # it as the absence it was.
+        if code and code != "C":
             out["languages"].append(code)
     raw_rating = _meta_content("calibre:rating")
     if raw_rating is not None:
@@ -204,12 +228,19 @@ def metadata_to_opf(
 
     def dc(tag, value, **attrs):
         if value is not None and value != "":
-            ElementTree.SubElement(metadata, f"dc:{tag}", attrs).text = str(value)
+            element = ElementTree.SubElement(
+                metadata,
+                f"dc:{tag}",
+                {key: _sanitize_xml_text(val) for key, val in attrs.items()},
+            )
+            element.text = _sanitize_xml_text(value)
 
     def meta(name, value):
         if value is not None and value != "":
             ElementTree.SubElement(
-                metadata, "meta", {"name": name, "content": str(value)}
+                metadata,
+                "meta",
+                {"name": name, "content": _sanitize_xml_text(value)},
             )
 
     def meta_json(name, data):
@@ -235,7 +266,12 @@ def metadata_to_opf(
     for key, value in (book.get("identifiers") or {}).items():
         if key.lower() not in ("uuid", "calibre"):
             dc("identifier", value, **{"opf:scheme": key.upper()})
-    for lang in book.get("languages") or ["C"]:
+    # Language-less books emit no dc:language at all (issue #243,
+    # Brandon's option): the old `or ["C"]` fallback planted a bogus
+    # language that survived round-trips into the languages table,
+    # where integrity's bad-code check flagged the book. Upstream's own
+    # writer omits the element for language-less books too.
+    for lang in book.get("languages") or ():
         dc("language", lang)
     for tag in book.get("tags", []):
         dc("subject", tag)
@@ -260,10 +296,15 @@ def metadata_to_opf(
     )
     values = book_dossier.get("custom_columns") or {}
     definitions = custom_column_defs or {}
-    for raw_label in dict.fromkeys((*definitions, *values)):
-        label = "#" + raw_label.lstrip("#")
-        definition = dict(definitions.get(raw_label) or {})
-        stored = values.get(label)
+    # Both maps normalize to bare labels BEFORE dedup and lookup
+    # (issue #243): a "#shelf" key against a "shelf" key used to emit
+    # two <meta> tags for one column or silently drop the value.
+    norm_definitions = {key.lstrip("#"): defn for key, defn in definitions.items()}
+    norm_values = {key.lstrip("#"): val for key, val in values.items()}
+    for raw_label in dict.fromkeys((*norm_definitions, *norm_values)):
+        label = "#" + raw_label
+        definition = dict(norm_definitions.get(raw_label) or {})
+        stored = norm_values.get(raw_label)
         if isinstance(stored, Mapping):
             definition.setdefault("name", stored.get("name") or label[1:])
             definition.setdefault("datatype", stored.get("datatype") or "text")
@@ -319,7 +360,7 @@ def metadata_to_opf(
             {
                 "type": "cover",
                 "title": "Cover",
-                "href": cover_href,
+                "href": _sanitize_xml_text(cover_href),
             },
         )
     ElementTree.indent(package, "    ")
