@@ -216,6 +216,22 @@ class TestEntityRename(_WriteSideFixture, unittest.TestCase):
         )
 
     def test_rename_author_case_merge_drops_duplicate_links(self):
+        # Repair-schema scenario (issue #255): the shared fixture is
+        # v28 strict, where COLLATE NOCASE UNIQUE makes case-variant
+        # duplicates impossible to create; a pre-v28 or hand-edited
+        # library can still carry them, and this merge exists to fix
+        # exactly that, so the case-sensitive shape is built locally.
+        self._exec("DROP TABLE authors")
+        self._exec(
+            "CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE,"
+            " sort TEXT COLLATE NOCASE, link TEXT NOT NULL DEFAULT '')"
+        )
+        # The rebuild discards the base seed, but the survivor row the
+        # merge needs stays behind: the base links (book -> author 1)
+        # survive the drop in books_authors_link.
+        self._exec(
+            "INSERT INTO authors (id, name, sort) VALUES (1, 'Zed A. Writer', 'Writer, Zed A.')"
+        )
         self._exec(
             "INSERT INTO authors (id, name, sort) VALUES (2, 'zed a. writer', '')"
         )
@@ -234,6 +250,14 @@ class TestEntityRename(_WriteSideFixture, unittest.TestCase):
         )
 
     def test_rename_series_merge_renumbers_incoming_books(self):
+        # Same repair-schema scenario as the author case-merge above
+        # (issue #255): case-variant duplicates need a case-sensitive
+        # UNIQUE, which v28's COLLATE NOCASE forbids.
+        self._exec("DROP TABLE series")
+        self._exec(
+            "CREATE TABLE series (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE,"
+            " sort TEXT COLLATE NOCASE, link TEXT NOT NULL DEFAULT '')"
+        )
         self._exec(
             "INSERT INTO series (id, name) VALUES (1, 'Dune Saga'), (2, 'dune saga')"
         )

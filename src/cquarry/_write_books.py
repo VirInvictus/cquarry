@@ -1626,6 +1626,39 @@ class _BooksMixin:
             self._dup_map_tc = self.conn.total_changes
             self._dup_map_dv = self.conn.execute("PRAGMA data_version").fetchone()[0]
 
+    def _live_book_dir(self, root: str, book_id: int, path: str) -> str:
+        """Where this book's files physically sit RIGHT NOW (issue #244).
+
+        Inside a batch the row's ``books.path`` is the destination while
+        a pending ``_PathRepair`` (pre-commit list, not yet installed at
+        probe time) or a pending post-commit ``relayout`` still has the
+        files at the source directory; the duplicate probe must compare
+        bytes against the real location, not the uncommitted one."""
+        for change in self._pending_file_changes:
+            if isinstance(change, _PathRepair) and change.book_id == book_id:
+                return _book_directory(root, change.old_rel)
+        for kind, op in self._pending_post_commit:
+            if kind == "relayout" and op[0] == book_id:
+                return _book_directory(root, op[1])
+        return _book_directory(root, path)
+
+    def _live_format_name(self, book_id: int, fmt: str, name: str) -> str:
+        """The physical filename for one format right now: a pending
+        path repair or relayout renames files only when it installs, so
+        the probe needs the OLD stem from the queued rename."""
+        upper = fmt.upper()
+        for change in self._pending_file_changes:
+            if isinstance(change, _PathRepair) and change.book_id == book_id:
+                for renamed_fmt, old_name in change.renames:
+                    if renamed_fmt.upper() == upper:
+                        name = old_name
+        for kind, op in self._pending_post_commit:
+            if kind == "relayout" and op[0] == book_id:
+                for renamed_fmt, old_name in op[3]:
+                    if renamed_fmt.upper() == upper:
+                        name = old_name
+        return name
+
     def _reject_catalogued_duplicates(
         self, fmt_entries: list[tuple[str, str, str, int]]
     ) -> None:
@@ -1649,12 +1682,33 @@ class _BooksMixin:
                     continue
                 try:
                     existing = _format_file_path(
-                        _book_directory(root, path[0]), name, fmt
+                        self._live_book_dir(root, book, path[0]),
+                        self._live_format_name(book, fmt, name),
+                        fmt,
                     )
                 except ValueError:
                     continue
-                if os.path.isfile(existing) and filecmp.cmp(
-                    src, existing, shallow=False
+                # A staged format swap's bytes-to-be are what a duplicate
+                # would collide with too (issue #244): compare the staged
+                # source alongside the file still sitting at the
+                # catalogued path.
+                swap_source = next(
+                    (
+                        change.source
+                        for change in self._pending_file_changes
+                        if isinstance(change, _FormatSwap)
+                        and change.book_id == book
+                        and change.fmt == fmt
+                    ),
+                    None,
+                )
+                comparisons = [existing]
+                if swap_source is not None:
+                    comparisons.append(os.fspath(swap_source))
+                if any(
+                    os.path.isfile(candidate)
+                    and filecmp.cmp(src, candidate, shallow=False)
+                    for candidate in comparisons
                 ):
                     raise ValueError(
                         f"Refusing to import a duplicate: this file is already "

@@ -11,7 +11,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-from cquarry._write_paths import _place_bytes
+from cquarry._write_paths import _PathRepair, _place_bytes
 from cquarry.annotations import _clean_annotation
 from cquarry.db import CalibreDB
 from cquarry.helpers import (
@@ -104,6 +104,26 @@ class _OpfWritesMixin:
             ),
             relpath,
         )
+        repair = None
+        for change in self._pending_file_changes:
+            if isinstance(change, _PathRepair) and change.book_id == book_id:
+                repair = change
+        if repair is not None:
+            # A pending _PathRepair installs EARLIER in this same
+            # pre-commit list, so by the time the appended _OpfWrite
+            # installs, the directory already sits at the repair's
+            # destination -- write there, skipping the isdir gate
+            # because the move has not run yet at queue time (issue
+            # #244: the silent skip left trashed books with no OPF).
+            self._pending_file_changes.append(
+                _OpfWrite(
+                    book_id,
+                    library,
+                    repair.new_rel,
+                    self._book_opf_for_write(book_id),
+                )
+            )
+            return
         if physical and os.path.isdir(_book_directory(library, physical)):
             self._pending_file_changes.append(
                 _OpfWrite(book_id, library, physical, self._book_opf_for_write(book_id))
@@ -271,6 +291,11 @@ class _OpfWritesMixin:
                 not target["editable"]
                 or dtype != field.get("datatype")
                 or dtype == "composite"
+                # Multiple-ness mismatch (issue #243): joined "&"-values
+                # into a scalar column (or the reverse) corrupt the row,
+                # so a backup whose shape disagrees with the live column
+                # yields like the other mismatches.
+                or bool(target.get("is_multiple")) != bool(field.get("is_multiple"))
             ):
                 continue
             value = field.get("#value#")
@@ -287,6 +312,11 @@ class _OpfWritesMixin:
                 try:
                     column = self._custom_column_meta(kind)
                 except ValueError:
+                    continue
+                if not column["editable"]:
+                    # Non-editable columns never import values (above),
+                    # so their links must not be written behind the
+                    # skip (issue #243).
                     continue
                 table = f"custom_column_{int(column['id'])}"
             elif kind in self._ENTITY_NAME_TABLES:
@@ -308,11 +338,20 @@ class _OpfWritesMixin:
             changed |= self.set_preference("user_categories", categories)
         annotations = {}
         for item in meta["annotations"]:
+            user = item.get("user")
             if (
                 isinstance(item.get("format"), str)
                 and item["format"]
-                and isinstance(item.get("user_type"), str)
-                and isinstance(item.get("user"), str)
+                # The same envelope merge_annotations() enforces
+                # (issue #243): a bypassed validation here turned any
+                # hostile user_type/user into a direct row merge. The
+                # local tier additionally only ever names the built-in
+                # "viewer" user, and a blank-after-strip user is
+                # refused exactly like the sanctioned writer refuses it.
+                and item.get("user_type") in ("local", "web")
+                and (item["user_type"] != "local" or user == "viewer")
+                and isinstance(user, str)
+                and user.strip()
                 and "annotation" in item
             ):
                 key = (item["format"].upper(), item["user_type"], item["user"])

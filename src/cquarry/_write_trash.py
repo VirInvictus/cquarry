@@ -42,6 +42,26 @@ def _read_trash_opf(opf_path: str) -> dict[str, Any]:
         return parse_opf(stream.read())
 
 
+def _reject_trash_symlinks(trash_dir: str) -> None:
+    """Refuse a trash entry that carries a symlink or junction anywhere
+    beneath it (issue #248, Brandon's option): the restore's final move
+    would promote an untracked link straight into the live library, so
+    the entry is refused instead of silently rewritten. The regular
+    per-file skips during format/cover registration stay; this is the
+    whole-entry guard."""
+    for root, dirs, files in os.walk(trash_dir):
+        for name in dirs + files:
+            path = os.path.join(root, name)
+            if os.path.islink(path) or (
+                hasattr(os.path, "isjunction") and os.path.isjunction(path)
+            ):
+                raise ValueError(
+                    f"Refusing to restore trash entry {trash_dir!r}: it "
+                    f"contains a symlink or junction at "
+                    f"{os.path.relpath(path, trash_dir)!r}"
+                )
+
+
 class _TrashMixin:
     # Upstream's trash categories: 'b' holds trashed book directories,
     # 'f' trashed formats. remove_book(delete_files="trash") writes 'b'.
@@ -225,6 +245,10 @@ class _TrashMixin:
         src = self._trash_entry_path("b", book_id)
         if not os.path.isdir(src):
             raise ValueError(f"Book {book_id} is not in the trash")
+        # Deliberately no _reject_trash_symlinks here: the rescue copy
+        # recreates links verbatim at the CALLER's destination (outside
+        # the library), which is faithful-rescue semantics, not the
+        # live-library promotion #248 guards against.
         dest = os.path.abspath(os.path.expanduser(dest))
         os.makedirs(dest, exist_ok=True)
 
@@ -359,7 +383,10 @@ class _TrashMixin:
 
         Matching custom columns and annotations are restored when the
         OPF carries them. Raises ValueError when the id is live, the
-        trash entry is missing, or the entry carries no ``metadata.opf``.
+        trash entry is missing, the entry carries no ``metadata.opf``,
+        or any symlink or junction exists anywhere beneath the entry
+        (issue #248, Brandon's option: refuse, never promote an
+        untracked link into the live library).
         """
         trash_dir = self._trash_entry_path("b", book_id)
         # ATTACH must precede the transaction (see _ensure_fts_attached).
@@ -374,6 +401,7 @@ class _TrashMixin:
                 raise ValueError(f"A book with the id {book_id} already exists")
             if not os.path.isdir(trash_dir):
                 raise ValueError(f"Book {book_id} is not in the trash")
+            _reject_trash_symlinks(trash_dir)
             opf_path = _contained_path(trash_dir, "metadata.opf")
             if not os.path.isfile(opf_path):
                 raise ValueError(

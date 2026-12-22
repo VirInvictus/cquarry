@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+import warnings
 
 import test_db_search_provider
 
@@ -536,8 +537,15 @@ class TestSidecarSnapshotGcFinalizer(unittest.TestCase):
         tmp = db._fts_tmp_path
         self.assertIsNotNone(tmp, "expected a lock-escape sidecar snapshot")
         self.assertTrue(os.path.exists(tmp))
-        del db
-        gc.collect()
+        # The probe deliberately drops the reader without close(): the
+        # finalizer is the thing under test. That leaves db.conn to
+        # CPython's GC, whose ResourceWarning is expected here, not a
+        # leak (issue #255: isolate it so the warning-enabled suite
+        # stays clean).
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", ResourceWarning)
+            del db
+            gc.collect()
         self.assertFalse(os.path.exists(tmp))
 
     def test_refresh_and_close_recycle_reopened_sidecar_snapshots(self):

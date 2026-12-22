@@ -19,6 +19,7 @@ from pathlib import Path
 from cquarry.write import (
     WritableCalibreDB,
     _read_trash_opf,
+    create_library,
     register_udfs,
 )
 
@@ -700,3 +701,63 @@ class TestRestoreFromTrash(unittest.TestCase):
             with self.assertRaises(ValueError):
                 wdb.copy_book_from_trash(1, os.path.join(self.temp_dir, "x"))
         self.assertFalse(os.path.exists(os.path.join(self.temp_dir, ".caltrash")))
+
+
+class TestTrashEntryGuards(unittest.TestCase):
+    """Issues #244/#248: the fresh trash OPF follows a pending path
+    repair, and a trash entry carrying a symlink anywhere beneath it is
+    refused instead of promoted into the live library."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.temp_dir, True)
+        lib = os.path.join(self.temp_dir, "lib")
+        os.makedirs(lib)
+        create_library(lib)
+        self.db_path = os.path.join(lib, "metadata.db")
+        self.lib = lib
+
+    def test_update_path_then_trash_keeps_the_fresh_opf(self):
+        from cquarry.write import WritableCalibreDB
+
+        with WritableCalibreDB(self.db_path) as wdb:
+            bid = wdb.add_book("Old Title", ["Alice"])
+            wrong = os.path.join(self.lib, "Alice", "Wrong Dir (1)")
+            os.rename(os.path.join(self.lib, "Alice", "Old Title (1)"), wrong)
+            wdb.conn.execute(
+                "UPDATE books SET path = 'Alice/Wrong Dir (1)' WHERE id = ?", (bid,)
+            )
+            wdb.conn.commit()
+            with wdb.batch():
+                wdb.update_path(bid)
+                wdb.remove_book(bid, delete_files="trash")
+        self.assertTrue(
+            os.path.isfile(
+                os.path.join(self.lib, ".caltrash", "b", "1", "metadata.opf")
+            )
+        )
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.move_book_from_trash(1)
+        self.assertTrue(
+            os.path.isfile(
+                os.path.join(self.lib, "Alice", "Old Title (1)", "metadata.opf")
+            )
+        )
+
+    def test_move_from_trash_refuses_a_symlink_entry(self):
+        from cquarry.write import WritableCalibreDB
+
+        outside = os.path.join(self.temp_dir, "secret.txt")
+        with open(outside, "w", encoding="utf-8") as handle:
+            handle.write("secret")
+        with WritableCalibreDB(self.db_path) as wdb:
+            bid = wdb.add_book("Book", ["Alice"])
+            wdb.remove_book(bid, delete_files="trash")
+            os.symlink(
+                outside, os.path.join(self.lib, ".caltrash", "b", str(bid), "sneaky")
+            )
+        with WritableCalibreDB(self.db_path) as wdb, self.assertRaises(ValueError):
+            wdb.move_book_from_trash(bid)
+        self.assertFalse(
+            os.path.islink(os.path.join(self.lib, "Alice", "Book (1)", "sneaky"))
+        )
