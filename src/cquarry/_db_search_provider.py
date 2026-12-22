@@ -456,13 +456,26 @@ class _SearchProviderMixin:
 
     def _composite_row(self, book_id: int) -> dict[str, Any] | None:
         if self._composite_rows_cache is None:
+            # A hydrated library makes the bulk rows the composite map
+            # for free (issue #260): get_all_books() / get_categories()
+            # already paid the 6-JOIN, so per-book get_book() calls are
+            # pure O(N) overhead here.
+            if self._books_cache is not None:
+                self._composite_rows_cache = {
+                    row["id"]: row for row in self._books_cache
+                }
+                return self._composite_rows_cache.get(book_id)
             # Single-book path (issue #202): a one-book composite read
             # must not hydrate the whole library and leave the whole-
-            # library cache behind. The row shape is identical to a
-            # get_all_books() row (get_book() documents it as such), so
-            # evaluate_template renders identically. The memo is its OWN
+            # library cache behind. The memo is checked BEFORE the
+            # ~7-query get_book() walk (issue #260: it was write-only,
+            # paying the queries on every repeat), and it is its OWN
             # dict -- a later get_all_books() sweep replaces the real
             # cache wholesale and never aliases these entries.
+            if self._composite_single_cache is not None:
+                cached = self._composite_single_cache.get(book_id)
+                if cached is not None:
+                    return cached
             row = self.get_book(book_id)
             if row is None:
                 return None

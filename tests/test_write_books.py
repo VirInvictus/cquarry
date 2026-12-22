@@ -4619,3 +4619,252 @@ class TestExportPlanNegatives(unittest.TestCase):
 
         with CalibreDB(self.db_path) as db, self.assertRaises(ValueError):
             plan_export(db, [9999], Path(self.temp_dir, "out"))
+
+
+class TestPostCommitQueueSurface(unittest.TestCase):
+    """Issue #254: the public inspection and retry surface over the
+    post-commit tail, and the pathless-book diagnostic."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.temp_dir, True)
+        lib = os.path.join(self.temp_dir, "lib")
+        os.makedirs(lib)
+        create_library(lib)
+        self.db_path = os.path.join(lib, "metadata.db")
+
+    def test_pending_accessor_describes_a_tail(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            self.assertEqual(wdb.pending_file_operations(), ())
+
+            def _boom():
+                raise OSError("simulated flush failure")
+
+            wdb._pending_post_commit.append(("fs_op", _boom))
+            ops = wdb.pending_file_operations()
+            self.assertEqual(len(ops), 1)
+            self.assertEqual(ops[0].action, "fs_op")
+            self.assertEqual(ops[0].book_id, 0)
+            wdb._pending_post_commit.clear()
+
+    def test_flush_retries_a_tail_outside_a_batch(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            book = wdb.add_book("Tail", ["Author"])
+            # A queued fs op whose first attempt fails, then succeeds:
+            # the caller's retry completes committed work without a new
+            # write batch.
+            attempts = []
+
+            def _flaky():
+                attempts.append(1)
+                if len(attempts) == 1:
+                    raise OSError("transient")
+                (Path(self.temp_dir, "done.marker")).write_bytes(b"1")
+
+            wdb._pending_post_commit.append(("fs_op", _flaky))
+            with self.assertRaises(OSError):
+                wdb.flush_pending_file_operations()
+            self.assertEqual(len(wdb.pending_file_operations()), 1)
+            self.assertEqual(wdb.flush_pending_file_operations(), 1)
+            self.assertEqual(wdb.pending_file_operations(), ())
+            self.assertTrue(Path(self.temp_dir, "done.marker").is_file())
+            self.assertEqual(attempts, [1, 1])
+            _ = book
+
+    def test_pending_accessor_passes_cover_previews_through(self):
+        cover = os.path.join(self.temp_dir, "cover.jpg")
+        with open(cover, "wb") as handle:
+            handle.write(b"\xff\xd8\xff\xe0fake")
+        with WritableCalibreDB(self.db_path) as wdb:
+            book = wdb.add_book("Covered", ["Author"], cover=cover)
+            with wdb.batch():
+                wdb.remove_cover(book)
+                ops = wdb.pending_file_operations()
+                self.assertEqual(
+                    [(op.action, op.book_id) for op in ops],
+                    [("delete_cover", book)],
+                )
+
+    def test_flush_refuses_inside_a_batch(self):
+        with (
+            WritableCalibreDB(self.db_path) as wdb,
+            wdb.batch(),
+            self.assertRaises(RuntimeError),
+        ):
+            wdb.flush_pending_file_operations()
+
+    def test_catalogued_format_path_names_a_pathless_book(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            book = wdb.add_book("Pathless", ["Author"])
+            wdb.conn.execute("UPDATE books SET path = '' WHERE id = ?", (book,))
+            wdb.conn.execute(
+                "INSERT INTO data (book, format, uncompressed_size, name) "
+                "VALUES (?, 'EPUB', 2, 'stem')",
+                (book,),
+            )
+            wdb.conn.commit()
+            with self.assertRaises(ValueError) as caught:
+                wdb.catalogued_format_path(book, "EPUB")
+            self.assertIn(f"Book {book} has no path", str(caught.exception))
+
+
+class TestUnrecognizedOpfTags(unittest.TestCase):
+    """Issue #257 (Rulibre prior art, Brandon's always-on option):
+    parse_opf() reports every <metadata> child it did not consume, and
+    restore_database()'s report aggregates them by name with the books
+    carrying them."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.temp_dir, True)
+        lib = os.path.join(self.temp_dir, "lib")
+        os.makedirs(lib)
+        create_library(lib)
+        self.lib = lib
+        self.db_path = os.path.join(lib, "metadata.db")
+
+    def test_clean_opf_reports_nothing(self):
+        from cquarry.opf import metadata_to_opf, parse_opf
+
+        parsed = parse_opf(
+            metadata_to_opf({"id": 1, "title": "T", "authors": ["A"], "tags": ["x"]})
+        )
+        self.assertEqual(parsed["unrecognized"], [])
+
+    def test_unknown_tags_surface_without_touching_standard_fields(self):
+        from cquarry.opf import parse_opf
+
+        xml = (
+            "<?xml version='1.0' encoding='utf-8'?>"
+            '<package xmlns="http://www.idpf.org/2007/opf" version="2.0"'
+            ' unique-identifier="uuid_id">'
+            '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"'
+            ' xmlns:opf="http://www.idpf.org/2007/opf">'
+            "<dc:title>T</dc:title>"
+            '<dc:creator opf:role="aut">A</dc:creator>'
+            '<dc:contributor opf:role="edt">Ed</dc:contributor>'
+            '<meta name="plugin:custom-thing" content="{}"/>'
+            '<meta name="calibre:timestamp" content="2024-01-01"/>'
+            "<weird-element/>"
+            "</metadata></package>"
+        )
+        parsed = parse_opf(xml)
+        self.assertEqual(
+            parsed["unrecognized"],
+            ["dc:contributor", "meta:plugin:custom-thing", "weird-element"],
+        )
+        self.assertEqual(parsed["title"], "T")
+        self.assertEqual(parsed["authors"], ["A"])
+        self.assertEqual(parsed["timestamp"], "2024-01-01")
+
+    def test_non_author_creator_roles_surface(self):
+        # The author filter silently drops editors and translators; the
+        # scan flags the role so the loss is visible (issue #257 review
+        # fix: a bare dc:creator continue used to skip them).
+        from cquarry.opf import parse_opf
+
+        xml = (
+            "<?xml version='1.0' encoding='utf-8'?>"
+            '<package xmlns="http://www.idpf.org/2007/opf" version="2.0"'
+            ' unique-identifier="uuid_id">'
+            '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"'
+            ' xmlns:opf="http://www.idpf.org/2007/opf">'
+            "<dc:title>T</dc:title>"
+            '<dc:creator opf:role="aut">A</dc:creator>'
+            '<dc:creator opf:role="edt">Ed</dc:creator>'
+            "</metadata></package>"
+        )
+        parsed = parse_opf(xml)
+        self.assertEqual(parsed["unrecognized"], ["dc:creator (role=edt)"])
+        self.assertEqual(parsed["authors"], ["A"])
+
+    def test_restore_report_aggregates_by_name(self):
+        from cquarry.write import WritableCalibreDB, restore_database
+
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.add_book("Book", ["Alice"])
+            wdb.backup_metadata(book_ids=[1])
+        sidecar = Path(self.lib, "Alice", "Book (1)", "metadata.opf")
+        text = sidecar.read_text(encoding="utf-8").replace(
+            "</metadata>",
+            '<meta name="plugin:custom-thing" content="{}"/>'
+            "<dc:contributor>Ed</dc:contributor></metadata>",
+        )
+        sidecar.write_text(text, encoding="utf-8")
+        os.unlink(self.db_path)
+        report = restore_database(self.lib, dry_run=True)
+        self.assertEqual(
+            report["unrecognized_meta"],
+            {"dc:contributor": [1], "meta:plugin:custom-thing": [1]},
+        )
+
+
+class TestRemovalsAndPerfCaches(unittest.TestCase):
+    """Issues #240/#260: the accidental helpers.deprecated export is gone
+    and the dead _trash_root is deleted; the backup/composite/search
+    perf fixes actually collapse their redundant work."""
+
+    def test_deprecated_export_removed(self):
+        import cquarry.helpers
+
+        self.assertNotIn("deprecated", cquarry.helpers.__all__)
+
+    def test_trash_root_helper_removed(self):
+        from cquarry._write_trash import _TrashMixin
+
+        self.assertFalse(hasattr(_TrashMixin, "_trash_root"))
+
+    def test_backup_metadata_hydrates_once(self):
+        from cquarry._write_opf import _OpfWritesMixin
+
+        with WritableCalibreDB(self.db_path) as wdb:
+            for n in range(3):
+                wdb.add_book(f"Book {n}", ["Author"])
+            calls = []
+            original = _OpfWritesMixin._opf_reader
+
+            def counting(self):
+                calls.append(1)
+                return original(self)
+
+            _OpfWritesMixin._opf_reader = counting
+            try:
+                wdb.backup_metadata(all_books=True)
+            finally:
+                _OpfWritesMixin._opf_reader = original
+        self.assertEqual(len(calls), 1)
+
+    def test_composite_row_reuses_the_single_memo(self):
+        from unittest.mock import patch
+
+        with CalibreDB(self.db_path) as db:
+            db.refresh()
+            with patch.object(
+                CalibreDB, "get_book", autospec=True, side_effect=CalibreDB.get_book
+            ) as spy:
+                db._composite_row(1)
+                db._composite_row(1)
+            self.assertEqual(spy.call_count, 1)
+
+    def test_composite_row_uses_hydrated_bulk_cache(self):
+        from unittest.mock import patch
+
+        with CalibreDB(self.db_path) as db:
+            db.get_all_books()  # hydrates _books_cache
+            with patch.object(
+                CalibreDB, "get_book", autospec=True, side_effect=CalibreDB.get_book
+            ) as spy:
+                row = db._composite_row(1)
+            self.assertEqual(spy.call_count, 0)
+            self.assertIsNotNone(row)
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.temp_dir, True)
+        lib = os.path.join(self.temp_dir, "lib")
+        os.makedirs(lib)
+        create_library(lib)
+        self.db_path = os.path.join(lib, "metadata.db")
+        with WritableCalibreDB(self.db_path) as wdb:
+            self.one = wdb.add_book("First", ["Alice"])
+            self.two = wdb.add_book("Second", ["Bob"])

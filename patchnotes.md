@@ -1,3 +1,40 @@
+## v2.20.0 (2026-12-22): Composable queries, OPF diagnostics, and the consolidation pass
+
+- `CompiledQuery` composes at the AST level: `q1 & q2`, `q1 | q2`, and
+  `~q1` combine compiled queries without re-parsing, cross-engine
+  composition raises `ValueError`, unfiltered operands act as
+  identities, and the complement of an unfiltered query matches
+  nothing (#258).
+- `parse_opf()` reports every `<metadata>` child it did not consume as
+  `unrecognized`, and `restore_database()`'s report aggregates them by
+  tag with the carrying books, so an operator sees what a rebuild will
+  not restore (#257).
+- `pending_file_operations()` inspects a failed post-commit tail and
+  `flush_pending_file_operations()` retries it outside a write batch;
+  `save_original_format()`, `restore_original_format()`, and
+  `move_format_from_trash()` stream files instead of buffering
+  whole-file bytes in the deferred closures;
+  `catalogued_format_path()` names the pathless book (#254).
+- `backup_metadata(all_books=True)` hydrates once per pass instead of
+  once per book; `_composite_row()` consults the hydrated bulk cache
+  and the single-book memo before the per-book walk; `safe_regex`
+  search compiles once and evaluates the compiled query (#260).
+- `_FormatSwap` and the trash-format removal publish through the
+  shared no-clobber helper (the trash fallback no longer clobbers a
+  race winner), `_trash_opf_summary()` delegates to `parse_opf()`, one
+  `read_preferences_map()` helper replaces three identical decode
+  loops, `construct_book_path()` serves the last internal callers, and
+  `CALIBRE_RATING_SCALE` joins `config.__all__` (#259).
+- The accidental `helpers.deprecated` re-export and the dead
+  `_TrashMixin._trash_root` are removed: `from cquarry.helpers import *`
+  no longer binds the stdlib decorator (#240).
+- The docs reconciliation: `get_book_storage()` documented as a read,
+  real signatures and keyword-only markers restored, the
+  SearchEngine/MetadataProvider surface completed, spec §3.6/§3.7/§3.8
+  reconciled with the shipped code, the ledger table made whole, and
+  the changelog narratives trimmed to current contracts across
+  API.md, AGENTS.md, and the programmer contracts (#239, #256).
+
 ## v2.19.4 (2026-12-22): Write-edge value and preview parity fixes
 
 - Case-only re-casing of a custom series keeps the book's stored

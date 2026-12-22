@@ -87,12 +87,12 @@ Standing rules for any lane, unchanged by the reopen:
 | Trash, batch, and recovery hotfixes | Trash symlink containment, auto-rollback poisoning, depth-full recovery scan, non-editable column value recovery, notes restore validation (#170, #171, #179, #205, #207, #208) | 2026-12-19 | v2.17.1 |
 | Audit fix sweep | Trash rescue atomicity and format-code validation, batch queue watermarks, folded sort keys, hierarchy clean-rule agreement, genre bucket split, gap runs API, read guards, snapshot leash, safe regex screen, notes orphan retirement, docs completion (#163-#178, #180-#184, #188-#196, #201, #206, #209, #213, #214) | 2026-12-20 | v2.17.2 |
 | Audit enhancements and test-suite split | Snapshot GC finalizer, precise open errors, copied-sidecar identity check, NFD-folded entity lookups, set-normalized restrictions, single-book composite path, shared custom-column translation, scoped annotation count, module __all__, 3.15 classifier, and the giant test files split per module (#164, #165, #166, #168, #194, #197, #198, #199, #200, #202, #210, #211, #212) | 2026-12-20 | v2.18.0 |
-
 | Write-path safety, recovery reporting, and export budgets | Occupied-destination refusal with dry-run parity, validated-ID recovery claim, link-conflict report, no-clobber publication fallback with partial-copy cleanup, export byte budgets, fold-empty category expressions, sidecar snapshot GC cell, shared annotation filter builder, untagged-key 3.0.0 deprecation, collection dedupe and handle hygiene (#219-#228, #230, #231) | 2026-12-20 | v2.19.0 |
 | Notes snapshot and restore safety | Typed runner failures with rollback, unique backups, staged restore, and resource path checks (#241) | 2026-12-22 | v2.19.1 |
 | Read-path grammar and template fixes | Hierarchy-component genre parenting and contains agreement, identifier-node expression honesty, safe_regex alternation/class/comment coverage plus stored-body screening, export template splitting with ordered component guards and casefold labels, quoted-paren/sentinel/list_union template edges, packaging metadata (#235, #237, #245-#247, #249, #252) | 2026-12-22 | v2.19.2 |
 | OPF round-trip and recovery integrity | XML 1.0 sanitization, language-less round-trip, custom-column key normalization and restore extras guards, batch-queue trash-OPF and duplicate-probe path resolution, restore unsafe-stem skip with create_library backup honesty, trash symlink refusal, v28-strict fixtures with the latent BINARY-probe re-case fix and negative-test fill (#238, #243, #244, #248, #255) | 2026-12-22 | v2.19.3 |
 | Write-edge value and preview parity fixes | Custom-series re-case index preservation with numeric bool/non-finite refusals and merge renumbering, identifier stringification with saved-search case-collision rules, notes verification plan-awareness (combined plans, image-only notes, bool and contradictory directives), and dry-run disk-preflight parity (#242, #250, #251, #253) | 2026-12-22 | v2.19.4 |
+| Composable queries, OPF diagnostics, and the consolidation pass | CompiledQuery &/|/~ AST composition, parse_opf unrecognized-tag reporting with restore aggregation, the public post-commit tail surface with streaming format copies, one-hydration backup and composite/single-cache ordering with single-parse safe_regex, the _publish_no_clobber/_trash_opf_summary/preferences-decode/path-builder consolidations with CALIBRE_RATING_SCALE exported and the two #240 removals, and the docs reconciliation pass (#239, #240, #254, #256, #257, #258, #259, #260) | 2026-12-22 | v2.20.0 |
 
 ## The parity program (defined 2026-09-29)
 
@@ -110,7 +110,9 @@ headless tools, so any Calibre work can be automated without opening the GUI. La
   FTS5 MATCH through the custom tokenizer, the `meta` and `tag_browser_filtered_*` views,
   GUI-state fields, the OPF backup daemon thread, in-process plugin execution, the
   MTP/wireless device stack, the GUI-only editors/viewers (ebook-edit, ebook-viewer),
-  composite-column computation (rides the GPM boundary below).
+  composite-column computation beyond the scoped `cquarry.template` subset
+  (the amended §7 boundary below: the scoped subset ships natively, the full
+  GPM engine does not).
 - **D (declined).** Excluded by a recorded decline (the Declined section below and the
   per-repo ledgers); each carries its reason, reversal needs a new decision.
 
@@ -125,10 +127,15 @@ epubcheck gate, byte determinism, atomic library replacement); the browse GUI is
 Hermitage's lane; the web reading room is Carrel-calibre-web's lane.
 
 **The one large native gap with no owner is the GPM template engine**
-(`src/calibre/utils/formatter.py` + 127 builtin functions): composite columns, `template:`
-searches, and save-to-disk filename templates are computed in-process and invisible to
-every ecosystem tool. spec §7 keeps it a permanent boundary for cquarry search; the parity
-ledger records it as the boundary's standing cost, revisitable only by a new decision.
+(`src/calibre/utils/formatter.py` + 127 builtin functions). The 2026-12-01 scoped
+amendment (see the Declined section) narrowed what is actually missing: composite
+columns evaluate through the scoped `cquarry.template` subset since 1.31.0/1.32.0,
+and save-to-disk filename templates plan through `cquarry.export` since 2.7.0;
+what stays invisible to every ecosystem tool is everything beyond that subset:
+`template:` searches, `program:`/`python:` and nested-function templates, and the
+full GPM function library. spec §7 (as amended) keeps that remainder out of scope;
+the parity ledger records it as the boundary's standing cost, revisitable only by a
+new decision.
 
 **Open unowned automation surface (recorded 2026-09-29, deliberately not declined):**
 

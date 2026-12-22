@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import contextlib
 import inspect
-import json
 import os
 import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+from cquarry.helpers import read_preferences_map
 
 if TYPE_CHECKING:
     from cquarry.write import WritableCalibreDB
@@ -319,13 +320,7 @@ def _preferences(connection: sqlite3.Connection) -> dict:
         is None
     ):
         return {}
-    values = {}
-    for key, raw in connection.execute("SELECT key, val FROM preferences"):
-        try:
-            values[key] = json.loads(raw)
-        except ValueError, TypeError:
-            values[key] = raw
-    return values
+    return read_preferences_map(connection)
 
 
 def _collect_plan(

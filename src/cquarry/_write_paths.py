@@ -6,7 +6,7 @@ import contextlib
 import os
 import shutil
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from cquarry._atomic_files import _atomic_output
@@ -15,9 +15,9 @@ from cquarry.helpers import (
     _PATH_LIMIT,
     _ascii_filename,
     _book_directory,
-    _construct_path_name,
     _contained_path,
     _format_file_path,
+    construct_book_path,
     is_safe_file_name,
     sniff_image_format,
 )
@@ -347,6 +347,11 @@ class _PathsMixin:
                 f"{', '.join(avail) or 'none'}"
             )
         root = os.path.dirname(self.db_path)
+        if not row["path"]:
+            # The sibling methods' message shape (issue #254): the bare
+            # _book_directory refusal ("Invalid library book directory:
+            # ''") named the value, not the book.
+            raise ValueError(f"Book {book_id} has no path")
         path = _format_file_path(_book_directory(root, row["path"]), drow["name"], fmt)
         if verify and not os.path.exists(path):
             raise FileNotFoundError(f"Format file missing on disk: {path}")
@@ -396,7 +401,7 @@ class _PathsMixin:
         never disagree inside a failed pass. Books with no stored path get
         the db-only correction, exactly like upstream.
         """
-        new_rel = _construct_path_name(book_id, title, first_author)
+        new_rel = construct_book_path(title, [first_author], book_id)
         try:
             formats = [
                 r["format"]
@@ -547,6 +552,64 @@ class _PathsMixin:
                 new = moves.get(os.path.normcase(os.path.normpath(book_dir)))
                 if new is not None:
                     self._pending_post_commit[index] = (kind, (new, apply))
+
+    def pending_file_operations(self) -> tuple[FileOperation, ...]:
+        """The unflushed post-commit tail, as preview-shaped records
+        (issue #254).
+
+        After a flush failure the queue keeps the committed batch's
+        remaining file work; this is the public inspection half of
+        recovering from it (the refusal message on a later
+        :meth:`dry_run` names the same tail). Entries that carry no
+        book id in the queue (cover writes, raw ``fs_op`` closures)
+        report ``book_id=0``; ``book_fs_op`` entries that carry a
+        preview record pass it through verbatim.
+        """
+        out: list[FileOperation] = []
+        for kind, op in self._pending_post_commit:
+            if kind == "removal":
+                book_id, path, _mode = op
+                out.append(FileOperation("removal", book_id, destination=path))
+            elif kind == "relayout":
+                book_id, old_rel, new_rel, _renames, _stem = op
+                out.append(FileOperation("relayout", book_id, old_rel, new_rel))
+            elif kind == "cover":
+                book_dir, queued = op
+                # The queued wrapper carries the real preview (write vs
+                # delete and the book id); only the destination is
+                # re-anchored to the directory this tail entry targets
+                # (issue #254 review).
+                preview = replace(queued.preview_file_operation, destination=book_dir)
+                out.append(preview)
+            elif kind == "book_fs_op":
+                book_id, fmt, callable_ = op
+                preview = getattr(callable_, "preview_file_operation", None)
+                if preview is not None:
+                    out.append(preview)
+                else:
+                    out.append(FileOperation("book_fs_op", book_id, format=fmt))
+            else:  # "fs_op": a raw deferred closure
+                out.append(FileOperation("fs_op", 0))
+        return tuple(out)
+
+    def flush_pending_file_operations(self) -> int:
+        """Retry a failed post-commit tail outside a write (issue #254).
+
+        Runs the same causal-ordered flush the batch exit runs, so a
+        transient filesystem failure after SQLite committed can be
+        completed by the caller without starting a new write batch.
+        Returns the number of operations completed. Refuses inside an
+        active ``batch()`` -- there the queue belongs to the batch's own
+        exit.
+        """
+        if self._batch_depth:
+            raise RuntimeError(
+                "flush_pending_file_operations owns the queue outside a "
+                "batch; the active batch flushes its own tail on exit"
+            )
+        pending = len(self._pending_post_commit)
+        self._flush_pending_post_commit()
+        return pending - len(self._pending_post_commit)
 
     def _flush_pending_post_commit(self) -> None:
         """Run deferred file work in call order after the outermost commit.

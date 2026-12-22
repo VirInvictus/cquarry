@@ -34,6 +34,7 @@ from cquarry.helpers import (
     _book_directory,
     _contained_path,
     _format_file_path,
+    _publish_no_clobber,
     author_to_author_sort,
     construct_book_path,
     sniff_image_format,
@@ -102,25 +103,12 @@ class _FormatSwap:
             os.fsync(stream.fileno())
 
         if self.create:
-            try:
-                os.link(staged, self.target)
-            except FileExistsError:
-                raise
-            except OSError:
-                # No hard links available (exFAT, SMB, FUSE): copy into the
-                # verified-absent target with exclusive-create semantics,
-                # exactly like _save_original's fallback (issue #173). A
-                # file appearing at target after the plan still refuses
-                # through the "xb" open.
-                with self.target.open("xb") as output:
-                    undo.callback(self.target.unlink)
-                    with staged.open("rb") as stream:
-                        shutil.copyfileobj(stream, output)
-                    output.flush()
-                    os.fsync(output.fileno())
-                shutil.copystat(staged, self.target)
-            else:
-                undo.callback(self.target.unlink)
+            # The shared no-clobber publication (issue #259): os.link
+            # fast path, exclusive-create copy fallback, partial-copy
+            # cleanup on failure -- the #220 hardening _FormatSwap's
+            # hand-rolled fallback used to lack.
+            _publish_no_clobber(os.fspath(staged), os.fspath(self.target))
+            undo.callback(self.target.unlink)
             return
 
         backup = directory / "original"
@@ -138,20 +126,8 @@ class _FormatSwap:
         source: Path, original: Path, undo: contextlib.ExitStack
     ) -> None:
         try:
-            try:
-                os.link(source, original)
-            except FileExistsError:
-                raise
-            except OSError:
-                with original.open("xb") as output:
-                    undo.callback(original.unlink)
-                    with source.open("rb") as stream:
-                        shutil.copyfileobj(stream, output)
-                    output.flush()
-                    os.fsync(output.fileno())
-                shutil.copystat(source, original)
-            else:
-                undo.callback(original.unlink)
+            _publish_no_clobber(os.fspath(source), os.fspath(original))
+            undo.callback(original.unlink)
         except FileExistsError as exc:
             raise ValueError(
                 f"An untracked original already exists: {original}"
@@ -632,27 +608,14 @@ class _BooksMixin:
                 target = _contained_path(directory, fmt.lower())
                 os.makedirs(directory, exist_ok=True)
                 if not os.path.exists(target) or not os.path.samefile(current, target):
-                    try:
-                        os.link(current, target)
-                    except OSError:
-                        # No hard links available (issue #173): land the
-                        # trash entry through a temp file and os.replace.
-                        # The data row is already committed here; failing
-                        # would strand the format file untrashed.
-                        fd, tmp = tempfile.mkstemp(dir=directory, suffix=".tmp")
-                        try:
-                            with (
-                                open(current, "rb") as src,
-                                os.fdopen(fd, "wb") as output,
-                            ):
-                                shutil.copyfileobj(src, output)
-                                output.flush()
-                                os.fsync(output.fileno())
-                            os.replace(tmp, target)
-                        except BaseException:
-                            with contextlib.suppress(OSError):
-                                os.unlink(tmp)
-                            raise
+                    # The shared no-clobber publication (issue #259): the
+                    # old temp+os.replace fallback CLOBBERED a file that
+                    # appeared between the pre-check and this queued run,
+                    # the exact drift the family's #220 fallback kills;
+                    # the exclusive-create copy refuses instead. The data
+                    # row is already committed here; failing would strand
+                    # the format file untrashed.
+                    _publish_no_clobber(current, target)
             os.unlink(current)
 
         operation = _QueuedFileOperation(
@@ -1029,17 +992,16 @@ class _BooksMixin:
             src_path = _format_file_path(book_dir, src["name"], fmt)
             if not os.path.isfile(src_path):
                 return False
-            with open(src_path, "rb") as f:
-                data = f.read()
+            size = os.path.getsize(src_path)
             nfmt = "ORIGINAL_" + fmt
             orig = self.conn.execute(
                 "SELECT id, name FROM data WHERE book = ? AND upper(format) = ?",
                 (book_id, nfmt),
             ).fetchone()
             if orig is None:
-                self.add_format(book_id, nfmt, src["name"], len(data))
+                self.add_format(book_id, nfmt, src["name"], size)
             else:
-                self.set_format(book_id, nfmt, src["name"], len(data))
+                self.set_format(book_id, nfmt, src["name"], size)
                 old_path = _format_file_path(book_dir, orig["name"], nfmt)
                 old_name = src["name"]
 
@@ -1062,8 +1024,11 @@ class _BooksMixin:
                     )
             dest = _format_file_path(book_dir, src["name"], nfmt)
 
-            def _place_copy(dest=dest, data=data):
-                _place_bytes(data, dest)
+            def _place_copy(dest=dest, src=src_path):
+                # Streaming placement (issue #254): the source file is
+                # this verb's own input and stays put until the flush,
+                # so the closure carries a path, never whole-file bytes.
+                _place_stream(src, dest)
 
             operation = _QueuedFileOperation(
                 _place_copy,
@@ -1104,17 +1069,16 @@ class _BooksMixin:
             orig_path = _format_file_path(book_dir, orig["name"], nfmt)
             if not os.path.isfile(orig_path):
                 return False
-            with open(orig_path, "rb") as f:
-                data = f.read()
+            size = os.path.getsize(orig_path)
             target = self.conn.execute(
                 "SELECT id, name FROM data WHERE book = ? AND upper(format) = ?",
                 (book_id, fmt),
             ).fetchone()
             if target is None:
-                self.add_format(book_id, fmt, orig["name"], len(data))
+                self.add_format(book_id, fmt, orig["name"], size)
                 dest_stem = orig["name"]
             else:
-                self.set_format(book_id, fmt, target["name"], len(data))
+                self.set_format(book_id, fmt, target["name"], size)
                 dest_stem = target["name"]
             # The bytes on disk changed even when the row was already
             # correct (an honest set_format no-op): queue re-extraction
@@ -1123,8 +1087,12 @@ class _BooksMixin:
             self._mark_fts_dirty(book_id, fmt)
             dest = _format_file_path(book_dir, dest_stem, fmt)
 
-            def _swap(dest=dest, data=data, orig_path=orig_path):
-                _place_bytes(data, dest)
+            def _swap(dest=dest, orig_path=orig_path):
+                # Streaming placement (issue #254): the ORIGINAL file is
+                # the source and its unlink runs only after this copy
+                # (same closure, queue order preserved), so nothing
+                # buffers whole-file bytes.
+                _place_stream(orig_path, dest)
                 with contextlib.suppress(OSError):
                     os.unlink(orig_path)
 

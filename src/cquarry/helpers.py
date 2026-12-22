@@ -12,7 +12,6 @@ __all__ = [
     "color",
     "construct_book_path",
     "db_uri_ro",
-    "deprecated",
     "detect_series_gap_runs",
     "detect_series_gaps",
     "find_db",
@@ -44,14 +43,10 @@ __all__ = [
 
 import contextlib
 import functools
+import json
 import math
 import ntpath
 import os
-
-# The undefined-date sentinel pair every Calibre library carries for
-# books without a date (the 1.01 ancestor precedes Calibre's own 0101
-# form; both compare before every real date).
-SENTINEL_DATE_PREFIXES = ("0101-01-01", "0100-01-01")
 import re
 import shutil
 import struct
@@ -69,6 +64,28 @@ from cquarry.config import (
     get_db_path,
     set_db_path,
 )
+
+
+def read_preferences_map(conn) -> dict[str, Any]:
+    """Decode Calibre's ``preferences`` table into one ``{key: value}`` map.
+
+    Each ``val`` JSON-decodes when it can and degrades to the raw string
+    when it cannot, so a corrupt row never crashes a read (issue #259:
+    three write modules carried byte-identical copies of this loop).
+    """
+    values: dict[str, Any] = {}
+    for key, raw in conn.execute("SELECT key, val FROM preferences"):
+        try:
+            values[key] = json.loads(raw)
+        except ValueError, TypeError:
+            values[key] = raw
+    return values
+
+
+# The undefined-date sentinel pair every Calibre library carries for
+# books without a date (the 1.01 ancestor precedes Calibre's own 0101
+# form; both compare before every real date).
+SENTINEL_DATE_PREFIXES = ("0101-01-01", "0100-01-01")
 
 C_HEADER = "1;33"  # Bold Yellow
 C_TITLE = "1;36"  # Bold Cyan

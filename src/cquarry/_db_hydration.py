@@ -14,7 +14,6 @@ import unicodedata
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
-from xml.etree import ElementTree
 
 from cquarry._atomic_files import _atomic_output
 from cquarry.helpers import (
@@ -35,6 +34,7 @@ from cquarry.helpers import (
     title_sort,
     unpipe_author,
 )
+from cquarry.opf import parse_opf
 from cquarry.search import _fold
 
 _TRASH_DIR_NAME = ".caltrash"
@@ -45,44 +45,21 @@ _TRASH_NON_FORMAT_FILES = frozenset(
 
 
 def _trash_opf_summary(opf_path: str) -> tuple[str | None, str | None]:
-    """Read (title, author_display) from a trashed metadata.opf without raising."""
+    """Read (title, author_display) from a trashed metadata.opf without raising.
+
+    A thin wrapper over :func:`cquarry.opf.parse_opf` (issue #259): the
+    hand-rolled ElementTree walk this used to duplicate drifted from the
+    parser's own rules -- the wrapper inherits parse_opf's role
+    handling, sanitization, and every future fix in one place.
+    """
     try:
-        root = ElementTree.parse(opf_path).getroot()
-    except ElementTree.ParseError, OSError:
+        with open(opf_path, "rb") as stream:
+            meta = parse_opf(stream.read())
+    except OSError, ValueError:
         return None, None
-    metadata = None
-    for el in root.iter():
-        if el.tag.rpartition("}")[2] == "metadata":
-            metadata = el
-            break
-    if metadata is None:
-        return None, None
-    title: str | None = None
-    authors: list[str] = []
-    seen_authors: set[str] = set()
-    for el in metadata:
-        local = el.tag.rpartition("}")[2]
-        if local == "title" and title is None:
-            txt = "".join(el.itertext()).strip()
-            if txt:
-                title = txt
-        elif local == "creator":
-            role = (
-                (
-                    el.get("role")
-                    or el.get("{http://www.idpf.org/2007/opf}role")
-                    or "aut"
-                )
-                .strip()
-                .lower()
-            )
-            if role not in ("aut", "author"):
-                continue
-            name = unpipe_author("".join(el.itertext()).strip())
-            if name and name.lower() not in seen_authors:
-                seen_authors.add(name.lower())
-                authors.append(name)
-    return title, (" & ".join(authors) if authors else None)
+    authors = [unpipe_author(a) for a in meta["authors"]]
+    title = (meta["title"] or "").strip() or None
+    return title, (" & ".join(a for a in authors if a) or None)
 
 
 def _trash_json_summary(json_path: str) -> tuple[str | None, str | None]:
