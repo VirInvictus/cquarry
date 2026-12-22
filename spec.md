@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 2.19.0
+**Version:** 2.19.1
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -122,6 +122,13 @@ tier (`cquarry.writenotes`, §3.1) is a separate opt-in module with the same
 import-on-purpose fence and its own transaction boundary (the `.calnotes/`
 snapshot); the two write modules never import each other, and neither is
 reachable from the read path.
+
+Since 2.19.1 (issue #241), notes snapshots and restores refuse symlinks and
+junctions in notes trees and use unique work directories. Restore validates
+the staged sidecar before moving the live directory. Runner startup errors,
+timeouts, nonzero exits, and unreadable runner output trigger snapshot
+restoration. Resource GC validates its hashes and contained paths before
+the runner executes.
 
 A caller with a verified replacement can use `replace_format_file` to retain
 the catalogued filename, update its stored size and matching page metadata,

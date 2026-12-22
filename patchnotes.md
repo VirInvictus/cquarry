@@ -1,3 +1,14 @@
+## v2.19.1 (2026-12-22): Make notes snapshot and restore failures safe
+
+- Notes writes restore their snapshot after runner startup failures or
+  unreadable UTF-8 output. A runner error reported in JSON remains visible
+  alongside warnings on stderr (#241).
+- Notes snapshots and restores refuse symlinks and junctions and allocate
+  unique directories for every attempt. A restore stages and validates the
+  replacement before moving the live sidecar (#241).
+- Notes resource GC validates resource hashes and resolves their paths
+  inside the sidecar before delegation (#241).
+
 ## v2.19.0 (2026-12-20): Write-path safety, recovery reporting, and export budget fixes
 
 - `add_book()` refuses a directory that already sits at the computed book

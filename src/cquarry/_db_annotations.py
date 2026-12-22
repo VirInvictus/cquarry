@@ -20,14 +20,14 @@ from cquarry.annotations import (
     annotations_to_markdown,
 )
 from cquarry.helpers import (
-    _contained_path,
+    _NOTE_RESOURCE_HASH,
+    _note_resource_path,
     sniff_image_format,
     strip_html,
     unpipe_author,
 )
 from cquarry.search import _fold
 
-_NOTE_RESOURCE_HASH = re.compile(r"([A-Za-z0-9]+):([A-Fa-f0-9]{2,})")
 _NOTE_RESOURCE_URI = re.compile(
     r"calres://([A-Za-z0-9]+)/([A-Fa-f0-9]{2,})"
     r"(?:\?placement=[A-Fa-f0-9]{8}(?:-[A-Fa-f0-9]{4}){3}-[A-Fa-f0-9]{12})?"
@@ -233,13 +233,7 @@ class _AnnotationsMixin:
                 f"Invalid Calibre note resource identifier: {resource_hash!r}"
             )
         algorithm, digest = match.groups()
-        path = _contained_path(
-            os.path.dirname(self.db_path),
-            ".calnotes",
-            "resources",
-            digest[:2],
-            f"{algorithm}-{digest}",
-        )
+        path = _note_resource_path(os.path.dirname(self.db_path), algorithm, digest)
         return path if os.path.isfile(path) else None
 
     def get_entity_note_resources(

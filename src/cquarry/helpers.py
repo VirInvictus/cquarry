@@ -520,6 +520,9 @@ def is_safe_file_name(name: object) -> bool:
     )
 
 
+_NOTE_RESOURCE_HASH = re.compile(r"([A-Za-z0-9]+):([A-Fa-f0-9]{2,})")
+
+
 def _contained_path(base: str, *parts: str) -> str:
     """Join validated components without following links beneath the base."""
     root = Path(base).absolute()
@@ -531,6 +534,12 @@ def _contained_path(base: str, *parts: str) -> str:
     if not child.resolve().is_relative_to(root.resolve()):
         raise ValueError(f"Path is outside its directory: {child}")
     return os.fspath(child)
+
+
+def _note_resource_path(library: str, algorithm: str, digest: str) -> str:
+    return _contained_path(
+        library, ".calnotes", "resources", digest[:2], f"{algorithm}-{digest}"
+    )
 
 
 def _book_directory(library: str, book_path: str) -> str:

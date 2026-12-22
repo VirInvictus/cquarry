@@ -79,7 +79,10 @@ import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+from cquarry.helpers import _NOTE_RESOURCE_HASH, _note_resource_path
 
 if TYPE_CHECKING:
     from cquarry.db import CalibreDB
@@ -300,7 +303,6 @@ class NotesWriter:
             self._library_dir, ".calnotes-snapshots"
         )
         self._dispatch_timeout = dispatch_timeout
-        self._snapshot_counter = 0
 
     # -- planning --
 
@@ -328,11 +330,10 @@ class NotesWriter:
     def _entity_items(self, colname: str) -> dict[int, str]:
         return self._reader._note_entity_name_map(colname)
 
-    def _unreferenced_resources(self) -> tuple[str, ...]:
-        """Resource hashes Calibre's own GC would remove, detected the
-        same way (verified against 9.21): rows in the ``resources``
-        table that no ``notes_resources_link`` row references. When a
-        note is rewritten without a resource, Calibre deletes the
+    def _resource_hashes(self, *, unreferenced_only: bool) -> tuple[str, ...]:
+        """Read the resource table. Calibre's own GC selects rows that
+        no ``notes_resources_link`` row references (verified against 9.21).
+        When a note is rewritten without a resource, Calibre deletes the
         resource FILE immediately and leaves the table row for the GC;
         files on disk with no table row are invisible to Calibre's GC
         and stay out of this set (this tier never writes the sidecar,
@@ -345,11 +346,15 @@ class NotesWriter:
             return ()
         try:
             try:
-                rows = conn.execute(
-                    "SELECT hash FROM resources WHERE hash NOT IN "
-                    "(SELECT resource FROM notes_resources_link) ORDER BY hash"
-                ).fetchall()
+                query = "SELECT hash FROM resources"
+                if unreferenced_only:
+                    query += (
+                        " WHERE hash NOT IN (SELECT resource FROM notes_resources_link)"
+                    )
+                rows = conn.execute(query + " ORDER BY hash").fetchall()
             except sqlite3.OperationalError:
+                if not unreferenced_only:
+                    raise
                 return ()
             return tuple(row[0] for row in rows)
         finally:
@@ -541,7 +546,7 @@ class NotesWriter:
 
             gc_op: list[GcResources] = []
             if gc_resources:
-                unreferenced = self._unreferenced_resources()
+                unreferenced = self._resource_hashes(unreferenced_only=True)
                 # An empty set skips the op: apply() stays an honest
                 # no-op instead of spending a Calibre startup on a
                 # provable nothing.
@@ -617,97 +622,79 @@ class NotesWriter:
     # -- snapshot / restore --
 
     def _make_snapshot(self) -> str:
-        source = os.path.join(self._library_dir, ".calnotes")
-        if not os.path.isdir(source):
-            raise NotesSnapshotError(
-                f"No .calnotes sidecar directory to snapshot: {source}"
-            )
-        os.makedirs(self._snapshot_dir, exist_ok=True)
-        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-        # Same-second snapshots from one process (two apply calls in a
-        # loop) collide on the pid alone; the counter keeps them distinct.
-        target = os.path.join(
-            self._snapshot_dir, f"notes-{stamp}-{os.getpid()}-{self._snapshot_counter}"
-        )
-        self._snapshot_counter += 1
+        source = Path(self._library_dir, ".calnotes")
+        root = Path(self._snapshot_dir)
         try:
-            shutil.copytree(source, target)
+            _validate_notes_snapshot(source)
+            _refuse_link(root)
+            if root.resolve().is_relative_to(source.resolve()):
+                raise NotesSnapshotError(f"Snapshot root is inside the sidecar: {root}")
+            root.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+            target = Path(tempfile.mkdtemp(prefix=f"notes-{stamp}-", dir=root))
+            try:
+                shutil.copytree(source, target, symlinks=True, dirs_exist_ok=True)
+                _validate_notes_snapshot(target)
+            except NotesSnapshotError, OSError:
+                shutil.rmtree(target, ignore_errors=True)
+                raise
         except OSError as exc:
             raise NotesSnapshotError(f"Snapshot of {source} failed: {exc}") from exc
-        return target
+        return os.fspath(target)
 
     def restore(self, snapshot_dir: str) -> None:
-        """Replace the live ``.calnotes/`` with a snapshot's contents.
+        """Replace the live sidecar with a validated copy of the snapshot.
 
-        The manual recovery verb for a verification mismatch (the
-        dispatch-failure path restores automatically). The live tree is
-        renamed aside first, the snapshot copied in, and the aside
-        removed only after the copy succeeds; a mid-copy failure puts
-        the aside path in the error so the good copy is never lost
-        unnamed.
+        Keep the previous sidecar until the replacement is installed. If
+        installation and rollback both fail, report its recovery path.
+        """
+        snapshot = Path(snapshot_dir)
+        library = Path(self._library_dir)
+        calnotes = library / ".calnotes"
+        staging = None
+        keep_aside = False
+        try:
+            _refuse_link(snapshot)
+            _refuse_link(calnotes)
+            snapshot_root = snapshot.resolve()
+            if library.resolve().is_relative_to(
+                snapshot_root
+            ) or snapshot_root.is_relative_to(calnotes.resolve()):
+                raise NotesSnapshotError(f"Snapshot overlaps the sidecar: {snapshot}")
+            _validate_notes_snapshot(snapshot)
+            if calnotes.exists():
+                _validate_notes_tree(calnotes)
 
-        A snapshot is validated BEFORE the live tree is displaced
-        (issue #205): it must be a directory holding ``notes.db``, the
-        one file every ``_make_snapshot`` product carries -- passing a
-        backup ROOT (which holds snapshot directories, not the sidecar)
-        raises instead of renaming the good sidecar aside and replacing
-        it with a directory that cannot answer a single note. The staged
-        replacement is re-checked after the copy for the same reason."""
-        calnotes = os.path.join(self._library_dir, ".calnotes")
-        if not os.path.isdir(snapshot_dir):
-            raise NotesSnapshotError(f"Snapshot directory missing: {snapshot_dir}")
-        if not os.path.isfile(os.path.join(snapshot_dir, "notes.db")):
-            raise NotesSnapshotError(
-                f"Not a notes snapshot -- no notes.db inside: {snapshot_dir}"
+            stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+            staging = Path(
+                tempfile.mkdtemp(prefix=f".calnotes.pre-restore-{stamp}-", dir=library)
             )
-        aside = f"{calnotes}.pre-restore-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}"
-        try:
-            if os.path.exists(calnotes):
-                os.rename(calnotes, aside)
+            replacement = staging / "replacement"
+            aside = staging / "previous"
+            shutil.copytree(snapshot, replacement, symlinks=True)
+            _validate_notes_snapshot(replacement)
+
+            if calnotes.exists():
+                calnotes.rename(aside)
+                keep_aside = True
+            try:
+                replacement.rename(calnotes)
+            except OSError:
+                if keep_aside:
+                    aside.rename(calnotes)
+                    keep_aside = False
+                raise
+            keep_aside = False
         except OSError as exc:
-            raise NotesSnapshotError(
-                f"Restore from {snapshot_dir} failed at the aside rename "
-                f"({aside}): {exc}"
-            ) from exc
-        try:
-            shutil.copytree(snapshot_dir, calnotes)
-        except OSError as exc:
-            if os.path.exists(aside) and not os.path.exists(calnotes):
-                os.rename(aside, calnotes)
+            if keep_aside:
                 raise NotesSnapshotError(
-                    f"Restore from {snapshot_dir} failed; the live "
-                    f".calnotes/ was put back from {aside}: {exc}"
+                    f"Restore from {snapshot} failed. The previous sidecar "
+                    f"survives at {aside}: {exc}"
                 ) from exc
-            raise NotesSnapshotError(
-                f"Restore from {snapshot_dir} failed mid-copy; the "
-                f"previous sidecar is preserved UNNAMED at {aside} -- "
-                f"move it back by hand: {exc}"
-            ) from exc
-        if not os.path.isfile(os.path.join(calnotes, "notes.db")):
-            # The staged replacement cannot answer a note read; remove it
-            # and put the live sidecar back rather than leave the library
-            # notesless (the copy already succeeded, so the staged tree is
-            # whole and safe to drop whole).
-            with contextlib.suppress(OSError):
-                shutil.rmtree(calnotes)
-            if os.path.exists(aside) and not os.path.exists(calnotes):
-                try:
-                    os.rename(aside, calnotes)
-                except OSError as exc:
-                    raise NotesSnapshotError(
-                        f"Restore from {snapshot_dir} produced no notes.db; "
-                        f"the previous sidecar is preserved UNNAMED at "
-                        f"{aside} -- move it back by hand: {exc}"
-                    ) from exc
-                raise NotesSnapshotError(
-                    f"Restore from {snapshot_dir} produced no notes.db; "
-                    f"the live .calnotes/ was put back from {aside}"
-                )
-            raise NotesSnapshotError(
-                f"Restore from {snapshot_dir} produced no notes.db and "
-                f"there was no previous sidecar to put back"
-            )
-        shutil.rmtree(aside, ignore_errors=True)
+            raise NotesSnapshotError(f"Restore from {snapshot} failed: {exc}") from exc
+        finally:
+            if staging is not None and not keep_aside:
+                shutil.rmtree(staging, ignore_errors=True)
 
     # -- dispatch --
 
@@ -723,8 +710,11 @@ class NotesWriter:
             )
         # Calibre's db() takes the LIBRARY DIRECTORY, not metadata.db.
         payload = plan.to_payload(self._library_dir)
-        fd, plan_path = tempfile.mkstemp(prefix="cquarry-notes-plan-", suffix=".json")
+        plan_path = None
         try:
+            fd, plan_path = tempfile.mkstemp(
+                prefix="cquarry-notes-plan-", suffix=".json"
+            )
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 json.dump(payload, handle)
             try:
@@ -738,7 +728,6 @@ class NotesWriter:
                         plan_path,
                     ],
                     capture_output=True,
-                    text=True,
                     timeout=self._dispatch_timeout,
                     cwd=tempfile.gettempdir(),
                     check=False,  # the return code is the dispatch signal
@@ -752,20 +741,45 @@ class NotesWriter:
                     f"The calibre-debug executable is not usable: "
                     f"{self._calibre_debug!r}"
                 ) from exc
-            results = []
-            for line in completed.stdout.splitlines():
-                line = line.strip()
-                if not line.startswith("{"):
-                    continue
-                try:
-                    results.append(json.loads(line))
-                except json.JSONDecodeError:
-                    continue
+        except OSError as exc:
+            raise NotesDispatchError(f"calibre-debug dispatch failed: {exc}") from exc
         finally:
-            with contextlib.suppress(OSError):
-                os.unlink(plan_path)
+            if plan_path is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(plan_path)
+
+        # Keep diagnostics readable on failure, but require valid UTF-8
+        # before treating a zero exit as a successful runner response.
+        errors = "replace" if completed.returncode else "strict"
+        try:
+            stdout = completed.stdout.decode("utf-8", errors=errors)
+            stderr = completed.stderr.decode("utf-8", errors=errors)
+        except UnicodeDecodeError as exc:
+            raise NotesDispatchError("calibre-debug emitted invalid UTF-8") from exc
+
+        results = []
+        for line in stdout.splitlines():
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                results.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
         if completed.returncode != 0:
-            detail = (completed.stderr or completed.stdout or "").strip()[-2000:]
+            runner_errors = "\n".join(
+                str(row["error"])
+                for row in results
+                if row.get("status") == "error" and "error" in row
+            )
+            detail = "\n".join(
+                part
+                for part in (
+                    (runner_errors or stdout).strip()[-2000:],
+                    stderr.strip()[-1000:],
+                )
+                if part
+            )
             raise _DispatchFailure(results, completed.returncode, detail)
         return results
 
@@ -774,9 +788,8 @@ class NotesWriter:
     def apply(self, plan: NotesWritePlan) -> ApplyResult:
         """Snapshot, dispatch, and verify one plan.
 
-        An empty plan is an honest no-op. A dispatch failure (nonzero
-        exit, timeout) restores the snapshot moments after taking it and
-        raises :class:`NotesDispatchError`; a failed restore never
+        An empty plan is an honest no-op. A dispatch failure restores the
+        snapshot and raises a :class:`NotesWriteError`; a failed restore never
         replaces the dispatch error (the message records the restore
         failure instead). A verification mismatch -- including runner
         output that parsed as success but does not match the sidecar --
@@ -795,6 +808,18 @@ class NotesWriter:
                 "or pass calibre_debug= explicitly."
             )
         snapshot = self._make_snapshot()
+        gc_ops = [op for op in plan.ops if isinstance(op, GcResources)]
+        if gc_ops:
+            # Calibre finds orphans at dispatch time. Earlier ops in the
+            # plan can unlink resources that are still referenced here.
+            try:
+                for resource_hash in self._resource_hashes(unreferenced_only=False):
+                    self._resource_file_path(resource_hash)
+                for op in gc_ops:
+                    for resource_hash in op.unreferenced:
+                        self._resource_file_path(resource_hash)
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                raise NotesPlanError(f"Cannot resolve a GC resource: {exc}") from exc
         try:
             results = self._dispatch(plan)
         except NotesWriteError as dispatch_error:
@@ -947,11 +972,14 @@ class NotesWriter:
                 ).fetchone()
                 is not None
             ]
-            still_files = [
-                h
-                for h in op.unreferenced
-                if os.path.isfile(self._resource_file_path(h))
-            ]
+            try:
+                still_files = [
+                    h
+                    for h in op.unreferenced
+                    if os.path.isfile(self._resource_file_path(h))
+                ]
+            except (ValueError, OSError) as exc:
+                return [f"gc_resources: cannot resolve a resource: {exc}"]
             if still_rows or still_files:
                 return [
                     (
@@ -964,14 +992,35 @@ class NotesWriter:
 
     def _resource_file_path(self, resource_hash: str) -> str:
         """The on-disk path for a ``algorithm:digest`` resource hash."""
-        algorithm, _, digest = resource_hash.partition(":")
-        return os.path.join(
-            self._library_dir,
-            ".calnotes",
-            "resources",
-            digest[:2],
-            f"{algorithm}-{digest}",
+        match = (
+            _NOTE_RESOURCE_HASH.fullmatch(resource_hash)
+            if isinstance(resource_hash, str)
+            else None
         )
+        if match is None:
+            raise ValueError(f"Invalid Calibre note resource hash: {resource_hash!r}")
+        return _note_resource_path(self._library_dir, *match.groups())
+
+
+def _refuse_link(path: Path) -> None:
+    if path.is_symlink() or path.is_junction():
+        raise NotesSnapshotError(f"Linked path is not allowed: {path}")
+
+
+def _validate_notes_tree(root: Path) -> None:
+    def raise_walk_error(error: OSError) -> None:
+        raise error
+
+    _refuse_link(root)
+    for directory, subdirs, files in root.walk(on_error=raise_walk_error):
+        for name in (*subdirs, *files):
+            _refuse_link(directory / name)
+
+
+def _validate_notes_snapshot(root: Path) -> None:
+    _validate_notes_tree(root)
+    if not (root / "notes.db").is_file():
+        raise NotesSnapshotError(f"Not a notes snapshot. Missing notes.db: {root}")
 
 
 class _DispatchFailure(NotesDispatchError):
