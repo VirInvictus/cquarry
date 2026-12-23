@@ -168,12 +168,24 @@ def evaluate_template(
             raise TemplateError("list_union requires at least two values")
         values = args[:-1] if len(args) >= 3 else args
         sep = _arg(args[-1]) if len(args) >= 3 else ", "
+        if not sep:
+            # Issue #274: an empty separator is a malformed template, not
+            # a raw ValueError that escapes TemplateError handlers.
+            raise TemplateError("list_union separator must not be empty")
         items: list[str] = []
         for a in values:
             value = _argument(a)
             if isinstance(value, (list, tuple)):
-                items.extend(str(v) for v in value if v is not None and v != "")
+                items.extend(
+                    str(v)
+                    for v in value
+                    if v is not None and v != "" and not _is_sentinel_date(v)
+                )
+            elif isinstance(value, bool):
+                items.append("1" if value else "0")
             elif isinstance(value, str):
+                if _is_sentinel_date(value):
+                    continue
                 # String arguments are lists in the engine's comma
                 # convention (issue #252): 'sci-fi, fantasy' unions as
                 # two items, not one comma-glued literal.
