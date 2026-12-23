@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "cquarry"
-version = "2.20.0"
+version = "2.20.1"
 description = "Canonical Calibre database layer and search grammar engine: strictly read-only access by design, with opt-in write modules for sanctioned metadata.db and notes-sidecar mutations."
 readme = "README.md"
 requires-python = ">=3.14"

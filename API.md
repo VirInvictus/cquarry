@@ -3,7 +3,7 @@
 The full per-method reference. The [README](README.md) keeps the hero, the
 quick-starts, and the search grammar; everything callable lives here.
 
-**Version:** 2.20.0
+**Version:** 2.20.1
 
 ## Public API
 
@@ -552,8 +552,8 @@ Scoped read-only evaluator for `{field}`, `{field:format}`, and core non-Python 
 
 | Member | Returns | Description |
 |--------|---------|-------------|
-| `evaluate_template(template, row, custom=None)` | `str` | Evaluate one template against a hydrated book row and optional `{#label: value}` custom map; raises `TemplateError` on unbalanced braces. Since 2.19.2 (issues #252, #247): quoted literals may carry parentheses (`{ifempty(series, '(standalone)')}`), undefined-date sentinels suppress with or without a `%` spec so `{pubdate}` and `ifempty` probes agree with `{pubdate:%Y}`, `list_union` splits string arguments on the separator, and `#label` references resolve case-insensitively as a fallback (exact key first). |
-| `TemplateError` | `Exception` | Subclass of `ValueError` raised on malformed template braces. |
+| `evaluate_template(template, row, custom=None)` | `str` | Evaluate one template against a hydrated book row and optional `{#label: value}` custom map; raises `TemplateError` on malformed templates. Since 2.19.2 (issues #252, #247): quoted literals may carry parentheses (`{ifempty(series, '(standalone)')}`), undefined-date sentinels suppress with or without a `%` spec so `{pubdate}` and `ifempty` probes agree with `{pubdate:%Y}`, `list_union` splits string arguments on the separator, and `#label` references resolve case-insensitively as a fallback (exact key first). Since 2.20.1 (issue #274), `list_union` rejects an empty separator with `TemplateError`, skips undefined-date sentinels (including list elements), and renders scalar bools as `1`/`0`. |
+| `TemplateError` | `Exception` | Subclass of `ValueError` raised on malformed templates, including empty `list_union` separators. |
 
 
 ## Search Grammar

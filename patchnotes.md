@@ -1,3 +1,13 @@
+## v2.20.1 (2026-12-23): Safe list_union template evaluation
+
+- `list_union()` rejects empty separators with `TemplateError` instead of
+  leaking a raw `ValueError`: malformed composite columns degrade to empty
+  in field reads, searches, and category listings.
+- Undefined-date sentinels are suppressed, including list elements, and
+  scalar booleans render as `1`/`0` without changing normal separator
+  splitting or deduplication. Regression coverage exercises the evaluator
+  and composite search/category paths (#274, #290). Thanks @Beehtrix.
+
 ## v2.20.0 (2026-12-22): Composable queries, OPF diagnostics, and the consolidation pass
 
 - `CompiledQuery` composes at the AST level: `q1 & q2`, `q1 | q2`, and

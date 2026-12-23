@@ -1047,7 +1047,10 @@ class TestCompositeSearchWiring(unittest.TestCase):
                     "EmptySep",
                     "composite",
                     1,
-                    "{\"composite_template\": \"{list_union(tags, #theme, '', '')}\"}",
+                    (
+                        "{\"composite_template\": \"{list_union(tags, #theme, '', '')}\", "
+                        '"make_category": true}'
+                    ),
                     0,
                 ),
             )
@@ -1056,8 +1059,9 @@ class TestCompositeSearchWiring(unittest.TestCase):
         self.assertEqual(self.db.field(1, "#emptysep"), [])
         self.assertEqual(self.db.search("#emptysep:Classic"), set())
         self.assertEqual(self.db.search("#emptysep:true"), set())
+        self.assertEqual(self.db.search("Classic"), {1})
         self.assertEqual(
-            self.db.get_categories(include_composites=True).get("#emptysep", []), []
+            self.db.get_categories(include_composites=True)["#emptysep"], []
         )
 
     def test_gpm_program_malformed_and_cycle_degrade_safely(self):
