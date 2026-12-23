@@ -838,6 +838,41 @@ class TestCompositeTemplate(unittest.TestCase):
             "sci-fi, X",
         )
 
+    def test_list_union_empty_separator_sentinel_and_bool(self):
+        # Issue #274: an empty separator must surface as TemplateError (not
+        # a raw ValueError), sentinel dates and booleans inside list_union
+        # follow _render()'s rules.
+        from cquarry.template import TemplateError, evaluate_template
+
+        with self.assertRaises(TemplateError):
+            evaluate_template(
+                "{list_union(tags, series, '')}", {"tags": ["a"], "series": "b"}
+            )
+        self.assertEqual(
+            evaluate_template(
+                "{list_union(pubdate, tags)}",
+                {"pubdate": "0101-01-01 00:00:00+00:00", "tags": ["SciFi"]},
+            ),
+            "SciFi",
+        )
+        self.assertEqual(
+            evaluate_template(
+                "{list_union(has_cover, tags)}",
+                {"has_cover": True, "tags": ["SciFi"]},
+            ),
+            "1, SciFi",
+        )
+        self.assertEqual(
+            evaluate_template(
+                "{list_union(pubdate, tags)}",
+                {
+                    "pubdate": ["0101-01-01 00:00:00+00:00"],
+                    "tags": ["SciFi"],
+                },
+            ),
+            "SciFi",
+        )
+
     def test_template_args_pattern_fails_linearly(self):
         # 2.19.2 review fix: the args branches must stay first-char
         # DISJOINT. A catch-all that also matched quote characters made
@@ -1000,6 +1035,30 @@ class TestCompositeSearchWiring(unittest.TestCase):
         self.assertEqual(self.db.search("#labels:=Desert"), {1})
         self.assertEqual(self.db.search("#labels:#=3"), {1})
         self.assertEqual(self.db.search("#labels:#=2"), {2})
+
+    def test_empty_separator_composite_list_union_survives_search(self):
+        with contextlib.closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute(
+                "INSERT INTO custom_columns (id, label, name, datatype, "
+                "is_multiple, display, normalized) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    7,
+                    "emptysep",
+                    "EmptySep",
+                    "composite",
+                    1,
+                    "{\"composite_template\": \"{list_union(tags, #theme, '', '')}\"}",
+                    0,
+                ),
+            )
+            conn.commit()
+        self.db.refresh()
+        self.assertEqual(self.db.field(1, "#emptysep"), [])
+        self.assertEqual(self.db.search("#emptysep:Classic"), set())
+        self.assertEqual(self.db.search("#emptysep:true"), set())
+        self.assertEqual(
+            self.db.get_categories(include_composites=True).get("#emptysep", []), []
+        )
 
     def test_gpm_program_malformed_and_cycle_degrade_safely(self):
         # program: template must NOT match the literal word "program".
