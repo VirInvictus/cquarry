@@ -3,7 +3,7 @@
 The full per-method reference. The [README](README.md) keeps the hero, the
 quick-starts, and the search grammar; everything callable lives here.
 
-**Version:** 2.21.3
+**Version:** 2.22.0
 
 ## Public API
 
@@ -623,6 +623,31 @@ Scoped read-only evaluator for `{field}`, `{field:format}`, and core non-Python 
 | `evaluate_template(template, row, custom=None)` | `str` | Evaluate one template against a hydrated book row and optional `{#label: value}` custom map; raises `TemplateError` on malformed templates. Since 2.19.2 (issues #252, #247): quoted literals may carry parentheses (`{ifempty(series, '(standalone)')}`), undefined-date sentinels suppress with or without a `%` spec so `{pubdate}` and `ifempty` probes agree with `{pubdate:%Y}`, `list_union` splits string arguments on the separator, and `#label` references resolve case-insensitively as a fallback (exact key first). Since 2.20.1 (issue #274), `list_union` rejects an empty separator with `TemplateError`, skips undefined-date sentinels (including list elements), and renders scalar bools as `1`/`0`. |
 | `TemplateError` | `Exception` | Subclass of `ValueError` raised on malformed templates, including empty `list_union` separators. |
 
+
+### Virtual library management (from `cquarry.virtual_libraries`)
+
+| API | Result | Behavior |
+| --- | --- | --- |
+| `inspect_definitions(db, *, safe_regex=True)` | `tuple[DefinitionStatus, ...]` | One row per virtual library and saved search. Reports direct and transitive references, transitive dependents, missing targets, members of reachable cycles, and expression errors. |
+| `export_definitions(db, *, include_layout=False)` | `VirtualLibraryDefinitions` | Version 1 ordered `(name, expression)` entries and optional sidebar state. Use `to_dict()` and `from_dict()` for JSON exchange. The destination needs any referenced saved searches and custom columns. |
+| `analyze_membership(db, names, *, candidates=None, max_wings=64, max_pairs=0, include_rollups=False, safe_regex=True)` | `VirtualLibraryAnalysis` | One catalogue view over the selected names and candidate IDs. Reports per-library IDs, counts, exclusive membership, fractions, exact groups, histogram, covered and unassigned IDs. Pairwise reports are optional and bounded. |
+| `VirtualLibraryLayout(order=None, hidden=None, startup=None)` | Frozen layout | Use tuples of names. An omitted setting keeps its existing value. An empty hidden tuple unhides all known names. An empty startup string clears the startup library. Explicit ordering puts listed names first and preserves other entries. |
+| `WritableCalibreDB.plan_virtual_library_changes(definitions=None, *, rename=None, delete=(), layout=None, mode="merge", conflict="error")` | `VirtualLibraryPlan` | Preview preference changes, definition diagnostics, and membership deltas. Merge preserves destination entries. Replace removes entries absent from the imported set. Conflicts can raise, keep the destination expression, or overwrite it. Remaining references to a deleted name cause a refusal. |
+| `WritableCalibreDB.apply_virtual_library_plan(plan)` | `bool` | Rebuild and compare the plan under the write lock, then update the native preference rows atomically. Stale previews raise `StaleVirtualLibraryPlan`. Supported in `dry_run()` and in a write batch. |
+
+Names follow the search engine's case and quoting rules. Reference migration
+uses the parsed query and edits the source spans of actual `vl:` operands.
+`VirtualLibraryError` reports invalid operations. The writer protects the affected
+graph on a lifecycle edit and validates the entire candidate graph on import.
+The plan records original and resulting IDs for affected virtual libraries.
+An empty set is known and `None` means membership could not be resolved.
+
+An incomplete analysis gives observed coverage as a lower bound. The exact
+partition, exclusive IDs, and unassigned IDs are unavailable in that case.
+`max_pairs` is an opt-in ceiling for all selected pairs. Valid pairs report
+intersection, each directional difference, symmetric difference, Jaccard,
+and set containment. Rollups include format counts and catalogue bytes,
+tags, additions by month, primary authors, series, and selected integrity findings.
 
 ### OPF and export
 

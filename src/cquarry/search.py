@@ -455,7 +455,10 @@ class _Parser:
         r'(@.+?:[^")\s]+|".*?(?:(?<!\\)")|[^"()\s]+|[()])', re.DOTALL
     )
 
-    def __init__(self, locations: set[str]):
+    def __init__(self, locations: set[str], *, reference_spans: bool = False):
+        self._track_spans = reference_spans
+        self._spans: list[tuple[int, int]] = []
+        self.references: list[tuple[str, str, int, int]] = []
         self.locations = locations
         self.tokens: list[tuple[int, str]] = []
         self.current = 0
@@ -466,22 +469,50 @@ class _Parser:
         # hex-shielded behind the sentinel BEFORE the escape/paren
         # replacement cycle, so quotes, parens and escapes inside survive
         # the lexer verbatim; the unescape pass recovers them.
-        expr = self._DOCSTRING_RE.sub(
+        origins = [(i, i + 1) for i in range(len(expr))] if self._track_spans else []
+
+        def replace(pattern, replacement):
+            nonlocal expr, origins
+            if self._track_spans:
+                positions = []
+                out = []
+                pos = 0
+                for match in pattern.finditer(expr):
+                    start, end = match.span()
+                    piece = replacement(match)
+                    out.extend((expr[pos:start], piece))
+                    positions.extend(origins[pos:start])
+                    positions.extend(
+                        [(origins[start][0], origins[end - 1][1])] * len(piece)
+                    )
+                    pos = end
+                expr = "".join(out) + expr[pos:]
+                origins = positions + origins[pos:]
+            else:
+                expr = pattern.sub(replacement, expr)
+
+        replace(
+            self._DOCSTRING_RE,
             lambda m: (
                 self._DOCSTRING_SEP
                 + m.group(2).encode("utf-8").hex()
                 + self._DOCSTRING_SEP
             ),
-            expr,
         )
         for k, v in self.REPLACEMENTS:
-            expr = expr.replace(k, v)
+            if self._track_spans:
+                replace(re.compile(re.escape(k)), lambda _, value=v: value)
+            else:
+                expr = expr.replace(k, v)
+        self._spans.clear()
         tokens: list[tuple[int, str]] = []
         pos = 0
         for m in self._TOKEN_RE.finditer(expr):
             gap = expr[pos : m.start()]
             if gap.strip():
                 raise ParseException(f"Could not parse near: {gap!r}")
+            if self._track_spans:
+                self._spans.append((origins[m.start()][0], origins[m.end() - 1][1]))
             t = m.group(0)
             if t in ("(", ")"):
                 tokens.append((self.OPCODE, t))
@@ -514,6 +545,7 @@ class _Parser:
         return [(tt, unescape(tv)) for tt, tv in tokens]
 
     def parse(self, expr: str):
+        self.references.clear()
         self.tokens = self._tokenize(expr)
         self.current = 0
         tree = self._or_expr()
@@ -584,6 +616,7 @@ class _Parser:
         if self._ttype() == self.QUOTED_WORD:
             return ["token", "all", self._token(advance=True)]
 
+        start = self.current
         words = (self._token(advance=True) or "").split(":")
         if len(words) > 1 and (
             words[0].lower() in self.locations
@@ -608,6 +641,15 @@ class _Parser:
                 )
             ):
                 suffix += self._token(advance=True)
+            if self._track_spans:
+                self.references.append(
+                    (
+                        loc,
+                        suffix,
+                        self._spans[start][0],
+                        self._spans[self.current - 1][1],
+                    )
+                )
             return ["token", loc, suffix]
         return ["token", "all", ":".join(words)]
 

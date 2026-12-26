@@ -55,13 +55,7 @@ class _OpfWritesMixin:
     def _opf_reader(self) -> CalibreDB:
         # Borrow the writer connection so the normal hydration sees uncommitted edits.
         # The temporary facade never closes the borrowed connection.
-        view = object.__new__(CalibreDB)
-        view.db_path = self.db_path
-        view._source_db_path = os.path.realpath(self.db_path)
-        view._tmp_path = None
-        view.conn = self.conn
-        view._init_caches()
-        return view
+        return CalibreDB._connection_view(self.db_path, self.conn)
 
     def _book_opf_for_write(
         self, book_id: int, reader: CalibreDB | None = None
