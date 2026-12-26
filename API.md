@@ -3,7 +3,7 @@
 The full per-method reference. The [README](README.md) keeps the hero, the
 quick-starts, and the search grammar; everything callable lives here.
 
-**Version:** 2.22.0
+**Version:** 2.23.0
 
 ## Public API
 
@@ -649,10 +649,47 @@ intersection, each directional difference, symmetric difference, Jaccard,
 and set containment. Rollups include format counts and catalogue bytes,
 tags, additions by month, primary authors, series, and selected integrity findings.
 
+### Catalogue evidence (from `cquarry.catalogue`)
+
+| API | Result | Behavior |
+| --- | --- | --- |
+| `capture_catalogue(db, *, book_ids=None, detail_book_ids=(), include_sidecars=False)` | `CatalogueSnapshot` | Capture logical fields in a consistent read of `metadata.db` and bind the evidence to the library UUID. Optional notes and FTS metadata use independent sidecar read snapshots. |
+| `CatalogueSnapshot.to_dict()` / `CatalogueSnapshot.from_dict(payload)` | JSON-compatible dict / verified snapshot | Portable version 1 artifact with coverage, field digests, and an envelope digest. Book IDs and field names remain visible. Text, paths, preference values, and the library UUID are hashed by default. |
+| `diff_catalogues(before, after, *, policy=None)` | `CatalogueDiff` | Compare snapshots from the same library and scope. Report observed changes, unexpected and cascade book IDs, missing expected additions/removals, and unknown coverage. |
+| `catalogue_field(domain, name)` | `str` | Find the hashed field key for a custom column label or preference key. Domains are `"custom"` and `"preference"`. |
+
+`CatalogueDiffPolicy` accepts expected `added` and `removed` ID sets,
+`updates` as `(book_id, allowed_fields)` pairs, an allowlist of
+`catalogue_fields`, and `queue_changes="report" | "ignore" | "forbid"`.
+`report` treats supported dirtied queues and book modification timestamps
+as bookkeeping. `verified` requires comparable coverage, the expected
+additions and removals, and no unexpected changes. Missing optional tables
+remain unknown. Unrequested sidecars are outside the evidence scope.
+Sidecar coverage includes catalogue-linked FTS extraction metadata and
+entity note records, independent of book scope for entity notes.
+
+Hashes compare logical values. They are not signatures or an anonymity
+guarantee. `detail_book_ids` includes canonical JSON values for those book
+IDs. Keep such artifacts within the appropriate sharing scope. This API
+compares SQLite evidence. Format bytes and external resource files are
+outside its scope.
+
 ### OPF and export
 
-`cquarry.opf.parse_opf(xml)` reads a Calibre OPF document supplied as
-bytes or a string; `cquarry.opf.metadata_to_opf(book_dossier, *, custom_column_defs=None, cover_href="cover.jpg", link_maps=None, user_categories=None, annotations=None)` renders one.
+`cquarry.opf.parse_opf(xml, *, include_contributors=False)` reads a Calibre OPF
+document supplied as bytes or a string. `cquarry.opf.metadata_to_opf(book_dossier, *, custom_column_defs=None, cover_href="cover.jpg", link_maps=None, user_categories=None, annotations=None, contributors=None)` renders one.
+
+`include_contributors=True` adds a tuple of frozen `OPFContributor` records in
+source order. Each carries the element name, namespace, metadata-child locator,
+name, explicit and effective role, default flag, file-as, ID, source attributes,
+and diagnostics. Multiple records for a person remain visible. The author
+projection keeps its existing behavior.
+
+Pass evidence as `contributors` to render the supported OPF 2.0 elements in
+that order. Invalid or unsupported evidence raises `ValueError` during export.
+`contributor_authors(evidence, select=indices)` projects explicitly selected
+zero-based evidence rows to author names. `WritableCalibreDB.apply_opf_contributors(book_id, evidence, *, author_indices)` passes that projection through the ordinary author setter and supports `dry_run()`. Calibre sidecar evidence does
+not interpret EPUB 3 refinements.
 Both accept Calibre's custom-column payloads and annotation envelopes.
 The parsed mapping carries the core fields (`title`, `title_sort`,
 `authors`, `author_sorts`, `author_sort`, `tags`, `identifiers`,

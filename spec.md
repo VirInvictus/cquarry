@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 2.22.0
+**Version:** 2.23.0
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -658,6 +658,23 @@ graph before mutation. Apply compares the source catalogue, preference rows,
 and recomputed graph and membership evidence under the write lock. Library
 definitions and layout affect preference rows, with no book or file writes.
 See [API.md](API.md) for the portable schema and analysis bounds.
+
+### 3.10 Catalogue and OPF evidence (cquarry ≥ 2.23)
+
+`catalogue.py` captures logical fields from a read transaction and binds a
+versioned baseline to library identity and requested book IDs. The diff
+checks expected additions and removals, allowed field changes, and queue
+policy. Unknown coverage remains visible when a required schema is
+missing. Optional sidecar reads capture separate consistent views. Default
+artifacts carry digests. Explicitly scoped details are available to the
+caller. See [API.md](API.md) for policy and coverage.
+
+The Calibre OPF parser can expose ordered creator and contributor evidence
+without changing its default result. Role attributes, source positions, and
+invalid records remain visible. Rendering evidence or applying selected rows
+as authors requires an explicit call. Catalogue writes use the sanctioned
+author mutation. EPUB 3 refinement parsing is outside the Calibre sidecar
+contract.
 
 ## 4. Field location table
 
