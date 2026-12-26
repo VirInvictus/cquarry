@@ -1235,10 +1235,6 @@ class TestWritenotesLiveSeam(unittest.TestCase):
         self.assertEqual(self._live_notes(), before)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestVerifyOpPlanAwareness(unittest.TestCase):
     """Issue #242: read-back verification reads POST-ALL-OPS state, so
     same-plan deletes/repoints legitimately remove items a rename moved,
@@ -1348,3 +1344,7 @@ class TestVerifyOpPlanAwareness(unittest.TestCase):
                         }
                     ]
                 )
+
+
+if __name__ == "__main__":
+    unittest.main()

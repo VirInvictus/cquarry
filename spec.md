@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 2.21.2
+**Version:** 2.21.3
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -17,12 +17,39 @@ Provide a single, canonical Calibre database and search evaluation engine for th
 
 These are invariants. Violating any of them is a spec breach.
 
-- **No external dependencies.** The package runs on the Python 3.14+ standard library. The disk check defaults to exact name and extension ignores. The opt-in parity mode adds glob-based name matching (issue #124).
-- **Read-only by design.** The read path (`CalibreDB`) never writes to `metadata.db`: it opens the database with `?mode=ro` and issues only `SELECT` statements. The lock-escape path snapshots the database to a temp file through sqlite's backup API rather than attempting a write lock. Write access exists only in separate, explicitly opt-in modules -- `cquarry.write` (§3.6) for `metadata.db` and `cquarry.writenotes` (§3.1, since 2.15.0) for the notes sidecar -- neither of which is ever reachable through the read-only `CalibreDB` class; each must be imported on purpose.
-- **Search parity.** `SearchEngine` must behave like Calibre's native search bar. This includes implicit AND evaluation, hierarchical tag anchoring, identifier keypair routing, date math with precision levels, custom column type dispatch, saved-search interpolation, multi-valued count operators, language canonicalization, and virtual library cross-reference recursion detection. Documented deviations (see §5) are acceptable only when they are dependency-bound (ICU, the `regex` module), GUI-state-bound, or correctness-bound -- the deviation fixes an upstream defect (a mis-lex that silently degrades a valid query, a precision loss, an error-contract leak) -- and the dependency- and GUI-state-bound classes must not change the result set for queries a user would plausibly write. A correctness-bound deviation changes results only by being more faithful to the query the user actually wrote (§5.10, §5.16, §5.19); it is recorded with the upstream defect it repairs.
-- **No silent data loss.** The lock-escape snapshot takes one consistent copy through the backup API (WAL content folded in; since 1.23). A snapshot torn mid-checkpoint can silently read stale data, and (issue #25, since 1.29.9) a raw main-file copy can read UNCOMMITTED rows -- a rollback-journal writer that spills dirty pages before its commit leaves the copied B-tree structurally valid but mixed, so the pre-1.29.9 leash fallback to the raw file trio is REMOVED: a writer holding the lock past `SNAPSHOT_LEASH` now raises an actionable `OperationalError` (release the lock or raise the leash) and the failed snapshot's temp artifacts are cleaned up on the spot; committed copies clean their temp files on `close()` and on context manager exit.
+- **No external dependencies.** The package runs on the Python 3.14+ standard library.
+  The disk check defaults to exact name and extension ignores. The opt-in parity mode
+  adds glob-based name matching (issue #124).
+- **Read-only by design.** The read path (`CalibreDB`) never writes to `metadata.db`: it
+  opens the database with `?mode=ro` and issues only `SELECT` statements. The
+  lock-escape path snapshots the database to a temp file through sqlite's backup API
+  rather than attempting a write lock. Write access exists only in separate, explicitly
+  opt-in modules. `cquarry.write` (§3.6) for `metadata.db` and `cquarry.writenotes`
+  (§3.1, since 2.15.0) for the notes sidecar. neither of which is ever reachable through
+  the read-only `CalibreDB` class; each must be imported on purpose.
+- **Search parity.** `SearchEngine` must behave like Calibre's native search bar. This
+  includes implicit AND evaluation, hierarchical tag anchoring, identifier keypair
+  routing, date math with precision levels, custom column type dispatch, saved-search
+  interpolation, multi-valued count operators, language canonicalization, and virtual
+  library cross-reference recursion detection. Documented deviations (see §5) are
+  acceptable only when they are dependency-bound (ICU, the `regex` module),
+  GUI-state-bound, or correctness-bound. the deviation fixes an upstream defect (a
+  mis-lex that silently degrades a valid query, a precision loss, an error-contract
+  leak). and the dependency- and GUI-state-bound classes must not change the result set
+  for queries a user would plausibly write. A correctness-bound deviation changes
+  results only by being more faithful to the query the user actually wrote (§5.10,
+  §5.16, §5.19); it is recorded with the upstream defect it repairs.
+- **No silent data loss.** The lock-escape snapshot takes one consistent copy through
+  the backup API (WAL content folded in; since 1.23). A snapshot torn mid-checkpoint can
+  silently read stale data, and (issue #25, since 1.29.9) a raw main-file copy can read
+  UNCOMMITTED rows. a rollback-journal writer that spills dirty pages before its commit
+  leaves the copied B-tree structurally valid but mixed, so the pre-1.29.9 leash
+  fallback to the raw file trio is REMOVED: a writer holding the lock past
+  `SNAPSHOT_LEASH` now raises an actionable `OperationalError` (release the lock or
+  raise the leash) and the failed snapshot's temp artifacts are cleaned up on the spot;
+  committed copies clean their temp files on `close()` and on context manager exit.
 
-The `color()` helper, its ANSI constants, and the `transaction()` alias are deprecated as of 2.1.0. `CalibreDB.custom_column_links()` and `helpers.calibre_rating_to_stars()` are deprecated as of 2.2.0 (use `get_all_link_maps_for_book()` and `normalize_rating()`). Frontends supply terminal styling and write callers use `batch()`.
+The `color()` helper, its ANSI constants, and the `transaction()` alias are deprecated as of 2.1.0. `CalibreDB.custom_column_links()` and `helpers.calibre_rating_to_stars()` are deprecated as of 2.2.0 (use `get_all_link_maps_for_book()` and `normalize_rating()`). Frontends supply terminal styling and write callers use `batch()`. Read the untagged share from `GenreDistribution.untagged`. The legacy synthetic mapping key is deprecated for removal in 3.0 (#228).
 
 ## 3. Architecture
 
@@ -30,27 +57,158 @@ The `color()` helper, its ANSI constants, and the `transaction()` alias are depr
 
 `CalibreDB` is the primary public interface.
 
-**Connection management.** The constructor takes a path to `metadata.db`, opens it read-only via a percent-encoded `file:` URI (§3.4), and issues a `SELECT 1 FROM books LIMIT 1` probe. If the probe raises `OperationalError` with "locked" in the message, the constructor snapshots the database to a temp file through sqlite's backup API (since 1.23; the pre-1.23 hand-rolled main+`-wal`+`-shm` copy could tear on a concurrent checkpoint) and opens the copy instead, printing a notice to stderr. A writer holding the lock past the snapshot leash (`CalibreDB.SNAPSHOT_LEASH`, 10 s) used to trip a fallback to the old raw file copy; since 1.29.9 (issue #25) that fallback is gone -- the backup failing or tripping the leash cleans up its temp artifacts and raises an actionable `OperationalError`, because a raw main-file copy can read uncommitted rows a spilled rollback-journal writer left in the main file. A writer that releases before the deadline still yields a consistent snapshot, and a lock that clears inside the probe's own busy window never needs one (the reader opens directly). The temp path is stored and cleaned up by `close()`.
+**Connection management.** The constructor takes a path to `metadata.db`, opens it
+read-only via a percent-encoded `file:` URI (§3.4), and issues a `SELECT 1 FROM books
+LIMIT 1` probe. If the probe raises `OperationalError` with "locked" in the message, the
+constructor snapshots the database to a temp file through sqlite's backup API (since
+1.23; the pre-1.23 hand-rolled main+`-wal`+`-shm` copy could tear on a concurrent
+checkpoint) and opens the copy instead, printing a notice to stderr. A writer holding
+the lock past the snapshot leash (`CalibreDB.SNAPSHOT_LEASH`, 10 s) used to trip a
+fallback to the old raw file copy; since 1.29.9 (issue #25) that fallback is gone. the
+backup failing or tripping the leash cleans up its temp artifacts and raises an
+actionable `OperationalError`, because a raw main-file copy can read uncommitted rows a
+spilled rollback-journal writer left in the main file. A writer that releases before the
+deadline still yields a consistent snapshot, and a lock that clears inside the probe's
+own busy window never needs one (the reader opens directly). The temp path is stored and
+cleaned up by `close()`.
 
-**Caching.** `get_all_books()` executes a 6-JOIN query over `books` (series, ratings, publishers) and hydrates the list-type fields in Python from per-table reads; the result is cached. `get_virtual_libraries()` reads the `preferences` table once and caches the dict. `count_books()` uses the books cache or the all-IDs cache if either is populated, falling back to a raw `COUNT(*)`. All caches are populated lazily on first access and are otherwise never invalidated (the database is read-only and the connection is short-lived); `refresh()` (cquarry >= 1.16) clears them all in one call, giving long-lived holders a coherence boundary after an external write, and `external_changes_detected()` (cquarry ≥ 1.23, `PRAGMA data_version`) is the cheap staleness token that tells a holder when `refresh()` is actually needed. One boundary: when the connection itself rides a locked-database snapshot copy (§3.4), the snapshot is NOT retaken -- the next read still answers from the copy taken at open time, and a holder wanting truly current data reopens the `CalibreDB`. Massive text blocks like `comments` and custom columns of type `comments` never ride the search view construction (the view carries no text bodies). Since 1.29.3 (issue #21) they bulk-load their whole table in ONE query on first access (the `_annotations_text` shape: a bare search term sweeps these locations for every candidate book, and the old per-book probe was an N+1), while `get_book(include_comments=True)`, `get_comments(book_id)`, and `get_book_dossier`'s comments-typed custom columns keep the lazy single-book reads so a one-book fetch never pulls a comments table. Also since 1.29.3: `get_custom_columns()` caches the custom-columns schema mapping (one query per connection, `refresh()` clears it; the uncached probe was an N+1 inside `export_rows`), `get_categories()` reads identifiers off the hydrated rows, and the derived `#<series>_index` read caches its base-column load (one JOIN per connection, not one per candidate book; the collision guard that protects a real `<label>_index` column probes the derived bare label now, issue #20). The search view carries author names in display form (1.29.3, issue #23: upstream's AuthorsTable unserializes the stored pipe separator on load, so `authors:="Leckie, Ann"` matches a comma-bearing author stored piped; the hydrated rows stay raw piped and search QUERIES stay literal display form, so a piped query matches nothing exactly like upstream's bar), and `get_categories` buckets authors the same way so every node's expression reproduces its own id set, and facet counts plus the builtin link-map author keys answer display form too (>= 1.29.3: every read surface display form, only the hydrated rows raw).
+**Caching.** `get_all_books()` executes a 6-JOIN query over `books` (series, ratings,
+publishers) and hydrates the list-type fields in Python from per-table reads; the result
+is cached. `get_virtual_libraries()` reads the `preferences` table once and caches the
+dict. `count_books()` uses the books cache or the all-IDs cache if either is populated,
+falling back to a raw `COUNT(*)`. All caches are populated lazily on first access and
+are otherwise never invalidated (the database is read-only and the connection is
+short-lived); `refresh()` (cquarry >= 1.16) clears them all in one call, giving
+long-lived holders a coherence boundary after an external write, and
+`external_changes_detected()` (cquarry ≥ 1.23, `PRAGMA data_version`) is the cheap
+staleness token that tells a holder when `refresh()` is actually needed. One boundary:
+when the connection itself rides a locked-database snapshot copy (§3.4), the snapshot is
+NOT retaken. the next read still answers from the copy taken at open time, and a holder
+wanting truly current data reopens the `CalibreDB`. Massive text blocks like `comments`
+and custom columns of type `comments` never ride the search view construction (the view
+carries no text bodies). Since 1.29.3 (issue #21) they bulk-load their whole table in
+ONE query on first access (the `_annotations_text` shape: a bare search term sweeps
+these locations for every candidate book, and the old per-book probe was an N+1), while
+`get_book(include_comments=True)`, `get_comments(book_id)`, and `get_book_dossier`'s
+comments-typed custom columns keep the lazy single-book reads so a one-book fetch never
+pulls a comments table. Also since 1.29.3: `get_custom_columns()` caches the
+custom-columns schema mapping (one query per connection, `refresh()` clears it; the
+uncached probe was an N+1 inside `export_rows`), `get_categories()` reads identifiers
+off the hydrated rows, and the derived `#<series>_index` read caches its base-column
+load (one JOIN per connection, not one per candidate book; the collision guard that
+protects a real `<label>_index` column probes the derived bare label now, issue #20).
+The search view carries author names in display form (1.29.3, issue #23: upstream's
+AuthorsTable unserializes the stored pipe separator on load, so `authors:="Leckie, Ann"`
+matches a comma-bearing author stored piped; the hydrated rows stay raw piped and search
+QUERIES stay literal display form, so a piped query matches nothing exactly like
+upstream's bar), and `get_categories` buckets authors the same way so every node's
+expression reproduces its own id set, and facet counts plus the builtin link-map author
+keys answer display form too (>= 1.29.3: every read surface display form, only the
+hydrated rows raw).
 
-**Custom column dispatch.** `load_custom_column()` checks `sqlite_master` for the existence of `books_custom_column_N_link` to decide between the normalized path (text, enumeration, series, rating: value table joined through a link table) and the direct path (int, float, bool, datetime, comments: value table with a `book` column). This is safer than keying off `is_multiple`, because a single-valued enumeration is normalized but not multi-valued. Multi-valued columns yield native `list[str]` values end to end (cquarry >= 1.16): the old comma-join-on-load, re-split-on-use round-trip turned stored values like `Doe, John` into phantom values.
+**Custom column dispatch.** `load_custom_column()` checks `sqlite_master` for the
+existence of `books_custom_column_N_link` to decide between the normalized path (text,
+enumeration, series, rating: value table joined through a link table) and the direct
+path (int, float, bool, datetime, comments: value table with a `book` column). This is
+safer than keying off `is_multiple`, because a single-valued enumeration is normalized
+but not multi-valued. Multi-valued columns yield native `list[str]` values end to end
+(cquarry >= 1.16): the old comma-join-on-load, re-split-on-use round-trip turned stored
+values like `Doe, John` into phantom values.
 
-**Paginated listing (cquarry ≥ 1.10).** `list_books(ids=, sort=, descending=, offset=, limit=)` pages the cached rows for frontends that resolve an id set through the search engine and then paginate. `sort` takes one key or a sequence (primary first); since 2.3.0 it covers every builtin sortable field (`sort`/`title_sort`, `title`, `authors`/`author_sort`, `publisher`, `tags`, `timestamp`, `pubdate`, `last_modified`, `rating`, `series`, `series_index`, `size`, `pages`, `formats`, `languages`, `uuid`, `cover`, `comments`, `identifiers`, `id`) plus custom `#label` and `#<series>_index` columns, and automatically appends `series_index` (or `#<series>_index`) in the same direction immediately after a series sort unless already specified. None-valued sort keys and undefined publication dates sort last regardless of direction; unknown sort keys and negative offsets/limits raise. The special key ``ids`` (cquarry ≥ 1.21, requires ``ids``, stands alone) replaces the sort with the caller's id sequence (duplicates keep their first slot, absent ids are skipped, ``descending`` reverses, slicing applies after) for frontends that carry their own ordering. Since 2.1.0, a key can start with `-` for descending or `+` for ascending. Unprefixed keys use the global `descending` flag. The special `ids` key still stands alone and uses the global flag.
+**Paginated listing (cquarry ≥ 1.10).** `list_books(ids=, sort=, descending=, offset=,
+limit=)` pages the cached rows for frontends that resolve an id set through the search
+engine and then paginate. `sort` takes one key or a sequence (primary first); since
+2.3.0 it covers every builtin sortable field (`sort`/`title_sort`, `title`,
+`authors`/`author_sort`, `publisher`, `tags`, `timestamp`, `pubdate`, `last_modified`,
+`rating`, `series`, `series_index`, `size`, `pages`, `formats`, `languages`, `uuid`,
+`cover`, `comments`, `identifiers`, `id`) plus custom `#label` and `#<series>_index`
+columns, and automatically appends `series_index` (or `#<series>_index`) in the same
+direction immediately after a series sort unless already specified. None-valued sort
+keys and undefined publication dates sort last regardless of direction; unknown sort
+keys and negative offsets/limits raise. The special key ``ids`` (cquarry ≥ 1.21,
+requires ``ids``, stands alone) replaces the sort with the caller's id sequence
+(duplicates keep their first slot, absent ids are skipped, ``descending`` reverses,
+slicing applies after) for frontends that carry their own ordering. Since 2.1.0, a key
+can start with `-` for descending or `+` for ascending. Unprefixed keys use the global
+`descending` flag. The special `ids` key still stands alone and uses the global flag.
 
-**Custom column lookup parity (cquarry ≥ 1.9).** Columns are addressable by `#label`, bare label, or display name through `find_custom_column()` / `load_custom_column()`: a leading `#` matches the label only (labels are unique, never ambiguous), otherwise an exact display-name match wins (the historical key, so existing callers keep working) and a bare label is the graceful fallback; label matching is case-insensitive, mirroring the write module's `_custom_column_meta`. `get_custom_columns()` stays keyed by display name.
+**Custom column lookup parity (cquarry ≥ 1.9).** Columns are addressable by `#label`,
+bare label, or display name through `find_custom_column()` / `load_custom_column()`: a
+leading `#` matches the label only (labels are unique, never ambiguous), otherwise an
+exact display-name match wins (the historical key, so existing callers keep working) and
+a bare label is the graceful fallback; label matching is case-insensitive, mirroring the
+write module's `_custom_column_meta`. `get_custom_columns()` stays keyed by display
+name.
 
-**MetadataProvider implementation.** `CalibreDB` implements the `MetadataProvider` protocol (§3.2) so that `SearchEngine` can be constructed with it directly. The provider methods (`all_ids`, `field`, `vl_expression`, `saved_search`, `custom_locations`) are public but are primarily the search engine's interface; most consumers use `search()` and `resolve_vl()` instead. Since 2.12.0 (issue #147) the protocol also carries the optional `hierarchy_separators()` hook (the filtered `categories_using_hierarchy` x `categories_hierarchy_separators` map, upstream's `cache.hierarchy_separators()` shape), which `SearchEngine` reads at construction like the other preference hooks; `get_hierarchy_separators()` is the typed read.
+**MetadataProvider implementation.** `CalibreDB` implements the `MetadataProvider`
+protocol (§3.2) so that `SearchEngine` can be constructed with it directly. The provider
+methods (`all_ids`, `field`, `vl_expression`, `saved_search`, `custom_locations`) are
+public but are primarily the search engine's interface; most consumers use `search()`
+and `resolve_vl()` instead. Since 2.12.0 (issue #147) the protocol also carries the
+optional `hierarchy_separators()` hook (the filtered `categories_using_hierarchy` x
+`categories_hierarchy_separators` map, upstream's `cache.hierarchy_separators()` shape),
+which `SearchEngine` reads at construction like the other preference hooks;
+`get_hierarchy_separators()` is the typed read.
 
-**Entity notes.** `get_entity_notes()` reads `.calnotes/notes.db` through a read-only sidecar connection (`notes.doc` stores HTML). The `item` and `colname` filters work independently. A locked notes database uses the same consistent SQLite backup as `metadata.db`, and any temporary snapshot is discarded on refresh or close. `get_entity_note_resources()` lists an entity note's attachments, and `get_note_resource_path()` resolves validated resource identifiers under `.calnotes/resources/` (symlinks raise `ValueError`). Since 2.3.0, `field_supports_notes()`, `list_entity_notes()`, `items_with_notes_in_book()`, `export_note_html()` (inlining `calres://` resources as `data:<mime>;base64,...` with `data-filename`), `export_note_text()`, and `search_notes_text()` cover read, discovery, search, and export parity. Writes to `.calnotes/notes.db` stay outside pure-stdlib `cquarry.write` because `notes_fts` triggers invoke Calibre's compiled C `calibre` FTS5 tokenizer. Since 2.15.0 (issue #157), `cquarry.writenotes` is the third opt-in tier: a pure-stdlib plan/snapshot/verify engine that delegates the writes themselves to Calibre's own interpreter through `calibre-debug -e` (the tokenizer ships only inside Calibre, so no native writer can exist). `NotesWriter.plan_notes()` builds `NotesWritePlan`s (colname normalization to the `field_supports_notes()` canon with case-insensitive matching and `COLLATE BINARY` verification, NFC doc rewrites, directive-driven `set_note`/`repoint_note` ops, table-driven resource GC), `dry_run()` previews without writing, and `apply()` snapshots the whole `.calnotes/` tree, dispatches the four v1 ops (`rename_colname`, `set_note`, `repoint_note`, `gc_resources`) through a shipped runner, auto-restores the snapshot on dispatch failure, verifies by fresh read-back, and retains the snapshot for manual `restore()` on a verification mismatch. The engine owns mechanics; frontends keep the policy rails (closed-Calibre guard, backup-dir location, dry-run default, exit codes, gate wiring).
+**Entity notes.** `get_entity_notes()` reads `.calnotes/notes.db` through a read-only
+sidecar connection (`notes.doc` stores HTML). The `item` and `colname` filters work
+independently. A locked notes database uses the same consistent SQLite backup as
+`metadata.db`, and any temporary snapshot is discarded on refresh or close.
+`get_entity_note_resources()` lists an entity note's attachments, and
+`get_note_resource_path()` resolves validated resource identifiers under
+`.calnotes/resources/` (symlinks raise `ValueError`). Since 2.3.0,
+`field_supports_notes()`, `list_entity_notes()`, `items_with_notes_in_book()`,
+`export_note_html()` (inlining `calres://` resources as `data:<mime>;base64,...` with
+`data-filename`), `export_note_text()`, and `search_notes_text()` cover read, discovery,
+search, and export parity. Writes to `.calnotes/notes.db` stay outside pure-stdlib
+`cquarry.write` because `notes_fts` triggers invoke Calibre's compiled C `calibre` FTS5
+tokenizer. Since 2.15.0 (issue #157), `cquarry.writenotes` is the third opt-in tier: a
+pure-stdlib plan/snapshot/verify engine that delegates the writes themselves to
+Calibre's own interpreter through `calibre-debug -e` (the tokenizer ships only inside
+Calibre, so no native writer can exist). `NotesWriter.plan_notes()` builds
+`NotesWritePlan`s (colname normalization to the `field_supports_notes()` canon with
+case-insensitive matching and `COLLATE BINARY` verification, NFC doc rewrites,
+directive-driven `set_note`/`repoint_note` ops, table-driven resource GC), `dry_run()`
+previews without writing, and `apply()` snapshots the whole `.calnotes/` tree,
+dispatches the four v1 ops (`rename_colname`, `set_note`, `repoint_note`,
+`gc_resources`) through a shipped runner, auto-restores the snapshot on dispatch
+failure, verifies by fresh read-back, and retains the snapshot for manual `restore()` on
+a verification mismatch. The engine owns mechanics; frontends keep the policy rails
+(closed-Calibre guard, backup-dir location, dry-run default, exit codes, gate wiring).
+
+**Read-side completeness.** The reader exposes feeds, preferences, tag
+browser state, plugin data, conversion overrides, book storage, and both
+dirtied queues. It reads plain extracted text without loading Calibre's
+tokenizer. The read handle never drains the queues.
+
+**Duplicate screening and flat export rows.** Candidate duplicates can
+be screened by ISBN or normalized title and primary author. Export rows
+can include comments, custom values, and resolved format and cover paths.
+See the [read API](API.md#composed-reads) for return shapes.
+
+**Composed reads.** Dossiers combine the book row with formats, custom
+columns, annotations, reading positions, plugin data, and optional
+comments, user categories, and link maps. Bulk format and OPF indexes
+resolve paths within the original library and skip unresolved rows.
+Facets and tag-browser nodes support scoped book IDs. A node whose exact
+membership has no supported expression carries an empty expression.
 
 ### 3.2 The search engine (`search.py`)
 
 A three-stage pipeline.
 
-**Stage 1: Lexer.** A `re.finditer` scanner over a single documented pattern tokenizes the input into opcodes (`(`/`)`), words (including `@...:` template tokens), and quoted words. Backslash escapes (`\\`, `\"`, `\(`, `\)`) are handled by a replacement/unreplacement cycle using low control characters as sentinels. Unmatched characters raise `ParseException`. (v1.1: replaced the undocumented `re.Scanner`.)
+**Stage 1: Lexer.** A `re.finditer` scanner over a single documented pattern tokenizes
+the input into opcodes (`(`/`)`), words (including `@...:` template tokens), and quoted
+words. Backslash escapes (`\\`, `\"`, `\(`, `\)`) are handled by a
+replacement/unreplacement cycle using low control characters as sentinels. Unmatched
+characters raise `ParseException`. (v1.1: replaced the undocumented `re.Scanner`.)
 
-**Stage 2: Parser.** A recursive-descent parser (`_Parser`) builds an AST of `["and", lhs, rhs]`, `["or", lhs, rhs]`, `["not", child]`, and `["token", location, query]` nodes. Operator precedence: `not` binds tightest, then `and` (including implicit AND between adjacent terms), then `or`. Parentheses override precedence. A bare term (no `location:` prefix) is assigned location `"all"`. Raises `ParseException` on malformed input.
+**Stage 2: Parser.** A recursive-descent parser (`_Parser`) builds an AST of `["and",
+lhs, rhs]`, `["or", lhs, rhs]`, `["not", child]`, and `["token", location, query]`
+nodes. Operator precedence: `not` binds tightest, then `and` (including implicit AND
+between adjacent terms), then `or`. Parentheses override precedence. A bare term (no
+`location:` prefix) is assigned location `"all"`. Raises `ParseException` on malformed
+input.
 
 **Stage 3: Evaluator.** `SearchEngine._evaluate()` traverses the AST with candidate-set semantics (matching Calibre's `and`/`or`/`not` behavior):
 - `and`: evaluate the left side, then evaluate the right side against only the left's matches.
@@ -66,25 +224,76 @@ For `token` nodes, the evaluator dispatches to a type-specific matcher based on 
 - `^`: accent-folded substring (same as default; exists for Calibre grammar compatibility).
 - `\`: escape (the next character is literal).
 
-**Hierarchical tags.** The `tags` location uses anchored prefix matching: query `Foo` matches tag `Foo` and any tag starting with `Foo.` (e.g. `Foo.Bar`, `Foo.Bar.Baz`), but not `Foobar`. This is a cquarry invariant, not a Calibre port; Calibre uses raw substring matching by default.
+**Hierarchical tags.** The `tags` location uses anchored prefix matching: query `Foo`
+matches tag `Foo` and any tag starting with `Foo.` (e.g. `Foo.Bar`, `Foo.Bar.Baz`), but
+not `Foobar`. This is a cquarry invariant, not a Calibre port; Calibre uses raw
+substring matching by default.
 
-**Multi-valued count operator.** Any multi-valued location (`authors`, `formats`, `languages`, `tags`, `identifiers`) accepts `#<relop><n>` comparing the value count: `tags:#>3`, `identifiers:#=0`. Malformed counts raise `ParseException`.
+**Multi-valued count operator.** Any multi-valued location (`authors`, `formats`,
+`languages`, `tags`, `identifiers`) accepts `#<relop><n>` comparing the value count:
+`tags:#>3`, `identifiers:#=0`. Malformed counts raise `ParseException`.
 
-**Language canonicalization.** The `languages` location canonicalizes English names to ISO 639-2 codes before matching (`English` → `eng`); unknown tokens pass through as raw text. Exact-match prefixes are preserved. Each language predicate takes a single name or code. Use `and` or `or` to combine predicates for several languages.
+**Language canonicalization.** The `languages` location canonicalizes English names to
+ISO 639-2 codes before matching (`English` → `eng`); unknown tokens pass through as raw
+text. Exact-match prefixes are preserved. Each language predicate takes a single name or
+code. Use `and` or `or` to combine predicates for several languages.
 
-**Numeric fields.** `rating`, `id`, `series_index`, `size`, `pages`, and numeric custom columns support relational operators (`=`, `>`, `<`, `>=`, `<=`, `!=`) and exactly two presence/absence keywords, `true`/`false` (cquarry ≥ 1.18, upstream parity: the tristate vocabulary is bool-only, and any other non-numeric word raises). Size suffixes (`k`, `m`, `g`) are supported on all float/int locations, so `size:>10m` works. Rating `false` matches `None` (and a stored `0`, which Calibre never writes); rating `true` matches any positive value. Rating-typed custom columns share the builtin rating's scale end to end: the writer takes 0-5 stars, Calibre's stored 0-10 internal value is surfaced as stars, so `#myrat:4` means 4 stars exactly like `rating:4`. An empty numeric query (`rating:` with no value) matches nothing rather than erroring; upstream `NumericSearch` parity, extended (cquarry >= 1.16) to every location: an empty query after ANY location matches nothing, never everything.
+**Numeric fields.** `rating`, `id`, `series_index`, `size`, `pages`, and numeric custom
+columns support relational operators (`=`, `>`, `<`, `>=`, `<=`, `!=`) and exactly two
+presence/absence keywords, `true`/`false` (cquarry ≥ 1.18, upstream parity: the tristate
+vocabulary is bool-only, and any other non-numeric word raises). Size suffixes (`k`,
+`m`, `g`) are supported on all float/int locations, so `size:>10m` works. Rating `false`
+matches `None` (and a stored `0`, which Calibre never writes); rating `true` matches any
+positive value. Rating-typed custom columns share the builtin rating's scale end to end:
+the writer takes 0-5 stars, Calibre's stored 0-10 internal value is surfaced as stars,
+so `#myrat:4` means 4 stars exactly like `rating:4`. An empty numeric query (`rating:`
+with no value) matches nothing rather than erroring; upstream `NumericSearch` parity,
+extended (cquarry >= 1.16) to every location: an empty query after ANY location matches
+nothing, never everything.
 
-**Date fields.** `pubdate`, `timestamp`, `last_modified`, and date custom columns support the same relational operators, plus the keywords `today`, `yesterday`, `thismonth`, `lastmonth`, `thisyear`, `lastyear`, `N daysago`, `N monthsago`, and `N yearsago` (the 9.18 vocabulary: month words compare year + month, year words compare year only, and the ago forms bound at the first day of the month N months back). Presence is the exact word `true`/`false` (cquarry ≥ 1.18, upstream parity): any other word must parse as a date or the query raises, and match-kind prefixes (`~`, `^`) are not date vocabulary. Dates can be specified at year (`2024`), month (`2024-06`), or day (`2024-06-15`) precision, with either `-` or `/` separators; the comparison respects the precision level. Calibre's undefined-date sentinels (`0101-01-01`, `0100-01-01`) are treated as `None`.
+**Date fields.** `pubdate`, `timestamp`, `last_modified`, and date custom columns
+support the same relational operators, plus the keywords `today`, `yesterday`,
+`thismonth`, `lastmonth`, `thisyear`, `lastyear`, `N daysago`, `N monthsago`, and `N
+yearsago` (the 9.18 vocabulary: month words compare year + month, year words compare
+year only, and the ago forms bound at the first day of the month N months back).
+Presence is the exact word `true`/`false` (cquarry ≥ 1.18, upstream parity): any other
+word must parse as a date or the query raises, and match-kind prefixes (`~`, `^`) are
+not date vocabulary. Dates can be specified at year (`2024`), month (`2024-06`), or day
+(`2024-06-15`) precision, with either `-` or `/` separators; the comparison respects the
+precision level. Calibre's undefined-date sentinels (`0101-01-01`, `0100-01-01`) are
+treated as `None`.
 
-**Identifiers.** The `identifiers` location supports keypair search: `identifiers:isbn:VALUE` matches the `isbn` key with a value match, `identifiers:true` tests for any identifier, and `isbn:VALUE` is shorthand for `identifiers:=isbn:VALUE`. Match kinds apply independently to both the key and value halves.
+**Identifiers.** The `identifiers` location supports keypair search:
+`identifiers:isbn:VALUE` matches the `isbn` key with a value match, `identifiers:true`
+tests for any identifier, and `isbn:VALUE` is shorthand for `identifiers:=isbn:VALUE`.
+Match kinds apply independently to both the key and value halves.
 
-**Virtual library cross-references.** `vl:"Name"` resolves the named virtual library's search expression and evaluates it recursively, intersecting the result with the current candidate set. Circular references raise `ParseException`; unknown names also raise `ParseException` (no silent empty sets). Name resolution is case-insensitive at both engine and DB layers.
+**Virtual library cross-references.** `vl:"Name"` resolves the named virtual library's
+search expression and evaluates it recursively, intersecting the result with the current
+candidate set. Circular references raise `ParseException`; unknown names also raise
+`ParseException` (no silent empty sets). Name resolution is case-insensitive at both
+engine and DB layers.
 
-**Saved-search interpolation.** `search:"Name"` behaves identically to `vl:` but resolves against the provider's saved searches (Calibre's `preferences.saved_searches`). Nested references compose; cycles and unknown names raise `ParseException`.
+**Saved-search interpolation.** `search:"Name"` behaves identically to `vl:` but
+resolves against the provider's saved searches (Calibre's `preferences.saved_searches`).
+Nested references compose; cycles and unknown names raise `ParseException`.
 
-**Grouped search terms.** Calibre's `preferences.grouped_search_terms` maps a group name to member search locations; the engine resolves `GroupName:query` (and `@GroupName:query`) as the union over members, each evaluated without further group recursion; nesting is a `ParseException`. `GroupName:false` matches books where no member matches (upstream's inversion). Real field names always win over same-named groups.
+**Grouped search terms.** Calibre's `preferences.grouped_search_terms` maps a group name
+to member search locations; the engine resolves `GroupName:query` (and
+`@GroupName:query`) as the union over members, each evaluated without further group
+recursion; nesting is a `ParseException`. `GroupName:false` matches books where no
+member matches (upstream's inversion). Real field names always win over same-named
+groups.
 
-**User categories.** Calibre's `preferences.user_categories` defines tag-browser pseudo-categories; `@Name:query` (cquarry ≥ 1.6) mirrors upstream's `get_user_category_matches`: a category matches the books holding any member value, probed as an exact (`=`) match on the member's own location (e.g. `tags`, `authors`, `publisher`, `#label`). A leading `.` (`@Name:.query`) includes subcategories (`Name.`-prefixed); `false` inverts; any other query text is ignored exactly as upstream (the GUI always writes `@Name:true`); queries shorter than two characters match nothing. Groups and real fields win over same-named categories; unknown `@Names` match nothing (never an `all:` text sweep).
+**User categories.** Calibre's `preferences.user_categories` defines tag-browser
+pseudo-categories; `@Name:query` (cquarry ≥ 1.6) mirrors upstream's
+`get_user_category_matches`: a category matches the books holding any member value,
+probed as an exact (`=`) match on the member's own location (e.g. `tags`, `authors`,
+`publisher`, `#label`). A leading `.` (`@Name:.query`) includes subcategories
+(`Name.`-prefixed); `false` inverts; any other query text is ignored exactly as upstream
+(the GUI always writes `@Name:true`); queries shorter than two characters match nothing.
+Groups and real fields win over same-named categories; unknown `@Names` match nothing
+(never an `all:` text sweep).
 
 **Search and category reads (cquarry ≥ 2.21.1).** Exact author searches
 ignore spacing around a comma while preserving the author's display
@@ -96,24 +305,81 @@ and supported custom fields. Identifier category expressions are omitted
 when their spelling shares a fold with another key anywhere in the
 library.
 
-**Annotation search.** The `annotations` location exposes each book's concatenated annotation `searchable_text`; presence keywords (`true`/`false`) and all text match kinds work against it. Bare terms (`all`) never sweep annotation text, mirroring upstream. Within a stored `searchable_text`, an annotation's notes follow its highlighted text joined by `\n\x1f\n` (LF, ASCII unit separator, LF; upstream `annot_db_data`), so consumers splitting highlights from notes split on that byte sequence.
+**Annotation search.** The `annotations` location exposes each book's concatenated
+annotation `searchable_text`; presence keywords (`true`/`false`) and all text match
+kinds work against it. Bare terms (`all`) never sweep annotation text, mirroring
+upstream. Within a stored `searchable_text`, an annotation's notes follow its
+highlighted text joined by `\n\x1f\n` (LF, ASCII unit separator, LF; upstream
+`annot_db_data`), so consumers splitting highlights from notes split on that byte
+sequence.
 
-**Compiled queries and candidate scoping (cquarry >= 2.2.0).** `SearchEngine.compile(expr)` and `CalibreDB.compile_search(expr)` parse and statically validate syntax, regexes, operands, and `vl:` / `search:` / group references without calling `all_ids()` or hydrating `get_all_books()`, returning a frozen `CompiledQuery` (`expression`, `locations`, `vl_refs`, `saved_search_refs`, `uses_all`, `uses_lazy_fields`, and `evaluate(candidates=None)`). `SearchEngine.search(expr, *, candidates=None)` and `CalibreDB.search(query, *, candidates=None)` evaluate against the intersection of `candidates` and the library's book IDs.
+**Compiled queries and candidate scoping (cquarry >= 2.2.0).**
+`SearchEngine.compile(expr)` and `CalibreDB.compile_search(expr)` parse and statically
+validate syntax, regexes, operands, and `vl:` / `search:` / group references without
+calling `all_ids()` or hydrating `get_all_books()`, returning a frozen `CompiledQuery`
+(`expression`, `locations`, `vl_refs`, `saved_search_refs`, `uses_all`,
+`uses_lazy_fields`, and `evaluate(candidates=None)`). `SearchEngine.search(expr, *,
+candidates=None)` and `CalibreDB.search(query, *, candidates=None)` evaluate against the
+intersection of `candidates` and the library's book IDs. Combine queries from the same
+engine using `&`, `|`, and `~` without parsing their expressions again.
 
-**Virtual library counts and single-entry CRUD (cquarry >= 2.2.0).** `CalibreDB.list_virtual_libraries_with_counts(*, include_hidden=True)` returns `{name: (expression, count_or_None)}` in sidebar order, reporting `None` for broken or cyclic VL expressions without aborting other entries. On `WritableCalibreDB`, `virtual_library_add(name, expression, *, replace=False, validate=True)`, `virtual_library_rename(old_name, new_name)`, `virtual_library_delete(name)`, and `virtual_libraries_delete(names)` enforce the `*`-prefix guard, refuse unintended overwrites, and synchronize `virtual_lib_on_startup`, `virt_libs_order`, and `virt_libs_hidden` inside the same transaction. `set_preference()` and `saved_search_add()` accept opt-in `validate=True` for upfront static query validation.
+**Virtual library counts and single-entry CRUD (cquarry >= 2.2.0).**
+`CalibreDB.list_virtual_libraries_with_counts(*, include_hidden=True)` returns `{name:
+(expression, count_or_None)}` in sidebar order, reporting `None` for broken or cyclic VL
+expressions without aborting other entries. On `WritableCalibreDB`,
+`virtual_library_add(name, expression, *, replace=False, validate=True)`,
+`virtual_library_rename(old_name, new_name)`, `virtual_library_delete(name)`, and
+`virtual_libraries_delete(names)` enforce the `*`-prefix guard, refuse unintended
+overwrites, and synchronize `virtual_lib_on_startup`, `virt_libs_order`, and
+`virt_libs_hidden` inside the same transaction. `set_preference()` and
+`saved_search_add()` accept opt-in `validate=True` for upfront static query validation.
 
-**The `all` pseudo-location.** Bare terms search `title`, `authors`, `author_sort`, `series`, `publisher`, `tags`, `comments`, `formats`, and `languages` (canonicalized), **plus** every searchable custom column (since 1.29.9, issue #34: text-like columns (text, text_multi, hier) join the text sweep, int/float/rating columns join the numeric exact-equality probes, and int/float/rating/bool/datetime columns join the presence sweep; since 1.32.0, issue #35, composite columns with stored templates in the scoped `cquarry.template` subset also join both `#label:query` and the bare-term text sweep, cached lazily per book and cleared by `refresh()`, while `program:`/`python:`/malformed templates degrade safely to empty). With contains semantics, the exact words `true`/`false` are the presence test across the whole sweep (upstream parity, cquarry ≥ 1.18): `true` matches books where any swept field holds a non-blank value, with the identifiers store and the cover flag counting as present when non-empty or set, and `false` (≥ 1.26, upstream's sequential loop) answers the books missing AT LEAST ONE swept field (nearly every real book, since a book without a publisher or comments qualifies; the 1.18-1.25 `false` answered missing-EVERY-field, an over-simplification of upstream's loop). Identifier KEYS join the text sweep (≥ 1.26, upstream parity: its matcher iterates the identifiers dict, i.e. the keys; the 1.18-1.25 behavior and spec text claiming otherwise were wrong about upstream); identifier VALUES never sweep. Numeric probes are exact equality on `series_index`, `rating`, `pages`, and `size` plus every int/float/rating custom column (since 1.29.9; int columns compare exactly, the §5.19 rule); `id` takes no part (upstream excludes it from the sweep) and date columns match nothing numerically (they answer only the true/false presence sweep), so a bare year still matches nothing by itself.
+**The `all` pseudo-location.** Bare terms search `title`, `authors`, `author_sort`,
+`series`, `publisher`, `tags`, `comments`, `formats`, and `languages` (canonicalized),
+**plus** every searchable custom column (since 1.29.9, issue #34: text-like columns
+(text, text_multi, hier) join the text sweep, int/float/rating columns join the numeric
+exact-equality probes, and int/float/rating/bool/datetime columns join the presence
+sweep; since 1.32.0, issue #35, composite columns with stored templates in the scoped
+`cquarry.template` subset also join both `#label:query` and the bare-term text sweep,
+cached lazily per book and cleared by `refresh()`, while `program:`/`python:`/malformed
+templates degrade safely to empty). With contains semantics, the exact words
+`true`/`false` are the presence test across the whole sweep (upstream parity, cquarry ≥
+1.18): `true` matches books where any swept field holds a non-blank value, with the
+identifiers store and the cover flag counting as present when non-empty or set, and
+`false` (≥ 1.26, upstream's sequential loop) answers the books missing AT LEAST ONE
+swept field (nearly every real book, since a book without a publisher or comments
+qualifies; the 1.18-1.25 `false` answered missing-EVERY-field, an over-simplification of
+upstream's loop). Identifier KEYS join the text sweep (≥ 1.26, upstream parity: its
+matcher iterates the identifiers dict, i.e. the keys; the 1.18-1.25 behavior and spec
+text claiming otherwise were wrong about upstream); identifier VALUES never sweep.
+Numeric probes are exact equality on `series_index`, `rating`, `pages`, and `size` plus
+every int/float/rating custom column (since 1.29.9; int columns compare exactly, the
+§5.19 rule); `id` takes no part (upstream excludes it from the sweep) and date columns
+match nothing numerically (they answer only the true/false presence sweep), so a bare
+year still matches nothing by itself.
 
 ### 3.3 Helpers (`helpers.py`)
 
 Domain-specific utilities shared across the ecosystem. These are public API; downstream consumers import them.
 
-- **Database discovery** (`find_db`) follows four stages in order (explicit argument, saved config, default paths, interactive prompt). An explicit argument applies only to the current invocation. Discovery from a default path or the interactive prompt attempts to save the path for future invocations. If saving raises `OSError`, discovery reports the failure on stderr and returns the resolved path. The prompt confirms the save only when it succeeds.
+- **Database discovery** (`find_db`) follows four stages in order (explicit argument,
+  saved config, default paths, interactive prompt). An explicit argument applies only to
+  the current invocation. Discovery from a default path or the interactive prompt
+  attempts to save the path for future invocations. If saving raises `OSError`,
+  discovery reports the failure on stderr and returns the resolved path. The prompt
+  confirms the save only when it succeeds.
 - **Rating conversion** (`normalize_rating`, alias `calibre_rating_to_stars`, `format_stars`): Calibre stores ratings on a 0-10 scale; the portfolio displays them on 0.0-5.0 with Unicode star glyphs.
 - **Author formatting** (`normalize_author_display`, `author_sort_key`): comma-separated to ampersand-joined display, with a `primary_only` mode.
 - **Series analysis** (`detect_series_gaps`): given a series' known indices, return the missing integers.
-- **Image dimensions** (`get_image_size`, `get_jpeg_size`, `get_png_size`): header-only dimension reads for cover quality auditing. The JPEG reader seeks through segment markers rather than reading a fixed buffer, so large EXIF/ICC blocks do not hide the SOF. It stops at the first scan or image boundary and reads dimensions only within the declared frame segment.
-- **Comments sanitization** (`strip_html`): reduces comments HTML payloads to plain text; drops tags (including `script`/`style` bodies), unescapes entities, collapses whitespace, converts block boundaries to newlines. Consumers must run raw HTML through this before terminal or GTK label rendering.
+- **Image dimensions** (`get_image_size`, `get_jpeg_size`, `get_png_size`): header-only
+  dimension reads for cover quality auditing. The JPEG reader seeks through segment
+  markers rather than reading a fixed buffer, so large EXIF/ICC blocks do not hide the
+  SOF. It stops at the first scan or image boundary and reads dimensions only within the
+  declared frame segment.
+- **Comments sanitization** (`strip_html`): reduces comments HTML payloads to plain
+  text; drops tags (including `script`/`style` bodies), unescapes entities, collapses
+  whitespace, converts block boundaries to newlines. Consumers must run raw HTML through
+  this before terminal or GTK label rendering.
 - **Taxonomy parsing** (`tags_to_tree`): builds nested dictionaries from dot-delimited hierarchical tags for tree rendering.
 - **Terminal color**. `color()` and its ANSI constants are deprecated as of 2.1.0. Terminal styling belongs in frontends.
 
@@ -156,14 +422,33 @@ the book for OPF regeneration.
 `WritableCalibreDB` is the only sanctioned mutation path. It is a distinct class precisely so no read-only code path can reach it.
 
 **Safety contract:**
-- Registers Calibre's trigger dependencies before any statement runs: `title_sort()`, `uuid4()`, and the `PYNOCASE` collation. Calibre's `books_insert_trg` / `books_update_trg` abort any write when these are missing.
+- Registers Calibre's trigger dependencies before any statement runs: `title_sort()`,
+  `uuid4()`, and the `PYNOCASE` collation. Calibre's `books_insert_trg` /
+  `books_update_trg` abort any write when these are missing.
 - Opens with a 30 s `busy_timeout` so a running Calibre degrades writes to waiting rather than erroring.
-- Mutations run in explicit `BEGIN IMMEDIATE` transactions, bump `books.last_modified`, AND insert the book id into `metadata_dirtied` (`INSERT OR IGNORE`). Calibre regenerates a book's sidecar `.opf`; and re-pushes metadata to wireless readers; only for ids present in that table (backend.py `dirty_books()` / `dirtied_books()`); it consumes and clears the queue at startup. Skipping the insert would leave external edits invisible to OPF/wireless sync forever. The insert is guarded by a cached `sqlite_master` existence check so schemas predating the table keep working.
+- Mutations run in explicit `BEGIN IMMEDIATE` transactions, bump `books.last_modified`,
+  AND insert the book id into `metadata_dirtied` (`INSERT OR IGNORE`). Calibre
+  regenerates a book's sidecar `.opf`; and re-pushes metadata to wireless readers; only
+  for ids present in that table (backend.py `dirty_books()` / `dirtied_books()`); it
+  consumes and clears the queue at startup. Skipping the insert would leave external
+  edits invisible to OPF/wireless sync forever. The insert is guarded by a cached
+  `sqlite_master` existence check so schemas predating the table keep working.
 - Tag removal deletes link-table rows before possibly pruning the orphaned tag; the order `fkc_delete_on_tags` requires.
 
-**API:** `update_title(book_id, title)` (refreshes `sort` via `title_sort`), `add_tag` / `remove_tag` (link-table sequence; ≥ 1.28 add_tag resolves NOCASE and re-cases a case-different hit with every linked book touched instead of INSERTing a duplicate case-variant row, and remove_tag's NOCASE fallback reaches a case-variant row), `set_identifier` / `set_identifiers` (EAV upserts; `None` deletes; both halves cleaned like upstream's `clean_identifier` since 1.18: the type stripped, lowercased, and stripped of `:`/`,`, the value stripped with `,` mapped to `|`), `clear_identifier` (cquarry ≥ 1.9: deletes one pair by type, normalized like `set_identifier`; honest no-op when absent; queues OPF resync), plus the write-side expansion (cquarry ≥ 1.5): `set_authors` (relinks + recomputes `books.author_sort` from per-author sort keys joined " & "; since ≥ 1.27 incoming names are display-normalized -- pipes become commas, upstream's authors-only write adapter -- and resolve against both spellings, so a comma form reuses an existing piped row instead of colliding with it at INSERT; since ≥ 1.28 a case-different spelling re-cases the shared author row (upstream change_case; the row's sort untouched -- hand-tuned sorts survive -- every linked book touched, its sort updated only when it matched modulo case, paths re-laid; ≥ 1.29.4 the re-cased name stores in the piped create shape, Calibre's serialization invariant, issue #19); the on-disk layout shows the display form too, see the path re-laying note), `set_series` (+`series_index`, default 1.0 fresh / preserved on reassign; ≥ 1.28 a case-different name re-cases the shared row, indexes untouched, ≥ 1.29.4 resolution exact-spelling first so case-variant tables resolve the requested spelling's own row, issue #19; ≥ 1.29.2 the name is normalized like upstream's `single_text` adapter -- ends stripped, breaking-whitespace runs collapsed with the three non-breaking spaces preserved, and an empty result clearing the link, never INSERTing a ghost entity row with an empty name, issue #15), `set_publisher` (≥ 1.28: a case-different name re-cases the shared row and touches every linked book, so `set_publisher(id, "DAW Books")` on a `Daw Books` row consolidates instead of silently no-oping -- issue #6; ≥ 1.29.2 the same `single_text` normalization and empty-clears rule as `set_series`), `set_rating` (0–5 stars stored ×2; UNIQUE(rating) rows found-or-created), `set_languages` (English names canonicalized through the engine's lang map), `set_comments` (1:1 upsert/clear on the UNIQUE(book) row), `set_custom_column` (storage layout auto-detected via link-table existence; Pattern A value+link vs Pattern B direct; datatypes dispatched against Calibre's set so unknown types and layout mismatches raise instead of stringifying; enumerations validated against `display.enum_values` with an empty set rejecting every value; rating-typed columns take 0-5 stars stored x2 on the shared internal 0-10 scale exactly like `set_rating`, 0 stars clearing; datetime-typed columns normalized like `set_pubdate`; text-family values whitespace-collapsed like upstream's adapters since 1.26.2 -- single-valued text/series/enumeration via the `single_text` mirror, each multi-valued item via the `multiple_text` mirror, whitespace-only values clearing and enums adapted before validation, mirroring Calibre 9.16, the collapse preserving the three non-breaking spaces since 1.28.1 (upstream 9.17 reverted the plain `split()` collapse as an NBSP-destroying regression); tristate bools accepted; non-editable and composite columns raise), the set-write conveniences (**cquarry ≥ 1.13**: `clear_tags` deletes the book's tag links and prunes orphaned tag rows for an honest count; `clear_rating` is the audit-trail alias of `set_rating(book_id, None)`; `add_custom_column_values` appends to `is_multiple` Pattern-A columns with the `UNIQUE(book, value)` dedupe (id-based since ≥ 1.28, so a case-variant spelling of an already-linked value re-cases the row instead of colliding), single-valued and direct-storage columns raising toward `set_custom_column`). Text-family Pattern-A value rows re-case on a case-different write like the builtin entities (≥ 1.28; every linked book touched; enums excluded -- upstream's enum writer hardcodes case changes off -- and languages reuse as-is, keyed exactly upstream), `add_format` / `remove_format` (data-row registration; files are the caller's responsibility; ≥ 1.28.2 `add_format`/`set_format` refuse a `name` carrying the format's own extension -- `data.name` is the stem every consumer resolves as `<name>.<fmt.lower()>`, and a filename passed whole used to double-extend the row until the book failed to resolve, issue #9; ≥ 1.29.2 the format writes' pages rescan flips regardless of the sidecar -- only the extraction queue degrades to a no-op without `full-text-search.db`, the rescan used to ride behind the FTS-attach gate and silently never happened there, issue #14), `set_has_cover`, and `remove_book` (custom columns in both patterns + every dirtied queue cleaned first -- `metadata_dirtied`, `annotations_dirtied`, and the FTS sidecar's `dirtied_formats` for the book's formats when the sidecar exists (since 1.20.1), cascade trigger fires, orphaned entities pruned after). Entity relinks prune now-orphaned entity rows once their links are gone. **`set_author_sort`/`set_title_sort`/`set_timestamp` (cquarry ≥ 1.19)** are verbatim passthrough corrections for mangled sorts and the addition timestamp; recomputing setters (`set_authors`, `update_title`, renames) overwrite an override by design. **`set_pubdate` (cquarry ≥ 1.7)** accepts `str | date | datetime | None`, stores `datetime.isoformat(' ')` in UTC (the column is TEXT; naive values are taken as UTC), writes the `0101-01-01` sentinel for `None`, and is no-op honest: an equal instant does not bump `last_modified` or queue OPF resync. **`batch()` (cquarry ≥ 1.7)** is a context manager moving the commit boundary to the end of the block: `BEGIN IMMEDIATE` at outermost entry, nested batches join the one transaction, and any exception rolls the whole pass back while every setter keeps its signature and per-call semantics. Since ≥ 1.29.5 (issue #18) every setter that drives `_begin`/`_commit` (the state setters) runs in its own SAVEPOINT inside a batch: a failure the caller catches rolls back exactly that call's partial writes and the pass continues (a clean setter releases; the nested-batch poisoning rule is unchanged), while the batch-wrapped composite verbs (renames, covers, formats, trash moves) keep whole-verb atomicity with poisoning. A raw commit mid-pass makes the next `_begin` reopen the transaction so a savepoint release cannot auto-commit the pass. Since 1.29.7 (issues #24, #28) the savepoint carries the fs-queue watermark at open -- a caught failure's rollback discards exactly the queue entries its setter appended -- and a REJECTED outermost commit ends the pass like a failed one (rollback, queue drop, batch-directory compensation, re-raise; gated on in_transaction so an async exception after a LANDED commit propagates untouched with the retry tail intact), so a caught commit failure can neither be published by a later context exit nor strand add_book's copied files; the outermost exit clears the savepoint stack on every path. **`maintain()` (cquarry ≥ 1.24)** vacuums/analyzes/integrity-checks the main DB and the attached FTS sidecar in one standalone pass (VACUUM cannot run in a transaction, so it refuses `batch()` and mid-transaction states); the notes DB stays out of scope. **Typed preferences (cquarry ≥ 1.24, the 2026-09-29 automation-set reversal).** `set_preference(key, value, *, validate=False)` writes the seven search-grammar preference rows the reader already surfaces (`saved_searches`, `virtual_libraries`, `user_categories`, `grouped_search_terms`, `categories_using_hierarchy`, `categories_hierarchy_separators` (both since 2.12.0, issue #147; the separator vocabulary is `HIERARCHY_SEPARATORS`), `fts_enabled`), each payload validated by key before anything lands, stored as one JSON row in Calibre's shape; `validate=True` (since 2.2.0) compile-checks `virtual_libraries` or `saved_searches` expressions and rejects syntax or cycle errors; `saved_search_add`/`saved_search_delete`/`saved_search_rename` mutate single entries (rename resolves case-insensitively to the stored spelling and refuses to overwrite an existing name, where upstream silently overwrites).
+**Batch boundary.** The outermost batch owns the commit. An ordinary
+setter caught inside it rolls back to its own savepoint. Failure across
+a nested batch poisons the enclosing pass. Reversible file operations
+install under the SQLite lock. Post-commit work runs in call order.
+After a flush failure, `pending_file_operations()` shows the committed
+tail and `flush_pending_file_operations()` retries it outside a batch.
 
-The read side exposes the same queue for observability: `CalibreDB.get_dirtied_books()` returns the sorted, deduplicated ids awaiting resync (empty list when the table is absent). It never clears the queue; that remains Calibre's job (`mark_book_as_clean()`). The annotations sibling queue gets the same treatment: `get_annotations_dirtied_books()` observes `annotations_dirtied`, the ids Calibre pushes highlights/bookmarks from. The FTS sidecar's extraction queue gets the same treatment (cquarry ≥ 1.24): `get_dirtied_formats()` observes the sidecar's `dirtied_formats` as sorted `(book_id, format)` pairs, uppercase formats; Calibre consumes that queue, and the write module's FTS queue verbs (cquarry ≥ 1.24: `fts_reindex_book`, `fts_reindex_all`, `fts_queue_clear` -- upstream `dirty_book`/`dirty_existing`/`remove_dirty`/`clear_all_dirty`) are its only sanctioned mutators; removing INDEXED text (`fts_unindex`'s index-row deletion) stays Calibre's job, because the `books_text` delete triggers tokenize through Calibre's custom FTS5 tokenizer.
+**Metadata and preferences.** Writers normalize values to Calibre's
+storage shapes, prune entities after unlinking, and touch affected books.
+Custom columns dispatch by physical storage and reject mismatched or
+unsupported datatypes. Typed preferences validate each payload and can
+compile-check saved searches and virtual libraries before storing them.
+See the [write API](API.md#writes-from-cquarrywrite) for method contracts
+and the [programmer guide](docs/programmer-contracts.md) for queue rules.
 
 **Maintenance and transaction helpers.** `reindex_annotations()` rebuilds
 the annotation search indexes; since 2.17.0 (issue #160) `book_ids` scopes
@@ -190,7 +475,27 @@ commit. If a destination appears after commit, the move stays queued for
 retry and both directories are preserved. Path-repair previews and
 overwrite-merge previews share format-file validation with apply.
 
-**Book creation (`add_book`, cquarry ≥ 1.14).** The sanctioned insertion path: one `batch()` covering the `books` row (inserted first so `books_insert_trg` fills `sort`/`uuid`), the entity links, atomic format-file placement into the Calibre-authored `Author/Title (id)` layout, an optional JPEG/PNG cover (sniff-or-raise, verbatim bytes), the OPF-resync queue entry, and (since 1.20.1) an FTS-extraction/pages-rescan queue entry per seeded format, matching upstream's queue-every-data-INSERT add path. Copy only; sources are never moved. Batch-scoped filesystem compensation removes every directory the pass created when the outermost batch exits failed. Since 2.19.0 (issue #229) a directory already sitting at the computed `Author/Title (id)` path refuses the add with `ValueError` before anything is written -- the dry run probes the same predicted path, so a plan never contradicts its own apply -- and the destination is never adopted, so the compensation can only ever remove directories the pass itself created. A format seed byte-identical to an already-catalogued file raises before anything is written (the 'never imported twice' invariant; since 1.29.8, issue #26, the candidates come from a snapshot map built once per writer and folded forward by add_book's own inserts -- Calibre's real schema has no index on `data`, so the old per-probe scan made bulk import O(inputs x formats) -- and rebuilt whenever the drift net (`conn.total_changes` for this connection's unhooked mutations, `PRAGMA data_version` for another process's committed writes) smells a change, so a missed hook costs a scan, never a missed duplicate); content-agnostic, metadata-based duplicate screening stays a frontend concern; its library side is the `find_candidate_duplicates` screening API. `dry_run=True` returns the computed plan without writing. **`set_format` and `remove_book`'s file story (cquarry ≥ 1.17).** `set_format` replaces one format row (remove+add in one transaction; the identical row (same format, name, and size) writes NO row and returns False -- but since 1.29.8 (issue #29) that path still queues the FTS re-extraction + pages rescan and touches the book, because two distinct files can share a byte length and the caller may have swapped same-size bytes on disk; only the row write is skipped behind the False return). `remove_book` gained `delete_files`: `"trash"` moves the book directory into the library-local `.caltrash/b/<id>/` (upstream's own trash layout, reproducible with `shutil.move`), `"permanent"` deletes it, and the default `None` keeps rows-only semantics; the fs step lands only after the rows COMMIT, deferred to the outermost batch commit inside a `batch()`. New author rows follow upstream's creation path (>= 1.26): the name stores with commas as the legacy `|` separator and `sort` is `helpers.author_to_author_sort`'s flip under the default tweaks -- the pre-1.26 verbatim name-and-name defaults rested on a factual error (upstream DOES apply the flip at row creation, db/write.py get_db_id). Since >= 1.27 incoming author names are display-normalized first (pipes become commas, upstream's authors-only write adapter) and resolve against both spellings, and the layout builders show the display form (upstream's path inputs are unserialized id-map entries), so directories and format stems read `Leckie, Ann/...` for piped-stored authors too; pre-1.27 underscore directories converge on each book's next write (no bulk migration). **Trash lifecycle (cquarry ≥ 1.20).** `list_trash`/`empty_trash`/`expire_trash` manage the `.caltrash` layout (books in `b/`, formats in `f/`) with upstream's mtime-expiry semantics; pure filesystem, no database writes. **Custom-column schema management (cquarry ≥ 1.20).** `create_custom_column` reproduces upstream's DDL for every storage datatype and `delete_custom_column` only flags `mark_for_delete` -- the physical purge remains Calibre's next-startup job, and flagged columns stay read/write-functional until then. Column numbers allocate past the highest existing storage-table number. `set_custom_column_metadata` (cquarry ≥ 1.24) edits an existing column's name/editable/display payload (notably populating `enum_values`); datatype and label changes are refused by omission, and a change sets `update_all_last_mod_dates_on_start` exactly like upstream. **Restore-from-trash (cquarry ≥ 1.24).** Trash entries become recoverable again: `copy_format_from_trash`/`copy_book_from_trash` rescue entries to arbitrary paths (pure filesystem), `move_format_from_trash` undeletes one format into its live book, `delete_trash_entry` removes one entry, and `move_book_from_trash` rebuilds the row from the entry's sidecar `metadata.opf` -- Calibre's own backup, read (creator roles resolve the bare and `opf:`-namespaced spellings since ≥ 1.29.4, issue #17, so editors and translators stay out of the restored author list), covering the core metadata and every extension-bearing file in the entry; matching custom columns and annotation payloads are restored from the OPF since 2.7.0. The restored directory moves only after the rows commit, and the restored id must not already exist (upstream's rule). **Original-format save/restore (cquarry ≥ 1.19).** `save_original_format` copies a format as an ORIGINAL_<FMT> data row plus a `<stem>.original_<ext>` file (upstream's own convention, so Calibre sees it natively); `restore_original_format` swaps the bytes back, keeps the target's filename stem, removes the original row/file/queue entry, and always queues the restored format for FTS re-extraction (the bytes changed even when the row was already correct). **Cover management (cquarry ≥ 1.19; cover.jpg-only ≥ 1.28.3, issue #10).** `set_cover(book_id, data)` keeps the sniff-or-raise rule (JPEG/PNG accepted, unparseable raises) and writes the file ALWAYS as `cover.jpg` -- upstream reads only `COVER_FILE_NAME`, and a written `cover.png` was invisible in Calibre's GUI, on devices, and in every cover query; PNG source data lands verbatim inside `cover.jpg` (no stdlib transcoding; upstream's default path re-encodes via PIL -- §5.18) -- and any stale `cover.png` is removed; `remove_cover` sweeps both names. The reader (`get_cover_path`/`get_cover_bytes`/`get_cover_last_modified`) resolves `cover.jpg` ONLY: a legacy png-only book (written before 1.28.3) reads as coverless, the GUI's own answer, healable with one `set_cover` call. Cover files land only after the commit (the `_pending_post_commit` FIFO queue), so a failed pass never catalogues a cover it did not keep. **Entity-wide renames and removals (cquarry ≥ 1.19).** `rename_entity(kind, old, new)` and `remove_entity_everywhere(kind, name)` address authors/series/publishers/tags; name resolution is exact-spelling-first with a lowest-id NOCASE fallback, and author names gain the piped display form as a final stage (≥ 1.27, upstream keys author lookups by the display form); rename's merge detection also detects a piped target for a comma new-name, with the survivor keeping its stored name (upstream's replace path); merges drop colliding links against the survivor's UNIQUE(book, fk), author merges recompute `author_sort` and re-lay paths, and series merges renumber incoming books to max+1 over the survivor's other books. **Blob passthrough writers (cquarry ≥ 1.25; 1.26 shapes).** `set_plugin_data`/`set_conversion_options`/`set_book_storage` store payloads over the three sidecar-shaped tables (upstream's json.dumps serialization / upstream's deterministic protocol-2 BINSTRING frame around the caller's payload / the bare str->str JSON map in the data column with the timestamp in its own column, validated like upstream's rule and newest-timestamp-wins), `None` deletes, nothing queues OPF resync. **Link/sort writers (cquarry ≥ 1.26).** `set_author_sort_name` gains `update_books=False` (the sort ROW only, upstream's postprocess shape) and an honest no-op on an equal stored sort; `remove_format` queues the pages rescan like upstream's remove_formats. **Cross-library copy (cquarry ≥ 1.25).** `copy_book_from_library(src_db, book_id, *, preserve_timestamp=True)` composes the sanctioned reads and writes into one destination-side `batch()`; the source cover reads `cover.jpg`-only (≥ 1.28.3, issue #10, like upstream's `COVER_FILE_NAME` read), so a legacy png-only source book copies without a cover; the declined annotations postprocess and the data/ extras stay out, and duplicate policy stays with the frontend. **Extra files (cquarry ≥ 1.25).** The book's `data/` directory is readable (`list_data_files`/`get_data_file`) and writable (`add_data_file`/`rename_data_file`/`remove_data_files`) with a shared path guard that refuses links and unsafe paths; the verbs are pure filesystem -- extra files have no database rows -- so nothing is queued or dirtied; since 1.28.1 `add_data_file` writes through a temp file + atomic replace, so a mid-copy failure cannot truncate an existing target (upstream 9.17's fix). **`set_pages` (cquarry ≥ 1.25).** The page-count row writer: one `books_pages_link` row per book, `needs_scan` cleared (the pending rescan's answer), the book touched and queued; native-table only. **Link/sort column writers (cquarry ≥ 1.25).** `set_author_sort_name(name, sort, *, update_books=True)` stores one author's row-level sort verbatim (empty raises; an equal stored sort is an honest no-op; `update_books=False` writes the row only) and recomputes every affected book's `books.author_sort`; `set_link_map(kind, value_to_link, *, only_set_if_no_existing_link)` is the generic per-value link writer over authors/series/publishers/tags and normalized custom columns by `#label` -- name resolution exact-spelling-first with NOCASE fallback (author names gain the piped display form as a final stage, ≥ 1.27), unknown values raise (upstream skips silently, a named deviation), `None` clears, both verbs batch and touch + queue every affected book. **Path re-laying (cquarry ≥ 1.18).** `update_title` and `set_authors` re-lay the on-disk layout to match the rename: the `Author/Title (id)` directory moves, every format file renames to the new `Title - Author.ext` stem, an emptied parent is removed, and `books.path`/`data.name` are updated in the same transaction; the filesystem half lands only after the rows commit -- deferred to the outermost `batch()` commit inside a batch, flushed right after a bare setter's own commit otherwise (since 1.20.1) -- and is dropped on rollback, so a failed pass never leaves rows pointing at renamed directories and a failed commit never leaves files pointing at reverted rows; since 1.29.8 (issue #27) a DISTINCT file already occupying the new format stem is preserved beside the book as `<stem>.collision-<n>.<ext>` instead of being silently overwritten by the rename (case-only renames hit the samefile check and rename in place), so a side-by-side export or manually placed edition can no longer lose its bytes to an apparently successful rename. All deferred filesystem work (re-lays, removals, covers, original-format and trash moves) rides ONE causal-ordered FIFO queue since ≥ 1.29.5 (issue #16): the three type-grouped queues flushed removals->relayouts->fs_ops regardless of the order operations ran inside a pass, so a cover queued before a rename landed in the ghost old directory and a rename followed by `remove_book` stranded the renamed directory outside `.caltrash`; the restore-from-trash move lands at the committed `books.path`, re-read after the metadata setters run.
+**Book creation and copying.** `add_book()` creates the row first so
+Calibre's triggers supply its ID-dependent values, then places formats
+and a sniffed cover in the computed book directory. It refuses occupied
+directories and byte-identical re-imports. Changes roll back with the
+batch, including directories it created. Prospective additions can be
+previewed. Cross-library copy reuses the sanctioned reads and writers.
+
+**Formats, covers, and trash.** A format row records a filename stem.
+Format edits queue extraction and page rescans. Covers resolve as
+`cover.jpg`, including validated PNG bytes stored verbatim. Trash moves
+retain the native `.caltrash/b` and `.caltrash/f` layout. Whole-book
+restore rejects links and reads a fresh OPF for reconstructing rows.
+Original-format verbs preserve the original until its swap completes.
+
+**Shared metadata.** Authors resolve both comma and pipe spellings.
+Re-casing preserves their row-level sort values, and author changes
+recompute book sorts and layout. Series switch and merge operations
+maintain their own index rules. Custom-column deletion flags definitions
+for Calibre's purge. Extra files use contained paths and have no rows.
+See the write API for searchable preferences, blob payloads, and page
+counts.
 
 **Atomic format installation and expanded creation (≥ 2.4.0).** The
 opt-in writer can install files or replace existing ones with
@@ -218,7 +523,7 @@ dry-run preview reports an adopt's file stage as an `adopt_format`
 operation. Since 2.16.0 (issue #156) the write handle also carries the
 public book-directory reader `book_dir_path(book_id) -> str | None`
 (the `<library>/<books.path>` build; None for an unknown book or an
-empty path column -- the caller's distinction to make), retiring the
+empty path column. the caller's distinction to make), retiring the
 last raw `SELECT path FROM books` read a write-lock consumer needed.
 
 **Format candidate verification (cquarry ≥ 2.21.0).** A format install
@@ -232,18 +537,12 @@ install records the verified digest, size, format, and destination on the
 writer through `last_format_install_receipts()`.
 
 
-**Read-side completeness (cquarry ≥ 1.6).** Every remaining table and view of the schema is surfaced: `get_feeds()` lists the news-recipe rows of `feeds`; `get_tag_browser_counts()` reads Calibre's own `tag_browser_*` views (custom columns rekeyed to `#label`, the ratings view's `rating` column aliased, and `tag_browser_series`'s `title_sort()` UDF supplied locally from `helpers` for the duration of the read, then removed) while skipping the `tag_browser_filtered_*` variants, which depend on Calibre's GUI-state `books_list_filter()` function; `get_entities()` gained a `ratings` kind (the `name` column carries the half-star integer as text); and both `get_all_books()` and `get_book()` rows now carry `uuid` and `identifiers` with identical shapes between the two (previously `size` was missing from `get_book` and both ids existed only on the internal search view). Languages honor `books_languages_link.item_order` (link-id order on schemas predating the column), matching Calibre's ordering. The `meta` view is deliberately not read: it requires Calibre's in-process `sortconcat()`/`concat()` aggregates; `get_all_books()` supersedes it.
-
-**Duplicate screening and flat export rows (cquarry ≥ 1.17).** `CalibreDB.find_candidate_duplicates(title, authors, isbn=None)` is the library side of duplicate screening: ISBN rule first (separator/case-insensitive against the book's `isbn` identifier), then normalized title (folded, subtitle and leading article scrubbed) plus folded first author, both exact -- returning `{"id", "matched_by"}` entries sorted by id. `CalibreDB.export_rows(*, ids=None, include_custom=True, include_comments=False, include_composites=False, include_paths=False)` composes the hydrated rows with every non-composite custom column flattened in as a `#label` key (`None` when absent), giving exporters and CSV writers one flat dict per book with no SQL of their own; the optional flags add raw `comments`, evaluated composite `#label` columns, and `cover_path`/`format_paths` (since 2.3.0); raw `rating`/`pubdate` values pass through unconverted.
-
 **Scoped entity renames (cquarry ≥ 2.0.0).** A partial `restrict_to_book_ids`
 moves links for the selected books and preserves the source entity and all
 unselected links. Only selected books get new author sorts, book paths, merged
 series indices, or OPF queue entries. A scope covering every linked book uses
 the same rename or merge as a call without a restriction.
 
-
-**Composed reads (cquarry ≥ 1.8).** `get_book_dossier(book_id, *, include_comments=False, include_link_maps=False, include_user_categories=False)` is the composed deep fetch detail views previously hand-assembled: the standard `get_book()` row, `cover_path` (via `get_cover_path()` defaults; the row's `has_cover` distinguishes catalogued-but-missing), `formats`, `custom_columns` keyed `#label` as `{name, datatype, value}` (values exactly as the engine's `field()` yields; comments-typed columns stay raw HTML), `annotations`, `reading_positions`, `plugin_data`, `conversion_overrides`, and, only when flagged, `comments` as `{html, plain}` (plain via `strip_html`), `link_maps`, and `user_categories` (both since 2.3.0). `None` for unknown books. `format_path_index()` maps every catalogued format path to its book id in one `data ⋈ books` query built exactly like `get_format_path()` (keys `normcase(normpath())`, cached); `find_book_by_path(path)` reverses it, tolerant of relative spellings and redundant separators. `get_formats_bulk(book_ids=None)` (cquarry ≥ 2.10.0, issue #139) is the bulk shape of `get_formats()`: one cached `{book_id: {FMT: {path, size_bytes, name}}}` map, whole-library or scoped to selected ids, where books with no resolvable rows (formatless books, unknown ids, empty format values, unresolvable catalogued paths) are absent, `size_bytes` is the stored `uncompressed_size` (never a disk measurement; `format_metadata()` owns the on-disk count), unresolvable catalogue rows are skipped exactly as `format_path_index()` skips them (the one divergence from the per-book reader, which raises for its own book's invalid row), and the outer map is copied on return with the inner per-book maps shared, as `get_all_books()` shares its rows. `backup_path_index(book_ids=None)` (cquarry ≥ 2.13.0, issue #152) is the bulk half of `read_backup()`: one cached `{book_id: path}` map from a single `books` query, every path built exactly as the per-book reader builds it (the same `_book_file` containment, the library root at the original DB location), where books whose catalogued path is empty or unresolvable or has no sidecar file yet are absent (existence stat-gated with `os.path.isfile`, unknown ids included) instead of the per-book reader's `None` (an unresolvable row is the `get_formats_bulk()` divergence, where the per-book reader raises for its own book's invalid row), and the caller streams the file reads itself, so a whole-library drift audit pays one catalogue query and never holds every sidecar's bytes at once. `facet_counts(query)` / `facet_counts_for_ids(ids)` (cquarry ≥ 1.24) count per-value facets over a restricted result set (builtin browse fields plus custom columns by `#label`, ratings in stars), the restriction plumbing Phase 18's `get_categories` reuses. **`get_categories(book_ids=None, sort="name", *, include_composites=False)` (cquarry ≥ 1.25, the restricted tag browser; expanded 1.32.0, issue #35).** The portable subset of upstream's `get_categories`: builtin browse fields, the `identifiers` category (one node per identifier key, ≥ 1.26), and custom columns under upstream's `is_category = normalized` rule (text/enumeration/series/rating only; ≥ 1.26; 1.25 over-included the direct-storage datatypes), nodes carrying `{id, name, sort, count, avg_rating, id_set, search_expression}` where the search expression reproduces the id set against the engine, or the node carries the empty string when no supported syntax can -- an empty expression means "no reproducing form exists; do not evaluate it" (an empty query would answer the whole library), never a whole-library query (values escaped; the identifiers keypair form has recorded the same convention since 1.26, issue #192; author nodes bucket in display form since 1.29.3, matching the unpiped search view; custom `series` columns compute language-aware `title_sort` keys and `display.is_names` columns compute `author_to_author_sort` keys since 1.32.0; since 2.19.0, issue #227, text nodes whose names start with the hierarchy operator dots or share an accent/case fold with a different stored spelling of the same category carry the empty expression too -- buckets stay per spelling, only the expression yields; since 2.19.2, issue #246, identifier nodes apply the same honesty to their keypair form: keys holding whitespace, quotes, backslashes, parentheses, colons, a leading dot, or a fold shared with another identifier key carry the empty expression instead of one that raises or answers over-broad). `sort` accepts `"name"` (honoring `categories_using_hierarchy` with the category's hierarchy separator -> `\t` ordering since 1.32.0; the separator comes from `categories_hierarchy_separators` filtered to the `HIERARCHY_SEPARATORS` vocabulary since 2.12.0, issue #147; rating descending), `"popularity"` (count descending), or `"rating"` (average rating descending), raising `ValueError` otherwise. Composite categories participate since 1.32.0/2.3.0 behind the scoped template boundary: `include_composites=True` adds `display.make_category` composite columns, their values evaluated through the §7 scoped `cquarry.template` subset (templates outside the commitment, like `program:`/`python:`, stay out); user categories/`search`/`news` (upstream GUI synthesizations) are outside the subset. Counts agree with `get_tag_browser_counts()` where they overlap; the named differences are stars-vs-internal-text on rating node names and the absence of zero-count unlinked entities (upstream's own rule). The Carrel residue trio (cquarry ≥ 1.24): `get_book_by_uuid(uuid)` (case-insensitive; `None` on miss), `get_all_formats()` (a cached `{book_id: [FMT]}` map), and `get_entity_book_ids(kind, name)` over authors/series/publishers/tags/languages, with tags resolving the engine's anchored subtree rule (`Foo` covers `Foo.*`), author names resolving in either storage spelling (>= 1.29.3, issue #23: the display comma form or the piped create shape), and unknown names an empty set.
 
 **Scoped item edits (≥ 2.5.0).** Builtin entities and editable normalized
 custom text, series, and enumeration items can be removed from a selected
@@ -260,7 +559,8 @@ and changes queue `annotations_dirtied`. Reading positions retain their
 existing read-only interface.
 
 **OPF exchange (≥ 2.7.0).** Render OPF 2.0 from the read-only catalogue
-or parse a supplied document. The opt-in writer applies metadata, writes
+or parse a supplied document. Parsing lists unconsumed metadata as
+`unrecognized`. The opt-in writer applies metadata, writes
 sidecars for selected or dirty books, and captures a fresh sidecar before
 trashing a book. The file journal restores the previous sidecar if the
 catalogue commit fails. Export preflights all output paths, refuses
@@ -269,7 +569,9 @@ existing targets, and copies only outside the source library.
 **Native library lifecycle (≥ 2.8.0).** Creation, cloning, and recovery
 live in the opt-in write module. A v28 library is staged before publishing
 its catalogue. Restoration scans OPFs without writing in preview mode.
-Applying it stages and validates a separate catalogue, preserves the
+Recovery reports conflicting entity links as `conflicts` and unconsumed
+OPF metadata by book as `unrecognized_meta`. Applying it stages and
+validates a separate catalogue, preserves the
 previous file, and replaces the catalogue atomically. Book folders remain
 where the scan found them. The reader observes indexing progress and
 extracts snippets from plain text rows without loading Calibre's tokenizer.
@@ -283,11 +585,63 @@ requires a stable, checkpointed source and an idle writer.
 
 ### 3.7 Integrity predicates (`integrity.py`, cquarry ≥ 1.8)
 
-The mechanical definitions of "incomplete" promoted from CalibreQuarry's frontend so every consumer shares one answer. Pure functions over the cached rows; no SQL of their own; since 1.30.0 (issue #31) the disk predicates resolve in bulk -- `format_path_index()`'s one query for the catalogued formats, cover paths joined from the cached rows' `books.path` -- because a flag cannot see the disk, with `get_image_size()` still doing the sniff. Every id list is sorted: `find_untagged`, `find_unrated` (`None`/`0`), `find_authorless` (empty or `["Unknown"]`), `find_formatless`, `find_coverless` (catalogued flag), `find_missing_cover_files` (flag set, file absent; empty `books.path` skipped), `find_deprecated_formats(db, formats)` (caller supplies the deprecated set; cquarry owns only the subset-of mechanism), `find_low_res_covers(db, min_dimension=500) → {id: (w, h)}` (missing files excluded; unreadable images skipped), `find_missing_format_files(db)` (catalogued data rows whose file is absent on disk; cquarry ≥ 1.23; since 1.30.0 riding `format_path_index()`'s bulk resolution -- spec 5.21 records the corrupt-row answer drift; empty `books.path` skipped by the same rule as the cover check), `find_duplicate_books` → `{(title-lower, primary-author-lower): [ids]}` (multi-member only), `find_identifierless` (books with an empty identifiers store; cquarry ≥ 1.17), `find_series_gaps` composing `get_all_series()` + `detect_series_gaps()`. The metadata-quality trio (cquarry ≥ 1.21, the routed bindery OPF-085 item): `find_invalid_uuids` (empty or unparseable uuid), `find_sentinel_pubdates` (the `0101-01-01`/`0100-01-01` undefined-date sentinels), and `find_bad_language_codes` (a linked code that is not three lowercase ASCII letters; shape check only, so a valid rare code never false-positives). `check_library_disk(db, *, name_ignores=(), extension_ignores=(), parity=False)` (cquarry ≥ 1.24) is the family's extra-side disk walk, upstream `check_library`'s categories (extra titles/authors, malformed paths and formats, extra formats/files/covers, failed folders) in one tree pass; by default the missing side is deliberately not re-answered (`find_missing_format_files`/`find_missing_cover_files` own it), while `parity=True` answers it, returning all twelve Calibre categories (adding `invalid_authors`, `invalid_titles`, `missing_formats`, `missing_covers`) and applying case-sensitive glob matching to ignored names (exact matching is the default). The format-vs-unknown-file classifier is structural (a token extension minus the image/OPF/junk set) rather than upstream's curated book-extension list.
+The mechanical definitions of "incomplete" promoted from CalibreQuarry's frontend so
+every consumer shares one answer. Pure functions over the cached rows; no SQL of their
+own; since 1.30.0 (issue #31) the disk predicates resolve in bulk.
+`format_path_index()`'s one query for the catalogued formats, cover paths joined from
+the cached rows' `books.path`. because a flag cannot see the disk, with
+`get_image_size()` still doing the sniff. Every id list is sorted: `find_untagged`,
+`find_unrated` (`None`/`0`), `find_authorless` (empty or `["Unknown"]`),
+`find_formatless`, `find_coverless` (catalogued flag), `find_missing_cover_files` (flag
+set, file absent; empty `books.path` skipped), `find_deprecated_formats(db, formats)`
+(caller supplies the deprecated set; cquarry owns only the subset-of mechanism),
+`find_low_res_covers(db, min_dimension=500) → {id: (w, h)}` (missing files excluded;
+unreadable images skipped), `find_missing_format_files(db)` (catalogued data rows whose
+file is absent on disk; cquarry ≥ 1.23; since 1.30.0 riding `format_path_index()`'s bulk
+resolution. spec 5.21 records the corrupt-row answer drift; empty `books.path` skipped
+by the same rule as the cover check), `find_duplicate_books` → `{(title-lower,
+primary-author-lower): [ids]}` (multi-member only), `find_identifierless` (books with an
+empty identifiers store; cquarry ≥ 1.17), `find_series_gaps` composing
+`get_all_series()` + `detect_series_gaps()`. The metadata-quality trio (cquarry ≥ 1.21,
+the routed bindery OPF-085 item): `find_invalid_uuids` (empty or unparseable uuid),
+`find_sentinel_pubdates` (the `0101-01-01`/`0100-01-01` undefined-date sentinels), and
+`find_bad_language_codes` (a linked code that is not three lowercase ASCII letters;
+shape check only, so a valid rare code never false-positives). `check_library_disk(db,
+*, name_ignores=(), extension_ignores=(), parity=False)` (cquarry ≥ 1.24) is the
+family's extra-side disk walk, upstream `check_library`'s categories (extra
+titles/authors, malformed paths and formats, extra formats/files/covers, failed folders)
+in one tree pass; by default the missing side is deliberately not re-answered
+(`find_missing_format_files`/`find_missing_cover_files` own it), while `parity=True`
+answers it, returning all twelve Calibre categories (adding `invalid_authors`,
+`invalid_titles`, `missing_formats`, `missing_covers`) and applying case-sensitive glob
+matching to ignored names (exact matching is the default). The format-vs-unknown-file
+classifier is structural (a token extension minus the image/OPF/junk set) rather than
+upstream's curated book-extension list.
+
+Use `find_failed_text_extraction()` for extraction failures and
+`find_duplicate_groups()` for deterministic duplicate groups.
 
 ### 3.8 Analytics derivations (`analytics.py`, cquarry ≥ 1.8)
 
-Derivations promoted from CalibreQuarry's `--analytics` frontend; the frontend keeps formatting, cquarry owns the math. Pure over the cached rows: `addition_timeline(db, granularity="month")` (`"YYYY-MM"` buckets, chronological; `"year"` supported; timestampless books skipped), `author_stats` (per primary author `{author, book_count, avg_rating, rated_count, formats}`; star-scale averages over rated books only, count-desc then name, authorless books skipped; `rated_count` is the renderer-facing additive key the average alone cannot give back), `rating_distribution` (half-step star floats ascending, `"unrated"` last), `genre_distribution(db, sep=None)` (every dot-path node of the tag hierarchy as a fraction of the whole library: subtree rollup with a book counted once per node even when its tags share an ancestor, so multi-genre books push the sum over 1.0; depth-first, parents before children, siblings share-descending then name, `"untagged"` last; `sep` (since 2.17.2, issue #183) reads the library's tags separator when omitted; the rollup-plus-denominator delta over `get_tag_counts`; since 2.19.0 (issue #228) the synthetic `"untagged"` mapping key is deprecated for removal in 3.0.0, with the synthetic no-tags share living on the `.untagged` attribute and, after that removal, the mapping carrying only real tag paths), and `vl_overlap(db, names=None, *, max_arity=None)` (books in two or more virtual libraries as `{(wing, ...): [ids]}`, unknown names raising through `resolve_vl`; `max_arity` since 1.30.0, issue #31, caps the combination size, `None` staying unbounded).
+Derivations promoted from CalibreQuarry's `--analytics` frontend; the frontend keeps
+formatting, cquarry owns the math. Pure over the cached rows: `addition_timeline(db,
+granularity="month")` (`"YYYY-MM"` buckets, chronological; `"year"` supported;
+timestampless books skipped), `author_stats` (per primary author `{author, book_count,
+avg_rating, rated_count, formats}`; star-scale averages over rated books only,
+count-desc then name, authorless books skipped; `rated_count` is the renderer-facing
+additive key the average alone cannot give back), `rating_distribution` (half-step star
+floats ascending, `"unrated"` last), `genre_distribution(db, sep=None)` (every dot-path
+node of the tag hierarchy as a fraction of the whole library: subtree rollup with a book
+counted once per node even when its tags share an ancestor, so multi-genre books push
+the sum over 1.0; depth-first, parents before children, siblings share-descending then
+name, `"untagged"` last; `sep` (since 2.17.2, issue #183) reads the library's tags
+separator when omitted; the rollup-plus-denominator delta over `get_tag_counts`; since
+2.19.0 (issue #228) the synthetic `"untagged"` mapping key is deprecated for removal in
+3.0.0, with the synthetic no-tags share living on the `.untagged` attribute and, after
+that removal, the mapping carrying only real tag paths), and `vl_overlap(db, names=None,
+*, max_arity=None)` (books in two or more virtual libraries as `{(wing, ...): [ids]}`,
+unknown names raising through `resolve_vl`; `max_arity` since 1.30.0, issue #31, caps
+the combination size, `None` staying unbounded).
 
 ## 4. Field location table
 
@@ -319,7 +673,7 @@ Canonical locations, their datatypes, and recognized aliases. Custom columns are
 | `identifiers` | identifiers | `identifier`, `ids`, `isbn` |
 | `cover` | bool | |
 
-The special locations `vl:"Name"` and `search:"Name"` cross-reference virtual libraries and saved searches. `@Name` searches a user-defined tag-browser category (see §3.2). The `all` pseudo-location (used for bare terms) searches: `title`, `authors`, `author_sort`, `series`, `publisher`, `tags`, `comments`, `formats`, `languages` (canonicalized), plus every searchable custom column (text and supported composites match text, numeric columns join exact probes, and numeric, boolean and datetime columns join presence tests -- since 1.29.9, issue #34).
+The special locations `vl:"Name"` and `search:"Name"` cross-reference virtual libraries and saved searches. `@Name` searches a user-defined tag-browser category (see §3.2). The `all` pseudo-location (used for bare terms) searches: `title`, `authors`, `author_sort`, `series`, `publisher`, `tags`, `comments`, `formats`, `languages` (canonicalized), plus every searchable custom column (text and supported composites match text, numeric columns join exact probes, and numeric, boolean and datetime columns join presence tests. since 1.29.9, issue #34).
 
 ## 5. Documented deviations from Calibre
 
@@ -329,25 +683,25 @@ These are permanent, dependency- or GUI-bound limitations, not bugs.
 2. **Accent/contains folding.** Uses `unicodedata.normalize("NFKD")` with combining-character stripping, not ICU collation. Punctuation-insensitivity (e.g. treating `'` and `'` as equivalent) is not reproduced.
 3. **GPM templates.** `@...:` template expressions tokenize for parse parity but are not evaluated, and `template:` searches raise a clear `ParseException` (dated 2026-09-12; upstream evaluates them inside its GUI and raises `TemplatesNotAllowed` where disallowed). Both require Calibre's template engine, which §7 puts out of scope.
 4. **GUI-state locations.** `marked`, `ondevice`, and `in_tag_browser` reflect state that only exists inside Calibre's own UI session; they are not implemented.
-5. **Tag matching default.** `tags:Foo` uses anchored prefix matching (matches `Foo` and its subcategories, where the child boundary is the category's hierarchy separator -- the default dot, or the category's `categories_hierarchy_separators` entry since 2.12.0, issue #147), not Calibre's raw substring matching (which would also match `BarFoo`). This is a deliberate project invariant, not a porting gap; it matches how every consumer in the ecosystem has always treated tags. Since 2.19.2 (issue #245) contains applies the clean-hierarchy rule the exact and rollup surfaces already used (issue #196): a value that is not a clean hierarchy under the separator is one opaque node, a child of nothing, so `tags:A` no longer answers for `A..B` -- the last surface that did.
+5. **Tag matching default.** `tags:Foo` uses anchored prefix matching (matches `Foo` and its subcategories, where the child boundary is the category's hierarchy separator. the default dot, or the category's `categories_hierarchy_separators` entry since 2.12.0, issue #147), not Calibre's raw substring matching (which would also match `BarFoo`). This is a deliberate project invariant, not a porting gap; it matches how every consumer in the ecosystem has always treated tags. Since 2.19.2 (issue #245) contains applies the clean-hierarchy rule the exact and rollup surfaces already used (issue #196): a value that is not a clean hierarchy under the separator is one opaque node, a child of nothing, so `tags:A` no longer answers for `A..B`. the last surface that did.
 6. **`series_sort` format.** Computed as `"Series [index]"`; Calibre builds an equivalent sort string internally but does not expose its exact formatting contract.
 7. **Date parsing and comparison leniency** (dated 2026-09-09). cquarry parses dates with `datetime.fromisoformat` and compares calendar dates at the query's stated precision; upstream parses with `dateutil` (more input shapes accepted) and compares datetime instants against local-time `now`, so `today`/`Ndaysago` boundaries can differ by hours around midnight when timestamps carry times. cquarry also accepts a few query shapes upstream rejects (e.g. `field:="Quoted Value"`). Dependency-bound (no `dateutil` in the stdlib) and result-compatible for the day-precision queries users actually write.
 
 8. **Composite custom columns beyond the scoped template subset match nothing in search** (dated 2026-09-09; amended 2026-12-01, v1.32.0, issue #35). Since v1.32.0, composite custom columns register `#label` in `custom_locations()` (`DT_TEXT`, or `DT_TEXT_MULTI` when `is_multiple`) and evaluate their stored `display.composite_template` lazily per book through the scoped `cquarry.template` evaluator (`{field}`, `{field:format}`, `ifempty`/`strcat`/`list_union`/`switch`, with `#ref` resolution and a cycle guard), answering both `#label:query` and bare-term `all:` sweeps. Templates outside the §7 scoped commitment (`program:`, `python:`, nested/unbalanced braces) still degrade safely to empty rather than raising.
-9. **Boolean (tristate) fidelity.** (dated 2026-09-12) cquarry bool CUSTOM columns accept upstream's full yes/no/checked/unchecked/blank/empty vocabulary plus `_` variants, but treat the field as twostate; `cover` is NOT one of them (>= 1.26; upstream types cover as a numeric field with exactly true/false special-cased, so `cover:1` works and `cover:yes` raises -- 1.18-1.25 wrongly ran cover through the full vocabulary): `None`/absent and `False` both match the whole false-side vocabulary. Upstream's `bools_are_tristate` pref splits them (`empty`/`blank`/`false` for None; `no`/`unchecked` -- and, a genuine upstream quirk, `true` -- for False) and adds a translated yes/no vocabulary cquarry does not carry (English only). Same results for `true`/`false` queries; the tristate distinctions collapse.
-10. **Lexer strictness.** (dated 2026-09-12; extended 2026-12-01, issue #30) upstream's scanner silently truncates unparsable tails (a stray `re.Scanner` artifact) and absorbs a quoted word only after a bare `location:` suffix; cquarry raises `ParseException` on unparsable tails and absorbs quoted queries after operator-suffixed locations too (`author:="Asimov"` works here, and mis-lexes upstream). Since the 2026-12-01 extension the attach covers every match-kind, relational, and count prefix (`~`, `^`, `\`, `=.`, `=..`, `>`, `<`, `>=`, `<=`, `!=`, `#=`-family) as well as `=` and `:`: `title:~"foo bar"`, `tags:=."Sci Fi"`, and `pubdate:>"2020-01-01"` are single tokens here, where upstream drops the operator entirely and runs a plain contains over the quoted words. The operator survives the attach (§5.16 records the result-set consequence for `=`; the other prefixes had NO result at all before the fix -- the quoted words rode an implicit AND against `all:` and matched nothing). A quoted word after a NON-operator suffix (`title:a:b"c d"`) still splits into an implicit AND, exactly like upstream, and a space between the operator and the quote still splits (`tags:=foo "bar"`). cquarry is stricter and louder by design; queries that relied on upstream's silent truncation error here.
+9. **Boolean (tristate) fidelity.** (dated 2026-09-12) cquarry bool CUSTOM columns accept upstream's full yes/no/checked/unchecked/blank/empty vocabulary plus `_` variants, but treat the field as twostate; `cover` is NOT one of them (>= 1.26; upstream types cover as a numeric field with exactly true/false special-cased, so `cover:1` works and `cover:yes` raises. 1.18-1.25 wrongly ran cover through the full vocabulary): `None`/absent and `False` both match the whole false-side vocabulary. Upstream's `bools_are_tristate` pref splits them (`empty`/`blank`/`false` for None; `no`/`unchecked`. and, a genuine upstream quirk, `true`. for False) and adds a translated yes/no vocabulary cquarry does not carry (English only). Same results for `true`/`false` queries; the tristate distinctions collapse.
+10. **Lexer strictness.** (dated 2026-09-12; extended 2026-12-01, issue #30) upstream's scanner silently truncates unparsable tails (a stray `re.Scanner` artifact) and absorbs a quoted word only after a bare `location:` suffix; cquarry raises `ParseException` on unparsable tails and absorbs quoted queries after operator-suffixed locations too (`author:="Asimov"` works here, and mis-lexes upstream). Since the 2026-12-01 extension the attach covers every match-kind, relational, and count prefix (`~`, `^`, `\`, `=.`, `=..`, `>`, `<`, `>=`, `<=`, `!=`, `#=`-family) as well as `=` and `:`: `title:~"foo bar"`, `tags:=."Sci Fi"`, and `pubdate:>"2020-01-01"` are single tokens here, where upstream drops the operator entirely and runs a plain contains over the quoted words. The operator survives the attach (§5.16 records the result-set consequence for `=`; the other prefixes had NO result at all before the fix. the quoted words rode an implicit AND against `all:` and matched nothing). A quoted word after a NON-operator suffix (`title:a:b"c d"`) still splits into an implicit AND, exactly like upstream, and a space between the operator and the quote still splits (`tags:=foo "bar"`). cquarry is stricter and louder by design; queries that relied on upstream's silent truncation error here.
 11. **Benign extensions.** (dated 2026-09-12, consolidated) small superset behaviors kept deliberately: the `lang` and `ids` location aliases, the bare `timestamp` token, case-insensitive virtual-library and saved-search name resolution, `search:=Name` prefix tolerance, and tolerance of corrupt/unknown `user_categories`/`grouped_search_terms` preference payloads (degraded to empty rather than raising). None change results for upstream-valid queries.
-12. **Entity case-change residuals.** (dated 2026-09-12; reversed and narrowed 2026-10-11, issue #6) The 2026-09-12 text claimed upstream's write default also reuses a case-different entity row as-is (`allow_case_change=False`) -- that misread the layer: upstream's `get_db_id` takes the flag from `many_one`/`many_many`, whose callers (`Writer.set_books` db/write.py:558, `set_field` cache.py:1970 -- the path the GUI's metadata edits ride) default it to **True**, and `change_case` then rewrites the row's name and dirties every linked book. Only the retired legacy `db.py` API wrapped writes with False. Since 1.28 cquarry matches the True default: `set_authors`, `set_series`, `set_publisher`, `add_tag`, and the text-family Pattern-A custom-column writers re-case a NOCASE hit that differs only by case to the requested spelling, touch + queue every book linked to the row, and report the change (authors: compared and stored in the display form, the row's `sort` deliberately NOT rewritten (upstream's `change_case` writes only the name column; its asort_map recompute is session memory that reverts on reopen, so a hand-tuned sort survives the re-case and `set_author_sort_name` remains the re-keying verb), each linked book's `author_sort` updated only when it matched the string recomputed from the stored sorts modulo case (upstream's strcmp rule), paths re-laid; custom enumerations are excluded because upstream's enum writer hardcodes False; languages are excluded because upstream keys them exactly). What remains: cquarry does not reproduce upstream's `fix_case_duplicates` healing (a table already holding two rows that differ only by case is collapsed by upstream's next many-one/many-many write; cquarry's setters can no longer create such rows, but never collapse pre-existing ones -- reach for `rename_entity`'s merge), and the rename/removal verbs (`rename_entity`, `remove_entity_everywhere`) keep the exact-spelling-first resolution of the 1.19 contract rather than the setters' NOCASE-first shape.
+12. **Entity case-change residuals.** (dated 2026-09-12; reversed and narrowed 2026-10-11, issue #6) The 2026-09-12 text claimed upstream's write default also reuses a case-different entity row as-is (`allow_case_change=False`). that misread the layer: upstream's `get_db_id` takes the flag from `many_one`/`many_many`, whose callers (`Writer.set_books` db/write.py:558, `set_field` cache.py:1970. the path the GUI's metadata edits ride) default it to **True**, and `change_case` then rewrites the row's name and dirties every linked book. Only the retired legacy `db.py` API wrapped writes with False. Since 1.28 cquarry matches the True default: `set_authors`, `set_series`, `set_publisher`, `add_tag`, and the text-family Pattern-A custom-column writers re-case a NOCASE hit that differs only by case to the requested spelling, touch + queue every book linked to the row, and report the change (authors: compared and stored in the display form, the row's `sort` deliberately NOT rewritten (upstream's `change_case` writes only the name column; its asort_map recompute is session memory that reverts on reopen, so a hand-tuned sort survives the re-case and `set_author_sort_name` remains the re-keying verb), each linked book's `author_sort` updated only when it matched the string recomputed from the stored sorts modulo case (upstream's strcmp rule), paths re-laid; custom enumerations are excluded because upstream's enum writer hardcodes False; languages are excluded because upstream keys them exactly). What remains: cquarry does not reproduce upstream's `fix_case_duplicates` healing (a table already holding two rows that differ only by case is collapsed by upstream's next many-one/many-many write; cquarry's setters can no longer create such rows, but never collapse pre-existing ones. reach for `rename_entity`'s merge), and the rename/removal verbs (`rename_entity`, `remove_entity_everywhere`) keep the exact-spelling-first resolution of the 1.19 contract rather than the setters' NOCASE-first shape.
    A partial scoped rename in 2.0.0 raises `ValueError` when a case-only
    change would recase the shared source row. A whole-library rename can
    change that spelling.
 
 13. **`annotations:` matching** (dated 2026-09-09, updated 2026-12-12). A grammar query such as `annotations:notes` matches the concatenated annotation text. Use `search_annotations()` for FTS5 stemming and ranked annotation rows or `annotation_search_count()` for the count. The corresponding indexes are `annotations_fts` and `annotations_fts_stemmed`. The opt-in writer can rebuild both with `reindex_annotations()`; since 2.17.0 (issue #160) its `book_ids` scopes the rebuild itself through the `*_docsize` shadows (library-wide when they are absent).
 14. **Count-operator scope on custom columns** (dated 2026-10-02, from the search audit). Upstream gates the multi-valued count operator (`#>N`/`#<N`/`#=N`) on the field metadata's `is_multiple`, so it works on every multi-valued field, including multi-valued enumeration columns. cquarry gates it on its own multi-valued datatypes (text-multi, hierarchical tags, identifiers); an enum custom column registers as plain text even when `is_multiple`, so `#enumcol:#>2` matches as literal text here. Multi-valued enum columns are rare; recorded rather than silently widened.
-15. **Relative-date vocabulary** (dated 2026-10-02, from the search audit; extended 2026-11-05, the 9.18 audit). Three vocabulary edges, mirrored: upstream accepts a negative count (`-3daysago` feeds `timedelta(-3)` and moves the boundary into the future; cquarry's `\d+` regex raises `ParseException` -- the same rule the 9.18 `Nmonthsago`/`Nyearsago` words follow), cquarry accepts the singular `1dayago` spelling that upstream's `daysago`-only pattern rejects (upstream's 9.18 `monthsago`/`yearsago` are plural-only and cquarry mirrors them exactly, so no new singular edge), and upstream's translated date words (the `_()`-localized `today`/`daysago` vocabularies, extended in 9.18) have no equivalent here -- English only, like the ICU declines in §5.2. Dependency- and translation-bound; none change day-precision English queries. Upstream's 9.18 date-precision fix (dotted and month-name spellings such as `15.01.2020` or `January 2020` used to compare by year only) stays outside this contract: cquarry's explicit-format parser rejects those spellings instead of parsing them (§5.7), so the mis-compare cannot occur here.
+15. **Relative-date vocabulary** (dated 2026-10-02, from the search audit; extended 2026-11-05, the 9.18 audit). Three vocabulary edges, mirrored: upstream accepts a negative count (`-3daysago` feeds `timedelta(-3)` and moves the boundary into the future; cquarry's `\d+` regex raises `ParseException`. the same rule the 9.18 `Nmonthsago`/`Nyearsago` words follow), cquarry accepts the singular `1dayago` spelling that upstream's `daysago`-only pattern rejects (upstream's 9.18 `monthsago`/`yearsago` are plural-only and cquarry mirrors them exactly, so no new singular edge), and upstream's translated date words (the `_()`-localized `today`/`daysago` vocabularies, extended in 9.18) have no equivalent here. English only, like the ICU declines in §5.2. Dependency- and translation-bound; none change day-precision English queries. Upstream's 9.18 date-precision fix (dotted and month-name spellings such as `15.01.2020` or `January 2020` used to compare by year only) stays outside this contract: cquarry's explicit-format parser rejects those spellings instead of parsing them (§5.7), so the mis-compare cannot occur here.
 16. **`loc:="X"` exact-vs-contains** (dated 2026-10-02, from the search audit; the result-set side of §5.10). For a text location with no exact-match machinery, upstream drops a leading `=` from the query and runs a CONTAINS match; cquarry honors `=` as an exact match, so the same query can return different result sets on the two engines. §5.10 records the parse shape (upstream mis-lexes the quoted form); this records what the mis-lex does to results. The 2026-12-01 lexer extension (issue #30) widens the gap in the other direction: `~`/`^`/`=./`relational prefixes now produce operator-faithful results here where upstream drops them and contains-matches, so multi-word regex, accent, hierarchical-exact, and quoted relational queries diverge from upstream by being *more* correct, not less.
 17. **Search-behavior preferences** (dated 2026-10-02, from the search audit; sibling of §5.4). Upstream's `case_sensitive`, `use_primary_find_in_search`, and `limit_search_columns[-to]` preferences rewire its search bar's matching; they are process-side GUI state (§5.4's class) that cquarry does not read, so its results always reflect upstream's defaults.
-18. **Cover conversion** (dated 2026-11-01, issue #10). The cover FILE name matches upstream exactly (`COVER_FILE_NAME = 'cover.jpg'`; both `set_cover` and `add_book`'s seed always write it, and the reader resolves only it -- 1.18-1.28.2 wrote PNG source as `cover.png` and fell back to it on read, files upstream Calibre never displays), but the BYTES differ on PNG source: upstream's default `set_cover` path re-encodes the image to JPEG through PIL/Qt (`save_cover_data_to`, quality 90, alpha blended onto white), while cquarry has no stdlib JPEG encoder and stores the sniff-validated PNG bytes verbatim inside `cover.jpg` -- upstream's own `no_processing=True` shape (`backend.set_cover` writes raw bytes at the same path). Every upstream reader (PIL, Qt, the content server) decodes by content signature rather than extension, so the stored bytes display unchanged; only the byte-level content of the file differs from a GUI-set cover. JPEG source is byte-identical to upstream in both modes.
+18. **Cover conversion** (dated 2026-11-01, issue #10). The cover FILE name matches upstream exactly (`COVER_FILE_NAME = 'cover.jpg'`; both `set_cover` and `add_book`'s seed always write it, and the reader resolves only it. 1.18-1.28.2 wrote PNG source as `cover.png` and fell back to it on read, files upstream Calibre never displays), but the BYTES differ on PNG source: upstream's default `set_cover` path re-encodes the image to JPEG through PIL/Qt (`save_cover_data_to`, quality 90, alpha blended onto white), while cquarry has no stdlib JPEG encoder and stores the sniff-validated PNG bytes verbatim inside `cover.jpg`. upstream's own `no_processing=True` shape (`backend.set_cover` writes raw bytes at the same path). Every upstream reader (PIL, Qt, the content server) decodes by content signature rather than extension, so the stored bytes display unchanged; only the byte-level content of the file differs from a GUI-set cover. JPEG source is byte-identical to upstream in both modes.
 
 19. **Exact integer comparison** (dated 2026-12-01, issue #32). Upstream's `NumericSearch` multiplies the parsed query operand by the default `1.0` multiplier even on int columns (`cast(query) * mult`), so its integer queries compare through binary doubles and two adjacent SQLite ids above 2^53 round to the same match; it also casts the stored value with the query's cast (ints stay ints). cquarry keeps the unscaled integer path exact: on int locations (id, pages, int custom columns) with no `k`/`m`/`g` suffix, both the operand and the stored value compare as Python ints, so `id:=9007199254740993` selects exactly its book, and operands beyond any storable size compare as a defined no-match instead of erroring. A size suffix still scales through float exactly like upstream (and a suffix on a huge operand raises `ParseException`, upstream's bare-`except` shape). Ratings and float columns keep upstream's float comparison unchanged (ratings arrive at the engine as stars, the provider's halved form). Strictly more precise than upstream on values float can distinguish; no upstream-valid query changes result below 2^53.
 
@@ -418,7 +772,18 @@ cquarry is the shared foundation. Changes to its behavior affect all of these:
 ## 7. Out of scope (non-goals)
 
 - Writing to `metadata.db` from the read-only `CalibreDB` class. Ever.
-- Running `calibredb` or shelling out to Calibre. **Amended 2026-12-18 (issue #157, Brandon's recorded design decision):** the blanket decline moves to a SCOPED commitment -- `cquarry.writenotes` dispatches a shipped runner script through `calibre-debug -e` because the `notes_fts` tokenizer ships only inside Calibre's interpreter, so no stdlib writer can exist; everything else (running `calibredb`, shelling out to `ebook-meta` or the GUI binaries) stays out of scope, and the engine tier itself remains pure stdlib that never opens the sidecar for writing.
-- Evaluating GPM templates or Calibre's template language. **Amended 2026-12-01 (issue #35, Brandon's recorded decision):** the blanket decline moves to a SCOPED commitment -- `cquarry.template` evaluates the minimal read-only subset ({field}, {field:format}, ifempty/strcat/list_union/switch) and nothing more; Python expressions, prefixed functions, and nested-function forms stay out of scope, and the evaluator never writes.
+- Running `calibredb` or shelling out to Calibre. **Amended 2026-12-18 (issue #157,
+  Brandon's recorded design decision):** the blanket decline moves to a SCOPED
+  commitment. `cquarry.writenotes` dispatches a shipped runner script through
+  `calibre-debug -e` because the `notes_fts` tokenizer ships only inside Calibre's
+  interpreter, so no stdlib writer can exist; everything else (running `calibredb`,
+  shelling out to `ebook-meta` or the GUI binaries) stays out of scope, and the engine
+  tier itself remains pure stdlib that never opens the sidecar for writing.
+- Evaluating GPM templates or Calibre's template language. **Amended 2026-12-01 (issue
+  #35, Brandon's recorded decision):** the blanket decline moves to a SCOPED commitment.
+  `cquarry.template` evaluates the minimal read-only subset ({field}, {field:format},
+  ifempty/strcat/list_union/switch) and nothing more; Python expressions, prefixed
+  functions, and nested-function forms stay out of scope, and the evaluator never
+  writes.
 - Thread safety. `CalibreDB` is designed for single-threaded, short-lived use. Concurrent access from multiple threads is not supported and not tested.
 - Async I/O. All database access is synchronous `sqlite3`.

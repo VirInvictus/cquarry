@@ -2232,10 +2232,6 @@ class TestHierarchyContainsCleanRule(unittest.TestCase):
             self.assertEqual(db.get_entity_book_ids("tags", "A"), {root, clean})
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestCompiledQueryCombinators(unittest.TestCase):
     """Issue #258: CompiledQuery composes at the AST level with &/|/~,
     no re-parsing, cross-engine composition refused, and the
@@ -2320,3 +2316,7 @@ class TestCompiledQueryCombinators(unittest.TestCase):
             q1 = self._engine(db).compile("tags:SF")
             self.assertIs(q1.__and__(object()), NotImplemented)
             self.assertIs(q1.__or__(object()), NotImplemented)
+
+
+if __name__ == "__main__":
+    unittest.main()

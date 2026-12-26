@@ -1082,8 +1082,8 @@ class _CustomColumnsMixin:
         stored value, so type changes are refused by omission (schema
         compatibility is a hard rule; Calibre's own UI refuses them too).
         Label changes are not offered either: the label IS the ``#label``
-        search token, and upstream pairs a rename with its notes system,
-        which this library does not read.
+        search token. Upstream pairs a rename with changes to the notes
+        sidecar, whose writes are managed by ``cquarry.writenotes``.
 
         A change also sets Calibre's
         ``update_all_last_mod_dates_on_start`` preference, exactly like
