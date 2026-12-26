@@ -4,6 +4,8 @@ from __future__ import annotations
 
 __all__ = [
     "OPF",
+    "OPFContributor",
+    "contributor_authors",
     "metadata_to_opf",
     "parse_opf",
 ]
@@ -13,6 +15,7 @@ import json
 import math
 import re
 from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from typing import Any
 from xml.etree import ElementTree
 
@@ -42,7 +45,94 @@ def _opf_localname(tag: str) -> str:
     return tag.rpartition("}")[2]
 
 
-def parse_opf(xml: str | bytes) -> dict[str, Any]:
+@dataclass(frozen=True)
+class OPFContributor:
+    """One creator or contributor element from a Calibre metadata sidecar."""
+
+    name: str
+    element: str
+    namespace: str | None
+    locator: str
+    role: str | None
+    effective_role: str | None
+    role_defaulted: bool
+    file_as: str | None
+    element_id: str | None
+    attributes: tuple[tuple[str, str], ...]
+    issues: tuple[str, ...]
+
+
+def _contributor_evidence(metadata: ElementTree.Element) -> tuple[OPFContributor, ...]:
+    out = []
+    for index, element in enumerate(metadata, 1):
+        tag = _opf_localname(element.tag)
+        if tag not in {"creator", "contributor"}:
+            continue
+        namespace = (
+            element.tag[1:].partition("}")[0] if element.tag.startswith("{") else None
+        )
+        name = "".join(element.itertext()).strip()
+        bare_role, opf_role = element.get("role"), element.get(f"{{{OPF}}}role")
+        role = bare_role if bare_role is not None else opf_role
+        issues = []
+        if not name:
+            issues.append("empty-name")
+        if namespace not in (None, DC):
+            issues.append("foreign-namespace")
+        if len(element):
+            issues.append("nested-markup")
+        if bare_role is not None and opf_role is not None and bare_role != opf_role:
+            issues.append("conflicting-role-attributes")
+        if role is not None and (
+            not role.strip() or any(ch.isspace() for ch in role.strip())
+        ):
+            issues.append("invalid-role")
+        defaulted = role is None and tag == "creator" and namespace in (None, DC)
+        out.append(
+            OPFContributor(
+                name,
+                tag,
+                namespace,
+                f"metadata/*[{index}]",
+                role,
+                "aut" if defaulted else role.strip() if role is not None else None,
+                defaulted,
+                element.get(f"{{{OPF}}}file-as", element.get("file-as")),
+                element.get(
+                    "id", element.get("{http://www.w3.org/XML/1998/namespace}id")
+                ),
+                tuple(sorted(element.attrib.items())),
+                tuple(issues),
+            )
+        )
+    return tuple(out)
+
+
+def contributor_authors(
+    evidence: Iterable[OPFContributor], *, select: Iterable[int]
+) -> tuple[str, ...]:
+    """Project explicitly selected zero-based evidence rows to author names."""
+    rows = tuple(evidence)
+    names = []
+    seen = set()
+    for index in select:
+        if type(index) is not int or not 0 <= index < len(rows):
+            raise ValueError(f"Invalid contributor selection: {index!r}")
+        row = rows[index]
+        if not isinstance(row, OPFContributor) or not row.name.strip() or row.issues:
+            raise ValueError(f"Invalid contributor evidence at index {index}")
+        key = row.name.lower()
+        if key not in seen:
+            seen.add(key)
+            names.append(row.name)
+    if not names:
+        raise ValueError("Select at least one contributor to map to authors")
+    return tuple(names)
+
+
+def parse_opf(
+    xml: str | bytes, *, include_contributors: bool = False
+) -> dict[str, Any]:
     """Read Calibre metadata from an OPF 2.0 document."""
     try:
         root = ElementTree.fromstring(xml)
@@ -252,6 +342,8 @@ def parse_opf(xml: str | bytes) -> dict[str, Any]:
         else:
             unrecognized.append(local)
     out["unrecognized"] = sorted(set(unrecognized))
+    if include_contributors:
+        out["contributors"] = _contributor_evidence(metadata)
     return out
 
 
@@ -263,6 +355,7 @@ def metadata_to_opf(
     link_maps: Mapping[str, Any] | None = None,
     user_categories: Mapping[str, Any] | None = None,
     annotations: Iterable[Mapping[str, Any]] | None = None,
+    contributors: Iterable[OPFContributor] | None = None,
 ) -> str:
     """Render the core metadata, custom fields, and optional annotations."""
     book = book_dossier.get("book", book_dossier)
@@ -302,12 +395,49 @@ def metadata_to_opf(
     dc("identifier", book.get("id"), id="calibre_id", **{"opf:scheme": "calibre"})
     dc("identifier", book.get("uuid"), id="uuid_id", **{"opf:scheme": "uuid"})
     dc("title", book.get("title") or "Unknown")
-    sorts = book.get("author_sorts") or []
-    for position, author in enumerate(book.get("authors", [])):
-        attrs = {"opf:role": "aut"}
-        if position < len(sorts) and sorts[position]:
-            attrs["opf:file-as"] = sorts[position]
-        dc("creator", unpipe_author(author), **attrs)
+    if contributors is None:
+        sorts = book.get("author_sorts") or []
+        for position, author in enumerate(book.get("authors", [])):
+            attrs = {"opf:role": "aut"}
+            if position < len(sorts) and sorts[position]:
+                attrs["opf:file-as"] = sorts[position]
+            dc("creator", unpipe_author(author), **attrs)
+    else:
+        ids = {"calibre_id", "uuid_id"}
+        for row in contributors:
+            if (
+                not isinstance(row, OPFContributor)
+                or not row.name
+                or row.issues
+                or row.element not in {"creator", "contributor"}
+                or row.namespace not in (DC, None)
+            ):
+                raise ValueError("Cannot render invalid contributor evidence")
+            attrs = {}
+            for key, value in row.attributes:
+                if key.startswith(f"{{{OPF}}}"):
+                    key = "opf:" + _opf_localname(key)
+                elif key == "{http://www.w3.org/XML/1998/namespace}id":
+                    key = "xml:id"
+                if key not in {
+                    "role",
+                    "opf:role",
+                    "file-as",
+                    "opf:file-as",
+                    "id",
+                    "xml:id",
+                }:
+                    raise ValueError(f"Unsupported contributor attribute: {key!r}")
+                attrs[key] = _sanitize_xml_text(value)
+            for element_id in {attrs.get(key) for key in ("id", "xml:id")} - {None}:
+                if element_id in ids:
+                    raise ValueError(f"Duplicate OPF id: {element_id!r}")
+                ids.add(element_id)
+            tag = f"dc:{row.element}" if row.namespace == DC else row.element
+            if row.namespace is None:
+                attrs["xmlns"] = ""
+            element = ElementTree.SubElement(metadata, tag, attrs)
+            element.text = _sanitize_xml_text(row.name)
     comments = book_dossier.get("comments", book.get("comments"))
     dc(
         "description",

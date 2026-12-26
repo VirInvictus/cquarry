@@ -20,7 +20,7 @@ from cquarry.helpers import (
     safe_data_relpath,
     unpipe_author,
 )
-from cquarry.opf import metadata_to_opf, parse_opf
+from cquarry.opf import OPFContributor, contributor_authors, metadata_to_opf, parse_opf
 
 
 @dataclass(frozen=True)
@@ -56,6 +56,18 @@ class _OpfWritesMixin:
         # Borrow the writer connection so the normal hydration sees uncommitted edits.
         # The temporary facade never closes the borrowed connection.
         return CalibreDB._connection_view(self.db_path, self.conn)
+
+    def apply_opf_contributors(
+        self,
+        book_id: int,
+        evidence: Iterable[OPFContributor],
+        *,
+        author_indices: Iterable[int],
+    ) -> bool:
+        """Apply explicitly selected evidence as this book's ordered authors."""
+        return self.set_authors(
+            book_id, list(contributor_authors(evidence, select=author_indices))
+        )
 
     def _book_opf_for_write(
         self, book_id: int, reader: CalibreDB | None = None

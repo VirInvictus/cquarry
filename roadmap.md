@@ -100,6 +100,7 @@ Standing rules for any lane, unchanged by the reopen:
 | Preserve OPF metadata and validate catalogue writes | OPF metadata and publisher links, normalized entity operations, custom series index behavior, notes verification, and numeric write validation (#268, #269, #271, #272, #275, #283) | 2026-12-25 | v2.21.2 |
 | Installed wheel checks and integration guide | Cross-platform wheel smoke, deterministic snapshot fixtures, runnable examples, and API and maintainer reference corrections (#282, #288, #289, #293, #294) | 2026-12-26 | v2.21.3 |
 | Virtual-library management and analytics | Dependency inspection, strict lifecycle and portable definition sets, and scoped membership analysis (#295, #296, #297) | 2026-12-26 | v2.22.0 |
+| Catalogue snapshot diffs and OPF contributors | Versioned read-only catalogue evidence and opt-in Calibre sidecar role evidence (#298, #308) | 2026-12-26 | v2.23.0 |
 
 ## The parity program (defined 2026-09-29)
 

@@ -1,3 +1,8 @@
+## v2.23.0 (2026-12-26): Add catalogue snapshot diffs and OPF contributor evidence
+
+- Capture and compare logical catalogue evidence with library identity, explicit coverage, and per-field digests. Verify expected additions, removals, and allowed updates, and report bookkeeping or unexpected cascade changes (#298).
+- Preserve ordered creator and contributor evidence from Calibre OPF sidecars on request. Expose source role, namespace, file-as, locator, and diagnostics. Support explicit contributor export and author mapping while preserving the existing author projection by default (#308).
+
 ## v2.22.0 (2026-12-26): Add dependency-aware virtual library management and analytics
 
 - Inspect direct and transitive virtual-library and saved-search references, including missing targets and cycles. Preview strict renames and atomic deletes. Renames update parsed references and preserve unrelated expression text (#295).

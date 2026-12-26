@@ -74,6 +74,7 @@ _BOOK_WRITES = frozenset(
         "set_identifiers",
         "clear_identifier",
         "set_authors",
+        "apply_opf_contributors",
         "set_series",
         "set_series_index",
         "set_publisher",
