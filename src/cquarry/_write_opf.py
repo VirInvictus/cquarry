@@ -319,6 +319,8 @@ class _OpfWritesMixin:
             index = field.get("#extra#") if dtype == "series" and value else None
             changed |= self.set_custom_column(book_id, label, value, series_index=index)
         for kind, links in meta["link_maps"].items():
+            if kind == "publisher":
+                kind = "publishers"
             if not isinstance(links, dict):
                 continue
             if kind.startswith("#"):

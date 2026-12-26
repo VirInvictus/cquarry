@@ -97,6 +97,7 @@ Standing rules for any lane, unchanged by the reopen:
 | Preserve book files across relayout and trash operations | Refuse occupied book and trash directories, guard conflicting queued formats, and share preview preflight with apply (#279, #280, #302) | 2026-12-25 | v2.20.2 |
 | Verify format candidates and report write plans | Candidate digest verification and in-memory commit receipts, native page-count previews, and richer trash retry records (#287, #292, #300) | 2026-12-25 | v2.21.0 |
 | Correct search matching and catalogue read edge cases | Search parsing and validation, category and author matching, catalogue read errors, portable exports, and bulk path reads (#266, #267, #270, #273, #276, #277, #278, #281, #284, #285, #286) | 2026-12-25 | v2.21.1 |
+| Preserve OPF metadata and validate catalogue writes | OPF metadata and publisher links, normalized entity operations, custom series index behavior, notes verification, and numeric write validation (#268, #269, #271, #272, #275, #283) | 2026-12-25 | v2.21.2 |
 
 ## The parity program (defined 2026-09-29)
 

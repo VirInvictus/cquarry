@@ -560,6 +560,43 @@ class TestCustomSeriesReCaseAndNumericGuards(unittest.TestCase):
             self.assertEqual(db.field(self.book, "#myseries"), "éclair")
             self.assertEqual(db.field(self.book, "#myseries_index"), 1.0)
 
+    def test_cross_series_switch_resets_index_recases_and_prunes(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            target = wdb.add_book("Book 2", ["Bob"])
+            wdb.set_custom_column(target, "#myseries", "Dune", series_index=7.0)
+            for spelling in ("Dune", "dune"):
+                with self.subTest(spelling=spelling):
+                    wdb.set_custom_column(
+                        self.book, "#myseries", "Foundation", series_index=5.0
+                    )
+                    wdb.conn.execute("DELETE FROM metadata_dirtied")
+                    wdb.conn.commit()
+                    wdb.set_custom_column(self.book, "#myseries", spelling)
+                    cid = wdb._custom_column_meta("#myseries")["id"]
+                    self.assertEqual(
+                        [
+                            row[0]
+                            for row in wdb.conn.execute(
+                                f"SELECT value FROM custom_column_{cid}"
+                            )
+                        ],
+                        [spelling],
+                    )
+                    with CalibreDB(self.db_path) as db:
+                        self.assertEqual(db.field(self.book, "#myseries_index"), 1.0)
+                        self.assertEqual(db.field(target, "#myseries"), spelling)
+                        self.assertEqual(db.field(target, "#myseries_index"), 7.0)
+                    if spelling == "dune":
+                        self.assertEqual(
+                            {
+                                row[0]
+                                for row in wdb.conn.execute(
+                                    "SELECT book FROM metadata_dirtied"
+                                )
+                            },
+                            {self.book, target},
+                        )
+
     def test_explicit_series_index_still_wins_after_re_case(self):
         with WritableCalibreDB(self.db_path) as wdb:
             wdb.set_custom_column(self.book, "#myseries", "My Series", series_index=9.0)

@@ -440,6 +440,8 @@ def _link_conflicts(books: Sequence[_RecoveredBook]) -> list[dict]:
         if not isinstance(maps, Mapping):
             continue
         for kind, links in maps.items():
+            if kind == "publishers":
+                kind = "publisher"
             if not isinstance(links, Mapping):
                 continue
             for name, value in links.items():

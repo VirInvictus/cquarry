@@ -4877,6 +4877,65 @@ class TestUnrecognizedOpfTags(unittest.TestCase):
         )
         self.assertEqual(parsed["unrecognized"], [])
 
+    def test_supported_calibre_meta_and_unknown_property(self):
+        from cquarry.opf import metadata_to_opf, parse_opf
+
+        xml = metadata_to_opf(
+            {
+                "id": 1,
+                "title": "Book",
+                "authors": ["Alice"],
+                "custom_columns": {"#score": {"value": 3}},
+            },
+            custom_column_defs={"#score": {"label": "score", "datatype": "int"}},
+            link_maps={"authors": {"Alice": "https://example.com/author"}},
+            user_categories={"Favorites": [["Alice", "authors"]]},
+            annotations=[{"format": "EPUB", "user": "local"}],
+        )
+        self.assertEqual(parse_opf(xml)["unrecognized"], [])
+        extra = (
+            '<meta name="calibre:publication_type" content="book"/>'
+            '<meta property="dcterms:modified">2026-12-25</meta>'
+            '<meta name="calibre:future_unknown_field" content="value"/>'
+        )
+        parsed = parse_opf(xml.replace("</metadata>", extra + "</metadata>"))
+        self.assertEqual(
+            parsed["unrecognized"],
+            [
+                "meta:calibre:future_unknown_field",
+                "meta:calibre:publication_type",
+                "meta:dcterms:modified",
+            ],
+        )
+
+    def test_publisher_links_survive_opf_apply_and_recovery(self):
+        from cquarry.write import restore_database
+
+        link = "https://example.com/publisher"
+        with WritableCalibreDB(self.db_path) as wdb:
+            book = wdb.add_book("Book", ["Alice"], publisher="Press")
+            wdb.set_link_map("publishers", {"Press": link})
+            wdb.backup_metadata(book_ids=[book])
+            xml = (Path(wdb.book_dir_path(book)) / "metadata.opf").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn("&quot;publisher&quot;", xml)
+            for spelling in ("publisher", "publishers"):
+                wdb.set_link_map("publishers", {"Press": None})
+                wdb.set_metadata_from_opf(
+                    book,
+                    xml.replace("&quot;publisher&quot;", f"&quot;{spelling}&quot;"),
+                )
+                self.assertEqual(
+                    wdb._opf_reader().get_all_link_maps_for_book(book)["publisher"],
+                    {"Press": link},
+                )
+        restore_database(self.lib)
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(
+                db.get_all_link_maps_for_book(book)["publisher"], {"Press": link}
+            )
+
     def test_unknown_tags_surface_without_touching_standard_fields(self):
         from cquarry.opf import parse_opf
 
@@ -4934,6 +4993,7 @@ class TestUnrecognizedOpfTags(unittest.TestCase):
         text = sidecar.read_text(encoding="utf-8").replace(
             "</metadata>",
             '<meta name="plugin:custom-thing" content="{}"/>'
+            '<meta name="calibre:publication_type" content="book"/>'
             "<dc:contributor>Ed</dc:contributor></metadata>",
         )
         sidecar.write_text(text, encoding="utf-8")
@@ -4941,7 +5001,11 @@ class TestUnrecognizedOpfTags(unittest.TestCase):
         report = restore_database(self.lib, dry_run=True)
         self.assertEqual(
             report["unrecognized_meta"],
-            {"dc:contributor": [1], "meta:plugin:custom-thing": [1]},
+            {
+                "dc:contributor": [1],
+                "meta:plugin:custom-thing": [1],
+                "meta:calibre:publication_type": [1],
+            },
         )
 
 
@@ -5014,3 +5078,50 @@ class TestRemovalsAndPerfCaches(unittest.TestCase):
         with WritableCalibreDB(self.db_path) as wdb:
             self.one = wdb.add_book("First", ["Alice"])
             self.two = wdb.add_book("Second", ["Bob"])
+
+
+class TestCatalogueNumericGuards(unittest.TestCase):
+    def test_boolean_numeric_inputs_and_missing_identifier_book_are_refused(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = create_library(root / "Library")
+        with WritableCalibreDB(path) as wdb:
+            book = wdb.add_book("Known", ["Alice"], series="Story", series_index=5)
+            wdb.create_custom_column("saga", "Saga", "series")
+            wdb.set_custom_column(book, "#saga", "Epic", series_index=8)
+            for name, args, kwargs in (
+                ("set_rating", (book, True), {}),
+                ("set_series", (book, "Story", True), {}),
+                ("set_series_index", (book, False), {}),
+                ("set_custom_series_index", (book, "#saga", True), {}),
+                ("set_custom_column", (book, "#saga", "Epic"), {"series_index": True}),
+                ("set_pages", (book, True), {}),
+                ("set_pages", (book, 1), {"algorithm": True}),
+                ("set_pages", (book, 1), {"format_size": True}),
+                ("add_format", (book, "EPUB", "stem", True), {}),
+                ("set_format", (book, "EPUB", "stem", True), {}),
+                ("add_book", ("Another", ["Alice"]), {"rating": True}),
+                (
+                    "add_book",
+                    ("Another", ["Alice"]),
+                    {"series": "Story", "series_index": True, "dry_run": True},
+                ),
+                ("expire_trash", (True,), {}),
+            ):
+                with (
+                    self.subTest(name=name, kwargs=kwargs),
+                    self.assertRaises(TypeError),
+                ):
+                    getattr(wdb, name)(*args, **kwargs)
+            for age in (float("nan"), float("inf")):
+                with self.assertRaisesRegex(ValueError, "finite"):
+                    wdb.expire_trash(age)
+            with self.assertRaisesRegex(
+                ValueError, "requires a nonempty custom series"
+            ):
+                wdb.set_custom_column(book, "#saga", "   ", series_index=2.0)
+            with self.assertRaisesRegex(ValueError, "not found"):
+                wdb.set_identifiers(9999, {})
+            self.assertEqual(wdb.set_identifiers(book, {}), 0)
+        with CalibreDB(path) as db:
+            self.assertEqual(db.field(book, "#saga_index"), 8.0)
+            self.assertEqual(db.get_book(book)["series_index"], 5.0)

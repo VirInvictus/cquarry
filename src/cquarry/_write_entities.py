@@ -9,7 +9,12 @@ from collections.abc import Iterable
 from datetime import date, datetime
 from typing import Literal
 
-from cquarry._write_tx import _normalize_pubdate, _normalize_ws, _same_instant
+from cquarry._write_tx import (
+    _normalize_pubdate,
+    _normalize_ws,
+    _reject_boolean_numbers,
+    _same_instant,
+)
 from cquarry.helpers import _next_series_number, author_to_author_sort, title_sort
 
 
@@ -293,8 +298,6 @@ class _EntitiesMixin:
         self, book_id: int, pairs: dict[str, str | None], *, replace: bool = False
     ) -> int:
         """Atomically apply identifiers and optionally delete omitted types."""
-        if not pairs and not replace:
-            return 0
         cleaned = [_clean_identifier(id_type, val) for id_type, val in pairs.items()]
         with self._write_tx():
             self._require_book(book_id)
@@ -706,6 +709,7 @@ class _EntitiesMixin:
         Raises ValueError for an unknown kind, an empty name, an
         unrepresentable partial rename, or when no row matches ``old``.
         """
+        kind = (kind or "").strip().lower()
         if kind.startswith("#"):
             new = new.strip() if isinstance(new, str) else ""
             if not new:
@@ -905,6 +909,7 @@ class _EntitiesMixin:
         The item row is pruned after its final link is gone. Returns the
         number of affected books.
         """
+        kind = (kind or "").strip().lower()
         if kind.startswith("#"):
             return self._edit_custom_item(
                 kind, name, None, restrict_to_book_ids, False, False
@@ -1313,6 +1318,7 @@ class _EntitiesMixin:
         book; indexes are untouched by a re-case, exactly like an in-place
         ``rename_entity``.
         """
+        _reject_boolean_numbers(index=index)
         name = _normalize_ws(name) if name is not None else None
         if not name:
             name = None
@@ -1397,6 +1403,7 @@ class _EntitiesMixin:
         clearing the index alone would strand the link (clearing both is
         ``set_series(book_id, None)``). Returns True when stored state
         changed; an equal value is an honest no-op."""
+        _reject_boolean_numbers(index=index)
         if index is None:
             raise ValueError(
                 "set_series_index(None) is not supported; clearing both the "
@@ -1484,6 +1491,7 @@ class _EntitiesMixin:
         UNIQUE(rating): rows are found-or-created accordingly and orphaned
         rows pruned. ``None`` clears the rating.
         """
+        _reject_boolean_numbers(stars=stars)
         with self._write_tx():
             self._require_book(book_id)
             old = self.conn.execute(

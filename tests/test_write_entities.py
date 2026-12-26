@@ -23,6 +23,7 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 
+from cquarry.db import CalibreDB
 from cquarry.write import (
     WritableCalibreDB,
     register_udfs,
@@ -163,6 +164,32 @@ class TestEntityRename(_WriteSideFixture, unittest.TestCase):
         )
         conn.commit()
         conn.close()
+
+    def test_normalized_kind_runs_remove_and_split_side_effects(self):
+        with self._wdb() as wdb:
+            book = wdb.add_book("Staged", ["Rivera, Sam", "Second Author"])
+            wdb.set_series(book, "Story", 7.0)
+            self.assertEqual(wdb.remove_entity_everywhere(" SERIES ", "Story"), 1)
+            series_index = wdb.conn.execute(
+                "SELECT series_index FROM books WHERE id = ?", (book,)
+            ).fetchone()[0]
+            self.assertEqual(series_index, 1.0)
+            old_path = wdb.book_dir_path(book)
+            self.assertEqual(wdb.remove_entity_everywhere("AUTHORS", "Rivera, Sam"), 1)
+            self.assertFalse(os.path.exists(old_path))
+            self.assertTrue(os.path.isdir(wdb.book_dir_path(book)))
+            self.assertEqual(
+                "Author, Second",
+                wdb.conn.execute(
+                    "SELECT author_sort FROM books WHERE id = ?", (book,)
+                ).fetchone()[0],
+            )
+            wdb.add_tag(book, "Original")
+            self.assertEqual(
+                wdb.rename_entity(" TAGS ", "Original", "One, Two", split_multi=True), 1
+            )
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(set(db.get_book(book)["tags"]), {"One", "Two"})
 
     def _exec(self, sql, params=()):
         # Seed helper: commit + trigger UDFs (series_insert_trg calls

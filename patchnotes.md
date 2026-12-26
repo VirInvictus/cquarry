@@ -1,3 +1,19 @@
+## v2.21.2 (2026-12-25): Preserve OPF metadata and validate catalogue writes
+
+- OPF parsing reports unconsumed Calibre metadata and named OPF
+  properties. OPF apply and catalogue recovery preserve publisher
+  links and compare singular and plural publisher keys consistently
+  when reporting conflicts (#268, #269).
+- Entity changes normalize the kind before applying their side effects.
+  Custom series changes reset the index for a different series, keep
+  it for re-casing, and prune unlinked value rows (#271, #272).
+- Notes verification works with older sidecars. Successful runner
+  responses tolerate non-UTF-8 diagnostics, and planning rejects
+  duplicate repoint sources (#275).
+- Numeric write arguments refuse booleans. Trash expiry refuses
+  non-finite ages, a custom series index needs a nonblank name, and
+  even an empty identifier update validates the book ID (#283).
+
 ## v2.21.1 (2026-12-25): Correct search matching and catalogue read edge cases
 
 - Exact author searches treat padding around a stored comma consistently.

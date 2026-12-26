@@ -9,7 +9,7 @@ import sqlite3
 from collections.abc import Iterable
 from typing import Any, Literal
 
-from cquarry._write_tx import _normalize_pubdate, _normalize_ws
+from cquarry._write_tx import _normalize_pubdate, _normalize_ws, _reject_boolean_numbers
 from cquarry.search import BOOL_FALSE_WORDS, BOOL_TRUE_WORDS
 
 # Calibre's custom-column datatypes by storage pattern (upstream
@@ -272,7 +272,12 @@ class _CustomColumnsMixin:
         # the table names as a number, never as raw SQL text.
         cid = int(meta["id"])
         datatype = str(meta["datatype"]).lower()
-        if series_index is not None and (datatype != "series" or not value):
+        _reject_boolean_numbers(series_index=series_index)
+        if series_index is not None and (
+            datatype != "series"
+            or not value
+            or (isinstance(value, str) and not _normalize_ws(value))
+        ):
             raise ValueError("series_index requires a nonempty custom series")
         if datatype == "composite":
             raise ValueError(
@@ -463,60 +468,42 @@ class _CustomColumnsMixin:
             new_vals = [collapsed]
         if new_vals == old_rows:
             return False
-        if datatype == "series" and len(old_rows) == 1 and len(new_vals) == 1:
-            # Case-only re-case of the book's series (issue #250): the
-            # clear-and-reinsert path would prune the value row and
-            # reseed extra at 1.0, so resolve the requested spelling
-            # first. An exact row (v28's NOCASE fold is ASCII-only, so
-            # a non-ASCII case variant can coexist as its own row)
-            # relinks instead of colliding; the book's own row re-cases
-            # IN PLACE with its stored index untouched; a genuinely new
-            # spelling falls through to the normal path. An explicit
-            # series_index argument still lands through
-            # set_custom_column's post-write step and wins.
+        if (
+            datatype == "series"
+            and len(old_rows) == len(new_vals) == 1
+            and old_rows[0].lower() == new_vals[0].lower()
+        ):
+            # Re-casing preserves the index. A different series takes the
+            # normal clear-and-insert path below and starts with index 1.0.
             own = self.conn.execute(
-                f"SELECT l.value FROM {link_table} l WHERE l.book = ?",
-                (book_id,),
+                f"SELECT value FROM {link_table} WHERE book = ?", (book_id,)
             ).fetchone()[0]
-            exact = self.conn.execute(
-                f"SELECT id FROM {value_table} WHERE value = ? COLLATE BINARY",
+            target = self.conn.execute(
+                f"SELECT id FROM {value_table} WHERE value = ? COLLATE NOCASE",
                 (new_vals[0],),
             ).fetchone()
-            if exact is not None:
-                target = exact[0]
-                if target == own:
-                    return False
+            if target is not None and target["id"] != own:
+                # SQLite NOCASE is ASCII-only. A separate non-ASCII case
+                # variant can already exist as a distinct value row.
+                target_id = self._resolve_or_create_pattern_a_value(
+                    datatype, link_table, value_table, new_vals[0]
+                )
                 self.conn.execute(
                     f"UPDATE {link_table} SET value = ? WHERE book = ?",
-                    (target, book_id),
+                    (target_id, book_id),
                 )
-                self._touch_book(book_id)
-                return True
-            folded = self.conn.execute(
-                f"SELECT id, value FROM {value_table} WHERE value = ? COLLATE NOCASE",
-                (new_vals[0],),
-            ).fetchone()
-            if folded is not None and folded["id"] == own:
+                self._prune_entity_item(value_table, link_table, "value", own)
+            else:
                 self.conn.execute(
                     f"UPDATE {value_table} SET value = ? WHERE id = ?",
                     (new_vals[0], own),
                 )
-                # Every book showing this series shows the new spelling:
-                # the shared row rewrite is a metadata change for all of
-                # them (the sibling arm's all-linked touch, issue #250).
                 for linked in self.conn.execute(
-                    f"SELECT book FROM {link_table} WHERE value = ?",
-                    (own,),
+                    f"SELECT book FROM {link_table} WHERE value = ?", (own,)
                 ).fetchall():
-                    self._touch_book(linked["book"])
-                return True
-            if folded is not None:
-                self.conn.execute(
-                    f"UPDATE {link_table} SET value = ? WHERE book = ?",
-                    (folded["id"], book_id),
-                )
-                self._touch_book(book_id)
-                return True
+                    if linked["book"] != book_id:
+                        self._touch_book(linked["book"])
+            return True
         self._clear_pattern_a(link_table, value_table, book_id)
         link_cols = {
             r[1] for r in self.conn.execute(f"PRAGMA table_info({link_table})")
@@ -744,6 +731,7 @@ class _CustomColumnsMixin:
     def _store_custom_series_index(
         self, book_id: int, label: str, link_table: str, index: float | None
     ) -> bool:
+        _reject_boolean_numbers(index=index)
         row = self.conn.execute(
             f"SELECT value, extra FROM {link_table} WHERE book = ?",
             (book_id,),

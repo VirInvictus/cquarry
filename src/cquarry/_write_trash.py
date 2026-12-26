@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 import re
 import shutil
@@ -18,7 +19,7 @@ from cquarry._write_paths import (
     construct_book_path,
 )
 from cquarry._write_preview import FileOperation, _QueuedFileOperation
-from cquarry._write_tx import _normalize_pubdate
+from cquarry._write_tx import _normalize_pubdate, _reject_boolean_numbers
 from cquarry.helpers import (
     _book_directory,
     _contained_path,
@@ -149,12 +150,15 @@ class _TrashMixin:
         but honored here for parity). Returns the number of entries
         removed."""
         self._require_live_writer()
+        _reject_boolean_numbers(older_than=older_than)
         if older_than is None:
             age = float(self._TRASH_DEFAULT_EXPIRY_SECONDS)
         elif isinstance(older_than, timedelta):
             age = older_than.total_seconds()
         else:
             age = float(older_than)
+        if not math.isfinite(age):
+            raise ValueError("Trash expiry age must be finite")
         now = datetime.now(UTC).timestamp()
         removed = 0
         root = _contained_path(os.path.dirname(self.db_path), self._TRASH_DIR_NAME)
