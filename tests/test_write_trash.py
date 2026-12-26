@@ -761,3 +761,44 @@ class TestTrashEntryGuards(unittest.TestCase):
         self.assertFalse(
             os.path.islink(os.path.join(self.lib, "Alice", "Book (1)", "sneaky"))
         )
+
+
+class TestDeferredTrashConflicts(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.db_path = create_library(self.root / "library")
+        self.writer = self.enterContext(WritableCalibreDB(self.db_path))
+        fixture = self.root / "fixture.epub"
+        fixture.write_bytes(b"fixture")
+        self.book = self.writer.add_book("Book", ["Author"], formats=[fixture])
+
+    def test_duplicate_format_restore_refuses_and_can_be_retried(self):
+        wdb = self.writer
+        wdb.remove_format(self.book, "EPUB", delete_files="trash")
+        with self.assertRaisesRegex(ValueError, "separate batch"), wdb.batch():
+            wdb.move_format_from_trash(self.book, "EPUB")
+            wdb.move_format_from_trash(self.book, "EPUB")
+        self.assertEqual(wdb.pending_file_operations(), ())
+        self.assertTrue(wdb.move_format_from_trash(self.book, "EPUB"))
+        self.assertEqual(
+            Path(wdb.catalogued_format_path(self.book, "EPUB")).read_bytes(), b"fixture"
+        )
+
+    def test_late_trash_directory_collision_preserves_both_directories(self):
+        wdb = self.writer
+        source = Path(wdb.book_dir_path(self.book))
+        target = Path(self.db_path).parent / ".caltrash" / "b" / str(self.book)
+        with self.assertRaisesRegex(ValueError, "already occupied"), wdb.batch():
+            wdb.remove_book(self.book, delete_files="trash")
+            target.mkdir(parents=True)
+            (target / "extra.txt").write_bytes(b"keep")
+        self.assertTrue(source.is_dir())
+        self.assertEqual({p.name for p in target.iterdir()}, {"extra.txt"})
+        self.assertEqual((target / "extra.txt").read_bytes(), b"keep")
+        self.assertEqual(
+            [op.action for op in wdb.pending_file_operations()], ["removal"]
+        )
+        (target / "extra.txt").unlink()
+        target.rmdir()
+        self.assertEqual(wdb.flush_pending_file_operations(), 1)
+        self.assertTrue((target / "metadata.opf").is_file())

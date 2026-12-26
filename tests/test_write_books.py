@@ -1760,27 +1760,81 @@ class TestPathRelaying(_WriteSideFixture, unittest.TestCase):
         )
         self.assertFalse(os.path.exists(self._dir("Zed A. Writer/Other Title (2)")))
 
-    def test_stale_target_directory_is_replaced(self):
+    def test_title_and_author_relayout_refuse_occupied_destinations(self):
+        old = Path(self._dir("Zed A. Writer/Old Title (1)"))
+        source_path = old / "Old Title - Zed A. Writer.epub"
+        self._seed_layout(
+            1, "Zed A. Writer/Old Title (1)", [(source_path.name, b"EPUB")]
+        )
+        for directory, method, argument in (
+            ("Zed A. Writer/New Title (1)", "update_title", "New Title"),
+            ("Other Author/Old Title (1)", "set_authors", ["Other Author"]),
+        ):
+            with self.subTest(method=method), self._wdb() as wdb:
+                target = Path(self._dir(directory))
+                target.mkdir(parents=True)
+                extra = target / "extra.txt"
+                extra.write_bytes(b"keep")
+                before = tuple(
+                    wdb.conn.execute(
+                        "SELECT title, author_sort, path FROM books WHERE id = 1"
+                    ).fetchone()
+                )
+                with self.assertRaisesRegex(ValueError, "already occupied"):
+                    getattr(wdb, method)(1, argument)
+                with (
+                    self.assertRaisesRegex(ValueError, "already occupied"),
+                    wdb.dry_run() as (preview, _plan),
+                ):
+                    getattr(preview, method)(1, argument)
+                after = tuple(
+                    wdb.conn.execute(
+                        "SELECT title, author_sort, path FROM books WHERE id = 1"
+                    ).fetchone()
+                )
+                self.assertEqual(after, before)
+                self.assertEqual(source_path.read_bytes(), b"EPUB")
+                self.assertEqual(extra.read_bytes(), b"keep")
+
+    def test_late_relayout_collision_keeps_both_directories_and_retry(self):
         self._seed_layout(
             1,
             "Zed A. Writer/Old Title (1)",
             [("Old Title - Zed A. Writer.epub", b"EPUB")],
         )
-        # A leftover from a crashed prior attempt at the target name.
-        stale = self._dir("Zed A. Writer/New Title (1)")
-        os.makedirs(stale)
-        with open(os.path.join(stale, "junk.txt"), "w") as f:
-            f.write("stale")
+        old = Path(self._dir("Zed A. Writer/Old Title (1)"))
+        target = Path(self._dir("Zed A. Writer/New Title (1)"))
         with self._wdb() as wdb:
-            wdb.update_title(1, "New Title")
-        self.assertTrue(
-            os.path.isfile(
-                self._dir("Zed A. Writer/New Title (1)/New Title - Zed A. Writer.epub")
+            with self.assertRaisesRegex(ValueError, "already occupied"), wdb.batch():
+                wdb.update_title(1, "New Title")
+                target.mkdir()
+            self.assertTrue(target.is_dir())
+            self.assertEqual(
+                (old / "Old Title - Zed A. Writer.epub").read_bytes(), b"EPUB"
             )
+            self.assertEqual(
+                [op.action for op in wdb.pending_file_operations()], ["relayout"]
+            )
+            target.rmdir()
+            self.assertEqual(wdb.flush_pending_file_operations(), 1)
+            self.assertEqual(
+                (target / "New Title - Zed A. Writer.epub").read_bytes(), b"EPUB"
+            )
+
+    def test_chained_relayout_can_return_to_its_source_directory(self):
+        self._seed_layout(
+            1,
+            "Zed A. Writer/Old Title (1)",
+            [("Old Title - Zed A. Writer.epub", b"EPUB")],
         )
-        self.assertFalse(
-            os.path.exists(self._dir("Zed A. Writer/New Title (1)/junk.txt"))
+        with self._wdb() as wdb, wdb.batch():
+            wdb.update_title(1, "Intermediate")
+            wdb.update_title(1, "Old Title")
+        source_path = Path(
+            self._dir("Zed A. Writer/Old Title (1)/Old Title - Zed A. Writer.epub")
         )
+        self.assertEqual(source_path.read_bytes(), b"EPUB")
+        self.assertFalse(Path(self._dir("Zed A. Writer/Intermediate (1)")).exists())
 
     def test_failed_batch_drops_pending_removals_too(self):
         # The 1.18 regression pin: a failed batch must clear the deferred
@@ -2158,6 +2212,23 @@ class TestOriginalFormat(unittest.TestCase):
                 wdb.save_original_format(1, "ORIGINAL_EPUB")
             with self.assertRaises(ValueError):
                 wdb.save_original_format(1, " ")
+
+    def test_removing_a_queued_original_refuses_before_commit(self):
+        with tempfile.TemporaryDirectory() as root:
+            source = Path(root, "fixture.epub")
+            source.write_bytes(b"fixture")
+            db_path = create_library(Path(root, "library"))
+            with WritableCalibreDB(db_path) as wdb:
+                book = wdb.add_book("Book", ["Author"], formats=[source])
+                with self.assertRaisesRegex(ValueError, "separate batch"), wdb.batch():
+                    self.assertTrue(wdb.save_original_format(book, "EPUB"))
+                    wdb.remove_format(book, "ORIGINAL_EPUB")
+                book_dir = Path(wdb.book_dir_path(book))
+                self.assertEqual(list(book_dir.glob("*.original_epub")), [])
+                self.assertEqual(wdb.pending_file_operations(), ())
+                self.assertTrue(wdb.save_original_format(book, "EPUB"))
+                self.assertTrue(wdb.restore_original_format(book, "ORIGINAL_EPUB"))
+                self.assertEqual(list(book_dir.glob("*.original_epub")), [])
 
     def test_restore_swaps_bytes_back_and_removes_the_original(self):
         with WritableCalibreDB(self.db_path) as wdb:
