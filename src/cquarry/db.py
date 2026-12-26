@@ -264,6 +264,8 @@ class CalibreDB(
         ``leash=None`` explicitly to restore the old unbounded wait.
         """
         dest = os.path.abspath(os.path.expanduser(dest))
+        if os.path.isdir(dest):
+            raise ValueError(f"backup destination is a directory: {dest}")
         for source in (self._source_db_path, self._tmp_path):
             if source is None:
                 continue

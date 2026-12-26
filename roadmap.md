@@ -95,6 +95,7 @@ Standing rules for any lane, unchanged by the reopen:
 | Composable queries, OPF diagnostics, and the consolidation pass | CompiledQuery &/|/~ AST composition, parse_opf unrecognized-tag reporting with restore aggregation, the public post-commit tail surface with streaming format copies, one-hydration backup and composite/single-cache ordering with single-parse safe_regex, the _publish_no_clobber/_trash_opf_summary/preferences-decode/path-builder consolidations with CALIBRE_RATING_SCALE exported and the two #240 removals, and the docs reconciliation pass (#239, #240, #254, #256, #257, #258, #259, #260) | 2026-12-22 | v2.20.0 |
 | Safe list_union template evaluation | Typed empty-separator errors, sentinel suppression and scalar boolean rendering; composite field/search/category regression coverage (#274, #290) | 2026-12-23 | v2.20.1 |
 | Preserve book files across relayout and trash operations | Refuse occupied book and trash directories, guard conflicting queued formats, and share preview preflight with apply (#279, #280, #302) | 2026-12-25 | v2.20.2 |
+| Verify format candidates and report write plans | Candidate digest verification and in-memory commit receipts, native page-count previews, and richer trash retry records (#287, #292, #300) | 2026-12-25 | v2.21.0 |
 
 ## The parity program (defined 2026-09-29)
 

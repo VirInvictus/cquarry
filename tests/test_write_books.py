@@ -15,6 +15,7 @@ SQL functions, which only exist after register_udfs().
 """
 
 import contextlib
+import hashlib
 import json
 import os
 import shutil
@@ -1992,6 +1993,80 @@ class TestOriginalFormat(unittest.TestCase):
                     wdb.replace_format_file(1, "EPUB", replacement)
                     verb(1, fmt)
         self.assertEqual(self.read_file("One - Zed A. Writer.epub"), b"ORIGINAL-BYTES")
+
+    def test_format_install_verifies_candidate_bytes_and_records_commit(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            seed = base / "old.epub"
+            seed.write_bytes(b"old")
+            candidate = base / "next.epub"
+            candidate.write_bytes(b"new")
+            pdf = base / "book.pdf"
+            pdf.write_bytes(b"pdf")
+            db_path = create_library(base / "library")
+            expected = hashlib.sha256(b"new").hexdigest()
+            with WritableCalibreDB(db_path) as writer:
+                book = writer.add_book("Book", ["Author"], formats=[seed])
+                target = Path(writer.catalogued_format_path(book, "EPUB"))
+                with self.assertRaisesRegex(ValueError, "expected SHA-256"):
+                    writer.replace_format_file(
+                        book, "EPUB", candidate, expected_source_digest="0" * 64
+                    )
+                with (
+                    self.assertRaisesRegex(ValueError, "digest changed after planning"),
+                    writer.batch(),
+                ):
+                    writer.add_format_file(book, "PDF", pdf)
+                    writer.replace_format_file(
+                        book,
+                        "EPUB",
+                        candidate,
+                        expected_source_digest=expected,
+                        preserve_original=True,
+                    )
+                    candidate.write_bytes(b"bad")
+                self.assertEqual(target.read_bytes(), b"old")
+                self.assertEqual(tuple(target.parent.glob("*.original_epub")), ())
+                self.assertEqual(tuple(target.parent.glob("*.pdf")), ())
+                self.assertEqual(writer.last_format_install_receipts(), ())
+                candidate.write_bytes(b"new")
+                with writer.batch():
+                    writer.replace_format_file(
+                        book,
+                        "EPUB",
+                        candidate,
+                        expected_source_digest=expected,
+                        preserve_original=True,
+                    )
+                    writer.add_format_file(book, "PDF", pdf)
+                    self.assertEqual(writer.last_format_install_receipts(), ())
+                receipts = writer.last_format_install_receipts()
+                self.assertEqual([item.format for item in receipts], ["EPUB", "PDF"])
+                self.assertEqual(receipts[0].book_id, book)
+                self.assertEqual(receipts[0].destination, os.fspath(target))
+                self.assertEqual(receipts[0].size, 3)
+                self.assertEqual(receipts[0].sha256, expected)
+                self.assertEqual(receipts[1].sha256, hashlib.sha256(b"pdf").hexdigest())
+                self.assertEqual(target.read_bytes(), b"new")
+
+    def test_format_create_pins_source_even_without_expected_digest(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            candidate = base / "candidate.epub"
+            candidate.write_bytes(b"new")
+            db_path = create_library(base / "library")
+            with WritableCalibreDB(db_path) as writer:
+                book = writer.add_book("Book", ["Author"])
+                with (
+                    self.assertRaisesRegex(ValueError, "digest changed after planning"),
+                    writer.batch(),
+                ):
+                    writer.add_format_file(book, "EPUB", candidate)
+                    candidate.write_bytes(b"bad")
+                self.assertEqual(writer.last_format_install_receipts(), ())
+                self.assertEqual(
+                    tuple(Path(writer.book_dir_path(book)).glob("*.epub")), ()
+                )
 
     def test_replace_format_checks_expected_digest_and_source(self):
         import hashlib

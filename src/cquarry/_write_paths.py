@@ -656,6 +656,7 @@ class _PathsMixin:
         active ``batch()`` -- there the queue belongs to the batch's own
         exit.
         """
+        self._require_live_writer()
         if self._batch_depth:
             raise RuntimeError(
                 "flush_pending_file_operations owns the queue outside a "

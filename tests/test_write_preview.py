@@ -1,5 +1,6 @@
 """Batch previews use real setters without touching source bytes."""
 
+import hashlib
 import os
 import shutil
 import tempfile
@@ -115,6 +116,97 @@ class TestWritePreview(unittest.TestCase):
             self.assertEqual(op.destination, str(orphan))
             self.assertEqual(plan.books[self.one]["formats"].added, ("PDF",))
             self.assertEqual(self._snapshot(), before)
+
+    def test_native_pages_preview_reports_existing_and_new_rows(self):
+        with WritableCalibreDB(self.db_path) as writer:
+            writer.set_pages(self.one, 41, algorithm=1, format="EPUB", format_size=13)
+            writer.mark_for_pages_recount(self.one)
+            writer.conn.execute(
+                "DELETE FROM books_pages_link WHERE book = ?", (self.two,)
+            )
+            writer.conn.commit()
+            before = self._snapshot()
+            with writer.dry_run() as (preview, plan):
+                self.assertTrue(
+                    preview.set_pages(
+                        self.one, 41, algorithm=1, format="EPUB", format_size=13
+                    )
+                )
+                self.assertTrue(
+                    preview.set_pages(
+                        self.two, 22, algorithm=2, format="PDF", format_size=120
+                    )
+                )
+            old = {
+                "pages": 41,
+                "algorithm": 1,
+                "format": "EPUB",
+                "format_size": 13,
+                "needs_scan": 1,
+            }
+            new = dict(old, needs_scan=0)
+            self.assertEqual(plan.books[self.one]["native_pages"], FieldDiff(old, new))
+            added = {
+                "pages": 22,
+                "algorithm": 2,
+                "format": "PDF",
+                "format_size": 120,
+                "needs_scan": 0,
+            }
+            self.assertEqual(
+                plan.books[self.two]["native_pages"], FieldDiff(None, added)
+            )
+            self.assertEqual(plan.file_ops, ())
+            self.assertEqual(self._snapshot(), before)
+            with writer.batch():
+                writer.set_pages(
+                    self.one, 41, algorithm=1, format="EPUB", format_size=13
+                )
+                writer.set_pages(
+                    self.two, 22, algorithm=2, format="PDF", format_size=120
+                )
+            for book_id, expected in ((self.one, new), (self.two, added)):
+                row = writer.conn.execute(
+                    "SELECT pages, algorithm, format, format_size, needs_scan "
+                    "FROM books_pages_link WHERE book = ?",
+                    (book_id,),
+                ).fetchone()
+                self.assertEqual(dict(row), expected)
+            with writer.dry_run() as (preview, no_op):
+                self.assertFalse(
+                    preview.set_pages(
+                        self.one, 41, algorithm=1, format="EPUB", format_size=13
+                    )
+                )
+            self.assertEqual(no_op.books, {})
+
+    def test_native_pages_preview_refuses_missing_schema(self):
+        with WritableCalibreDB(self.db_path) as writer:
+            writer.conn.execute("DROP TABLE books_pages_link")
+            with (
+                self.assertRaisesRegex(ValueError, "predates books_pages_link"),
+                writer.dry_run() as (preview, _plan),
+            ):
+                preview.set_pages(self.one, 42)
+
+    def test_format_plan_carries_source_and_existing_target_expectations(self):
+        candidate = self.root / "candidate.epub"
+        candidate.write_bytes(b"reviewed copy")
+        expected_target = hashlib.sha256(self.seed.read_bytes()).hexdigest()
+        expected_source = hashlib.sha256(candidate.read_bytes()).hexdigest()
+        with WritableCalibreDB(self.db_path) as writer:
+            with writer.dry_run() as (preview, plan):
+                preview.replace_format_file(
+                    self.one,
+                    "EPUB",
+                    candidate,
+                    expected_digest=expected_target,
+                    expected_source_digest=expected_source,
+                )
+            self.assertEqual(len(plan.file_ops), 1)
+            self.assertEqual(plan.file_ops[0].source_sha256, expected_source)
+            self.assertEqual(plan.file_ops[0].expected_target_sha256, expected_target)
+            self.assertEqual(writer.last_format_install_receipts(), ())
 
     def test_refuses_uncheckpointed_wal_without_touching_it(self):
         with WritableCalibreDB(self.db_path) as writer:

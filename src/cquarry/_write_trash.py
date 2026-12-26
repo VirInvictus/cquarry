@@ -17,6 +17,7 @@ from cquarry._write_paths import (
     _reject_unsafe_format_parts,
     construct_book_path,
 )
+from cquarry._write_preview import FileOperation, _QueuedFileOperation
 from cquarry._write_tx import _normalize_pubdate
 from cquarry.helpers import (
     _book_directory,
@@ -356,7 +357,10 @@ class _TrashMixin:
                 os.makedirs(os.path.dirname(dest), exist_ok=True)
                 _place_stream(src, dest)
 
-            self._pending_post_commit.append(("book_fs_op", (book_id, fmt, _place)))
+            operation = _QueuedFileOperation(
+                _place, FileOperation("restore_format", book_id, src, dest, fmt)
+            )
+            self._pending_post_commit.append(("book_fs_op", (book_id, fmt, operation)))
 
             def _clean_entry(trash_dir=trash_dir, consumed=src):
                 # The trashed file was copied, not moved (the placement is
@@ -372,7 +376,11 @@ class _TrashMixin:
                     if not remaining or remaining == ["metadata.json"]:
                         os.rmdir(trash_dir)
 
-            self._pending_post_commit.append(("fs_op", _clean_entry))
+            cleanup = _QueuedFileOperation(
+                _clean_entry,
+                FileOperation("consume_format_trash", book_id, source=src, format=fmt),
+            )
+            self._pending_post_commit.append(("book_fs_op", (book_id, fmt, cleanup)))
         return True
 
     def move_book_from_trash(self, book_id: int) -> None:
@@ -555,9 +563,10 @@ class _TrashMixin:
                     shutil.rmtree(book_dir)
                 shutil.move(trash_dir, book_dir)
 
-            self._pending_post_commit.append(
-                ("book_fs_op", (book_id, None, _move_back))
+            operation = _QueuedFileOperation(
+                _move_back, FileOperation("restore_book", book_id, trash_dir, book_dir)
             )
+            self._pending_post_commit.append(("book_fs_op", (book_id, None, operation)))
 
     # Upstream's library-local trash directory (constants.py TRASH_DIR_NAME);
     # a plain shutil.move target, so stdlib-only trash is exact parity.

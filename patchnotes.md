@@ -1,3 +1,15 @@
+## v2.21.0 (2026-12-25): Verify format candidates and report write plans
+
+- Format installs capture the candidate's SHA-256 and verify the staged
+  bytes before publishing. Callers can pass the digest from their review
+  separately from the existing destination digest. Previews show both and
+  committed installs report their digest and format metadata (#300).
+- Native page-count previews report changes to counts, algorithm, format,
+  format size, and rescan state without touching the live catalogue (#292).
+- Catalogue backups reject directory targets before copying. Pending trash
+  restores report their book, source, and destination, and queue retries
+  require the live write handle (#287).
+
 ## v2.20.2 (2026-12-25): Preserve book files across relayout and trash operations
 
 - Title and author changes refuse occupied book directories before committing.
