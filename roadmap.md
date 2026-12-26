@@ -96,6 +96,7 @@ Standing rules for any lane, unchanged by the reopen:
 | Safe list_union template evaluation | Typed empty-separator errors, sentinel suppression and scalar boolean rendering; composite field/search/category regression coverage (#274, #290) | 2026-12-23 | v2.20.1 |
 | Preserve book files across relayout and trash operations | Refuse occupied book and trash directories, guard conflicting queued formats, and share preview preflight with apply (#279, #280, #302) | 2026-12-25 | v2.20.2 |
 | Verify format candidates and report write plans | Candidate digest verification and in-memory commit receipts, native page-count previews, and richer trash retry records (#287, #292, #300) | 2026-12-25 | v2.21.0 |
+| Correct search matching and catalogue read edge cases | Search parsing and validation, category and author matching, catalogue read errors, portable exports, and bulk path reads (#266, #267, #270, #273, #276, #277, #278, #281, #284, #285, #286) | 2026-12-25 | v2.21.1 |
 
 ## The parity program (defined 2026-09-29)
 

@@ -13,6 +13,7 @@ import sqlite3
 from collections.abc import Iterable
 from typing import Any
 
+from cquarry._db_hydration import _is_schema_error
 from cquarry._db_snapshot import _open_ro_with_snapshot
 from cquarry.annotations import (
     _COLLECTION_TYPE,
@@ -109,24 +110,30 @@ def _extract_folded_snippet(
     needle = _fold(query)
     if not needle or not text:
         return None
-    folded_chars: list[str] = []
-    orig_positions: list[int] = []
-    for idx, ch in enumerate(text):
-        f = _fold(ch)
-        if not f:
-            continue
-        for fc in f:
-            folded_chars.append(fc)
-            orig_positions.append(idx)
-    folded = "".join(folded_chars)
-    pos = folded.find(needle)
-    if pos < 0:
-        return None
-    orig_start = orig_positions[pos]
-    end_pos = min(pos + len(needle) - 1, len(orig_positions) - 1)
-    orig_end = orig_positions[end_pos] + 1
-    while orig_end < len(text) and not _fold(text[orig_end]):
-        orig_end += 1
+    if text.isascii():
+        orig_start = text.lower().find(needle)
+        if orig_start < 0:
+            return None
+        orig_end = orig_start + len(needle)
+    else:
+        folded_chars: list[str] = []
+        orig_positions: list[int] = []
+        for idx, ch in enumerate(text):
+            f = _fold(ch)
+            if not f:
+                continue
+            for fc in f:
+                folded_chars.append(fc)
+                orig_positions.append(idx)
+        folded = "".join(folded_chars)
+        pos = folded.find(needle)
+        if pos < 0:
+            return None
+        orig_start = orig_positions[pos]
+        end_pos = min(pos + len(needle) - 1, len(orig_positions) - 1)
+        orig_end = orig_positions[end_pos] + 1
+        while orig_end < len(text) and not _fold(text[orig_end]):
+            orig_end += 1
 
     radius = max(16, int(snippet_size) * 4)
     win_start = max(0, orig_start - radius)
@@ -302,7 +309,9 @@ class _AnnotationsMixin:
             table, col, unpipe = table_map[key]
             try:
                 rows = self.conn.execute(f"SELECT id, {col} FROM {table}").fetchall()
-            except sqlite3.OperationalError:
+            except sqlite3.OperationalError as exc:
+                if not _is_schema_error(exc):
+                    raise
                 return {}
             return {
                 int(r[0]): (unpipe_author(str(r[1])) if unpipe else str(r[1]))
@@ -317,7 +326,9 @@ class _AnnotationsMixin:
                 rows = self.conn.execute(
                     f"SELECT id, value FROM custom_column_{cid}"
                 ).fetchall()
-            except sqlite3.OperationalError:
+            except sqlite3.OperationalError as exc:
+                if not _is_schema_error(exc):
+                    raise
                 return {}
             return {int(r[0]): str(r[1]) for r in rows}
         return {}
@@ -427,7 +438,9 @@ class _AnnotationsMixin:
                 continue
             try:
                 rows = self.conn.execute(sql, (int(book_id),)).fetchall()
-            except sqlite3.OperationalError:
+            except sqlite3.OperationalError as exc:
+                if not _is_schema_error(exc):
+                    raise
                 continue
             matches = [
                 (
@@ -459,7 +472,9 @@ class _AnnotationsMixin:
                     f"WHERE l.book = ? ORDER BY c.value",
                     (int(book_id),),
                 ).fetchall()
-            except sqlite3.OperationalError:
+            except sqlite3.OperationalError as exc:
+                if not _is_schema_error(exc):
+                    raise
                 continue
             matches = [
                 (int(r[0]), str(r[1])) for r in rows if int(r[0]) in ids_with_notes
@@ -492,8 +507,9 @@ class _AnnotationsMixin:
                     ).fetchone()
                     if row and isinstance(row["name"], str) and row["name"].strip():
                         filename = row["name"].strip()
-                except sqlite3.OperationalError:
-                    pass
+                except sqlite3.OperationalError as exc:
+                    if not _is_schema_error(exc):
+                        raise
         mime: str | None = None
         if filename:
             mime, _ = mimetypes.guess_type(filename)
@@ -686,7 +702,9 @@ class _AnnotationsMixin:
         sql += " ORDER BY book, timestamp, id"
         try:
             cur.execute(sql, params)
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not _is_schema_error(exc):
+                raise
             return []
         out: list[dict[str, Any]] = []
         for row in cur.fetchall():
@@ -851,7 +869,9 @@ class _AnnotationsMixin:
             params.append(int(limit))
         try:
             cur.execute(sql, tuple(params))
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not _is_schema_error(exc):
+                raise
             return []
         return [dict(row) for row in cur.fetchall()]
 
@@ -878,7 +898,9 @@ class _AnnotationsMixin:
         sql += " ORDER BY book, name"
         try:
             cur.execute(sql, tuple(params))
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not _is_schema_error(exc):
+                raise
             return []
         return [dict(row) for row in cur.fetchall()]
 
@@ -912,7 +934,9 @@ class _AnnotationsMixin:
                 "AND format = ? AND user_type = ? AND user = ?",
                 (book_id, fmt, user_type, user),
             ).fetchone()
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not _is_schema_error(exc):
+                raise
             return None  # schema predates the table
         if row is None:
             return None
@@ -949,7 +973,9 @@ class _AnnotationsMixin:
         sql += " ORDER BY book, format"
         try:
             cur.execute(sql, params)
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not _is_schema_error(exc):
+                raise
             return []
         out: list[dict[str, Any]] = []
         for row in cur.fetchall():
@@ -1015,7 +1041,9 @@ class _AnnotationsMixin:
                 "FROM books_text WHERE book = ? AND upper(format) = upper(?)",
                 (book_id, fmt),
             ).fetchone()
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not _is_schema_error(exc):
+                raise
             return None  # sidecar lost its table mid-session: degrade
         return dict(row) if row is not None else None
 
@@ -1044,7 +1072,9 @@ class _AnnotationsMixin:
         sql += " ORDER BY book, format"
         try:
             rows = conn.execute(sql, params).fetchall()
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not _is_schema_error(exc):
+                raise
             return []
         return [dict(r) for r in rows]
 
@@ -1088,7 +1118,8 @@ class _AnnotationsMixin:
         With snippets, each matching format maps to an excerpt containing
         the marked match. The result is empty when the sidecar is absent.
         """
-        if not query:
+        q = _fold(query or "")
+        if not q:
             raise ValueError("query must not be empty")
         if snippets and snippet_size <= 0:
             raise ValueError("snippet_size must be positive")
@@ -1101,7 +1132,6 @@ class _AnnotationsMixin:
             sql += " WHERE upper(format) = upper(?)"
             params = (fmt,)
         sql += " ORDER BY book, format"
-        q = _fold(query)
         out: dict[int, set[str]] = {}
         excerpts: dict[int, dict[str, str]] = {}
         try:
@@ -1124,7 +1154,9 @@ class _AnnotationsMixin:
                             ] = excerpt
                     else:
                         out.setdefault(row["book"], set()).add(row["format"].upper())
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not _is_schema_error(exc):
+                raise
             return {}
         return excerpts if snippets else out
 
@@ -1150,8 +1182,10 @@ class _AnnotationsMixin:
                 for r in cur.fetchall():
                     if r[1]:
                         rows.setdefault(r[0], []).append(r[1])
-            except sqlite3.OperationalError:
-                pass  # schema predates the table
+            except sqlite3.OperationalError as exc:
+                if not _is_schema_error(exc):
+                    raise
+                # schema predates the table
             self._annotations_text_cache = {
                 book: "\n".join(parts) for book, parts in rows.items()
             }
@@ -1423,7 +1457,9 @@ class _AnnotationsMixin:
                 "SELECT DISTINCT user_type, user FROM annotations "
                 "ORDER BY user_type, user"
             ).fetchall()
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not _is_schema_error(exc):
+                raise
             return []
         return [(r["user_type"], r["user"]) for r in rows]
 
@@ -1437,7 +1473,9 @@ class _AnnotationsMixin:
                 "SELECT DISTINCT annot_type FROM annotations "
                 "WHERE annot_type IS NOT NULL ORDER BY annot_type"
             ).fetchall()
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not _is_schema_error(exc):
+                raise
             return []
         return [r["annot_type"] for r in rows]
 

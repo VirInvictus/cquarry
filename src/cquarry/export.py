@@ -116,7 +116,7 @@ def _export_component(
         # costs one byte, so the prefixed form re-fits inside the budget.
         value = "_" + value
         if byte_budget is not None:
-            value = _fit_bytes(value, byte_budget)
+            value = _fit_bytes(value, byte_budget).rstrip(" .")
     return value
 
 
@@ -212,6 +212,14 @@ def plan_export(
         parent_keys.update(parents)
         plan.append(ExportFile(book_id, target, Path(source) if source else None, data))
 
+    columns = list(db.get_custom_columns().values()) if "#" in template else []
+    labels = {col["label"].lower() for col in columns}
+    custom_keys = ["#" + col["label"] for col in columns]
+    custom_keys.extend(
+        f"#{col['label']}_index"
+        for col in columns
+        if col["datatype"] == "series" and f"{col['label'].lower()}_index" not in labels
+    )
     for book_id in dict.fromkeys(book_ids):
         book = db.get_book(book_id)
         if book is None:
@@ -221,14 +229,7 @@ def plan_export(
         # function ({#ifempty(#shelf,...)}) -- so the substring trigger
         # is the reference character itself, not the '{#' pair (issue
         # #213). Ordinary templates without a '#' hydrate nothing.
-        custom = (
-            {
-                "#" + col["label"]: db.field(book_id, "#" + col["label"])
-                for col in db.get_custom_columns().values()
-            }
-            if "#" in template
-            else {}
-        )
+        custom = {key: db.field(book_id, key) for key in custom_keys}
         raw_parts = [
             evaluate_template(part, book, custom)
             for part in _split_template_segments(template)
@@ -253,7 +254,7 @@ def plan_export(
         suffixes = [4]  # ".opf" and ".jpg"
         for fmt in book["formats"]:
             if wanted is None or fmt.upper() in wanted:
-                suffixes.append(len(fmt) + 1)
+                suffixes.append(len(fmt.lower().encode("utf-8")) + 1)
         if single_dir and extras:
             suffixes.append(len(" - data"))
         parts.append(

@@ -102,7 +102,10 @@ def db_uri_ro(path: str) -> str:
     and fails later with "no such table: books". quote() leaves '/' alone, so
     path separators survive.
     """
-    return f"file:{quote(path)}?mode=ro"
+    # A leading double slash is a filesystem spelling. Percent-encode
+    # its first slash so SQLite does not interpret the path as an authority.
+    encoded = "%2F" + quote(path[1:]) if path.startswith("//") else quote(path)
+    return f"file:{encoded}?mode=ro"
 
 
 # Calibre's quote pairs: a title wrapped in a matching pair loses both

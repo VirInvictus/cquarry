@@ -782,6 +782,7 @@ def check_library_disk(
                     "metadata.db-journal",
                     "metadata.db-wal",
                     "metadata.db-shm",
+                    "full-text-search.db-journal",
                     "full-text-search.db-wal",
                     "full-text-search.db-shm",
                 )

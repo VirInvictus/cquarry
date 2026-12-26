@@ -11,7 +11,7 @@ import shutil
 import sqlite3
 import stat
 import unicodedata
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -57,7 +57,7 @@ def _trash_opf_summary(opf_path: str) -> tuple[str | None, str | None]:
             meta = parse_opf(stream.read())
     except OSError, ValueError:
         return None, None
-    authors = [unpipe_author(a) for a in meta["authors"]]
+    authors = [unpipe_author(a).strip() for a in meta["authors"]]
     title = (meta["title"] or "").strip() or None
     return title, (" & ".join(a for a in authors if a) or None)
 
@@ -89,6 +89,15 @@ def _trash_json_summary(json_path: str) -> tuple[str | None, str | None]:
     elif isinstance(raw_authors, str) and raw_authors.strip():
         author = unpipe_author(raw_authors.strip())
     return title, author
+
+
+def _usable_format_code(fmt: object) -> bool:
+    return (
+        isinstance(fmt, str)
+        and bool(fmt.strip())
+        and not fmt.rstrip().endswith(".")
+        and is_safe_file_name(fmt)
+    )
 
 
 def _is_schema_error(exc: sqlite3.OperationalError) -> bool:
@@ -159,6 +168,7 @@ def _list_trash_entries(db_path: str, conn: sqlite3.Connection) -> list[dict[str
                     fn
                     for fn in os.listdir(entry_path)
                     if os.path.isfile(os.path.join(entry_path, fn))
+                    and not os.path.islink(os.path.join(entry_path, fn))
                 ]
             except OSError:
                 top_files = []
@@ -169,11 +179,11 @@ def _list_trash_entries(db_path: str, conn: sqlite3.Connection) -> list[dict[str
             formats: list[str] = []
             if label == "book":
                 opf_path = os.path.join(entry_path, "metadata.opf")
-                if os.path.isfile(opf_path):
+                if "metadata.opf" in top_files:
                     title, author = _trash_opf_summary(opf_path)
                 if title is None and author is None:
                     meta_json = os.path.join(entry_path, "metadata.json")
-                    if os.path.isfile(meta_json):
+                    if "metadata.json" in top_files:
                         title, author = _trash_json_summary(meta_json)
                 fmt_set: set[str] = set()
                 for fn in top_files:
@@ -187,11 +197,11 @@ def _list_trash_entries(db_path: str, conn: sqlite3.Connection) -> list[dict[str
                 restorable = (
                     isinstance(book_id, int)
                     and book_id not in live_books
-                    and os.path.isfile(opf_path)
+                    and "metadata.opf" in top_files
                 )
             else:
                 meta_json = os.path.join(entry_path, "metadata.json")
-                if os.path.isfile(meta_json):
+                if "metadata.json" in top_files:
                     title, author = _trash_json_summary(meta_json)
                 if (
                     isinstance(book_id, int)
@@ -386,7 +396,7 @@ class _HydrationMixin:
             # the old falsy carve-out let a hand-written '' row into
             # formats and its size into the sum, hiding the book from
             # find_formatless().
-            if not isinstance(form, str) or not is_safe_file_name(f"x.{form}"):
+            if not _usable_format_code(form):
                 continue
             fmap.setdefault(book_id, []).append(form)
             if size is not None:
@@ -573,17 +583,12 @@ class _HydrationMixin:
                 ).fetchall()
             ]
 
-        def _kept(row):
-            # No falsy carve-out (issue #189): '' is not a safe file name.
-            return isinstance(row["format"], str) and is_safe_file_name(
-                f"x.{row['format']}"
-            )
-
-        b["formats"] = [r["format"] for r in fmt_rows if _kept(r)]
+        kept_formats = [r for r in fmt_rows if _usable_format_code(r["format"])]
+        b["formats"] = [r["format"] for r in kept_formats]
         kept_sizes = [
             r["uncompressed_size"]
-            for r in fmt_rows
-            if _kept(r) and r["uncompressed_size"] is not None
+            for r in kept_formats
+            if r["uncompressed_size"] is not None
         ]
         b["size"] = sum(kept_sizes) if kept_sizes else None
         try:
@@ -791,10 +796,13 @@ class _HydrationMixin:
                     " FROM data d JOIN books b ON b.id = d.book"
                 ).fetchall()
             built: dict[int, dict[str, dict[str, Any]]] = {}
+            unresolved: set[int] = set()
             dir_memo: dict[str, str] = {}
             for row in rows:
                 fmt = row["fmt"]
-                if not fmt:
+                if not _usable_format_code(fmt):
+                    if isinstance(fmt, str) and fmt.strip():
+                        unresolved.add(row["book"])
                     continue
                 try:
                     memo = dir_memo.get(row["book_path"])
@@ -804,6 +812,7 @@ class _HydrationMixin:
                         )
                     path = _format_file_path(memo, row["name"], fmt)
                 except ValueError:
+                    unresolved.add(row["book"])
                     continue
                 built.setdefault(row["book"], {})[fmt.upper()] = {
                     "path": path,
@@ -811,6 +820,7 @@ class _HydrationMixin:
                     "name": row["name"],
                 }
             self._format_rows_cache = built
+            self._unresolved_format_books = unresolved
         if book_ids is None:
             return dict(self._format_rows_cache)
         wanted = set(book_ids)
@@ -1377,7 +1387,7 @@ class _HydrationMixin:
     def export_rows(
         self,
         *,
-        ids: set[int] | None = None,
+        ids: Iterable[int] | None = None,
         include_custom: bool = True,
         include_comments: bool = False,
         include_composites: bool = False,
@@ -1419,10 +1429,18 @@ class _HydrationMixin:
             else []
         )
         comments_map = self.get_comments() if include_comments else {}
+        wanted = set(ids) if ids is not None else None
+        rows = [
+            row for row in self.get_all_books() if wanted is None or row["id"] in wanted
+        ]
+        formats = (
+            self.get_formats_bulk([row["id"] for row in rows])
+            if include_paths and rows
+            else {}
+        )
+        root = os.path.dirname(os.path.abspath(self.db_path))
         out: list[dict[str, Any]] = []
-        for b in self.get_all_books():
-            if ids is not None and b["id"] not in ids:
-                continue
+        for b in rows:
             bid = b["id"]
             row = dict(b)
             if include_comments:
@@ -1441,16 +1459,22 @@ class _HydrationMixin:
                     label = meta.get("label") or ""
                     row["#" + label] = self.field(bid, "#" + label)
             if include_paths:
-                try:
-                    row["cover_path"] = self.get_cover_path(bid)
-                except ValueError:
-                    row["cover_path"] = None
-                try:
-                    row["format_paths"] = {
-                        fmt: info["path"] for fmt, info in self.get_formats(bid).items()
+                row["cover_path"] = None
+                if b["path"]:
+                    try:
+                        cover = _book_file(root, b["path"], "cover.jpg")
+                    except ValueError:
+                        pass
+                    else:
+                        if os.path.exists(cover):
+                            row["cover_path"] = cover
+                row["format_paths"] = (
+                    {}
+                    if bid in self._unresolved_format_books
+                    else {
+                        fmt: info["path"] for fmt, info in formats.get(bid, {}).items()
                     }
-                except ValueError:
-                    row["format_paths"] = {}
+                )
             out.append(row)
         return out
 
@@ -1896,9 +1920,12 @@ class _HydrationMixin:
             # The undefined-date sentinel sorts as dateless (the search
             # engine already treats it that way), not as a real early date.
             if (
-                row_key in ("pubdate", "timestamp", "last_modified")
+                row_key in ("pubdate", "timestamp", "last_modified", "uuid")
                 and isinstance(val, str)
-                and val.startswith(SENTINEL_DATE_PREFIXES)
+                and (
+                    not val.strip()
+                    or (row_key != "uuid" and val.startswith(SENTINEL_DATE_PREFIXES))
+                )
             ):
                 return None
             if row_key in ("title", "title_sort", "author_sort", "publisher", "series"):

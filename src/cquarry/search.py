@@ -264,6 +264,9 @@ _LANG_MAP: dict[str, str] = {
 }
 
 
+_EMPTY_EXPRESSION = "id:true and not id:true"
+
+
 class ParseException(Exception):
     """Raised for malformed search expressions."""
 
@@ -320,7 +323,7 @@ class CompiledQuery:
             return NotImplemented
         self._same_engine(other)
         if self._tree == "EMPTY" or other._tree == "EMPTY":
-            tree, expr = "EMPTY", ""
+            tree, expr = "EMPTY", _EMPTY_EXPRESSION
         elif self._tree is None:
             tree, expr = other._tree, other.expression
         elif other._tree is None:
@@ -375,7 +378,7 @@ class CompiledQuery:
         review). The introspection metadata stays the operand's (the
         swept locations still decide matching)."""
         if self._tree is None:
-            tree, expr = "EMPTY", ""
+            tree, expr = "EMPTY", _EMPTY_EXPRESSION
         elif self._tree == "EMPTY":
             tree, expr = None, ""
         else:
@@ -599,6 +602,10 @@ class _Parser:
                 or suffix.endswith("=")
                 or suffix.endswith(":")
                 or suffix in _QUOTED_OPERATOR_SUFFIXES
+                or (
+                    _ALIASES.get(loc, loc) == "identifiers"
+                    and suffix.partition(":")[2] in {"~", "^", "\\", "=.", "=.."}
+                )
             ):
                 suffix += self._token(advance=True)
             return ["token", loc, suffix]
@@ -610,7 +617,7 @@ class _Parser:
 # ============================================================================
 
 
-_UNBOUNDED_QUANT = re.compile(r"\*|\+|\{\d+,\}")
+_UNBOUNDED_QUANT = re.compile(r"[*+]|\{\d*,\}")
 
 
 def _skip_regex_class(pattern: str, i: int, n: int) -> int:
@@ -631,120 +638,76 @@ def _skip_regex_class(pattern: str, i: int, n: int) -> int:
     return i + 1
 
 
+_REGEX_FLAGS = re.compile(r"\(\?(?P<on>[aiLmsux]*)(?:-(?P<off>[imsx]+))?(?P<end>[:)])")
+
+
+@dataclass
+class _RegexGroup:
+    verbose: bool
+    has_repeat: bool = False
+    has_alternation: bool = False
+
+
 def _regex_has_nested_unbounded_quantifier(pattern: str) -> bool:
-    """The safe_regex screen (issue #169): True when an unbounded
-    quantifier is applied to a group whose own body contains an unbounded
-    quantifier -- the textbook catastrophic-backtracking shape
-    (``(a+)+``, ``(a|b*)+``, ``(x+y)+``) -- or, since issue #249, whose
-    body carries a top-level alternation (``(a|a)+``: the repeated group
-    can re-split the same text two ways, which backtracks exponentially
-    even with every quantifier bounded). A scanner, not a regex: it
-    walks the pattern honoring ``\\`` escapes and ``[...]`` classes
-    (including ``]`` in first position and ``(?#...)`` comments), so
-    quantifier characters inside a class or comment never count and
-    escaped metacharacters never lie. A heuristic, not a proof: it stops
-    the textbook shapes, which is what the flag promises (a real deadline
-    is impossible while the match holds the GIL)."""
-    n = len(pattern)
+    """Conservatively screen repeated groups with repeats or alternatives."""
+    end = len(pattern)
+    stack = [_RegexGroup(verbose=False)]
 
-    def unbounded_at(at: int) -> bool:
-        if at >= n:
-            return False
-        if pattern[at] in "*+":
-            return True
-        if pattern[at] == "{":
-            return _UNBOUNDED_QUANT.match(pattern, at) is not None
-        return False
+    def skip_inline_comment(index: int) -> int:
+        index += 3
+        while index < end and pattern[index] != ")":
+            index += 2 if pattern[index] == "\\" else 1
+        return index + 1
 
-    def body_has_unbounded(body: str) -> bool:
-        i = 0
-        length = len(body)
-        while i < length:
-            c = body[i]
-            if c == "\\":
-                i += 2
-                continue
-            if c == "[":
-                i = _skip_regex_class(body, i + 1, length)
-                continue
-            if body[i : i + 3] == "(?#":
-                # Comments are inert here too (issue #249): the outer
-                # close re-scans this body text, and a quantifier inside
-                # a comment must not count.
-                i += 3
-                while i < length:
-                    if body[i] == "\\":
-                        i += 2
-                        continue
-                    if body[i] == ")":
-                        break
-                    i += 1
-                i += 1
-                continue
-            if unbounded_at(i):
-                return True
-            i += 1
-        return False
+    def skip_ignored(index: int) -> int:
+        while index < end:
+            if pattern.startswith("(?#", index):
+                index = skip_inline_comment(index)
+            elif stack[-1].verbose and pattern[index] in " \t\n\r\v\f":
+                index += 1
+            elif stack[-1].verbose and pattern[index] == "#":
+                newline = pattern.find("\n", index + 1)
+                index = end if newline == -1 else newline + 1
+            else:
+                break
+        return index
 
-    stack: list[int] = []
-    nested: list[bool] = [
-        False
-    ]  # parallel to stack: does this level's body carry an unbounded quantifier
-    alternated: list[bool] = [
-        False
-    ]  # parallel to stack: top-level ``|`` at this level (issue #249)
     i = 0
-    while i < n:
-        c = pattern[i]
-        if c == "\\":
+    while (i := skip_ignored(i)) < end:
+        ch = pattern[i]
+        if ch == "\\":
             i += 2
             continue
-        if c == "[":
-            i = _skip_regex_class(pattern, i + 1, n)
+        if ch == "[":
+            i = _skip_regex_class(pattern, i + 1, end)
             continue
-        if c == "(" and pattern[i : i + 3] == "(?#":
-            # Inline comment (issue #249): everything through its closing
-            # paren is inert text (an escaped ``)`` does not close it),
-            # so quantifier characters inside never count.
-            i += 3
-            while i < n:
-                if pattern[i] == "\\":
-                    i += 2
+        if ch == "(":
+            verbose = stack[-1].verbose
+            flags = _REGEX_FLAGS.match(pattern, i)
+            if flags is not None:
+                verbose = (verbose or "x" in flags["on"]) and "x" not in (
+                    flags["off"] or ""
+                )
+                i = flags.end()
+                if flags["end"] == ")":
+                    stack[-1].verbose = verbose
                     continue
-                if pattern[i] == ")":
-                    break
+            else:
                 i += 1
-            i += 1
+            stack.append(_RegexGroup(verbose))
             continue
-        if c == "(":
-            # (?: (?P<name> and friends: the group body starts after the marker
-            marker = re.match(r"\((?:\?:|\?P<[^>]*>|\?<[^>]*>)?", pattern[i:])
-            stack.append(i)
-            nested.append(False)
-            alternated.append(False)
-            i += len(marker.group(0)) if marker else 1
-            continue
-        if c == ")":
-            if stack:
-                start = stack.pop()
-                has = nested.pop()
-                has_alt = alternated.pop()
-                quantified = unbounded_at(i + 1)
-                if quantified and (
-                    has or has_alt or body_has_unbounded(pattern[start + 1 : i])
-                ):
-                    return True
-                if (has or quantified) and nested:
-                    nested[-1] = True
-            i += 1
-            continue
-        if c == "|":
-            if stack:
-                alternated[-1] = True
-            i += 1
-            continue
-        if unbounded_at(i) and nested:
-            nested[-1] = True
+        if ch == ")" and len(stack) > 1:
+            group = stack.pop()
+            following = skip_ignored(i + 1)
+            repeat = _UNBOUNDED_QUANT.match(pattern, following) is not None
+            if repeat and (group.has_repeat or group.has_alternation):
+                return True
+            stack[-1].has_repeat |= group.has_repeat or repeat
+            stack[-1].has_alternation |= group.has_alternation
+        elif ch == "|":
+            stack[-1].has_alternation = True
+        elif _UNBOUNDED_QUANT.match(pattern, i):
+            stack[-1].has_repeat = True
         i += 1
     return False
 
@@ -788,6 +751,22 @@ def _matchkind(query: str) -> tuple[int, str]:
             kind = ACCENT
             query = query[1:]
     return kind, query
+
+
+_AUTHOR_COMMA_WHITESPACE = re.compile(r"\s*,\s*")
+
+
+def _exact_author_value(name: str) -> str:
+    # Calibre sorts and stores comma-bearing names with both bare and
+    # space-delimited separators. Keep the comma and ignore its padding.
+    return _AUTHOR_COMMA_WHITESPACE.sub(",", name)
+
+
+def _identifier_pair(location: str, query: str) -> tuple[str, str]:
+    if location == "isbn":
+        return "=isbn", query.strip()
+    key, sep, value = query.partition(":")
+    return (key.strip(), value.strip()) if sep else ("", key.strip())
 
 
 def _match_equals_folded(
@@ -1334,10 +1313,9 @@ class SearchEngine:
         hierarchical) are covered by construction."""
         if self._safe_regex and _regex_has_nested_unbounded_quantifier(query):
             raise ParseException(
-                "Unsafe regex rejected by safe_regex: an unbounded "
-                "quantifier nested inside another unbounded quantifier can "
-                "run unbounded (the match holds the GIL, so no timeout is "
-                "possible). Rephrase the pattern or drop safe_regex."
+                "Unsafe regex rejected by safe_regex: an unbounded group "
+                "contains another unbounded repeat or an alternation. "
+                "Use a simpler pattern."
             )
 
     def compile(self, expr: str) -> CompiledQuery:
@@ -1492,19 +1470,7 @@ class SearchEngine:
                     return
 
                 if datatype == DT_IDENTIFIERS:
-                    q_ident = "=isbn:" + raw_query if original == "isbn" else raw_query
-                    if ":" in q_ident:
-                        keyq_raw, _, valq_raw = q_ident.partition(":")
-                        keyq_kind, keyq = _matchkind(keyq_raw.strip())
-                        if keyq_kind == REGEXP:
-                            self._screen_regex(keyq)
-                            _compiled_regex(keyq)
-                    else:
-                        valq_raw = q_ident
-                    valq_kind, valq = _matchkind(valq_raw.strip())
-                    if valq_kind == REGEXP:
-                        self._screen_regex(valq)
-                        _compiled_regex(valq)
+                    self._validate_identifier_regexes(original, raw_query)
                     return
 
                 if datatype == DT_BOOL:
@@ -1554,30 +1520,7 @@ class SearchEngine:
         )
 
     def search(self, expr: str, *, candidates: Iterable[int] | None = None) -> set[int]:
-        if candidates is not None:
-            return self.compile(expr).evaluate(candidates)
-        expr = (expr or "").strip()
-        all_ids = self.provider.all_ids()
-        if not expr:
-            return set(all_ids)
-        if self._safe_regex:
-            # The flag must run compile()'s validators before any book
-            # is touched (issue #169); since #260 the compiled query is
-            # the evaluation too -- the old shape compiled, discarded
-            # the result, and re-parsed the same expression.
-            return self.compile(expr).evaluate(all_ids)
-        try:
-            tree = _Parser(self.locations).parse(expr)
-            return self._evaluate(tree, set(all_ids), set())
-        except RuntimeError as e:
-            # Grammar-valid adversarial queries (400-deep nesting, 5000-term
-            # chains) surface as RecursionError from the recursive-descent
-            # parser and the candidate-set evaluator; a raw RuntimeError is
-            # not API. Upstream converts exactly this at its parse site
-            # (search_query_parser.py: catch RuntimeError -> ParseException).
-            raise ParseException(
-                f"Failed to parse query, recursion limit reached: {expr!r}"
-            ) from e
+        return self.compile(expr).evaluate(candidates)
 
     # -- boolean evaluation with candidate-set semantics --
     def _evaluate(self, node, candidates: set[int], seen: set[str]) -> set[int]:
@@ -1771,6 +1714,24 @@ class SearchEngine:
                 for b in candidates
                 if any(v.strip() for v in self._values(b, location)) == want
             }
+        if location == "authors" and kind == EQUALS:
+            q = _exact_author_value(q)
+            folded = _fold(q)
+            sep = self.hierarchy_separator(location)
+            return {
+                book
+                for book in candidates
+                if _match_text(
+                    q,
+                    [
+                        _exact_author_value(name)
+                        for name in self._values(book, location)
+                    ],
+                    kind,
+                    folded_query=folded,
+                    sep=sep,
+                )
+            }
         matcher = _match_hier if datatype == DT_HIER else _match_text
         folded = _fold(q) if kind != REGEXP else None
         # The location's hierarchy separator (issue #147): the level
@@ -1845,15 +1806,8 @@ class SearchEngine:
         # Mirrors Calibre's keypair_search. `isbn:X` is shorthand for an exact
         # `identifiers:=isbn:X` lookup. A bare `identifiers:foo` (no colon)
         # matches identifier *values*; use `identifiers:type:true` for presence.
-        if original == "isbn":
-            query = "=isbn:" + query
-        if ":" in query:
-            keyq_raw, _, valq_raw = query.partition(":")
-            keyq_kind, keyq = _matchkind(keyq_raw.strip())
-        else:
-            keyq, keyq_kind = "", CONTAINS
-            valq_raw = query
-        valq_raw = valq_raw.strip()
+        keyq_raw, valq_raw = _identifier_pair(original, query)
+        keyq_kind, keyq = _matchkind(keyq_raw)
         valq_kind, valq = _matchkind(valq_raw)
         folded_key = _fold(keyq) if keyq_kind != REGEXP else None
         folded_value = _fold(valq) if valq_kind != REGEXP else None
@@ -2082,6 +2036,13 @@ class SearchEngine:
             return not can_skip or query[:2] not in ("#=", "#<", "#>", "#!")
         return not can_skip
 
+    def _validate_identifier_regexes(self, location: str, query: str) -> None:
+        for operand in _identifier_pair(location, query):
+            kind, pattern = _matchkind(operand)
+            if kind == REGEXP:
+                self._screen_regex(pattern)
+                _compiled_regex(pattern)
+
     def _screen_tree_regexes(self, tree: Any) -> None:
         """Screen every REGEXP operand of one parsed tree (issue #235).
 
@@ -2101,9 +2062,13 @@ class SearchEngine:
         if op == "not":
             self._screen_tree_regexes(tree[1])
             return
-        kind, q = _matchkind(tree[2] or "")
-        if kind == REGEXP:
-            self._screen_regex(q)
+        _, location, query = tree
+        if self._canonical(location) == "identifiers":
+            self._validate_identifier_regexes(location, query or "")
+        else:
+            kind, pattern = _matchkind(query or "")
+            if kind == REGEXP:
+                self._screen_regex(pattern)
 
     def _evaluate_reference(
         self, expr: str, candidates: set[int], seen: set[str]
