@@ -1,3 +1,23 @@
+## v2.21.1 (2026-12-25): Correct search matching and catalogue read edge cases
+
+- Exact author searches treat padding around a stored comma consistently.
+  Quoted identifier operands keep their operators, all search operands
+  are validated before matching, and an empty compiled result has a
+  distinct expression that can be evaluated again (#266, #278).
+- Regex screening distinguishes sequential repeats, respects verbose
+  syntax, and applies to identifier operands in stored references.
+  User-category membership shares the engine's exact comparisons.
+  Restricted identifier categories check spellings library-wide
+  before emitting search expressions (#267, #273, #277, #281).
+- Catalogue reads skip blank format codes, sort missing dates and UUIDs
+  last, reject queries that fold to empty text, and surface SQLite lock
+  and I/O errors on open readers. Read-only path handling accepts
+  double-slash paths, ignores FTS journals in parity audits, and avoids
+  reading symlinked trash metadata (#270, #284, #285).
+- Export templates include custom series indices and respect filename
+  byte limits. Flat exports load format paths in bulk, and ASCII
+  excerpts skip building a character map (#276, #286).
+
 ## v2.21.0 (2026-12-25): Verify format candidates and report write plans
 
 - Format installs capture the candidate's SHA-256 and verify the staged

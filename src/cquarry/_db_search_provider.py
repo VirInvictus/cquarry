@@ -12,6 +12,7 @@ from datetime import datetime
 from typing import Any
 from warnings import deprecated
 
+from cquarry._db_hydration import _is_schema_error
 from cquarry.helpers import (
     DEFAULT_HIERARCHY_SEPARATOR,
     hierarchy_separators_from_pref,
@@ -197,7 +198,9 @@ class _SearchProviderMixin:
             select += ", " + ", ".join(extra)
         try:
             cur.execute(select + " FROM custom_columns")
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not _is_schema_error(exc):
+                raise
             return {}
         out: dict[str, dict[str, Any]] = {}
         for row in cur.fetchall():
@@ -314,6 +317,8 @@ class _SearchProviderMixin:
                 results[row["book"]] = row["value"]
             return results
         except sqlite3.OperationalError as e:
+            if not _is_schema_error(e):
+                raise
             print(
                 f"Warning: could not read custom column '{col_name}': {e}",
                 file=sys.stderr,
@@ -333,7 +338,9 @@ class _SearchProviderMixin:
         try:
             cur.execute("SELECT val FROM preferences WHERE key = 'virtual_libraries'")
             row = cur.fetchone()
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not _is_schema_error(exc):
+                raise
             row = None  # schema predates the table
         decoded: Any = None
         if row and isinstance(row["val"], str) and row["val"].strip():
@@ -354,7 +361,9 @@ class _SearchProviderMixin:
         try:
             cur.execute("SELECT val FROM preferences WHERE key = 'saved_searches'")
             row = cur.fetchone()
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not _is_schema_error(exc):
+                raise
             return {}  # schema predates the table
         decoded: Any = None
         if row and isinstance(row["val"], str) and row["val"].strip():
@@ -381,7 +390,9 @@ class _SearchProviderMixin:
             try:
                 cur.execute("SELECT val FROM preferences WHERE key = ?", (key,))
                 row = cur.fetchone()
-            except sqlite3.OperationalError:
+            except sqlite3.OperationalError as exc:
+                if not _is_schema_error(exc):
+                    raise
                 return None
             if not row:
                 return None
@@ -566,8 +577,10 @@ class _SearchProviderMixin:
                         except json.JSONDecodeError:
                             pass
                     prefs[row["key"]] = raw
-            except sqlite3.OperationalError:
-                pass  # schema predates the table
+            except sqlite3.OperationalError as exc:
+                if not _is_schema_error(exc):
+                    raise
+                # schema predates the table
             self._prefs_cache = prefs
         return self._prefs_cache
 
@@ -780,66 +793,49 @@ class _SearchProviderMixin:
         ``{category: [[value, location], ...]}`` naming only the members the
         book actually holds.
 
-        Members are probed exactly like the ``@Name`` search location
-        (upstream's rule): an exact match of the stored member value on the
-        member's own location, via the same :meth:`field` path the engine
-        uses, so the answers agree with ``@Name:Category`` by construction.
-        Members whose location cannot be evaluated match nothing rather than
-        erroring: composite columns (the §7 GPM boundary -- upstream
-        evaluates them through its template engine) and unknown locations
-        both fall out of ``field()`` as no match, the same way unknown
-        ``@Names`` match nothing in search. Scalar members compare with
-        ``==`` and list members with membership, mirroring upstream; a
-        rating member written as the string ``"4"`` therefore does not match
-        the 4.0-star float ``field()`` yields, which is upstream's own
-        string-vs-number behavior. ``book_ids=None`` means every book.
+        Location aliases and exact text comparisons use the search engine's
+        rules. Unknown, composite, and invalid member lookups yield no matches.
+        ``book_ids=None`` means every book.
         """
-        user_cats = {
-            name: [
-                member
-                for member in members
-                if isinstance(member, (list, tuple))
-                and len(member) >= 2
-                and isinstance(member[1], str)
-            ]
-            if isinstance(members, list)
-            else []
-            for name, members in self.get_user_categories().items()
+        categories = self.get_user_categories()
+        ids = set(self._get_all_book_ids() if book_ids is None else book_ids)
+        if not ids:
+            return {}
+        output = {book_id: {name: [] for name in categories} for book_id in ids}
+        if not categories:
+            return output
+        engine = SearchEngine(self)
+        composites = {
+            "#" + col["label"].lower()
+            for col in self.get_custom_columns().values()
+            if col["datatype"] == "composite"
         }
-        ids = self._get_all_book_ids() if book_ids is None else book_ids
-        # One field() sweep per distinct member location (1.30.0, issue
-        # #36): the old triple loop called field() per book x category x
-        # member, re-reading the same location for every category sharing
-        # it. Same answers; the per-location maps are read-only here.
-        member_locations = sorted(
-            {member[1] for members in user_cats.values() for member in members}
-        )
-        ids_list = list(ids)
-        values_by_loc: dict[str, dict[int, Any]] = {}
-        for location in member_locations:
-            location_values: dict[int, Any] = {}
-            for book_id in ids_list:
-                try:
-                    location_values[book_id] = self.field(book_id, location)
-                except sqlite3.OperationalError, ValueError:
-                    location_values[book_id] = None
-            values_by_loc[location] = location_values
-        out: dict[int, dict[str, list[list[str]]]] = {}
-        for book_id in ids_list:
-            per_book: dict[str, list[list[str]]] = {}
-            for ucat, members in user_cats.items():
-                held: list[list[str]] = []
-                for member in members:
-                    name, location = member[0], member[1]
-                    value = values_by_loc[location].get(book_id)
-                    if isinstance(value, (list, tuple)):
-                        if name in value:
-                            held.append([name, location])
-                    elif name == value:
-                        held.append([name, location])
-                per_book[ucat] = held
-            out[book_id] = per_book
-        return out
+        matches_by_member: dict[tuple[str, str], set[int]] = {}
+        for name, members in categories.items():
+            if not isinstance(members, list):
+                continue
+            for member in members:
+                if (
+                    not isinstance(member, (list, tuple))
+                    or len(member) < 2
+                    or not isinstance(member[1], str)
+                ):
+                    continue
+                value, location = str(member[0]), member[1]
+                canonical = engine._canonical(location)
+                if canonical in composites or engine._datatype(canonical) is None:
+                    continue
+                key = (value, canonical)
+                if key not in matches_by_member:
+                    try:
+                        matches_by_member[key] = engine._get_matches(
+                            canonical, "=" + value, ids, set()
+                        )
+                    except ParseException:
+                        matches_by_member[key] = set()
+                for book_id in matches_by_member[key]:
+                    output[book_id][name].append([member[0], location])
+        return output
 
     def all_ids(self) -> set[int]:
         """MetadataProvider hook: every book id in the library."""
@@ -884,7 +880,9 @@ class _SearchProviderMixin:
                         row["book"]: row["text"] or ""
                         for row in self.conn.execute("SELECT book, text FROM comments")
                     }
-                except sqlite3.OperationalError:
+                except sqlite3.OperationalError as exc:
+                    if not _is_schema_error(exc):
+                        raise
                     self._comments_cache = {}  # schema predates the table
             return self._comments_cache.get(book_id, "")
 
@@ -1041,7 +1039,9 @@ class _SearchProviderMixin:
                 if row["clink"]:
                     out[row["book"]] = row["clink"]
             return out
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not _is_schema_error(exc):
+                raise
             return {}
 
     def _custom_comments_value_one(self, book_id: int, col: dict[str, Any]) -> Any:
@@ -1054,7 +1054,9 @@ class _SearchProviderMixin:
             row = self.conn.execute(
                 f"SELECT value FROM custom_column_{cid} WHERE book = ?", (book_id,)
             ).fetchone()
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not _is_schema_error(exc):
+                raise
             return None
         return row["value"] if row else None
 
@@ -1140,14 +1142,16 @@ class _SearchProviderMixin:
                             f"SELECT book, value FROM custom_column_{cid}"
                         )
                     }
-                except sqlite3.OperationalError:
+                except sqlite3.OperationalError as exc:
+                    if not _is_schema_error(exc):
+                        raise
                     self._custom_val_cache[location] = {}  # storage predates it
             return self._custom_val_cache[location].get(book_id)
 
         if location not in self._custom_val_cache:
             try:
                 self._custom_val_cache[location] = self.load_custom_column(col["name"])
-            except ValueError, sqlite3.OperationalError:
+            except ValueError:
                 self._custom_val_cache[location] = {}
         val = self._custom_val_cache[location].get(book_id)
         if val is None:

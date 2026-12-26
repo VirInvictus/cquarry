@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 2.21.0
+**Version:** 2.21.1
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -85,6 +85,16 @@ For `token` nodes, the evaluator dispatches to a type-specific matcher based on 
 **Grouped search terms.** Calibre's `preferences.grouped_search_terms` maps a group name to member search locations; the engine resolves `GroupName:query` (and `@GroupName:query`) as the union over members, each evaluated without further group recursion; nesting is a `ParseException`. `GroupName:false` matches books where no member matches (upstream's inversion). Real field names always win over same-named groups.
 
 **User categories.** Calibre's `preferences.user_categories` defines tag-browser pseudo-categories; `@Name:query` (cquarry ≥ 1.6) mirrors upstream's `get_user_category_matches`: a category matches the books holding any member value, probed as an exact (`=`) match on the member's own location (e.g. `tags`, `authors`, `publisher`, `#label`). A leading `.` (`@Name:.query`) includes subcategories (`Name.`-prefixed); `false` inverts; any other query text is ignored exactly as upstream (the GUI always writes `@Name:true`); queries shorter than two characters match nothing. Groups and real fields win over same-named categories; unknown `@Names` match nothing (never an `all:` text sweep).
+
+**Search and category reads (cquarry ≥ 2.21.1).** Exact author searches
+ignore spacing around a comma while preserving the author's display
+punctuation. Identifier operators bind to quoted values. Search
+validates all operands before filtering candidates, and the expression
+of a compiled empty result evaluates back to an empty result. The
+inverse user-category map uses the same comparison rules for built-in
+and supported custom fields. Identifier category expressions are omitted
+when their spelling shares a fold with another key anywhere in the
+library.
 
 **Annotation search.** The `annotations` location exposes each book's concatenated annotation `searchable_text`; presence keywords (`true`/`false`) and all text match kinds work against it. Bare terms (`all`) never sweep annotation text, mirroring upstream. Within a stored `searchable_text`, an annotation's notes follow its highlighted text joined by `\n\x1f\n` (LF, ASCII unit separator, LF; upstream `annot_db_data`), so consumers splitting highlights from notes split on that byte sequence.
 

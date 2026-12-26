@@ -6,7 +6,7 @@ import contextlib
 import re
 import sqlite3
 from collections import Counter
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime
 from typing import Any
 
@@ -454,7 +454,7 @@ class _CategoriesMixin:
             # Backslash first, then the quote: the lexer's escape pairs.
             return value.replace("\\", "\\\\").replace('"', '\\"')
 
-        def _expressible_key(key: str, all_keys: Iterable[str]) -> bool:
+        def _expressible_key(key: str, fold_counts: Counter[str]) -> bool:
             # True when the unquoted ``identifiers:=<key>:true`` form can
             # express the key (issue #192, extended by issue #246): no
             # whitespace, quote, backslash, parenthesis, or colon (the
@@ -472,8 +472,7 @@ class _CategoriesMixin:
                 return False
             if key.startswith("."):
                 return False
-            probe = _fold(key)
-            return not any(other != key and _fold(other) == probe for other in all_keys)
+            return fold_counts[_fold(key)] == 1
 
         def _text_node_expression(location: str, name: str, spellings: set[str]) -> str:
             # Issue #227 (the #192 empty-expression convention for text
@@ -620,6 +619,10 @@ class _CategoriesMixin:
             # (issue #21).
             for key in b.get("identifiers") or {}:
                 ident_buckets.setdefault(key, set()).add(b["id"])
+        identifier_spellings = {
+            key for book in rows for key in (book.get("identifiers") or {})
+        }
+        identifier_folds = Counter(_fold(key) for key in identifier_spellings)
         ident_nodes = [
             _node(
                 None,
@@ -638,7 +641,7 @@ class _CategoriesMixin:
                 # raises: the node contract promises the expression
                 # reproduces the node, or the node carries none.
                 f"identifiers:={key}:true"
-                if _expressible_key(key, ident_buckets)
+                if _expressible_key(key, identifier_folds)
                 else "",
             )
             for key, ids in ident_buckets.items()

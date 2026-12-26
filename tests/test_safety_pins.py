@@ -47,6 +47,8 @@ class TestSafeRegexScreen(unittest.TestCase):
             # flagged conservatively (the reparse-overlap vector), even
             # disjoint literals; the safe rephrase is a class, [ab]+.
             "(?:abc)+",
+            "a+(bc)+",
+            "(?x:a [bc]+) de",
             "[a*]+",  # quantifier chars inside a class
             r"([^]a+])+",  # ] in first position is a literal member (#249)
             r"a\*",  # escaped star
