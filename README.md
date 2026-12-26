@@ -9,16 +9,80 @@
      <img alt="zero dependencies" src="https://img.shields.io/badge/dependencies-zero-39ace0"></p>
 </div>
 
-This library powers [CalibreQuarry](https://github.com/VirInvictus/CalibreQuarry) (CLI/TUI), [Hermitage](https://github.com/VirInvictus/Hermitage) (GTK4 gallery), [Carrel-calibre-web](https://github.com/VirInvictus/Carrel-calibre-web) (web reader), and [bindery-cli](https://github.com/VirInvictus/bindery-cli) (EPUB repair & audit). By centralizing the search grammar parser and metadata access, cquarry evaluates virtual library definitions and search queries consistently across frontends.
+This library powers [CalibreQuarry](https://github.com/VirInvictus/CalibreQuarry) (CLI/TUI), [Hermitage](https://github.com/VirInvictus/Hermitage) (GTK4 gallery), [Carrel-calibre-web](https://github.com/VirInvictus/Carrel-calibre-web) (web reader), [cquarry-plugins](https://github.com/VirInvictus/cquarry-plugins), and [bindery-cli](https://github.com/VirInvictus/bindery-cli) (EPUB repair & audit). By centralizing the search grammar parser and metadata access, cquarry evaluates virtual library definitions and search queries consistently across frontends.
 
 Not sure which of these a job needs? [Which Calibre tool do I need?](https://virinvictus.github.io/calibre-tools/) compares them.
 
 ## Installation
 
-Requires Python 3.14 or newer. In a virtual environment:
+Requires Python 3.14 or newer. The `cquarry` package is a Python library. Install `calibrequarry` for the
+`cquarry` CLI. In a virtual environment:
 
 ```sh
 python -m pip install cquarry
+```
+
+## Usage
+
+### Read a catalogue
+
+Save this as `read_example.py` and run
+`python read_example.py "/path/to/metadata.db"`. The path is the catalogue
+file inside your Calibre library.
+
+```python
+import sys
+from pathlib import Path
+
+import cquarry
+from cquarry.db import CalibreDB
+
+path = Path(sys.argv[1]).expanduser()
+if not path.is_file():
+    raise SystemExit(f"Catalogue not found: {path}")
+
+with CalibreDB(path) as db:
+    ids = db.search("tags:Fiction", safe_regex=True)
+    books = db.list_books(ids=ids, sort="title", limit=10)
+    if books:
+        for book in books:
+            print(f"{book['id']}  {book['title']}")
+    else:
+        print("No matching books.")
+    print(f"Virtual libraries: {sorted(db.get_virtual_libraries())}")
+    print(f"Saved searches: {sorted(db.get_saved_searches())}")
+    print(
+        f"Custom columns: {sorted(col['label'] for col in db.get_custom_columns().values())}"
+    )
+
+print(f"cquarry {cquarry.VERSION}")
+```
+
+The installed version printed above names its GitHub release tag. Use that
+tag when opening `API.md` or `spec.md` to read the contract for your
+installation. The [integration guide](https://github.com/VirInvictus/cquarry/blob/main/docs/integration.md)
+indexes common calls, exceptions, and write boundaries.
+
+### Try a write on a disposable library
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from cquarry.db import CalibreDB
+from cquarry.write import WritableCalibreDB, create_library
+
+with TemporaryDirectory() as directory:
+    path = create_library(Path(directory) / "Practice Library")
+    with WritableCalibreDB(path) as writer:
+        book_id = writer.add_book("Practice Book", ["Example Author"])
+        with writer.dry_run() as (preview, plan):
+            preview.set_tags(book_id, ["Audited"])
+        print(plan.books[book_id]["tags"])
+        with writer.batch():
+            writer.set_tags(book_id, ["Audited"])
+    with CalibreDB(path) as db:
+        assert db.get_book(book_id)["tags"] == ["Audited"]
 ```
 
 ## Features
@@ -31,7 +95,7 @@ python -m pip install cquarry
 - **Entity secondary columns & display config.** Book rows carry `author_sorts`/`author_links` parallel to `authors`; `get_entities(kind)` exposes `{id, name, sort, link, count}` for authors/series/publishers/tags/languages; custom columns report `editable`, `normalized` and their decoded `display` JSON (`enum_values`, `enum_colors`, …); and a typed preferences accessor covers everything else (`get_preference`, `get_field_metadata`, `get_user_categories`, `get_tag_browser_state`).
 - **Annotations and entity notes.** Search annotations with SQLite FTS5 and export highlights and bookmarks as Markdown in EPUB reading order. Read entity notes and resolve their attachments through Calibre's notes sidecar.
 - **Metadata portability.** Read per-device progress, plugin data, and conversion profiles. Sanitize comments HTML before display.
-- **Composite columns.** Search computed values through `#label:` and bare search terms for the supported template subset described in [API.md](API.md#minimal-composite-templates-from-cquarrytemplate-since-1310).
+- **Composite columns.** Search computed values through `#label:` and bare search terms for the supported template subset described in [API.md](https://github.com/VirInvictus/cquarry/blob/main/API.md#minimal-composite-templates-from-cquarrytemplate-since-1310).
 - **Book-content search.** Calibre's `full-text-search.db` sidecar is a sanctioned read: `get_book_text()` returns a format's extracted plain text, `search_book_text()` runs a folded content search over it, and `get_text_extractions()` feeds integrity audits (`find_failed_text_extraction` reports the formats whose extraction failed: scans, DRM, corrupt files). No FTS5 machinery required.
 - **Opt-in write paths.** `cquarry.write.WritableCalibreDB` offers trigger-safe `metadata.db` mutations in a separate module the read-only API can never touch, and `cquarry.writenotes` (since 2.15.0) writes the `.calnotes/notes.db` sidecar through Calibre's own interpreter (plan / snapshot / dispatch / verify; `calibre-debug` required):
   - **Field setters.** Title, authors (with `author_sort` recomputation), series (+index), publisher, rating (UNIQUE-deduped, with `clear_rating`), languages (canonicalized to ISO codes), tags (`add`/`remove`/`clear_tags` for all at once), identifiers, comments, and `has_cover`.
@@ -42,81 +106,7 @@ python -m pip install cquarry
 - **Context manager.** `CalibreDB` supports `with` statements for automatic cleanup of snapshot files.
 - **Zero dependencies.** Pure Python 3.14+ stdlib (`sqlite3`, `re`, `json`, `unicodedata`).
 
-The package includes inline types for static analysis. `compile_search()` returns a frozen `CompiledQuery` for upfront validation, field introspection, and candidate-scoped evaluation without hydrating book rows, and `WritableCalibreDB` provides single-entry virtual-library CRUD (`virtual_library_add`/`rename`/`delete`). The old ANSI styling helpers, `transaction()`, `custom_column_links()`, and `calibre_rating_to_stars()` are deprecated; use frontend styling, `batch()`, `get_all_link_maps_for_book()`, and `normalize_rating()`.
-
-## Usage
-
-```python
-from cquarry.db import CalibreDB
-
-# Open a library (creates a snapshot if Calibre has the lock)
-with CalibreDB("~/Calibre Library/metadata.db") as db:
-    # Fetch all books with pre-joined metadata
-    books = db.get_all_books()
-
-    # Search using Calibre's native grammar
-    sci_fi = db.search("tags:Fic.SciFi and rating:>=4")
-    print(f"Found {len(sci_fi)} highly rated Sci-Fi books.")
-
-    # Resolve a virtual library to a set of book IDs
-    wing = db.resolve_vl("To Read")
-
-    # Interpolate a saved search straight from Calibre's preferences
-    award_winners = db.search('search:"Award Winners"')
-
-    # Inspect custom columns (#label, bare label, or display name all work)
-    cols = db.get_custom_columns()
-    status = db.load_custom_column("#reading_status")
-
-    # Single-entity helpers (no whole-library scan)
-    book = db.get_book(42)
-    epub = db.get_format_path(42, "EPUB")
-
-    # Metadata portability
-    highlights = db.get_annotations(42)
-    progress = db.get_last_read_positions(42)
-    wordcounts = db.get_plugin_data(name="wordcount")
-```
-
-The composed deep fetch combines metadata, formats, custom columns, and annotations:
-
-```python
-with CalibreDB("~/Calibre Library/metadata.db") as db:
-    dossier = db.get_book_dossier(42, include_comments=True)
-    print(dossier["formats"], dossier["custom_columns"])
-    print(dossier["comments"]["plain"])  # comments HTML, already stripped
-```
-
-Use `db.book_to_opf()` to render current metadata. The `cquarry.export`
-module plans and copies files to an export directory outside the library,
-checking all destination collisions before copying.
-
-Writes live behind an explicit opt-in import. Close Calibre and back up the library (including book files, not just `metadata.db`) before using writable APIs:
-
-```python
-from cquarry.write import WritableCalibreDB
-
-with WritableCalibreDB("~/Calibre Library/metadata.db") as wdb:
-    wdb.add_tag(42, "Audited")
-    wdb.set_identifier(42, "isbn", "9780123456789")
-    wdb.clear_identifier(42, "mobi-asin")  # honest no-op when absent
-
-# A multi-book curation pass commits exactly once: an exception inside
-# the with block (a Ctrl-C included) rolls the whole pass back, and
-# directories created inside it are removed too. Two failure shapes do
-# NOT roll the pass back: a setter failure you catch inside the block
-# discards only that setter's savepoint and the pass continues, and a
-# post-commit filesystem flush error raises after the rows committed
-# (its retry tail stays queued for the next flush to complete):
-with WritableCalibreDB("~/Calibre Library/metadata.db") as wdb:
-    with wdb.batch():
-        wdb.set_pubdate(42, "1991-10-01")
-        wdb.add_tag(43, "Audited")
-
-# Every mutation queues an OPF regeneration; check what Calibre will resync:
-with CalibreDB("~/Calibre Library/metadata.db") as db:
-    print(db.get_dirtied_books())  # e.g. [42, 43]
-```
+The package includes inline types for static analysis. `compile_search()` returns a frozen `CompiledQuery` for upfront validation, field introspection, and candidate-scoped evaluation without hydrating book rows. Combine queries from the same engine with `&`, `|`, and `~`. `WritableCalibreDB` provides single-entry virtual-library CRUD (`virtual_library_add`/`rename`/`delete`). The old ANSI styling helpers, `transaction()`, `custom_column_links()`, and `calibre_rating_to_stars()` are deprecated; use frontend styling, `batch()`, `get_all_link_maps_for_book()`, and `normalize_rating()`. Read the untagged share from `GenreDistribution.untagged`. The synthetic mapping key is deprecated.
 
 ### Search quoting and regex
 
@@ -148,7 +138,7 @@ the library stores them.
 
 ## API at a glance
 
-The full per-method reference lives in [API.md](API.md). One line per module:
+The full per-method reference lives in [API.md](https://github.com/VirInvictus/cquarry/blob/main/API.md). One line per module:
 
 | Module | What it is |
 |--------|------------|
@@ -175,6 +165,10 @@ and the books affected through shared entities.
 
 ## Development
 
+CI runs the full Linux suites on Python 3.14 and 3.15. It also tests the
+installed wheel on Linux, macOS, and Windows on Python 3.14. The publish
+workflow reuses the installed-wheel check.
+
 Run the suite from the checkout with Python 3.14 or later.
 
 ```sh
@@ -185,7 +179,7 @@ CI also runs `PYTHONPATH=src python -m pytest tests/ -q` on Python 3.15.
 The test suite checks the seven version files. The publish workflow also
 checks the release tag against the package version.
 
-See [spec.md](spec.md) for the full contract and [roadmap.md](roadmap.md) for planned work.
+See [spec.md](https://github.com/VirInvictus/cquarry/blob/main/spec.md) for the full contract and [roadmap.md](https://github.com/VirInvictus/cquarry/blob/main/roadmap.md) for planned work.
 
 ## Acknowledgements
 
@@ -206,4 +200,4 @@ If cquarry is useful to you and you'd like to chip in:
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](https://github.com/VirInvictus/cquarry/blob/main/LICENSE).

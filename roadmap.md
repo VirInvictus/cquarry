@@ -98,6 +98,7 @@ Standing rules for any lane, unchanged by the reopen:
 | Verify format candidates and report write plans | Candidate digest verification and in-memory commit receipts, native page-count previews, and richer trash retry records (#287, #292, #300) | 2026-12-25 | v2.21.0 |
 | Correct search matching and catalogue read edge cases | Search parsing and validation, category and author matching, catalogue read errors, portable exports, and bulk path reads (#266, #267, #270, #273, #276, #277, #278, #281, #284, #285, #286) | 2026-12-25 | v2.21.1 |
 | Preserve OPF metadata and validate catalogue writes | OPF metadata and publisher links, normalized entity operations, custom series index behavior, notes verification, and numeric write validation (#268, #269, #271, #272, #275, #283) | 2026-12-25 | v2.21.2 |
+| Installed wheel checks and integration guide | Cross-platform wheel smoke, deterministic snapshot fixtures, runnable examples, and API and maintainer reference corrections (#282, #288, #289, #293, #294) | 2026-12-26 | v2.21.3 |
 
 ## The parity program (defined 2026-09-29)
 
@@ -123,7 +124,7 @@ headless tools, so any Calibre work can be automated without opening the GUI. La
 
 The honest parity claim is therefore "N + G + O complete", never "equals Calibre". The
 full-surface classification against the v9.15.0+103 reference clone (2026-09-29): the
-database layer's gap menu is the survey, now Phases 14-18; the CLI surface is
+database-layer survey shipped as Phases 14–18. The CLI surface is
 CalibreQuarry's lane (calibredb 23-command parity is already met or exceeded, plus ~10
 headless upstream verbs with no ecosystem wiring yet: its Phase 20); conversion is O-lane
 (`run convert` around ebook-convert, ~45 input / ~20 output formats); polish is O-lane
@@ -199,6 +200,8 @@ the known deviations.
 - `CalibreDB.custom_column_links()` and `cquarry.helpers.calibre_rating_to_stars()`
   were deprecated in v2.2.0 on 2026-12-15 (use `get_all_link_maps_for_book()`
   and `normalize_rating()`). Removal is reserved for v3.0 (#112).
+- The synthetic `GenreDistribution["untagged"]` key was deprecated in v2.19.0
+  for removal in v3.0.0 (#228). Use `GenreDistribution.untagged`.
 
 ## Deferred on consumer demand (unchanged)
 
@@ -206,9 +209,9 @@ the known deviations.
   shipped in 1.15.0). A cquarry-original API with no upstream anchor. Trigger: a
   consumer brings a concrete label policy (CalibreQuarry's lane). Size S.
 - [ ] **`template:` searches over a minimal template subset** (Phase 13 B residue).
-  `search("template:...")` raises a clear ParseException naming the engine; the full
-  GPM engine is spec §7 permanent out-of-scope, so even a subset needs a recorded
-  decision. Trigger: consumer demand. Size M.
+  `search("template:...")` raises `ParseException`. The scoped evaluator already
+  supports composite reads and export planning. Extending it to a search location
+  requires a recorded decision under spec §7. Triggered by consumer demand. Size M.
 - [ ] **Typeahead prefix queries** (Phase 7 residue from the NEW-AUDIT map). Trigger: a
   consumer grows a typeahead surface. Size S.
 
@@ -249,8 +252,9 @@ shipped in v2.8.0; the native OPF sidecar writer shipped in v2.7.0.
   (O-lane).
 - **Reading-position writes**: declined (the 2026-09-15 posture; the 2026-12-16
   reopening covered highlights and bookmarks only).
-- **Whole-library dump-and-restore and export**: orchestrated (O-lane); the
-  2026-12-16 opening covered creation, clone, and OPF recovery only.
+- **Whole-library dump-and-restore orchestration** stays in the O-lane.
+  `plan_export()` and `export_books()` shipped with v2.7.0. Native creation, clone,
+  and OPF recovery followed in v2.8.0.
 - **Calibre's background backup daemon**: Calibre's own surface; cquarry ships the
   headless OPF writer, not a resident daemon.
 - **Composite/GPM template evaluation**: spec §7 permanent non-goal (search, reads,

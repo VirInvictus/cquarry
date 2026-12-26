@@ -1,3 +1,9 @@
+## v2.21.3 (2026-12-26): Verify installed wheels and repair the integration guide
+
+- Run installed-wheel checks on Linux, macOS, and Windows with Python 3.14. Verify typed package metadata and run the README examples against disposable libraries from outside the checkout. Reuse the check before PyPI publication (#293, #294).
+- Run all search and notes cases when their unittest files are invoked directly. Synchronize exclusive-lock snapshot tests at the snapshot open boundary (#282).
+- Add a consumer integration guide and align the API reference, spec, roadmap, and maintainer contracts with the code (#288, #289).
+
 ## v2.21.2 (2026-12-25): Preserve OPF metadata and validate catalogue writes
 
 - OPF parsing reports unconsumed Calibre metadata and named OPF

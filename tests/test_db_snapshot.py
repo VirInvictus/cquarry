@@ -6,7 +6,6 @@ import os
 import shutil
 import sqlite3
 import tempfile
-import threading
 import time
 import unittest
 import warnings
@@ -15,6 +14,16 @@ from unittest.mock import patch
 import test_db_search_provider
 
 from cquarry.db import CalibreDB
+
+
+def _release_after_probe(holder):
+    from cquarry._db_snapshot import _open_snapshot
+
+    def open_snapshot(*args, **kwargs):
+        holder.rollback()
+        return _open_snapshot(*args, **kwargs)
+
+    return patch("cquarry._db_snapshot._open_snapshot", side_effect=open_snapshot)
 
 
 class TestRefreshBoundary(test_db_search_provider.TestReadApis):
@@ -112,45 +121,25 @@ class TestLockedDBSnapshot(unittest.TestCase):
         holder.close()
 
     def test_snapshot_succeeds_once_the_writer_releases(self):
-        # The holder must be usable from the releaser thread
-        # (check_same_thread=False); its default would silently kill the
-        # thread on the first touch and never release the lock. The
-        # release lands at ~6s: after the probe's own 5s busy window has
-        # failed into the snapshot path (so a snapshot is actually taken)
-        # and well before the 10s leash.
-        holder = sqlite3.connect(self.db_path, check_same_thread=False)
-        holder.execute("CREATE TABLE scratch (x)")
-        holder.commit()
-        holder.execute("BEGIN EXCLUSIVE")
-        holder.execute("INSERT INTO scratch VALUES (1)")
-        CalibreDB.SNAPSHOT_LEASH = 10.0
-        thread_errors: list[Exception] = []
-
-        def release_soon():
-            try:
-                # 6s: after the probe's own 5s busy window has failed into
-                # the snapshot path, well before the 10s leash.
-                time.sleep(6.0)
-                holder.rollback()
-                holder.close()
-            except Exception as e:  # surfaced below, never silent
-                thread_errors.append(e)
-
-        releaser = threading.Thread(target=release_soon)
-        releaser.start()
-        try:
+        with contextlib.closing(sqlite3.connect(self.db_path)) as holder:
+            holder.execute("CREATE TABLE scratch (x)")
+            holder.commit()
+            holder.execute("BEGIN EXCLUSIVE")
+            holder.execute("INSERT INTO scratch VALUES (1)")
             err = io.StringIO()
-            with contextlib.redirect_stderr(err):
-                db = CalibreDB(self.db_path)
-            self.assertEqual(thread_errors, [])
-            self.assertIsNotNone(db._tmp_path)  # the snapshot exists
-            tmp = db._tmp_path
-            self.assertTrue(os.path.exists(tmp))
-            self.assertEqual(db.count_books(), 1)  # committed state only
-            db.close()
-            self.assertFalse(os.path.exists(tmp))  # cleaned up on close
-        finally:
-            releaser.join()
+            with (
+                patch.object(CalibreDB, "SNAPSHOT_LEASH", self._real_leash),
+                _release_after_probe(holder) as snapshot,
+                contextlib.redirect_stderr(err),
+                CalibreDB(self.db_path) as db,
+            ):
+                snapshot.assert_called_once()
+                self.assertIn("locked", err.getvalue().lower())
+                tmp = db._tmp_path
+                self.assertIsNotNone(tmp)
+                self.assertTrue(os.path.exists(tmp))
+                self.assertEqual(db.count_books(), 1)
+            self.assertFalse(os.path.exists(tmp))
 
     def test_fts_sidecar_snapshot_raises_cleanly_when_locked(self):
         # The FTS sidecar rides the same snapshot helper: a held sidecar
@@ -431,37 +420,16 @@ class TestSnapshotGcFinalizer(unittest.TestCase):
 
     def test_dropped_instance_removes_the_snapshot_copy(self):
         import gc
-        import os
-        import subprocess
-        import sys
-        import tempfile
-        import time
 
         from cquarry.write import create_library
 
-        temp_dir = tempfile.mkdtemp()
-        self.addCleanup(__import__("shutil").rmtree, temp_dir, True)
-        db_path = os.path.join(temp_dir, "metadata.db")
-        create_library(temp_dir)
-        holder = subprocess.Popen(
-            [
-                sys.executable,
-                "-c",
-                (
-                    "import sqlite3,time,sys;"
-                    "c=sqlite3.connect(sys.argv[1],isolation_level=None);"
-                    "c.execute('BEGIN EXCLUSIVE');time.sleep(4);"
-                    "c.execute('COMMIT')"
-                ),
-                db_path,
-            ]
-        )
-        self.addCleanup(holder.kill)
-        self.addCleanup(holder.wait)
-        time.sleep(0.6)
-        from cquarry.db import CalibreDB
-
-        db = CalibreDB(db_path)
+        temp_dir = self.enterContext(tempfile.TemporaryDirectory())
+        db_path = create_library(temp_dir)
+        with contextlib.closing(sqlite3.connect(db_path)) as holder:
+            holder.execute("BEGIN EXCLUSIVE")
+            with _release_after_probe(holder) as snapshot:
+                db = CalibreDB(db_path)
+            snapshot.assert_called_once()
         tmp = db._tmp_path
         self.assertIsNotNone(tmp, "expected a lock-escape snapshot")
         self.assertTrue(os.path.exists(tmp))
