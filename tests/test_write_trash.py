@@ -15,6 +15,7 @@ import time
 import unittest
 from datetime import timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 from cquarry.write import (
     WritableCalibreDB,
@@ -802,3 +803,46 @@ class TestDeferredTrashConflicts(unittest.TestCase):
         target.rmdir()
         self.assertEqual(wdb.flush_pending_file_operations(), 1)
         self.assertTrue((target / "metadata.opf").is_file())
+
+    def test_retry_reports_format_and_book_restore_paths(self):
+        wdb = self.writer
+        target = Path(wdb.catalogued_format_path(self.book, "EPUB"))
+        trash_root = Path(self.db_path).parent / ".caltrash"
+        wdb.remove_format(self.book, "EPUB", delete_files="trash")
+        with (
+            patch("cquarry._write_trash._place_stream", side_effect=OSError("busy")),
+            self.assertRaisesRegex(OSError, "busy"),
+        ):
+            wdb.move_format_from_trash(self.book, "EPUB")
+        restore, consume = wdb.pending_file_operations()
+        trash_format = trash_root / "f" / str(self.book) / "epub"
+        self.assertEqual(
+            (
+                restore.action,
+                restore.book_id,
+                restore.source,
+                restore.destination,
+                restore.format,
+            ),
+            ("restore_format", self.book, str(trash_format), str(target), "EPUB"),
+        )
+        self.assertEqual(
+            (consume.action, consume.book_id, consume.source),
+            ("consume_format_trash", self.book, str(trash_format)),
+        )
+        self.assertEqual(wdb.flush_pending_file_operations(), 2)
+        self.assertEqual(target.read_bytes(), b"fixture")
+        wdb.remove_book(self.book, delete_files="trash")
+        with (
+            patch("cquarry._write_trash.shutil.move", side_effect=OSError("busy")),
+            self.assertRaisesRegex(OSError, "busy"),
+        ):
+            wdb.move_book_from_trash(self.book)
+        (restore,) = wdb.pending_file_operations()
+        trash_book = trash_root / "b" / str(self.book)
+        self.assertEqual(
+            (restore.action, restore.book_id, restore.source, restore.destination),
+            ("restore_book", self.book, str(trash_book), str(target.parent)),
+        )
+        self.assertEqual(wdb.flush_pending_file_operations(), 1)
+        self.assertEqual(target.read_bytes(), b"fixture")

@@ -279,9 +279,12 @@ class _TxMixin:
         # the changes reversible until SQLite confirms the rows are committed.
         with contextlib.ExitStack() as cleanup, contextlib.ExitStack() as undo:
             commit_started = False
+            receipts = []
             try:
                 for change in self._pending_file_changes:
-                    change.install(cleanup, undo)
+                    receipt = change.install(cleanup, undo)
+                    if receipt is not None:
+                        receipts.append(receipt)
                 if not self.conn.in_transaction:
                     raise sqlite3.ProgrammingError(
                         "The file batch lost its transaction"
@@ -294,6 +297,8 @@ class _TxMixin:
             finally:
                 if commit_started and not self.conn.in_transaction:
                     undo.pop_all()
+                    if receipts:
+                        self._last_format_install_receipts = tuple(receipts)
                     self._retarget_repaired_covers()
 
     @deprecated("WritableCalibreDB.transaction() is deprecated. Use batch().")

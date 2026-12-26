@@ -46,6 +46,35 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True)
+class FormatInstallReceipt:
+    """The bytes and catalogue destination published by a committed install."""
+
+    book_id: int
+    format: str
+    destination: str
+    size: int
+    sha256: str
+
+
+def _sha256(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _planned_source_sha256(source: Path, expected: str | None) -> str:
+    if expected is not None and (
+        not isinstance(expected, str)
+        or len(expected) != 64
+        or any(character not in "0123456789abcdefABCDEF" for character in expected)
+    ):
+        raise ValueError("expected_source_digest must be a 64-digit SHA-256 hex digest")
+    digest = _sha256(source)
+    if expected is not None and digest != expected.lower():
+        raise ValueError(f"the source does not match the expected SHA-256: {source}")
+    return digest
+
+
+@dataclass(frozen=True)
 class _FormatSwap:
     book_id: int
     fmt: str
@@ -55,10 +84,13 @@ class _FormatSwap:
     expected_digest: str | None
     original: Path | None
     library: Path
+    source_sha256: str
     create: bool = False
     adopted: bool = False
 
-    def install(self, cleanup: contextlib.ExitStack, undo: contextlib.ExitStack):
+    def install(
+        self, cleanup: contextlib.ExitStack, undo: contextlib.ExitStack
+    ) -> FormatInstallReceipt:
         _contained_path(
             os.fspath(self.library), *self.target.relative_to(self.library).parts
         )
@@ -76,14 +108,6 @@ class _FormatSwap:
             raise ValueError(
                 f"the catalogued format is no longer a regular file: {self.target}"
             )
-        if self.expected_digest is not None:
-            with self.target.open("rb") as stream:
-                digest = hashlib.file_digest(stream, "sha256").hexdigest()
-            if digest != self.expected_digest:
-                raise ValueError(
-                    f"the catalogued format changed after planning: {self.target}"
-                )
-
         directory = Path(
             cleanup.enter_context(
                 tempfile.TemporaryDirectory(
@@ -97,10 +121,25 @@ class _FormatSwap:
             raise ValueError(
                 f"the replacement changed size after planning: {self.source}"
             )
+        digest = _sha256(staged)
+        if digest != self.source_sha256:
+            raise ValueError(
+                f"the replacement digest changed after planning: {self.source}"
+            )
+        if (
+            self.expected_digest is not None
+            and _sha256(self.target) != self.expected_digest
+        ):
+            raise ValueError(
+                f"the catalogued format changed after planning: {self.target}"
+            )
         if not self.create:
             shutil.copymode(self.target, staged)
         with staged.open("rb") as stream:
             os.fsync(stream.fileno())
+        receipt = FormatInstallReceipt(
+            self.book_id, self.fmt, os.fspath(self.target), self.size, digest
+        )
 
         if self.create:
             # The shared no-clobber publication (issue #259): os.link
@@ -109,7 +148,7 @@ class _FormatSwap:
             # hand-rolled fallback used to lack.
             _publish_no_clobber(os.fspath(staged), os.fspath(self.target))
             undo.callback(self.target.unlink)
-            return
+            return receipt
 
         backup = directory / "original"
         try:
@@ -120,6 +159,7 @@ class _FormatSwap:
             self._save_original(backup, self.original, undo)
         os.replace(staged, self.target)
         undo.callback(os.replace, backup, self.target)
+        return receipt
 
     @staticmethod
     def _save_original(
@@ -424,6 +464,10 @@ class _BooksMixin:
             raise ValueError(f"the batch already replaces {target}")
         return target, name
 
+    def last_format_install_receipts(self) -> tuple[FormatInstallReceipt, ...]:
+        """Return the installs from this handle's most recent committed format batch."""
+        return self._last_format_install_receipts
+
     def add_format_file(
         self,
         book_id: int,
@@ -433,6 +477,7 @@ class _BooksMixin:
         replace: bool = True,
         preserve_original: bool = False,
         expected_digest: str | None = None,
+        expected_source_digest: str | None = None,
         adopt_untracked: bool = False,
     ) -> bool:
         """Atomically install or replace a format and queue page and FTS work.
@@ -441,8 +486,9 @@ class _BooksMixin:
         is set, which stages the source over an existing untracked destination
         inside the same transaction; the pre-existing file is restored if the
         batch fails. Keep the source available until the enclosing batch ends.
-        An expected digest describes the existing file, so it is accepted for
-        replacements only.
+        Pass the reviewed source SHA-256 as ``expected_source_digest`` to
+        pin it across review and installation. ``expected_digest`` describes
+        the existing destination and is accepted for replacements only.
         """
         fmt = fmt.strip().upper()
         if not fmt or not fmt.replace("_", "").isalnum() or fmt.startswith("ORIGINAL_"):
@@ -470,6 +516,7 @@ class _BooksMixin:
                     source,
                     preserve_original=preserve_original,
                     expected_digest=expected_digest,
+                    expected_source_digest=expected_source_digest,
                 )
             if expected_digest is not None:
                 raise ValueError("expected_digest requires an existing format")
@@ -483,6 +530,7 @@ class _BooksMixin:
             source_path = Path(source).resolve(strict=True)
             if not source_path.is_file() or not (size := source_path.stat().st_size):
                 raise ValueError(f"Source must be a nonempty regular file: {source}")
+            source_digest = _planned_source_sha256(source_path, expected_source_digest)
             library = Path(self.db_path).parent
             book = self.conn.execute(
                 "SELECT path, title FROM books WHERE id = ?", (book_id,)
@@ -528,6 +576,7 @@ class _BooksMixin:
                     None,
                     None,
                     library,
+                    source_digest,
                     create=not adopted,
                     adopted=adopted,
                 )
@@ -723,13 +772,15 @@ class _BooksMixin:
         source: str | os.PathLike[str],
         *,
         expected_digest: str | None = None,
+        expected_source_digest: str | None = None,
         preserve_original: bool = False,
     ) -> bool:
         """Replace an existing format's bytes and sync its metadata in one batch.
 
         Keep the catalogued name. When requested, save the previous bytes as
-        ORIGINAL_<FMT> if the book has no such registered format. After planning
-        from a file, pass its SHA-256 as expected_digest to refuse a stale swap.
+        ORIGINAL_<FMT> if the book has no such registered format. Pass
+        ``expected_digest`` for the current destination bytes and
+        ``expected_source_digest`` for the reviewed replacement bytes.
         Keep the source available until the batch exits. Commit a pending
         path change for the same book before replacing its format.
         """
@@ -741,6 +792,7 @@ class _BooksMixin:
                     fmt,
                     source,
                     expected_digest=expected_digest,
+                    expected_source_digest=expected_source_digest,
                     preserve_original=preserve_original,
                 )
 
@@ -763,6 +815,7 @@ class _BooksMixin:
                     "after the queued file work has committed"
                 )
             target, name = self._replacement_target(book_id, fmt, replacement)
+            source_digest = _planned_source_sha256(replacement, expected_source_digest)
             directory = os.fspath(target.parent)
 
             original = None
@@ -799,6 +852,7 @@ class _BooksMixin:
                     expected_digest,
                     original,
                     Path(self.db_path).parent,
+                    source_digest,
                 )
             )
         return True

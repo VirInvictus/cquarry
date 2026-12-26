@@ -40,6 +40,8 @@ class FileOperation:
     source: str | None = None
     destination: str | None = None
     format: str | None = None
+    source_sha256: str | None = None
+    expected_target_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -83,6 +85,7 @@ _BOOK_WRITES = frozenset(
         "set_author_sort",
         "set_title_sort",
         "set_timestamp",
+        "set_pages",
         "set_custom_column",
         "add_custom_column_values",
         "set_custom_series_index",
@@ -133,6 +136,7 @@ class _PreviewOperations:
     def __init__(self, writer: WritableCalibreDB):
         self._writer = writer
         self._direct_books: set[int] = set()
+        self._page_books: set[int] = set()
         self._closed = False
 
     def __getattr__(self, name):
@@ -149,7 +153,10 @@ class _PreviewOperations:
             bound = signature.bind(*args, **kwargs)
             result = method(*bound.args, **bound.kwargs)
             if name in _BOOK_WRITES:
-                self._direct_books.add(bound.arguments["book_id"])
+                book_id = bound.arguments["book_id"]
+                self._direct_books.add(book_id)
+                if name == "set_pages":
+                    self._page_books.add(book_id)
             return result
 
         return apply
@@ -270,6 +277,8 @@ def _file_operations(writer: WritableCalibreDB) -> tuple[FileOperation, ...]:
                     os.fspath(item.source),
                     os.fspath(item.target),
                     item.fmt,
+                    source_sha256=item.source_sha256,
+                    expected_target_sha256=item.expected_digest,
                 )
             )
         elif isinstance(item, _PathRepair):
@@ -324,8 +333,20 @@ def _preferences(connection: sqlite3.Connection) -> dict:
     return read_preferences_map(connection)
 
 
+def _native_pages(conn: sqlite3.Connection, book_id: int) -> dict | None:
+    row = conn.execute(
+        "SELECT pages, algorithm, format, format_size, needs_scan "
+        "FROM books_pages_link WHERE book = ?",
+        (book_id,),
+    ).fetchone()
+    return dict(row) if row is not None else None
+
+
 def _collect_plan(
-    writer: WritableCalibreDB, baseline: sqlite3.Connection, direct_books: set[int]
+    writer: WritableCalibreDB,
+    baseline: sqlite3.Connection,
+    direct_books: set[int],
+    page_books: set[int],
 ) -> ChangePlan:
     current = writer._opf_reader()
     original = writer._opf_reader()
@@ -334,6 +355,9 @@ def _collect_plan(
     for book_id in sorted((writer._preview_touched or set()) | direct_books):
         before, old_multiple = _book_state(original, book_id)
         after, new_multiple = _book_state(current, book_id)
+        if book_id in page_books:
+            before["native_pages"] = _native_pages(baseline, book_id)
+            after["native_pages"] = _native_pages(writer.conn, book_id)
         changes = _fields(before, after, old_multiple | new_multiple)
         if changes:
             books[book_id] = changes
@@ -393,7 +417,9 @@ def _dry_run(source: WritableCalibreDB):
                 with preview.batch():
                     yield handle, plan
                     if not preview._batch_poisoned:
-                        result = _collect_plan(preview, baseline, handle._direct_books)
+                        result = _collect_plan(
+                            preview, baseline, handle._direct_books, handle._page_books
+                        )
                         if _catalogue_state(database) != signature:
                             raise RuntimeError(
                                 "Catalogue changed during the write preview"

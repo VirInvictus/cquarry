@@ -10,6 +10,7 @@ import threading
 import time
 import unittest
 import warnings
+from unittest.mock import patch
 
 import test_db_search_provider
 
@@ -263,6 +264,15 @@ class TestExternalChangesAndBackup(unittest.TestCase):
             with CalibreDB(out) as copy:
                 self.assertEqual(copy.count_books(), 1)
                 self.assertEqual(copy.get_book(1)["title"], "One")
+
+    def test_backup_rejects_directory_before_sqlite_copy(self):
+        with (
+            CalibreDB(self.db_path) as db,
+            patch("cquarry.db._backup_into") as backup,
+            self.assertRaisesRegex(ValueError, "destination is a directory"),
+        ):
+            db.backup_to(os.path.dirname(self.db_path))
+        backup.assert_not_called()
 
     def test_interrupted_backup_preserves_previous_file(self):
         from pathlib import Path

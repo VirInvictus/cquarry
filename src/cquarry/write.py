@@ -39,7 +39,7 @@ import sqlite3
 from typing import Any, Self
 
 from cquarry._write_annotations import _AnnotationWritesMixin
-from cquarry._write_books import _BooksMixin, _FormatSwap
+from cquarry._write_books import FormatInstallReceipt, _BooksMixin, _FormatSwap
 from cquarry._write_custom_columns import _CustomColumnsMixin
 from cquarry._write_entities import _EntitiesMixin
 from cquarry._write_extras import _ExtrasMixin
@@ -69,6 +69,7 @@ __all__ = [
     "ChangePlan",
     "FieldDiff",
     "FileOperation",
+    "FormatInstallReceipt",
     "SetDiff",
     "WritableCalibreDB",
     "clone_library",
@@ -151,6 +152,7 @@ class WritableCalibreDB(
         # causal chains mixing renames with covers/removals.
         self._pending_post_commit: list[tuple[str, Any]] = []
         self._pending_file_changes: list[_FormatSwap | _PathRepair | _OpfWrite] = []
+        self._last_format_install_receipts: tuple[FormatInstallReceipt, ...] = ()
         # full-text-search.db attach state: None = not tried yet, True =
         # attached as fts_db, False = absent or unusable for this
         # connection. Tried lazily before the first format write (SQLite
