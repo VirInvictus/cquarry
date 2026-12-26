@@ -114,6 +114,19 @@ class CalibreDB(
         # itself and swallowing that write.
         self._prime_data_version()
 
+    @classmethod
+    def _connection_view(cls, db_path: str, conn: sqlite3.Connection) -> CalibreDB:
+        """Use fresh caches on a borrowed connection without owning its lifetime."""
+        view = object.__new__(cls)
+        view.db_path = db_path
+        view._source_db_path = os.path.realpath(db_path)
+        view._tmp_path = None
+        view.conn = conn
+        view._init_caches()
+        view._sidecar_cell = []
+        view._sidecar_finalizer = None
+        return view
+
     def _prime_data_version(self) -> None:
         self._data_version = self.conn.execute("PRAGMA data_version").fetchone()[0]
 

@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 2.21.3
+**Version:** 2.22.0
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -642,6 +642,22 @@ that removal, the mapping carrying only real tag paths), and `vl_overlap(db, nam
 *, max_arity=None)` (books in two or more virtual libraries as `{(wing, ...): [ids]}`,
 unknown names raising through `resolve_vl`; `max_arity` since 1.30.0, issue #31, caps
 the combination size, `None` staying unbounded).
+
+### 3.9 Virtual-library management (`virtual_libraries.py`, cquarry ≥ 2.22)
+
+The virtual-library graph follows parsed `vl:` and `search:` references. A
+consistent catalogue view contains source definitions, direct edges, reachable
+references, dependents, and diagnostics. Membership analysis uses the same
+search engine and distinguishes valid empty results from unresolved ones.
+The exact partition requires every selected definition to resolve.
+
+The opt-in writer plans and applies strict lifecycle and import operations
+through Calibre's preference rows. A rename migrates only actual references.
+A delete refuses remaining dependents. An import validates its candidate
+graph before mutation. Apply compares the source catalogue, preference rows,
+and recomputed graph and membership evidence under the write lock. Library
+definitions and layout affect preference rows, with no book or file writes.
+See [API.md](API.md) for the portable schema and analysis bounds.
 
 ## 4. Field location table
 

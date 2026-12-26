@@ -8,8 +8,8 @@ import math
 import os
 import sqlite3
 import time
-from collections.abc import Iterable
-from typing import Any
+from collections.abc import Iterable, Mapping
+from typing import Any, Literal
 
 from cquarry._atomic_files import _atomic_output
 from cquarry._db_search_provider import (
@@ -19,6 +19,13 @@ from cquarry._db_search_provider import (
 from cquarry.helpers import read_preferences_map
 from cquarry.search import (
     SearchEngine,
+)
+from cquarry.virtual_libraries import (
+    VirtualLibraryDefinitions,
+    VirtualLibraryLayout,
+    VirtualLibraryPlan,
+    _apply_on_writer,
+    _plan_on_writer,
 )
 
 
@@ -724,6 +731,31 @@ class _PrefsMixin:
                 ]
                 if len(filtered_hidden) != len(hidden):
                     self._write_pref_json("virt_libs_hidden", filtered_hidden)
+
+    def plan_virtual_library_changes(
+        self,
+        definitions: VirtualLibraryDefinitions | None = None,
+        *,
+        rename: Mapping[str, str] | None = None,
+        delete: Iterable[str] = (),
+        layout: VirtualLibraryLayout | None = None,
+        mode: Literal["merge", "replace"] = "merge",
+        conflict: Literal["error", "keep", "overwrite"] = "error",
+    ) -> VirtualLibraryPlan:
+        """Preview strict lifecycle, import and layout changes in one view."""
+        return _plan_on_writer(
+            self,
+            definitions,
+            rename=rename,
+            delete=delete,
+            layout=layout,
+            mode=mode,
+            conflict=conflict,
+        )
+
+    def apply_virtual_library_plan(self, plan: VirtualLibraryPlan) -> bool:
+        """Apply a revalidated plan atomically. Raise on a stale preview."""
+        return _apply_on_writer(self, plan)
 
     def virtual_library_add(
         self,

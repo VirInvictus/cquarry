@@ -1,3 +1,9 @@
+## v2.22.0 (2026-12-26): Add dependency-aware virtual library management and analytics
+
+- Inspect direct and transitive virtual-library and saved-search references, including missing targets and cycles. Preview strict renames and atomic deletes. Renames update parsed references and preserve unrelated expression text (#295).
+- Export versioned definition sets with optional sidebar layout. Preview merge or replacement, expression conflicts, preference changes, and exact membership deltas. Applying a plan rechecks the catalogue inside the write transaction (#297).
+- Analyze selected virtual libraries over explicit catalogue IDs. Report coverage, exact membership groups, pairwise comparisons and optional rollups, with invalid definitions visible in the result (#296).
+
 ## v2.21.3 (2026-12-26): Verify installed wheels and repair the integration guide
 
 - Run installed-wheel checks on Linux, macOS, and Windows with Python 3.14. Verify typed package metadata and run the README examples against disposable libraries from outside the checkout. Reuse the check before PyPI publication (#293, #294).

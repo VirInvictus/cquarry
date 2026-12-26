@@ -113,6 +113,8 @@ _OTHER_WRITES = frozenset(
         "delete_custom_column",
         "set_custom_column_metadata",
         "set_preference",
+        "plan_virtual_library_changes",
+        "apply_virtual_library_plan",
         "virtual_library_add",
         "virtual_library_rename",
         "virtual_library_delete",
