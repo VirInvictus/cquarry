@@ -126,6 +126,12 @@ def _normalize_ws(value: str) -> str:
     return _BREAKING_WHITESPACE_PAT.sub(" ", x).strip(" ")
 
 
+def _reject_boolean_numbers(**values: Any) -> None:
+    for name, value in values.items():
+        if isinstance(value, bool):
+            raise TypeError(f"{name} must be numeric, got bool")
+
+
 class _TxMixin:
     def _require_live_writer(self) -> None:
         if self._dry_run_active:

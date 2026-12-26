@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 2.21.1
+**Version:** 2.21.2
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -176,6 +176,13 @@ conversion recipe. `mark_for_pages_recount()` queues page scans and
 `pages_needs_scan()` lists queued books. `refresh_format_sizes()` reads the
 file sizes back into the catalogue. `transaction()` is deprecated as of
 2.1.0. Use `batch()` for compound writes.
+
+**Catalogue write validation (cquarry ≥ 2.21.2).** Entity kind names
+are stripped and case-insensitive before dispatch. Writing a different
+custom series starts at index 1.0 unless the caller specifies an index.
+Case-only changes retain the existing index. Numeric arguments to series,
+rating, format size, page, and trash expiry setters reject booleans.
+Trash expiry also rejects non-finite ages.
 
 **Book relayout and trash collisions (cquarry ≥ 2.20.2).** Title and author
 changes and whole-book trash moves refuse occupied destinations before

@@ -29,7 +29,7 @@ from cquarry._write_paths import (
 from cquarry._write_prefs import _unframe_conversion_blob
 from cquarry._write_preview import FileOperation, _QueuedFileOperation
 from cquarry._write_trash import _trash_format_code
-from cquarry._write_tx import _normalize_pubdate, _normalize_ws
+from cquarry._write_tx import _normalize_pubdate, _normalize_ws, _reject_boolean_numbers
 from cquarry.helpers import (
     _book_directory,
     _contained_path,
@@ -351,6 +351,7 @@ class _BooksMixin:
         format's own extension (the stem is stored verbatim and every
         consumer resolves the file as ``<name>.<fmt.lower()>``).
         """
+        _reject_boolean_numbers(size=size)
         fmt = fmt.strip().upper()
         name = name.strip()
         if not fmt or not name:
@@ -720,6 +721,7 @@ class _BooksMixin:
         ValueError on a negative size, an empty fmt/name, or a name
         carrying the format's extension, exactly like :meth:`add_format`.
         """
+        _reject_boolean_numbers(size=size)
         fmt = fmt.strip().upper()
         name = name.strip()
         if not fmt or not name:
@@ -961,6 +963,9 @@ class _BooksMixin:
         ValueError for a negative ``pages``, an unknown book, or a schema
         predating the native table.
         """
+        _reject_boolean_numbers(
+            pages=pages, algorithm=algorithm, format_size=format_size
+        )
         if pages is None or int(pages) < 0:
             raise ValueError(f"pages must be a non-negative integer, got {pages!r}")
         with self._write_tx():
@@ -1240,6 +1245,7 @@ class _BooksMixin:
         Copy only by design: sources are never moved or deleted; queue
         hygiene is the runner's post-success policy.
         """
+        _reject_boolean_numbers(rating=rating, series_index=series_index)
         title = (title or "").strip() or "Unknown"
         cleaned_authors: list[str] = []
         for name in authors or []:

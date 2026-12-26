@@ -207,7 +207,20 @@ def parse_opf(xml: str | bytes) -> dict[str, Any]:
     # survive a round-trip (the author filter silently drops editors
     # and translators; the role lands in the scan so the loss is at
     # least visible). Recognized: the dc:* set below, author-role
-    # creators, and every calibre:-prefixed / link_maps <meta> name.
+    # creators, and the supported Calibre <meta> names.
+    recognized_meta = {
+        "calibre:title_sort",
+        "calibre:author_sort",
+        "calibre:timestamp",
+        "calibre:series",
+        "calibre:series_index",
+        "calibre:rating",
+        "calibre:user_categories",
+        "calibre:link_maps",
+        "calibre:author_link_map",
+        "calibre:annotation",
+        "link_maps",
+    }
     recognized_dc = {
         "title",
         "creator",
@@ -223,8 +236,11 @@ def parse_opf(xml: str | bytes) -> dict[str, Any]:
         local = _opf_localname(el.tag)
         if local == "meta":
             name = el.get("name", "")
-            if not name.startswith("calibre:") and name != "link_maps":
-                unrecognized.append(f"meta:{name}" if name else "meta")
+            if name not in recognized_meta and not name.startswith(
+                "calibre:user_metadata:#"
+            ):
+                label = name or el.get("property")
+                unrecognized.append(f"meta:{label}" if label else "meta")
         elif local == "creator":
             role = el.get("role") or el.get(f"{{{OPF}}}role") or "aut"
             if str(role).strip().lower() not in ("aut", "author"):

@@ -503,6 +503,7 @@ class NotesWriter:
                 deduped[(op.colname.lower(), op.item)] = op
 
             repoint_ops: list[RepointNote] = []
+            repoint_sources: set[tuple[str, int]] = set()
             for directive in repoints or ():
                 colname = str(directive.get("colname", ""))
                 self._require_canon(colname, canon)
@@ -517,6 +518,12 @@ class NotesWriter:
                     raise NotesPlanError(
                         "repoints directive needs integer from_item and to_item"
                     )
+                source_key = (colname.lower(), from_item)
+                if source_key in repoint_sources:
+                    raise NotesPlanError(
+                        f"Duplicate repoint source {colname} item {from_item}"
+                    )
+                repoint_sources.add(source_key)
                 if from_item == to_item:
                     raise NotesPlanError("repoint source and target are the same item")
                 imap = entity_maps.get(colname.lower())
@@ -778,7 +785,7 @@ class NotesWriter:
         errors = "replace" if completed.returncode else "strict"
         try:
             stdout = completed.stdout.decode("utf-8", errors=errors)
-            stderr = completed.stderr.decode("utf-8", errors=errors)
+            stderr = completed.stderr.decode("utf-8", errors="replace")
         except UnicodeDecodeError as exc:
             raise NotesDispatchError("calibre-debug emitted invalid UTF-8") from exc
 
@@ -870,7 +877,7 @@ class NotesWriter:
         by_index: dict[int, dict[str, Any]] = {}
         for row in results:
             index = row.get("index")
-            if isinstance(index, int):
+            if isinstance(index, int) and not isinstance(index, bool):
                 by_index[index] = row
         mismatches: list[str] = []
         conn = _connect_notes_ro(self._db_path)
@@ -947,8 +954,10 @@ class NotesWriter:
                 ]
             return []
         if isinstance(op, SetNote):
+            has_searchable = _notes_has_searchable(conn)
+            columns = "doc, searchable_text" if has_searchable else "doc"
             found = conn.execute(
-                "SELECT doc, searchable_text FROM notes WHERE colname = ? AND item = ?",
+                f"SELECT {columns} FROM notes WHERE colname = ? AND item = ?",
                 (op.colname, op.item),
             ).fetchone()
             if op.doc == "":
@@ -980,7 +989,6 @@ class NotesWriter:
                         "from the dispatched doc"
                     )
                 ]
-            has_searchable = _notes_has_searchable(conn)
             # An HTML note with no visible text (an image-only note,
             # issue #242) derives an empty searchable_text in Calibre;
             # only a note whose dispatched HTML carries plain text

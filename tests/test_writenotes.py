@@ -10,6 +10,7 @@ skips wherever calibre-debug is absent -- CI runs the stdlib tier only.
 
 No test in this file ever touches a real library."""
 
+import json
 import os
 import shutil
 import sqlite3
@@ -135,6 +136,14 @@ class _NotesFixture(unittest.TestCase):
 
 
 class TestPlanNotes(_NotesFixture):
+    def test_duplicate_repoint_sources_are_refused(self):
+        directive = {"colname": "tags", "from_item": 3, "to_item": 1}
+        with (
+            self._reader() as reader,
+            self.assertRaisesRegex(NotesPlanError, "Duplicate repoint source"),
+        ):
+            self._writer(reader).plan_notes(repoints=[directive, dict(directive)])
+
     def test_canon_set_and_drift_report(self):
         with self._reader() as reader:
             plan = self._writer(reader).plan_notes()
@@ -636,6 +645,23 @@ class TestApplyStdlib(_NotesFixture):
                     ):
                         writer.apply(plan)
                     self.assertEqual(self._note_rows(), original)
+
+    def test_successful_apply_allows_non_utf8_diagnostics(self):
+        with self._reader() as reader:
+            writer = self._writer(reader)
+            plan = writer.plan_notes(normalize_colnames=True)
+            dispatcher = self._fake_dispatcher()
+
+            def run(*args, **kwargs):
+                lines = "\n".join(json.dumps(row) for row in dispatcher(plan))
+                return subprocess.CompletedProcess(
+                    [], 0, lines.encode(), b"warning: \xff"
+                )
+
+            with patch("cquarry.writenotes.subprocess.run", side_effect=run):
+                result = writer.apply(plan)
+            self.assertEqual(result.results[0]["status"], "ok")
+            self.assertIn((2, "authors", "<p>drift</p>"), self._note_rows())
 
     def test_dispatch_error_keeps_runner_error_and_stderr_warning(self):
         completed = subprocess.CompletedProcess(
@@ -1276,6 +1302,27 @@ class TestVerifyOpPlanAwareness(unittest.TestCase):
                 "set_note authors[1]: searchable_text is empty (FTS derivation did not run)"
             ],
         )
+
+    def test_legacy_set_note_verifies_without_searchable_column(self):
+        from cquarry.writenotes import SetNote
+
+        writer, conn = self._memory_writer([(1, "authors", "<p>Legacy</p>", "")])
+        self.addCleanup(conn.close)
+        conn.execute("ALTER TABLE notes DROP COLUMN searchable_text")
+        op = SetNote("authors", 1, "<p>Legacy</p>", True)
+        self.assertEqual(writer._verify_op(op, {"status": "ok"}, conn, [op]), [])
+
+    def test_verify_ignores_boolean_runner_indices(self):
+        from types import SimpleNamespace
+
+        from cquarry.writenotes import SetNote
+
+        writer, conn = self._memory_writer([(1, "authors", "<p>Legacy</p>", "Legacy")])
+        plan = SimpleNamespace(ops=(SetNote("authors", 1, "<p>Legacy</p>", True),))
+        with patch("cquarry.writenotes._connect_notes_ro", return_value=conn):
+            mismatches = writer._verify(plan, [{"index": False, "status": "ok"}])
+        self.assertEqual(len(mismatches), 1)
+        self.assertIn("no success result", mismatches[0])
 
     def test_bool_ids_refused_at_plan_time(self):
         self.temp_dir = tempfile.mkdtemp()
