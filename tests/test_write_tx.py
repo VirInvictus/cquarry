@@ -20,6 +20,7 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 from cquarry.write import (
     WritableCalibreDB,
@@ -905,6 +906,25 @@ class TestFailedBatchCommit(unittest.TestCase):
         self.assertTrue(os.path.isdir(self._book_dir(b2)))
         self.assertEqual(wdb._savepoint_stack, [])
         wdb.close()
+
+    def test_precommit_install_error_undoes_changes_without_transaction(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            stage = Path(self.temp_dir, "staged")
+            self.assertFalse(wdb.conn.in_transaction)
+
+            def install(_cleanup, undo):
+                stage.write_bytes(b"fixture")
+                undo.callback(stage.unlink)
+
+            def fail(_cleanup, _undo):
+                raise ValueError("install failed")
+
+            wdb._pending_file_changes.extend(
+                [SimpleNamespace(install=install), SimpleNamespace(install=fail)]
+            )
+            with self.assertRaisesRegex(ValueError, "install failed"):
+                wdb._commit_file_changes()
+            self.assertFalse(stage.exists())
 
     def test_keyboardinterrupt_before_the_commit_compensates(self):
         # The gate's other half: BaseException breadth is deliberate. A

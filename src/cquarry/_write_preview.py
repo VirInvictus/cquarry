@@ -46,6 +46,7 @@ class FileOperation:
 class _QueuedFileOperation:
     callback: Callable
     preview_file_operation: FileOperation
+    related_format: str | None = None
 
     def __call__(self, *args) -> None:
         self.callback(*args)

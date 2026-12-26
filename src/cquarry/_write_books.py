@@ -356,10 +356,7 @@ class _BooksMixin:
         Dry-run plans run this instead of the verb itself: the layout
         work, source-file, pathless-destination, and untracked-target
         preconditions surface at plan time without touching disk or
-        rows. The catalogued-replacement path (an existing format row)
-        needs no disk preflight here -- replace_format_file's own
-        validation runs live and the dry run's `replaces` flag already
-        names it.
+        rows. Validate catalogued replacements in the same way as apply.
         """
         fmt = fmt.strip().upper()
         # The same format-code validation add_format_file applies
@@ -375,35 +372,57 @@ class _BooksMixin:
         source_path = Path(source).resolve(strict=True)
         if not source_path.is_file() or not source_path.stat().st_size:
             raise ValueError(f"Source must be a nonempty regular file: {source}")
+        if self.conn.execute(
+            "SELECT 1 FROM data WHERE book = ? AND upper(format) = ?",
+            (book_id, fmt),
+        ).fetchone():
+            self._replacement_target(book_id, fmt, source_path)
+            return
         book = self.conn.execute(
             "SELECT path, title FROM books WHERE id = ?", (book_id,)
         ).fetchone()
         if book is None:
             raise ValueError(f"Book {book_id} not found")
         author = self._first_author_name(book_id)
-        relpath = book["path"]
-        if not relpath:
-            relpath = construct_book_path(book["title"], [author], book_id)
+        relpath = book["path"] or construct_book_path(book["title"], [author], book_id)
         directory = _book_directory(os.fspath(Path(self.db_path).parent), relpath)
         if not book["path"] and os.path.exists(directory):
             raise ValueError(f"Book directory already exists: {directory}")
-        catalogued = self.conn.execute(
-            "SELECT COUNT(*) FROM data WHERE book = ? AND upper(format) = ?",
+        stem = self.conn.execute(
+            "SELECT name FROM data WHERE book = ? AND name != '' ORDER BY id LIMIT 1",
+            (book_id,),
+        ).fetchone()
+        name = (
+            stem["name"]
+            if stem
+            else _construct_file_name(book["title"], author, len(fmt) + 1)
+        )
+        target = _format_file_path(directory, name, fmt)
+        if os.path.lexists(target):
+            raise ValueError(f"Untracked file occupies the format path: {target}")
+
+    def _replacement_target(
+        self, book_id: int, fmt: str, source: Path
+    ) -> tuple[Path, str]:
+        row = self.conn.execute(
+            "SELECT name FROM data WHERE book = ? AND UPPER(format) = ?",
             (book_id, fmt),
-        ).fetchone()[0]
-        if not catalogued:
-            stem = self.conn.execute(
-                "SELECT name FROM data WHERE book = ? AND name != '' ORDER BY id LIMIT 1",
-                (book_id,),
-            ).fetchone()
-            name = (
-                stem["name"]
-                if stem
-                else _construct_file_name(book["title"], author, len(fmt) + 1)
-            )
-            target = _format_file_path(directory, name, fmt)
-            if os.path.lexists(target):
-                raise ValueError(f"Untracked file occupies the format path: {target}")
+        ).fetchone()
+        directory = self._book_dir_path(book_id)
+        if row is None or directory is None:
+            raise ValueError(f"book {book_id} has no catalogued {fmt} file")
+        name = row["name"]
+        target = Path(_format_file_path(directory, name, fmt))
+        if not target.is_file():
+            raise ValueError(f"invalid catalogued format path: {target}")
+        if source.samefile(target):
+            raise ValueError(f"replacement is the catalogued file: {target}")
+        if any(
+            isinstance(change, _FormatSwap) and change.target == target
+            for change in self._pending_file_changes
+        ):
+            raise ValueError(f"the batch already replaces {target}")
+        return target, name
 
     def add_format_file(
         self,
@@ -538,6 +557,10 @@ class _BooksMixin:
             if self._has_pending_format_swap(book_id, fmt):
                 raise ValueError(
                     "Remove the format in a separate batch from its replacement"
+                )
+            if self._has_deferred_format_work(book_id, fmt):
+                raise ValueError(
+                    "Remove the format in a separate batch from queued format work"
                 )
             if delete_files is not None:
                 self._queue_format_removal(book_id, fmt, trash=delete_files == "trash")
@@ -739,24 +762,8 @@ class _BooksMixin:
                     f"Replace the format for book {book_id} in a separate batch "
                     "after the queued file work has committed"
                 )
-            row = self.conn.execute(
-                "SELECT name FROM data WHERE book = ? AND UPPER(format) = ?",
-                (book_id, fmt),
-            ).fetchone()
-            directory = self._book_dir_path(book_id)
-            if row is None or directory is None:
-                raise ValueError(f"book {book_id} has no catalogued {fmt} file")
-            name = row["name"]
-            target = Path(_format_file_path(directory, name, fmt))
-            if not target.is_file():
-                raise ValueError(f"invalid catalogued format path: {target}")
-            if replacement.samefile(target):
-                raise ValueError(f"replacement is the catalogued file: {target}")
-            if any(
-                isinstance(change, _FormatSwap) and change.target == target
-                for change in self._pending_file_changes
-            ):
-                raise ValueError(f"the batch already replaces {target}")
+            target, name = self._replacement_target(book_id, fmt, replacement)
+            directory = os.fspath(target.parent)
 
             original = None
             original_fmt = f"ORIGINAL_{fmt}"
@@ -941,6 +948,7 @@ class _BooksMixin:
     def _require_original_format_layout(self, book_id: int, fmt: str) -> None:
         if (
             self._has_deferred_layout_work(book_id, fmt)
+            or self._has_deferred_format_work(book_id, f"ORIGINAL_{fmt}")
             or self._has_pending_format_swap(book_id, fmt)
             or any(
                 isinstance(change, _PathRepair)
@@ -1033,6 +1041,7 @@ class _BooksMixin:
             operation = _QueuedFileOperation(
                 _place_copy,
                 FileOperation("save_original", book_id, src_path, dest, fmt),
+                related_format=nfmt,
             )
             self._pending_post_commit.append(("book_fs_op", (book_id, fmt, operation)))
         return True
@@ -1096,13 +1105,15 @@ class _BooksMixin:
                 with contextlib.suppress(OSError):
                     os.unlink(orig_path)
 
+            # Clear the original's row before queueing this operation, which
+            # reserves both formats until the batch has flushed.
+            self.remove_format(book_id, nfmt)
             operation = _QueuedFileOperation(
-                _swap, FileOperation("restore_original", book_id, orig_path, dest, fmt)
+                _swap,
+                FileOperation("restore_original", book_id, orig_path, dest, fmt),
+                related_format=nfmt,
             )
             self._pending_post_commit.append(("book_fs_op", (book_id, fmt, operation)))
-            # The ORIGINAL row and its FTS queue entry do not survive a
-            # restore (remove_format clears the queue entry).
-            self.remove_format(book_id, nfmt)
         return True
 
     def add_book(
@@ -1331,10 +1342,15 @@ class _BooksMixin:
             numeric_stars = float(rating)
             if not 0 <= numeric_stars <= 5:
                 raise ValueError(f"Rating must be within 0-5 stars, got {rating}")
-        if author_sort is not None and not str(author_sort).strip():
-            raise ValueError("Author sort must not be empty")
-        if title_sort is not None and not str(title_sort).strip():
-            raise ValueError("Title sort must not be empty")
+        if author_sort is not None:
+            if not isinstance(author_sort, str) or not author_sort.strip():
+                raise ValueError("Author sort must be a nonempty string")
+            author_sort = author_sort.strip()
+        if title_sort is not None:
+            if not isinstance(title_sort, str) or not title_sort.strip():
+                raise ValueError("Title sort must be a nonempty string")
+            title_sort = title_sort.strip()
+        comments = (comments.strip() or None) if isinstance(comments, str) else None
         if (
             series is not None
             and series_index is not None
@@ -1974,14 +1990,11 @@ class _BooksMixin:
                     "Remove the book in a separate batch from its format replacement"
                 )
             if delete_files == "trash":
-                # Containment probe at plan time (issue #253): the same
-                # refusal the post-commit trash move raises when
-                # .caltrash/b is a symlink, surfaced before the rows go
-                # so a dry run never reports a trash op the apply would
-                # refuse.
-                _contained_path(
-                    os.path.dirname(self.db_path), self._TRASH_DIR_NAME, "b"
-                )
+                destination = self._trash_entry_path("b", book_id)
+                if os.path.lexists(destination):
+                    raise ValueError(
+                        f"Book trash destination is already occupied: {destination}"
+                    )
             # Capture the directory before the cascade: the row (and its
             # path) must exist to resolve it, and the fs step only runs
             # after a commit anyway.

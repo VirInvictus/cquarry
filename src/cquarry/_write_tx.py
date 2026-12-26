@@ -278,16 +278,21 @@ class _TxMixin:
         # The write lock stays held while installing file changes. Keep
         # the changes reversible until SQLite confirms the rows are committed.
         with contextlib.ExitStack() as cleanup, contextlib.ExitStack() as undo:
-            rejected = False
+            commit_started = False
             try:
                 for change in self._pending_file_changes:
                     change.install(cleanup, undo)
+                if not self.conn.in_transaction:
+                    raise sqlite3.ProgrammingError(
+                        "The file batch lost its transaction"
+                    )
+                commit_started = True
                 self.conn.commit()
             except sqlite3.Error:
-                rejected = True
+                commit_started = False
                 raise
             finally:
-                if not rejected and not self.conn.in_transaction:
+                if commit_started and not self.conn.in_transaction:
                     undo.pop_all()
                     self._retarget_repaired_covers()
 

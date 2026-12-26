@@ -1,3 +1,15 @@
+## v2.20.2 (2026-12-25): Preserve book files across relayout and trash operations
+
+- Title and author changes refuse occupied book directories before committing.
+  A collision that appears during the post-commit move preserves both
+  directories and leaves the move queued for retry (#302).
+- Saved originals and format restores refuse conflicting operations within
+  a batch. Whole-book trash moves refuse occupied destinations, and a
+  failed pre-commit file install keeps its undo callbacks (#279).
+- Path repairs and overwrite previews check the format files they need.
+  Book creation previews validate sort fields and normalize comments the
+  same way as apply (#280).
+
 ## v2.20.1 (2026-12-23): Safe list_union template evaluation
 
 - `list_union()` rejects empty separators with `TemplateError` instead of

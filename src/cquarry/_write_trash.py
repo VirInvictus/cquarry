@@ -12,6 +12,7 @@ from typing import Any
 from cquarry._db_hydration import _list_trash_entries
 from cquarry._write_paths import (
     _construct_file_name,
+    _PathRepair,
     _place_stream,
     _reject_unsafe_format_parts,
     construct_book_path,
@@ -307,6 +308,19 @@ class _TrashMixin:
         self._ensure_fts_attached()
         with self.batch():
             self._require_book(book_id)
+            if (
+                self._has_deferred_layout_work(book_id, fmt)
+                or self._has_pending_format_swap(book_id, fmt)
+                or any(
+                    isinstance(change, _PathRepair)
+                    and change.book_id == book_id
+                    and change.affects_format(fmt)
+                    for change in self._pending_file_changes
+                )
+            ):
+                raise ValueError(
+                    "Restore the format in a separate batch from file layout work"
+                )
             src = _contained_path(trash_dir, fmt.lower())
             if not os.path.isfile(src):
                 raise ValueError(f"No {fmt} format in the trash for book {book_id}")

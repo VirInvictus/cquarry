@@ -251,3 +251,85 @@ class TestPreviewLivePreflightParity(unittest.TestCase):
                     merge_into=bid,
                     dry_run=True,
                 )
+
+    def test_dry_run_and_apply_refuse_missing_or_occupied_repair_files(self):
+        source = Path(self.temp_dir, "fixture.epub")
+        source.write_bytes(b"fixture")
+        with WritableCalibreDB(self.db_path) as wdb:
+            book = wdb.add_book("Old", ["Alice"], formats=[source])
+            old = Path(wdb.catalogued_format_path(book, "EPUB"))
+            wdb.conn.execute("UPDATE books SET title = 'New' WHERE id = ?", (book,))
+            wdb.conn.commit()
+            old.unlink()
+            for message in ("missing or invalid", "already occupied"):
+                with (
+                    self.assertRaisesRegex(ValueError, message),
+                    wdb.dry_run() as (preview, _plan),
+                ):
+                    preview.update_path(book)
+                with self.assertRaisesRegex(ValueError, message):
+                    wdb.update_path(book)
+                if message == "missing or invalid":
+                    old.write_bytes(b"fixture")
+                    old.with_name("New - Alice.epub").write_bytes(b"foreign")
+            self.assertEqual(old.read_bytes(), b"fixture")
+            self.assertEqual(old.with_name("New - Alice.epub").read_bytes(), b"foreign")
+
+    def test_automerge_overwrite_requires_a_catalogued_format_file(self):
+        source = Path(self.temp_dir, "fixture.epub")
+        source.write_bytes(b"fixture")
+        candidate = Path(self.temp_dir, "new.epub")
+        candidate.write_bytes(b"replacement")
+        with WritableCalibreDB(self.db_path) as wdb:
+            book = wdb.add_book("Book", ["Alice"], formats=[source])
+            old = Path(wdb.catalogued_format_path(book, "EPUB"))
+            options = {
+                "formats": [candidate],
+                "automerge": "overwrite",
+                "merge_into": book,
+            }
+            old.unlink()
+            for dry_run in (True, False):
+                with (
+                    self.subTest(dry_run=dry_run),
+                    self.assertRaisesRegex(
+                        ValueError, "invalid catalogued format path"
+                    ),
+                ):
+                    wdb.add_book("Book", ["Alice"], dry_run=dry_run, **options)
+            self.assertEqual(wdb.pending_file_operations(), ())
+            old.write_bytes(b"fixture")
+            self.assertTrue(
+                wdb.add_book("Book", ["Alice"], dry_run=True, **options)["formats"][0][
+                    "replaces"
+                ]
+            )
+            self.assertEqual(wdb.add_book("Book", ["Alice"], **options), book)
+            self.assertEqual(old.read_bytes(), b"replacement")
+
+    def test_add_book_validates_sort_types_and_normalizes_comments_in_preview(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            for field in ("author_sort", "title_sort"):
+                for dry_run in (True, False):
+                    with (
+                        self.subTest(field=field, dry_run=dry_run),
+                        self.assertRaises(ValueError),
+                    ):
+                        wdb.add_book("Book", ["Alice"], dry_run=dry_run, **{field: 1})
+            plan = wdb.add_book(
+                "Book", ["Alice"], comments="  ", title_sort="  Key  ", dry_run=True
+            )
+            self.assertNotIn("comments", plan)
+            self.assertEqual(plan["books_row"]["sort"], "Key")
+            book = wdb.add_book("Book", ["Alice"], comments="  ", title_sort="  Key  ")
+            self.assertEqual(
+                wdb.conn.execute(
+                    "SELECT sort FROM books WHERE id = ?", (book,)
+                ).fetchone()[0],
+                plan["books_row"]["sort"],
+            )
+            self.assertIsNone(
+                wdb.conn.execute(
+                    "SELECT text FROM comments WHERE book = ?", (book,)
+                ).fetchone()
+            )

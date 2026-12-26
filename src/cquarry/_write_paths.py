@@ -106,6 +106,41 @@ def _remove_empty_directory(path: Path) -> None:
         path.rmdir()
 
 
+def _check_relayout_destination(old: Path | None, new: Path) -> bool:
+    """Return whether the destination already names the source directory."""
+    if not os.path.lexists(new):
+        return False
+    if (
+        old is not None
+        and str(old).casefold() == str(new).casefold()
+        and old.is_dir()
+        and old.samefile(new)
+    ):
+        return True
+    raise ValueError(f"Book directory is already occupied: {new}")
+
+
+def _move_book_directory(source: Path, target: Path) -> None:
+    """Rename to an unoccupied path without replacing another directory."""
+    try:
+        if os.name == "nt":
+            os.rename(source, target)  # Windows rename refuses existing paths.
+            return
+        # POSIX rename can replace an empty directory. Reserve the name
+        # exclusively so the rename replaces only our own empty directory.
+        target.mkdir()
+    except FileExistsError as exc:
+        raise ValueError(f"Book directory is already occupied: {target}") from exc
+    reservation = target.stat()
+    try:
+        os.rename(source, target)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            if os.path.samestat(reservation, target.lstat()):
+                target.rmdir()
+        raise
+
+
 @dataclass(frozen=True)
 class _PathRepair:
     book_id: int
@@ -121,26 +156,38 @@ class _PathRepair:
             renamed.upper() == fmt for renamed, _ in self.renames
         )
 
-    def install(
-        self, cleanup: contextlib.ExitStack, undo: contextlib.ExitStack
-    ) -> None:
+    def _directories(self) -> tuple[Path | None, Path]:
         root = os.fspath(self.root)
         old = Path(_book_directory(root, self.old_rel)) if self.old_rel else None
         new = Path(_book_directory(root, self.new_rel))
+        return old, new
 
-        if (
-            old != new
-            and os.path.lexists(new)
-            and (old is None or not old.exists() or not old.samefile(new))
-        ):
-            raise ValueError(f"Book directory is already occupied: {new}")
+    def preflight(self) -> bool:
+        old, new = self._directories()
+        same_directory = _check_relayout_destination(old, new)
         if old is None or not old.is_dir():
             if self.has_formats or (old is not None and os.path.lexists(old)):
                 raise ValueError(f"Book directory is missing or invalid: {old}")
+            return same_directory
+        for fmt, name in self.renames:
+            source = Path(_format_file_path(os.fspath(old), name, fmt))
+            target = Path(_format_file_path(os.fspath(old), self.new_stem, fmt))
+            if not source.is_file():
+                raise ValueError(f"Catalogued format is missing or invalid: {source}")
+            if os.path.lexists(target) and not target.samefile(source):
+                raise ValueError(f"Format destination is already occupied: {target}")
+        return same_directory
+
+    def install(
+        self, cleanup: contextlib.ExitStack, undo: contextlib.ExitStack
+    ) -> None:
+        same_directory = self.preflight()
+        old, new = self._directories()
+        if old is None or not old.is_dir():
             return
 
         if old != new:
-            if old.exists() and new.exists() and old.samefile(new):
+            if same_directory:
                 # The same directory under a case-differing spelling
                 # (case-insensitive filesystems): rename every differing
                 # segment in order, exactly like _apply_relayout, with
@@ -149,7 +196,7 @@ class _PathRepair:
                 segs_old = self.old_rel.split("/")
                 segs_new = self.new_rel.split("/")
                 if len(segs_old) == len(segs_new):
-                    current = root
+                    current = os.fspath(self.root)
                     for old_seg, new_seg in zip(segs_old, segs_new):
                         previous = os.path.join(current, old_seg)
                         following = os.path.join(current, new_seg)
@@ -161,8 +208,8 @@ class _PathRepair:
                 if not new.parent.exists():
                     new.parent.mkdir()
                     undo.callback(new.parent.rmdir)
-                os.rename(old, new)
-                undo.callback(os.rename, new, old)
+                _move_book_directory(old, new)
+                undo.callback(_move_book_directory, new, old)
                 if old.parent not in (new.parent, self.root):
                     # Undo runs before cleanup. On rollback the old parent again
                     # contains the book, so the attempted rmdir leaves it intact.
@@ -173,7 +220,7 @@ class _PathRepair:
             target = Path(_format_file_path(os.fspath(new), self.new_stem, fmt))
             if not source.is_file():
                 raise ValueError(f"Catalogued format is missing or invalid: {source}")
-            if target.exists() and not target.samefile(source):
+            if os.path.lexists(target) and not target.samefile(source):
                 raise ValueError(f"Format destination is already occupied: {target}")
             os.rename(source, target)
             undo.callback(os.rename, target, source)
@@ -444,40 +491,50 @@ class _PathsMixin:
             )
         ):
             raise ValueError(f"Repair the path for book {book_id} in a separate batch")
-        if repair and old_rel:
-            # Any safe relative book path is repairable into the canonical
-            # layout (issue #175): 1-segment and deep legacy layouts
-            # included, exactly what _book_directory() and the read side
-            # accept. Traversal, backslashes, and links stay refused.
+        if old_rel and repair:
             try:
                 _book_directory(os.path.dirname(self.db_path), old_rel)
             except ValueError as exc:
                 raise ValueError(f"Invalid catalogued book path: {old_rel!r}") from exc
-            if self.conn.execute(
-                "SELECT 1 FROM books WHERE path IN (?, ?) AND id != ?",
-                (old_rel, new_rel, book_id),
-            ).fetchone():
-                raise ValueError(f"Book directory is already occupied: {new_rel}")
+        old_dir, new_dir = self._relayout_directories(
+            old_rel, new_rel, renames, new_stem
+        )
+        physical_rel = old_rel
+        for kind, queued in reversed(self._pending_post_commit):
+            if (
+                kind == "relayout"
+                and queued[0] == book_id
+                and queued[2] == physical_rel
+            ):
+                physical_rel = queued[1]
+        if self.conn.execute(
+            "SELECT 1 FROM books WHERE path IN (?, ?) AND id != ?",
+            (physical_rel or new_rel, new_rel, book_id),
+        ).fetchone():
+            raise ValueError(f"Book directory is already occupied: {new_rel}")
         if repair:
-            # Disk preflight (issue #253): the same occupation and
-            # missing-source refusals _PathRepair.install raises, checked
-            # read-only at plan time, so a dry run never reports a move
-            # the apply would refuse. Pathless books are covered too: a
-            # blanked path with catalogued formats raises the same
-            # missing-source refusal at install (the read side's own
-            # escape guard produces exactly that shape, issue #143).
-            repair_root = os.path.dirname(self.db_path)
-            old_dir = Path(_book_directory(repair_root, old_rel)) if old_rel else None
-            new_dir = Path(_book_directory(repair_root, new_rel))
-            if os.path.lexists(new_dir) and (
-                old_dir is None or not old_dir.exists() or not old_dir.samefile(new_dir)
-            ):
-                raise ValueError(f"Book directory is already occupied: {new_dir}")
-            if (old_dir is None or not old_dir.is_dir()) and (
-                formats or (old_dir is not None and os.path.lexists(old_dir))
-            ):
-                raise ValueError(f"Book directory is missing or invalid: {old_dir}")
-        self._relayout_directories(old_rel, new_rel, renames, new_stem)
+            path_repair = _PathRepair(
+                book_id,
+                Path(self.db_path).parent.resolve(),
+                old_rel,
+                new_rel,
+                renames,
+                new_stem,
+                bool(formats),
+            )
+            path_repair.preflight()
+        else:
+            if physical_rel != old_rel:
+                old_dir = (
+                    _book_directory(os.path.dirname(self.db_path), physical_rel)
+                    if physical_rel
+                    else None
+                )
+            _check_relayout_destination(
+                Path(old_dir) if old_dir else None, Path(new_dir)
+            )
+            if old_dir and os.path.lexists(old_dir) and not os.path.isdir(old_dir):
+                raise ValueError(f"Book directory is invalid: {old_dir}")
         # Update the rows in the transaction, so a failed pass rolls them back.
         self.conn.execute("UPDATE books SET path = ? WHERE id = ?", (new_rel, book_id))
         if renames and self._dup_map is not None:
@@ -494,17 +551,7 @@ class _PathsMixin:
                 (new_stem, book_id, fmt),
             )
         if repair:
-            self._pending_file_changes.append(
-                _PathRepair(
-                    book_id,
-                    Path(self.db_path).parent.resolve(),
-                    old_rel,
-                    new_rel,
-                    renames,
-                    new_stem,
-                    bool(formats),
-                )
-            )
+            self._pending_file_changes.append(path_repair)
             return True
         op = (book_id, old_rel, new_rel, renames, new_stem)
         # Always queued: the fs half lands only after the rows COMMIT.
@@ -513,6 +560,19 @@ class _PathsMixin:
         # rows and files in agreement: both old).
         self._pending_post_commit.append(("relayout", op))
         return True
+
+    def _has_deferred_format_work(self, book_id: int, fmt: str | None) -> bool:
+        return any(
+            kind == "book_fs_op"
+            and op[0] == book_id
+            and (
+                fmt is None
+                or op[1] is None
+                or op[1] == fmt
+                or getattr(op[2], "related_format", None) == fmt
+            )
+            for kind, op in self._pending_post_commit
+        )
 
     def _has_deferred_layout_work(self, book_id: int, fmt: str | None = None) -> bool:
         for kind, op in self._pending_post_commit:
@@ -524,13 +584,7 @@ class _PathsMixin:
                     or any(f.upper() == fmt for f, _ in renames)
                 ):
                     return True
-            elif (
-                kind == "book_fs_op"
-                and op[0] == book_id
-                and (fmt is None or op[1] is None or op[1] == fmt)
-            ):
-                return True
-        return False
+        return self._has_deferred_format_work(book_id, fmt)
 
     def _retarget_repaired_covers(self) -> None:
         """Point queued cover changes at directories moved before commit."""
@@ -650,60 +704,46 @@ class _PathsMixin:
         return old_dir, new_dir
 
     def _apply_relayout(self, op: tuple) -> None:
-        """The filesystem half of one re-lay: dir rename, file renames,
-        emptied-parent removal. Best-effort like upstream (a missing source
-        directory is a db-only correction; the target of a move is removed
-        only when it is a stale leftover -- ids are unique in paths, so it
-        cannot be a live book's directory)."""
+        """Move a book's files in queue order and undo a partial relayout."""
         _book_id, old_rel, new_rel, renames, new_stem = op
         root = os.path.dirname(self.db_path)
         old_dir, new_dir = self._relayout_directories(
             old_rel, new_rel, renames, new_stem
         )
-        if old_dir and os.path.exists(old_dir):
-            if os.path.exists(new_dir) and os.path.samefile(old_dir, new_dir):
-                # Same directory under a case-differing spelling
-                # (case-insensitive filesystems): fix the spelling segment
-                # by segment, exactly like upstream.
-                segs_old, segs_new = old_rel.split("/"), new_rel.split("/")
-                if len(segs_old) == len(segs_new):
-                    cur = root
-                    for o_seg, n_seg in zip(segs_old, segs_new):
-                        if o_seg.lower() == n_seg.lower() and o_seg != n_seg:
-                            with contextlib.suppress(OSError):
-                                os.replace(
-                                    os.path.join(cur, o_seg), os.path.join(cur, n_seg)
-                                )
-                        cur = os.path.join(cur, n_seg)
-            else:
-                if os.path.exists(new_dir):
-                    shutil.rmtree(new_dir)
-                os.makedirs(os.path.dirname(new_dir), exist_ok=True)
-                try:
-                    os.rename(old_dir, new_dir)
-                except OSError:
-                    shutil.move(old_dir, new_dir)
-                parent = os.path.dirname(old_dir)
-                if parent != root:
-                    with contextlib.suppress(OSError):
-                        os.rmdir(parent)  # only succeeds when empty
-        # Format files ride the dir rename; rename them to the new stem.
-        if renames and os.path.isdir(new_dir):
+        old = Path(old_dir) if old_dir else None
+        new = Path(new_dir)
+        same_directory = _check_relayout_destination(old, new)
+        if old is None or not os.path.lexists(old):
+            return  # A missing directory allows a catalogue-only correction.
+        if not old.is_dir():
+            raise ValueError(f"Book directory is invalid: {old}")
+        with contextlib.ExitStack() as undo:
+            if old != new and same_directory:
+                current = Path(root)
+                for old_seg, new_seg in zip(
+                    old_rel.split("/"), new_rel.split("/"), strict=True
+                ):
+                    previous = current / old_seg
+                    following = current / new_seg
+                    if old_seg != new_seg:
+                        os.replace(previous, following)
+                        undo.callback(os.replace, following, previous)
+                    current = following
+            elif old != new:
+                new.parent.mkdir(parents=True, exist_ok=True)
+                _move_book_directory(old, new)
+                undo.callback(_move_book_directory, new, old)
             for fmt, old_name in renames:
                 src = _format_file_path(new_dir, old_name, fmt)
                 dest = _format_file_path(new_dir, new_stem, fmt)
                 if src == dest or not os.path.exists(src):
                     continue
-                if os.path.isfile(dest) and not os.path.samefile(src, dest):
-                    # A DISTINCT file already occupies the destination stem
-                    # (issue #27: a side-by-side export, a manually placed
-                    # edition, a leftover format file). os.replace would
-                    # delete its bytes silently -- the old catalogued layout
-                    # became unreadable the moment the rows committed.
-                    # Preserve the occupant beside the book under a marked
-                    # collision name instead: nothing is overwritten and
-                    # both files survive the rename (case-only renames hit
-                    # samefile and skip this branch entirely).
+                if os.path.lexists(dest) and not os.path.samefile(src, dest):
+                    if not os.path.isfile(dest):
+                        raise ValueError(
+                            f"Format destination is already occupied: {dest}"
+                        )
+                    # Keep both format files when the new stem is occupied (#27).
                     n = 1
                     while os.path.lexists(
                         spared := os.path.join(
@@ -711,8 +751,13 @@ class _PathsMixin:
                         )
                     ):
                         n += 1
-                    os.replace(dest, spared)
+                    os.rename(dest, spared)
+                    undo.callback(os.rename, spared, dest)
                 os.replace(src, dest)
+                undo.callback(os.replace, dest, src)
+            undo.pop_all()
+        if old.parent not in (new.parent, Path(root)):
+            _remove_empty_directory(old.parent)
 
     def _remove_book_dir(self, book_id: int, book_dir: str, mode: str) -> None:
         root = os.path.dirname(self.db_path)
@@ -726,9 +771,9 @@ class _PathsMixin:
             trash_b = _contained_path(root, self._TRASH_DIR_NAME, "b")
             dest = _contained_path(trash_b, str(book_id))
             os.makedirs(trash_b, exist_ok=True)
-            if os.path.exists(dest):
-                shutil.rmtree(dest, ignore_errors=True)
-            shutil.move(book_dir, dest)
+            if os.path.lexists(dest):
+                raise ValueError(f"Book trash destination is already occupied: {dest}")
+            _move_book_directory(Path(book_dir), Path(dest))
         else:  # permanent
             shutil.rmtree(book_dir, ignore_errors=True)
         # Upstream removes an emptied parent (the author directory) too.
