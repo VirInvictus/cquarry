@@ -207,6 +207,8 @@ class TestSafeNoteHtml(unittest.TestCase):
         self.big_png = os.path.join(fe_dir, "xxh64-fedcba98")
         with open(self.big_png, "wb") as f:
             f.write(b"\x00" * 64)
+        with open(self.big_png + ".metadata", "w", encoding="utf-8") as f:
+            json.dump({"name": "diagram.png"}, f)
         with closing(sqlite3.connect(os.path.join(notes_dir, "notes.db"))) as nc, nc:
             nc.executescript(
                 """
@@ -266,7 +268,9 @@ class TestSafeNoteHtml(unittest.TestCase):
         self._note_doc('<p>Café bio <img src="calres://xxh64/abcdef12"></p>')
         export = self._render()
         self.assertIn("data:image/png;base64,", export.html)
-        self.assertEqual(export.inline_bytes, 36)
+        # Charged in emitted data-URI units since #353 (22-char scheme
+        # prefix + the 48-char base64 of the 36-byte fixture image).
+        self.assertEqual(export.inline_bytes, 70)
         self.assertIn("Café bio", export.html)
 
     def test_oversize_and_missing_and_malformed_named(self):
@@ -299,15 +303,31 @@ class TestSafeNoteHtml(unittest.TestCase):
         self.assertIn("tail", export.html)
         self.assertIn("active_content_dropped", {c.kind for c in export.coverage})
 
-    def test_duplicate_attachment_charged_once(self):
+    def test_duplicate_attachment_charged_per_emission(self):
         self._note_doc(
             '<p>x <img src="calres://xxh64/abcdef12"> '
             '<img src="calres://xxh64/abcdef12?placement=12345678-1234-1234-1234-'
             '123456789abc"></p>'
         )
         export = self._render()
-        self.assertEqual(export.inline_bytes, 36)  # one image, two references
+        # Two references emit the data URI twice: the budget bounds the
+        # rendered output, so each emission costs the emitted URI's
+        # length (70 chars for the 36-byte fixture image) (#353; the old
+        # per-resource charge let 20 references emit 26x the cap).
+        self.assertEqual(export.inline_bytes, 140)
         self.assertEqual(export.html.count("data:image/png"), 2)
+
+    def test_a_bad_placement_does_not_poison_a_valid_one(self):
+        self._note_doc(
+            '<p><img src="calres://xxh64/abcdef12?placement=nope">'
+            '<img src="calres://xxh64/abcdef12?placement=12345678-1234-1234-1234-'
+            '123456789abc"></p>'
+        )
+        export = self._render()
+        kinds = {c.kind for c in export.coverage}
+        self.assertIn("attachment_malformed", kinds)
+        # The valid placement on the same resource still inlines (#353).
+        self.assertEqual(export.html.count("data:image/png"), 1)
 
     def test_data_uri_passes_through_within_budget(self):
         payload = "data:image/png;base64," + "A" * 40
@@ -338,6 +358,110 @@ class TestSafeNoteHtml(unittest.TestCase):
         self._note_doc('<p>bad <img src="calres://bad/../../etc/passwd"></p>')
         with CalibreDB(self.path) as db, self.assertRaises(ValueError):
             db.export_note_html("authors", 1)
+
+
+class TestSafeExport353Regressions(TestSafeNoteHtml):
+    """Issue #353: the containment, budget, and validation gaps."""
+
+    def _resource(self, digest_dir, digest, payload, name):
+        res_dir = os.path.join(
+            os.path.dirname(self.path), ".calnotes", "resources", digest_dir
+        )
+        os.makedirs(res_dir, exist_ok=True)
+        path = os.path.join(res_dir, f"xxh64-{digest}")
+        with open(path, "wb") as f:
+            f.write(payload)
+        with open(path + ".metadata", "w", encoding="utf-8") as f:
+            json.dump({"name": name}, f)
+
+    def test_a_stray_end_tag_cannot_close_dropped_content(self):
+        self._note_doc(
+            "<template></embed><p>leaked</p></template>"
+            "<object></embed><em>also leaked</em></object><p>tail</p>"
+        )
+        export = self._render()
+        self.assertNotIn("<p>leaked</p>", export.html)
+        self.assertNotIn("<em>also leaked</em>", export.html)
+        self.assertIn("tail", export.html)
+
+    def test_non_image_resources_do_not_inline(self):
+        self._resource("c0", "c0ffee01", b"<svg onload=alert(1)>", "logo.svg")
+        self._resource("c1", "c1ffee01", b"<h1>doc</h1>", "page.html")
+        self._note_doc(
+            '<p><img src="calres://xxh64/c0ffee01">'
+            '<img src="calres://xxh64/c1ffee01"></p>'
+        )
+        export = self._render()
+        self.assertEqual(export.inline_bytes, 0)
+        self.assertEqual(export.html.count("<img"), 0)
+        self.assertIn("attachment_not_image", {c.kind for c in export.coverage})
+
+    def test_an_author_html_data_uri_does_not_inline(self):
+        self._note_doc('<p><img src="data:text/html;base64,PGgxPmhpPC9oMT4="></p>')
+        export = self._render()
+        self.assertEqual(export.inline_bytes, 0)
+        self.assertNotIn("<img", export.html)
+        self.assertIn("attachment_not_image", {c.kind for c in export.coverage})
+
+    def test_budgets_and_item_ids_are_validated(self):
+        self._note_doc("<p>note</p>")
+        with self.assertRaises(ValueError):
+            self._render(max_attachment_bytes=-2)
+        with self.assertRaises(ValueError):
+            self._render(max_total_attachment_bytes=0)
+        with CalibreDB(self.path) as db, self.assertRaises(TypeError):
+            render_safe_note_html(db, "authors", True)
+
+    def test_numeric_attributes_must_be_ascii_integers(self):
+        self._note_doc(
+            '<ol start="---5"><td colspan="²">x</td>'
+            '<ol start="3"><td colspan="2">ok</td></ol>'
+            '<ol start="-1"><td>neg</td></ol></ol>'
+        )
+        export = self._render()
+        self.assertNotIn('start="---5"', export.html)
+        self.assertNotIn('colspan="²"', export.html)
+        self.assertIn('start="3"', export.html)
+        self.assertIn('colspan="2"', export.html)
+        self.assertIn('start="-1"', export.html)
+        self.assertIn("attribute_dropped", {c.kind for c in export.coverage})
+
+    def test_an_img_without_a_usable_src_is_dropped(self):
+        self._note_doc('<p><img alt="only"><img alt="bad" src="calres://no/such"></p>')
+        export = self._render()
+        self.assertNotIn("<img", export.html)
+
+    def test_total_budget_bounds_emitted_bytes(self):
+        self._note_doc("<p>" + '<img src="calres://xxh64/abcdef12">' * 8 + "</p>")
+        export = self._render(max_total_attachment_bytes=200)
+        # Eight references of the 70-char image URI: two emissions fit
+        # (140), the third would pass the budget (#353; the old
+        # charge-once semantics emitted all eight for free).
+        self.assertEqual(export.inline_bytes, 140)
+        self.assertIn("total_budget_exceeded", {c.kind for c in export.coverage})
+        self.assertEqual(export.html.count("data:image/png"), 2)
+
+
+class TestMarkdown353Regressions(unittest.TestCase):
+    """Issue #353: GFM structure and invisible characters lose their
+    powers in escaped runs."""
+
+    def test_gfm_constructs_render_literally(self):
+        text = "~~~\ncode\n~~~\n___\n__bold__ ~~strike~~ | a | b |\n|---|:---:|"
+        escaped = escape_markdown_literal(text)
+        self.assertNotIn("~~~", escaped)
+        self.assertNotIn("___", escaped)
+        self.assertNotIn("__bold__", escaped)
+        self.assertNotIn("~~strike~~", escaped)
+        self.assertNotIn("| a |", escaped)
+        self.assertNotIn(":---:", escaped)
+
+    def test_invisible_directionality_renders_visible(self):
+        text = "safe\u202ered\u206elink\u202c and\u2028sep"
+        escaped = escape_markdown_literal(text)
+        self.assertNotIn("\u202e", escaped)
+        self.assertIn("\\u202e", escaped)
+        self.assertIn("\\u2028", escaped)
 
 
 if __name__ == "__main__":
