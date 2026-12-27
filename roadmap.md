@@ -112,6 +112,7 @@ Standing rules for any lane, unchanged by the reopen:
 | Annotation observations and safe evidence export | Canonical observation records with scope-keyed identity and privacy-default text (#310), and the explicit safe projection with escaped Markdown and allowlisted note HTML (#311) | 2026-12-27 | v3.2.0 |
 | Crash-durable write recovery | Fsynced journal intents for format swaps and path repairs, explicit classification and convergence verbs, blocked affected writes, and a read-only inspection module (#303, phase 1: format swap and relayout) | 2026-12-27 | v3.3.0 |
 | Preservation-event receipts | The append-only evidence-interchange contract: canonical receipts, chain verification, import/export, and synthetic vectors, with write-path recording left to consumers (#304) | 2026-12-27 | v3.4.0 |
+| Recovery for every deferred write | Phase 2 of the crash-durable journal: OPF writes, untracked creation, add-book staging, and the whole typed post-commit queue with replay and resume (#303) | 2026-12-27 | v3.5.0 |
 
 ## The parity program (defined 2026-09-29)
 

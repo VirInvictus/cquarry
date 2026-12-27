@@ -889,7 +889,7 @@ class TestDeferredTrashConflicts(unittest.TestCase):
         trash_root = Path(self.db_path).parent / ".caltrash"
         wdb.remove_format(self.book, "EPUB", delete_files="trash")
         with (
-            patch("cquarry._write_trash._place_stream", side_effect=OSError("busy")),
+            patch("cquarry._write_paths._place_stream", side_effect=OSError("busy")),
             self.assertRaisesRegex(OSError, "busy"),
         ):
             wdb.move_format_from_trash(self.book, "EPUB")
@@ -914,7 +914,7 @@ class TestDeferredTrashConflicts(unittest.TestCase):
         wdb.remove_book(self.book, delete_files="trash")
         with (
             patch(
-                "cquarry._write_trash._move_book_directory",
+                "cquarry._write_paths._move_book_directory",
                 side_effect=OSError("busy"),
             ),
             self.assertRaisesRegex(OSError, "busy"),

@@ -6,7 +6,6 @@ import contextlib
 import inspect
 import os
 import sqlite3
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -42,16 +41,6 @@ class FileOperation:
     format: str | None = None
     source_sha256: str | None = None
     expected_target_sha256: str | None = None
-
-
-@dataclass(frozen=True)
-class _QueuedFileOperation:
-    callback: Callable
-    preview_file_operation: FileOperation
-    related_format: str | None = None
-
-    def __call__(self, *args) -> None:
-        self.callback(*args)
 
 
 @dataclass

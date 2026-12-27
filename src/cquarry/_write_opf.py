@@ -10,8 +10,10 @@ import tempfile
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from cquarry._write_paths import _PathRepair, _place_bytes
+from cquarry._write_recovery import RecoveryPendingError
 from cquarry.annotations import _clean_annotation
 from cquarry.db import CalibreDB
 from cquarry.helpers import (
@@ -31,7 +33,12 @@ class _OpfWrite:
     data: bytes
 
     def install(
-        self, cleanup: contextlib.ExitStack, undo: contextlib.ExitStack
+        self,
+        cleanup: contextlib.ExitStack,
+        undo: contextlib.ExitStack,
+        *,
+        journal: Any = None,
+        op_index: int = 0,
     ) -> None:
         directory = _book_directory(self.library, self.relpath)
         if not os.path.isdir(directory):
@@ -49,6 +56,12 @@ class _OpfWrite:
         else:
             undo.callback(target.unlink, missing_ok=True)
         _place_bytes(self.data, os.fspath(target))
+        if journal is not None:
+            # The undo entry exists before this note (registered above), so
+            # a journal-write failure after the destructive step still
+            # restores; a crash here leaves the journal for recovery to
+            # classify against the rows and the sidecar digest (#303).
+            journal.note_installed(op_index)
 
 
 class _OpfWritesMixin:
@@ -188,6 +201,7 @@ class _OpfWritesMixin:
                     if directory is None:
                         result["skipped"].append(book_id)
                         continue
+                    self._ensure_no_pending(book_id)
                     self._pending_file_changes.append(
                         _OpfWrite(
                             book_id,
@@ -201,7 +215,9 @@ class _OpfWritesMixin:
                             "DELETE FROM metadata_dirtied WHERE book = ?", (book_id,)
                         )
                 result["written"].append(book_id)
-            except (OSError, ValueError, sqlite3.Error) as error:
+            except (OSError, ValueError, RecoveryPendingError, sqlite3.Error) as error:
+                # A book with an unresolved recovery journal fails alone
+                # (#303): the pass keeps rendering the rest.
                 result["failed"][book_id] = str(error)
         return result
 

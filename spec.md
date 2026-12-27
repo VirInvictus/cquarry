@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 3.4.0
+**Version:** 3.5.0
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -759,30 +759,47 @@ rebuilt from a tag allowlist: event handlers, script/style content, remote resou
 and link targets never survive; `calres://` attachments inline only as bounded
 `data:` URIs, and everything dropped is named in the export's coverage (#311).
 
-### 3.19 Crash-durable write recovery (`_write_recovery.py` + `recovery.py`, cquarry ≥ 3.3)
+### 3.19 Crash-durable write recovery (`_write_recovery.py` + `recovery.py`, cquarry ≥ 3.3, every deferred write ≥ 3.5)
 
-Format swaps and `update_path()` repairs record a fsynced intent in `<library>/.cquarry-journal/`
-before any destructive step: transaction id, library UUID, exact old/new paths -- with
-SHA-256 digests for swaps and row-state classification for repairs, whose renames
-never mutate content -- plus a durable committed marker written only after SQLite
-confirms the rows. Recovery is explicit (`WritableCalibreDB.recovery_status()` /
-`recover_interrupted()`): classification compares the record with the real files and
-the committed rows -- `books.path` witnesses a repair, the `data` row size witnesses a
-swap, so the crash window between the commit and the durable marker cannot misclassify
--- and answers `converged_before`, `converged_after`, or `held`; held records --
-external edits, unreadable or malformed journals, foreign libraries -- are never
-touched, the affected write verbs refuse to run while an unresolved journal names
-their book (`RecoveryPendingError`), and `acknowledge_held(tx_id)` is the one
+Every deferred file mutation records a fsynced intent in `<library>/.cquarry-journal/`
+before any destructive step: transaction id, library UUID, exact old/new paths, and
+SHA-256 digests or row-state manifests. Phase 1 (3.3.0) covered the two pre-commit
+file changes -- format swaps and `update_path()` repairs. Phase 2 (3.5.0) covers the
+rest of the deferred surface under the same schema: OPF sidecar writes (old sidecar
+backed up into the journal), untracked-format creation (created parent dirs recorded),
+`add_book` staging (every staged file and digest recorded before bytes land), and the
+whole post-commit queue -- relayouts, cover writes and removals, format trash moves
+and removals, trash restores, original-format saves/sweeps/restores, and whole-book
+removals -- whose producers append typed serializable records instead of closures, so
+the journal can serialize them and recovery can replay them. Queue intents go durable
+before the commit on every commit path, and the flush notes each install so recovery
+replays only what a crash left undone.
+
+Recovery is explicit (`WritableCalibreDB.recovery_status()` / `recover_interrupted()`):
+classification compares the record with the real files and the committed rows -- the
+rows each batch itself writes witness the commit window (`books.path` for repairs and
+relayouts, `data` rows for format work, the `books` row for staging and removals, a
+pre-update `books.last_modified` stamp for cover ops) -- so the window between the
+commit and the durable marker cannot misclassify. Converged-before transactions are
+restored to their recorded prior state (a staged directory is removed only after every
+recorded digest verifies; unrecorded or changed bytes hold instead of being deleted).
+Converged-after queue journals replay their uninstalled ops forward through the same
+typed records, idempotent the way a retried flush always was; a mid-relayout crash is
+resumed (the recorded stem renames finish against the moved directory). Held records
+-- external edits, unreadable or malformed journals, foreign libraries, and the
+states no witness can decide (an OPF sidecar showing new bytes without a committed
+marker; any marker-absent cover journal, because a multi-verb batch moves the stamps
+a lone-verb cover witness would read and replaying from a misread deletes or places
+covers against rolled-back rows) -- are never touched, the affected write verbs refuse to run while an
+unresolved journal names their book (`RecoveryPendingError`; a writer's own mid-batch
+records never block its own verbs), and `acknowledge_held(tx_id)` is the one
 sanctioned human escape, retiring the record's bytes on disk unchanged. Nothing runs
 automatically on open, reads never require recovery, and the read-only
 `cquarry.recovery.interrupted_transactions()` reports the same plan without a write
-handle. Phase 1 journals the two highest-risk operations: replace-format swaps of
-existing files and `update_path()` directory repairs; create-swaps, same-directory
-stem-only repairs, and the rename setters' deferred file work are later expansion. Process-crash convergence is proven with real
-process death at every checkpoint; power-loss convergence additionally depends on
-the filesystem honoring fsyncs, which is documented, not claimed. The rename
-setters' deferred file work is future expansion; there is no global-atomicity promise
-across filesystems or attached databases (#303).
+handle. Process-crash convergence is proven with real process death at every
+checkpoint; power-loss convergence additionally depends on the filesystem honoring
+fsyncs, which is documented, not claimed. There is no global-atomicity promise across
+filesystems or attached databases (#303).
 
 ### 3.20 Preservation-event receipts (`preservation.py`, cquarry ≥ 3.4)
 

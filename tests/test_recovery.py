@@ -37,6 +37,31 @@ with WritableCalibreDB(path) as wdb:
 {work}
 """
 
+_CHILD_NOBATCH = """
+import os, sys
+sys.path.insert(0, {src!r})
+os.environ["PYTHONPATH"] = {src!r}
+from cquarry.write import WritableCalibreDB
+
+path = {db!r}
+with WritableCalibreDB(path) as wdb:
+{work}
+"""
+
+
+def _child_nobatch(src, db, work, crash_at):
+    env = dict(os.environ)
+    env["PYTHONPATH"] = src
+    env["CQUARRY_TEST_CRASH_AFTER"] = crash_at
+    script = _CHILD_NOBATCH.format(src=src, db=db, work=work)
+    return subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        timeout=120,
+        check=False,
+    )
+
 
 def _child(src, db, work, crash_at):
     env = dict(os.environ)
@@ -78,6 +103,11 @@ class TestRecoveryBase(unittest.TestCase):
 
     def _journals(self):
         return scan_journals(self.path)
+
+    def _digest_of(self, data):
+        import hashlib
+
+        return hashlib.sha256(data).hexdigest()
 
     def _swap(self, crash_at, **kwargs):
         replacement = str(self.replacement)
@@ -263,7 +293,11 @@ class TestPathRepairCrashMatrix(TestRecoveryBase):
 
 class TestJournalLifecycle(TestRecoveryBase):
     def test_complete_reaps_staging_and_record(self):
-        os.makedirs(os.path.join(os.path.dirname(self.path), JOURNAL_DIR))
+        # The staging journal of setUp's add_book already created the
+        # journal root (and completed its own record away).
+        os.makedirs(
+            os.path.join(os.path.dirname(self.path), JOURNAL_DIR), exist_ok=True
+        )
         backup = Path(self.target).parent / "backup.bin"
         backup.write_bytes(b"old")
         journal = RecoveryJournal.create(
@@ -475,6 +509,517 @@ class TestRecoveryReviewRegressions(TestRecoveryBase):
             Path(os.path.dirname(self.path), JOURNAL_DIR).glob("*.acknowledged")
         )
         self.assertEqual(len(acknowledged), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+_PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 24
+
+
+class TestQueueCrashMatrix(TestRecoveryBase):
+    """Phase 2 (v3.5.0): the post-commit queue journals. Every deferred
+    queue op dies at its durable checkpoints and a fresh process must
+    converge to before (reap) or after (replay the uninstalled work),
+    or hold explicitly."""
+
+    def _cover(self, crash_at):
+        png = repr(_PNG)
+        work = f"        wdb.set_cover({self.book}, {png})"
+        return _child(self.src, self.path, work, crash_at)
+
+    def test_cover_intent_crash_holds(self):
+        # Covers have no safe row witness, so even a pure intent crash
+        # (nothing ran, rows rolled back) holds for a person instead of
+        # being reaped on a guess.
+        result = self._cover("journal_intent")
+        self.assertEqual(result.returncode, 97, result.stderr)
+        self.assertFalse((Path(self.target).parent / "cover.jpg").exists())
+        with WritableCalibreDB(self.path) as wdb:
+            report = wdb.recover_interrupted()
+        self.assertEqual([r.verdict for r in report], ["held"])
+        self.assertFalse((Path(self.target).parent / "cover.jpg").exists())
+        with WritableCalibreDB(self.path) as wdb:
+            for entry in wdb.recovery_status():
+                self.assertTrue(wdb.acknowledge_held(entry.tx_id))
+        self.assertEqual(self._journals(), [])
+
+    def test_cover_post_commit_crash_replays_the_write(self):
+        result = self._cover("post_commit")
+        self.assertEqual(result.returncode, 97, result.stderr)
+        self.assertFalse((Path(self.target).parent / "cover.jpg").exists())
+        report = self._recover()
+        self.assertEqual([r.verdict for r in report], ["recovered"])
+        # The committed after-state is the truth: recovery placed the
+        # staged bytes and the catalogued flag stands.
+        self.assertEqual(
+            self._digest(Path(self.target).parent / "cover.jpg"),
+            self._digest_of(_PNG),
+        )
+        with CalibreDB(self.path) as db:
+            self.assertEqual(db.get_book(self.book)["has_cover"], 1)
+        self.assertEqual(self._journals(), [])
+
+    def test_cover_mid_queue_crash_replays(self):
+        result = self._cover("queue_cover_0")
+        self.assertEqual(result.returncode, 97, result.stderr)
+        report = self._recover()
+        self.assertEqual([r.verdict for r in report], ["recovered"])
+        self.assertEqual(
+            self._digest(Path(self.target).parent / "cover.jpg"),
+            self._digest_of(_PNG),
+        )
+        self.assertEqual(self._journals(), [])
+
+    def test_cover_window_without_a_marker_holds(self):
+        # A cover op has no safe row witness for the commit window: an
+        # earlier setter in the same batch moves the stamp the lone-verb
+        # witness read, and replaying from a misread deletes a cover the
+        # rolled-back catalog still owns. The window holds for a person
+        # instead (issue #303 review).
+        self._cover("post_commit")
+        _path, journal = self._journals()[0]
+        journal.payload.pop("committed", None)
+        journal._write()
+        with WritableCalibreDB(self.path) as wdb:
+            report = wdb.recovery_status()
+        self.assertEqual([r.verdict for r in report], ["held"])
+        self.assertIn("no row witness", report[0].reasons[0])
+        # Nothing was touched; the explicit escape unblocks the book.
+        self.assertFalse((Path(self.target).parent / "cover.jpg").exists())
+        with WritableCalibreDB(self.path) as wdb:
+            self.assertTrue(wdb.acknowledge_held(report[0].tx_id))
+            wdb.set_cover(self.book, _PNG)
+        self.assertEqual(
+            self._digest(Path(self.target).parent / "cover.jpg"),
+            self._digest_of(_PNG),
+        )
+
+    def test_pre_commit_cover_journal_never_replays(self):
+        # The review's data-loss shape, pinned structurally: a
+        # marker-absent cover journal has no safe row witness (earlier
+        # batch verbs can move any stamp a lone verb would read), so it
+        # always holds -- recovery never replays a cover removal or a
+        # placement for rows it cannot prove committed.
+        with WritableCalibreDB(self.path) as wdb, wdb.batch():
+            wdb.set_cover(self.book, _PNG)
+        cover = Path(self.target).parent / "cover.jpg"
+        result = self._cover("journal_intent")
+        self.assertEqual(result.returncode, 97, result.stderr)
+        self.assertTrue(cover.is_file())
+        with WritableCalibreDB(self.path) as wdb:
+            report = wdb.recover_interrupted()
+        self.assertEqual([r.verdict for r in report], ["held"])
+        self.assertTrue(cover.is_file())
+        with CalibreDB(self.path) as db:
+            self.assertEqual(db.get_book(self.book)["has_cover"], 1)
+        # The records remain until acknowledged; retire them so the
+        # suite's other fixtures in this class stay clean.
+        with WritableCalibreDB(self.path) as wdb:
+            for entry in wdb.recovery_status():
+                self.assertTrue(wdb.acknowledge_held(entry.tx_id))
+        self.assertEqual(self._journals(), [])
+
+
+class TestRelayoutCrashMatrix(TestRecoveryBase):
+    """update_title's queued relayout: the already-serializable tuple
+    gains its journal, and a crash mid-move resumes the stem renames."""
+
+    def _title(self, crash_at):
+        work = f"        wdb.update_title({self.book}, 'Renamed Title')"
+        return _child(self.src, self.path, work, crash_at)
+
+    def _new_dir(self):
+        with CalibreDB(self.path) as db:
+            rel = db.get_book(self.book)["path"]
+        return Path(self.path).parent / rel
+
+    def test_intent_crash_converges_before(self):
+        before = self._new_dir()
+        result = self._title("journal_intent")
+        self.assertEqual(result.returncode, 97, result.stderr)
+        report = self._recover()
+        self.assertEqual([r.verdict for r in report], ["recovered"])
+        self.assertTrue(before.is_dir())
+        self.assertEqual(self._journals(), [])
+
+    def test_post_commit_crash_replays_the_move(self):
+        result = self._title("post_commit")
+        self.assertEqual(result.returncode, 97, result.stderr)
+        with CalibreDB(self.path) as db:
+            rel = db.get_book(self.book)["path"]
+        new_dir = Path(self.path).parent / rel
+        self.assertFalse(new_dir.exists())  # the move never ran
+        report = self._recover()
+        self.assertEqual([r.verdict for r in report], ["recovered"])
+        self.assertTrue(new_dir.is_dir())
+        self.assertEqual(
+            [p.name for p in new_dir.iterdir() if not p.name.startswith(".")],
+            ["Renamed Title - A.epub"],
+        )
+        self.assertEqual(self._journals(), [])
+
+    def test_mid_move_crash_resumes_the_renames(self):
+        # Crash between the directory move and the stem renames: the
+        # fresh process finds the new directory with the OLD stem and
+        # the resume replay finishes the recorded renames.
+        result = self._title("relayout_moved")
+        self.assertEqual(result.returncode, 97, result.stderr)
+        with CalibreDB(self.path) as db:
+            rel = db.get_book(self.book)["path"]
+        new_dir = Path(self.path).parent / rel
+        self.assertTrue(new_dir.is_dir())
+        self.assertIn("Alpha - A.epub", [p.name for p in new_dir.iterdir()])
+        report = self._recover()
+        self.assertEqual([r.verdict for r in report], ["recovered"])
+        self.assertEqual(
+            [p.name for p in new_dir.iterdir() if not p.name.startswith(".")],
+            ["Renamed Title - A.epub"],
+        )
+        self.assertEqual(self._journals(), [])
+
+
+class TestFormatQueueCrashMatrix(TestRecoveryBase):
+    """Trash moves, original saves, untracked creation: the row witnesses
+    classify the commit window, and replay finishes the file work."""
+
+    def _trash_removal(self, crash_at):
+        work = f"        wdb.remove_format({self.book}, 'EPUB', delete_files='trash')"
+        return _child(self.src, self.path, work, crash_at)
+
+    def _trash_file(self):
+        return Path(self.path).parent / ".caltrash" / "f" / str(self.book) / "epub"
+
+    def test_removal_intent_crash_converges_before(self):
+        result = self._trash_removal("journal_intent")
+        self.assertEqual(result.returncode, 97, result.stderr)
+        report = self._recover()
+        self.assertEqual([r.verdict for r in report], ["recovered"])
+        self.assertTrue(self.target.is_file())
+        self.assertFalse(self._trash_file().exists())
+        self.assertEqual(self._journals(), [])
+
+    def test_removal_post_commit_crash_replays_the_trash_move(self):
+        result = self._trash_removal("post_commit")
+        self.assertEqual(result.returncode, 97, result.stderr)
+        self.assertTrue(self.target.is_file())
+        report = self._recover()
+        self.assertEqual([r.verdict for r in report], ["recovered"])
+        self.assertFalse(self.target.exists())
+        self.assertTrue(self._trash_file().is_file())
+        with CalibreDB(self.path) as db:
+            self.assertEqual(db.get_book(self.book)["formats"], [])
+        self.assertEqual(self._journals(), [])
+
+    def test_removal_commit_window_resolves_through_the_row_witness(self):
+        self._trash_removal("post_commit")
+        _path, journal = self._journals()[0]
+        journal.payload.pop("committed", None)
+        journal._write()
+        with WritableCalibreDB(self.path) as wdb:
+            report = wdb.recovery_status()
+        # The batch's DELETE is committed: the absent data row proves the
+        # after-state even without the marker.
+        self.assertEqual([r.verdict for r in report], ["converged_after"])
+        report = self._recover()
+        self.assertEqual([r.verdict for r in report], ["recovered"])
+        self.assertTrue(self._trash_file().is_file())
+
+    def _save_original(self, crash_at):
+        work = f"        wdb.save_original_format({self.book}, 'EPUB')"
+        return _child(self.src, self.path, work, crash_at)
+
+    def _original_file(self):
+        return Path(self.target).parent / "Alpha - A.original_epub"
+
+    def test_original_save_post_commit_crash_replays_the_copy(self):
+        result = self._save_original("post_commit")
+        self.assertEqual(result.returncode, 97, result.stderr)
+        self.assertFalse(self._original_file().exists())
+        report = self._recover()
+        self.assertEqual([r.verdict for r in report], ["recovered"])
+        self.assertEqual(self._digest(self._original_file()), self._digest(self.target))
+        self.assertEqual(self._journals(), [])
+
+    def _add_pdf(self, crash_at):
+        pdf = Path(self.root) / "doc.pdf"
+        pdf.write_bytes(b"%PDF-1.4\n%fake")
+        work = f"        wdb.add_format_file({self.book}, 'PDF', {str(pdf)!r})"
+        return _child(self.src, self.path, work, crash_at)
+
+    def _pdf_path(self):
+        return Path(self.target).parent / "Alpha - A.pdf"
+
+    def test_untracked_creation_crash_converges_before(self):
+        result = self._add_pdf("journal_installed")
+        self.assertEqual(result.returncode, 97, result.stderr)
+        self.assertTrue(self._pdf_path().is_file())  # placed, rows rolled back
+        report = self._recover()
+        self.assertEqual([r.verdict for r in report], ["recovered"])
+        self.assertFalse(self._pdf_path().exists())
+        self.assertEqual(self._journals(), [])
+
+    def test_untracked_creation_committed_keeps_the_file(self):
+        result = self._add_pdf("post_commit")
+        self.assertEqual(result.returncode, 97, result.stderr)
+        report = self._recover()
+        self.assertEqual([r.verdict for r in report], ["recovered"])
+        self.assertTrue(self._pdf_path().is_file())
+        with CalibreDB(self.path) as db:
+            self.assertEqual(db.get_book(self.book)["formats"], ["EPUB", "PDF"])
+        self.assertEqual(self._journals(), [])
+
+
+class TestBookStagingCrashMatrix(TestRecoveryBase):
+    """add_book's staged directory: the staging journal records every
+    file and digest before bytes land; a rolled-back pass's staging is
+    verified then removed, committed staging is kept."""
+
+    def _add(self, crash_at):
+        # Distinct bytes: the byte-identical re-import refusal fires
+        # before anything is written (issue #10's never-imported-twice
+        # invariant), so the staged book must not reuse setUp's source.
+        fresh = Path(self.root) / "staged.epub"
+        fresh.write_bytes(b"STAGED-BYTES")
+        work = f"        wdb.add_book('Staged', ['S'], formats=[{str(fresh)!r}])"
+        return _child(self.src, self.path, work, crash_at)
+
+    def _staged_dir(self):
+        matches = [
+            p
+            for p in (Path(self.path).parent / "S").glob("*")
+            if p.is_dir() and p.name.startswith("Staged (")
+        ]
+        return matches[0] if matches else None
+
+    def test_stage_intent_crash_leaves_nothing(self):
+        result = self._add("journal_intent")
+        self.assertEqual(result.returncode, 97, result.stderr)
+        self.assertIsNone(self._staged_dir())
+        report = self._recover()
+        self.assertEqual([r.verdict for r in report], ["recovered"])
+        self.assertEqual(self._journals(), [])
+
+    def test_stage_installed_crash_removes_the_verified_staging(self):
+        result = self._add("journal_installed")
+        self.assertEqual(result.returncode, 97, result.stderr)
+        staged = self._staged_dir()
+        self.assertIsNotNone(staged)  # bytes landed, rows rolled back
+        report = self._recover()
+        self.assertEqual([r.verdict for r in report], ["recovered"])
+        self.assertFalse(staged.exists())
+        self.assertEqual(self._journals(), [])
+
+    def test_stage_committed_keeps_the_book(self):
+        result = self._add("post_commit")
+        self.assertEqual(result.returncode, 97, result.stderr)
+        staged = self._staged_dir()
+        self.assertIsNotNone(staged)
+        report = self._recover()
+        self.assertEqual([r.verdict for r in report], ["recovered"])
+        self.assertTrue(staged.is_dir())
+        with CalibreDB(self.path) as db:
+            self.assertEqual(db.get_book(2)["title"], "Staged")
+        self.assertEqual(self._journals(), [])
+
+    def test_unrecorded_bytes_in_the_staging_hold(self):
+        result = self._add("journal_installed")
+        self.assertEqual(result.returncode, 97, result.stderr)
+        staged = self._staged_dir()
+        (staged / "dropped.txt").write_text("not ours")
+        # The classification reads converged-before (rows rolled back);
+        # the verification that refuses foreign bytes fires at restore
+        # time, and the staged directory survives untouched.
+        with WritableCalibreDB(self.path) as wdb:
+            report = wdb.recover_interrupted()
+        self.assertEqual([r.verdict for r in report], ["held"])
+        self.assertIn("unrecorded bytes", report[0].reasons[0])
+        self.assertTrue(staged.is_dir())  # never touched automatically
+
+    def test_tampered_staged_bytes_hold(self):
+        result = self._add("journal_installed")
+        self.assertEqual(result.returncode, 97, result.stderr)
+        staged = self._staged_dir()
+        next(staged.glob("*.epub")).write_bytes(b"tampered")
+        with WritableCalibreDB(self.path) as wdb:
+            report = wdb.recover_interrupted()
+        self.assertEqual([r.verdict for r in report], ["held"])
+        self.assertIn("changed after the record", report[0].reasons[0])
+        self.assertTrue(staged.is_dir())
+
+
+class TestOpfQueueCrashMatrix(TestRecoveryBase):
+    """backup_metadata's sidecar writes install pre-commit; the honest
+    no-row-witness window holds instead of guessing."""
+
+    def _backup(self, crash_at):
+        # backup_metadata owns its per-book transactions: no batch wrapper.
+        work = f"    wdb.backup_metadata(book_ids=[{self.book}])"
+        return _child_nobatch(self.src, self.path, work, crash_at)
+
+    def _opf(self):
+        return Path(self.target).parent / "metadata.opf"
+
+    def test_opf_intent_crash_reaps(self):
+        result = self._backup("journal_intent")
+        self.assertEqual(result.returncode, 97, result.stderr)
+        self.assertFalse(self._opf().exists())
+        report = self._recover()
+        self.assertEqual([r.verdict for r in report], ["recovered"])
+        self.assertEqual(self._journals(), [])
+
+    def test_opf_installed_without_a_marker_holds(self):
+        # The install ran and the commit never landed (or its outcome is
+        # unknowable): a sidecar has no row witness, so the window holds
+        # for a person instead of guessing a restore.
+        result = self._backup("journal_installed")
+        self.assertEqual(result.returncode, 97, result.stderr)
+        self.assertTrue(self._opf().is_file())
+        kept = self._digest(self._opf())
+        with WritableCalibreDB(self.path) as wdb:
+            report = wdb.recovery_status()
+        self.assertEqual([r.verdict for r in report], ["held"])
+        self.assertIn("without a commit marker", report[0].reasons[0])
+        self.assertEqual(self._digest(self._opf()), kept)  # untouched
+        # The explicit escape retires the record; a normal backup then works.
+        with WritableCalibreDB(self.path) as wdb:
+            self.assertTrue(wdb.acknowledge_held(report[0].tx_id))
+            self.assertEqual(
+                wdb.backup_metadata(book_ids=[self.book])["written"], [self.book]
+            )
+
+    def test_opf_post_commit_crash_reaps(self):
+        result = self._backup("post_commit")
+        self.assertEqual(result.returncode, 97, result.stderr)
+        self.assertTrue(self._opf().is_file())
+        report = self._recover()
+        self.assertEqual([r.verdict for r in report], ["recovered"])
+        self.assertTrue(self._opf().is_file())
+        self.assertEqual(self._journals(), [])
+
+
+class TestWitnessRegressions(TestRecoveryBase):
+    """The 2026-12-27 phase-2 review's window defects, pinned: rows that
+    pre-exist a batch survive its rollback, so stem pairs -- never
+    existence -- decide the commit window."""
+
+    def test_original_overwrite_crash_keeps_the_old_original(self):
+        # save_original_format overwrites a previously saved original:
+        # the row pre-exists the batch, so a marker-absent record cannot
+        # witness the window and must never replay (which would destroy
+        # the old rollback safety net with the current file's bytes).
+        with WritableCalibreDB(self.path) as wdb:
+            wdb.save_original_format(self.book, "EPUB")
+        old_original = Path(self.target).parent / "Alpha - A.original_epub"
+        first_bytes = old_original.read_bytes()
+        result = _child(
+            self.src,
+            self.path,
+            f"        wdb.save_original_format({self.book}, 'EPUB')",
+            "journal_intent",
+        )
+        self.assertEqual(result.returncode, 97, result.stderr)
+        with WritableCalibreDB(self.path) as wdb:
+            report = wdb.recover_interrupted()
+        self.assertEqual([r.verdict for r in report], ["held"])
+        self.assertIn("matches both recorded stems", report[0].reasons[0])
+        self.assertEqual(old_original.read_bytes(), first_bytes)
+        # The committed marker short-circuits: the same overwrite that
+        # lands replays cleanly.
+        with WritableCalibreDB(self.path) as wdb:
+            for entry in wdb.recovery_status():
+                self.assertTrue(wdb.acknowledge_held(entry.tx_id))
+            wdb.save_original_format(self.book, "EPUB")
+        self.assertEqual(self._journals(), [])
+
+    def test_readded_format_restore_crash_keeps_the_current_file(self):
+        # The trashed format was re-added with different bytes: a
+        # rolled-back restore must not replay (which would overwrite the
+        # current file with the trashed bytes and consume the trash).
+        with WritableCalibreDB(self.path) as wdb:
+            wdb.remove_format(self.book, "EPUB", delete_files="trash")
+        readded = Path(self.root) / "readded.epub"
+        readded.write_bytes(b"NEWER-BYTES")
+        with WritableCalibreDB(self.path) as wdb:
+            wdb.add_format_file(self.book, "EPUB", str(readded))
+        current = Path(self.target)
+        self.assertEqual(self._digest(current), self._digest(readded))
+        result = _child(
+            self.src,
+            self.path,
+            f"        wdb.move_format_from_trash({self.book}, 'EPUB')",
+            "journal_intent",
+        )
+        self.assertEqual(result.returncode, 97, result.stderr)
+        # The re-added row pre-exists the restore batch and its stem is
+        # the row's own, so the window cannot be witnessed: hold, never
+        # overwrite the current file with the trashed bytes.
+        with WritableCalibreDB(self.path) as wdb:
+            report = wdb.recover_interrupted()
+        # The crash landed at the restore journal's intent; the cleanup
+        # entry's journal was never created.
+        self.assertEqual([r.verdict for r in report], ["held"])
+        self.assertEqual(self._digest(current), self._digest(readded))
+        self.assertTrue(
+            (
+                Path(self.path).parent / ".caltrash" / "f" / str(self.book) / "epub"
+            ).is_file()
+        )
+        with WritableCalibreDB(self.path) as wdb:
+            for entry in wdb.recovery_status():
+                self.assertTrue(wdb.acknowledge_held(entry.tx_id))
+        self.assertEqual(self._journals(), [])
+
+    def test_two_relayouts_in_one_batch_replay_in_order(self):
+        # A committed marker skips the row witnesses outright: a second
+        # relayout of the same book in one batch would otherwise hold
+        # spuriously against a path it never recorded.
+        work = (
+            f"        wdb.update_title({self.book}, 'First Title')\n"
+            f"        wdb.update_title({self.book}, 'Second Title')"
+        )
+        result = _child(self.src, self.path, work, "post_commit")
+        self.assertEqual(result.returncode, 97, result.stderr)
+        report = self._recover()
+        self.assertEqual(sorted(r.verdict for r in report), ["recovered", "recovered"])
+        with CalibreDB(self.path) as db:
+            rel = db.get_book(self.book)["path"]
+        final = Path(self.path).parent / rel
+        self.assertEqual(
+            [p.name for p in final.iterdir() if not p.name.startswith(".")],
+            ["Second Title - A.epub"],
+        )
+        self.assertEqual(self._journals(), [])
+
+
+class TestTrashRestoreCrashMatrix(TestRecoveryBase):
+    """move_book_from_trash's queued move replays through the journal."""
+
+    def _trash_first(self):
+        with WritableCalibreDB(self.path) as wdb:
+            wdb.remove_book(self.book, delete_files="trash")
+        self.assertEqual(self._journals(), [])  # the removal flush completed
+
+    def test_restore_post_commit_crash_replays_the_move(self):
+        self._trash_first()
+        trash_dir = Path(self.path).parent / ".caltrash" / "b" / str(self.book)
+        self.assertTrue(trash_dir.is_dir())
+        result = _child(
+            self.src,
+            self.path,
+            f"        wdb.move_book_from_trash({self.book})",
+            "post_commit",
+        )
+        self.assertEqual(result.returncode, 97, result.stderr)
+        self.assertTrue(trash_dir.is_dir())  # the move never ran
+        report = self._recover()
+        self.assertEqual([r.verdict for r in report], ["recovered"])
+        with CalibreDB(self.path) as db:
+            rel = db.get_book(self.book)["path"]
+        self.assertTrue((Path(self.path).parent / rel).is_dir())
+        self.assertFalse(trash_dir.exists())
+        self.assertEqual(self._journals(), [])
 
 
 if __name__ == "__main__":

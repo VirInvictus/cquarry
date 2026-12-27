@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import os
 import shutil
 import sqlite3
@@ -11,14 +12,19 @@ from pathlib import Path
 from typing import Any
 
 from cquarry._atomic_files import _atomic_output
-from cquarry._write_preview import FileOperation, _QueuedFileOperation
-from cquarry._write_recovery import ensure_no_pending
+from cquarry._db_hydration import _TRASH_DIR_NAME
+from cquarry._write_preview import FileOperation
+from cquarry._write_recovery import (
+    RecoveryOp,
+    _maybe_crash,
+)
 from cquarry.helpers import (
     _PATH_LIMIT,
     _ascii_filename,
     _book_directory,
     _contained_path,
     _format_file_path,
+    _publish_no_clobber,
     construct_book_path,
     is_safe_file_name,
     sniff_image_format,
@@ -238,6 +244,621 @@ class _PathRepair:
             undo.callback(os.rename, target, source)
 
 
+# ---------------------------------------------------------------------------
+# Typed deferred queue operations (issue #303, phase 2)
+#
+# Every post-commit queue entry used to be a closure; a journal cannot
+# serialize a closure, so each producer now appends a typed record instead.
+# The call shapes the flush always ran are unchanged -- covers take the
+# (retargeted) book directory, format ops take nothing -- and the
+# ``preview_file_operation`` / ``related_format`` surface keeps the public
+# preview and the deferral guards identical. Recovery rebuilds these
+# records from a journal's library-relative fields and replays them.
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _CoverWrite:
+    book_id: int
+    data: bytes
+
+    @property
+    def preview_file_operation(self) -> FileOperation:
+        return FileOperation("write_cover", self.book_id)
+
+    @property
+    def related_format(self) -> str | None:
+        return None
+
+    def __call__(self, book_dir: str) -> None:
+        os.makedirs(book_dir, exist_ok=True)
+        _place_bytes(self.data, _contained_path(book_dir, "cover.jpg"))
+        with contextlib.suppress(OSError):
+            os.unlink(_contained_path(book_dir, "cover.png"))
+
+
+@dataclass(frozen=True)
+class _CoverRemove:
+    book_id: int
+
+    @property
+    def preview_file_operation(self) -> FileOperation:
+        return FileOperation("delete_cover", self.book_id)
+
+    @property
+    def related_format(self) -> str | None:
+        return None
+
+    def __call__(self, book_dir: str) -> None:
+        for name in ("cover.jpg", "cover.png"):
+            with contextlib.suppress(OSError):
+                os.unlink(_contained_path(book_dir, name))
+
+
+@dataclass(frozen=True)
+class _FormatRemove:
+    book_id: int
+    fmt: str
+    library: str
+    relpath: str
+    name: str
+    trash: bool
+
+    @property
+    def related_format(self) -> str | None:
+        return self.fmt
+
+    def _trash_entry(self) -> str:
+        return _contained_path(self.library, _TRASH_DIR_NAME, "f", str(self.book_id))
+
+    @property
+    def preview_file_operation(self) -> FileOperation:
+        source = _format_file_path(
+            _book_directory(self.library, self.relpath), self.name, self.fmt
+        )
+        destination = (
+            _contained_path(self._trash_entry(), self.fmt.lower())
+            if self.trash
+            else None
+        )
+        return FileOperation(
+            "trash_format" if self.trash else "delete_format",
+            self.book_id,
+            source,
+            destination,
+            self.fmt,
+        )
+
+    def __call__(self) -> None:
+        current = _format_file_path(
+            _book_directory(self.library, self.relpath), self.name, self.fmt
+        )
+        if not os.path.isfile(current):
+            return
+        if self.trash:
+            directory = self._trash_entry()
+            target = _contained_path(directory, self.fmt.lower())
+            os.makedirs(directory, exist_ok=True)
+            if not os.path.exists(target) or not os.path.samefile(current, target):
+                # The shared no-clobber publication (issue #259): the
+                # exclusive-create copy refuses instead of clobbering a
+                # file that appeared between the pre-check and this run.
+                _publish_no_clobber(current, target)
+        os.unlink(current)
+
+
+@dataclass(frozen=True)
+class _FormatRestore:
+    book_id: int
+    fmt: str
+    src: str
+    dest: str
+    size: int
+    old_name: str | None = None  # the row's stem before the batch (None: absent)
+    new_name: str | None = None  # the stem the batch gave the row
+
+    @property
+    def related_format(self) -> str | None:
+        return self.fmt
+
+    @property
+    def preview_file_operation(self) -> FileOperation:
+        return FileOperation(
+            "restore_format", self.book_id, self.src, self.dest, self.fmt
+        )
+
+    def __call__(self) -> None:
+        os.makedirs(os.path.dirname(self.dest), exist_ok=True)
+        _place_stream(self.src, self.dest)
+
+
+@dataclass(frozen=True)
+class _TrashCleanup:
+    book_id: int
+    fmt: str
+    trash_dir: str
+    consumed: str
+    old_name: str | None = None  # the restore row's stem before the batch
+    new_name: str | None = None  # the stem the batch gave the row
+
+    @property
+    def related_format(self) -> str | None:
+        return self.fmt
+
+    @property
+    def preview_file_operation(self) -> FileOperation:
+        return FileOperation(
+            "consume_format_trash", self.book_id, source=self.consumed, format=self.fmt
+        )
+
+    def __call__(self) -> None:
+        # The trashed file was copied, not moved (the placement is
+        # commit-deferred), so the restore consumes it here; the entry
+        # goes once only metadata.json (or nothing) remains, upstream's
+        # remove_trash_formats_dir_if_empty rule.
+        with contextlib.suppress(OSError):
+            os.unlink(self.consumed)
+        with contextlib.suppress(OSError):
+            remaining = os.listdir(self.trash_dir)
+            if remaining == ["metadata.json"]:
+                os.unlink(os.path.join(self.trash_dir, "metadata.json"))
+            if not remaining or remaining == ["metadata.json"]:
+                os.rmdir(self.trash_dir)
+
+
+@dataclass(frozen=True)
+class _BookRestore:
+    book_id: int
+    trash_dir: str
+    book_dir: str
+
+    @property
+    def preview_file_operation(self) -> FileOperation:
+        return FileOperation(
+            "restore_book", self.book_id, self.trash_dir, self.book_dir
+        )
+
+    @property
+    def related_format(self) -> str | None:
+        return None
+
+    def __call__(self) -> None:
+        # Idempotent on a retried flush like every queued verb: a source
+        # that is already gone means this move ran in the failed pass.
+        if not os.path.isdir(self.trash_dir):
+            return
+        os.makedirs(os.path.dirname(self.book_dir), exist_ok=True)
+        # A path that appeared after the commit keeps both directories
+        # and leaves the restore queued for retry.
+        _check_relayout_destination(None, Path(self.book_dir))
+        _move_book_directory(Path(self.trash_dir), Path(self.book_dir))
+
+
+@dataclass(frozen=True)
+class _OriginalSave:
+    book_id: int
+    fmt: str
+    original_fmt: str
+    src: str
+    dest: str
+    size: int
+    old_name: str | None = None  # the ORIGINAL row's stem before the batch
+    new_name: str | None = None  # the stem the batch gave the row
+
+    @property
+    def related_format(self) -> str | None:
+        return self.original_fmt
+
+    @property
+    def preview_file_operation(self) -> FileOperation:
+        return FileOperation(
+            "save_original", self.book_id, self.src, self.dest, self.fmt
+        )
+
+    def __call__(self) -> None:
+        # Streaming placement (issue #254): the source file is this
+        # verb's own input and stays put until the flush, so the record
+        # carries a path, never whole-file bytes.
+        _place_stream(self.src, self.dest)
+
+
+@dataclass(frozen=True)
+class _OriginalRestore:
+    book_id: int
+    fmt: str
+    original_fmt: str
+    orig_path: str
+    dest: str
+    size: int
+
+    @property
+    def related_format(self) -> str | None:
+        return self.original_fmt
+
+    @property
+    def preview_file_operation(self) -> FileOperation:
+        return FileOperation(
+            "restore_original", self.book_id, self.orig_path, self.dest, self.fmt
+        )
+
+    def __call__(self) -> None:
+        # Streaming placement (issue #254): the ORIGINAL file is the
+        # source and its unlink runs only after this copy (one record,
+        # queue order preserved), so nothing buffers whole-file bytes.
+        _place_stream(self.orig_path, self.dest)
+        with contextlib.suppress(OSError):
+            os.unlink(self.orig_path)
+
+
+@dataclass(frozen=True)
+class _OriginalSweep:
+    book_id: int
+    fmt: str  # the ORIGINAL_<FMT> the sweep belongs to
+    old_path: str
+    old_name: str  # the swept stem (the row's name before the batch)
+    new_name: str  # the stem the batch renamed the row to
+
+    @property
+    def related_format(self) -> str | None:
+        return None
+
+    @property
+    def preview_file_operation(self) -> FileOperation:
+        return FileOperation(
+            "delete_format", self.book_id, source=self.old_path, format=self.fmt
+        )
+
+    def __call__(self) -> None:
+        with contextlib.suppress(OSError):
+            os.unlink(self.old_path)
+
+
+def _replay_book_path(db: Any, op: Any) -> str:
+    row = db.conn.execute(
+        "SELECT path FROM books WHERE id = ?", (op.book_id,)
+    ).fetchone()
+    if row is None or not row["path"]:
+        raise ValueError(f"book {op.book_id} has no committed path to replay against")
+    return row["path"]
+
+
+def _replay_payload(root: str, op: Any) -> bytes:
+    path = os.path.join(root, op.stage_rel or "")
+    try:
+        with open(path, "rb") as stream:
+            return stream.read()
+    except OSError as error:
+        raise ValueError(f"the staged cover payload is gone: {error}") from error
+
+
+def _sha256_path(path: str) -> str | None:
+    try:
+        digest = hashlib.sha256()
+        with open(path, "rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+    except OSError:
+        return None
+
+
+def queue_recovery_op(kind: str, entry: Any, root: str) -> RecoveryOp | None:
+    """Serialize one deferred queue entry to its journal record (#303
+    phase 2). Returns None for entries that carry no journalable file
+    work."""
+
+    def rel(path: str) -> str:
+        return os.path.relpath(path, root)
+
+    if kind == "cover":
+        book_dir, operation = entry
+        directory = _book_directory(root, rel(book_dir))
+        if isinstance(operation, _CoverWrite):
+            return RecoveryOp(
+                kind="cover_write",
+                book_id=operation.book_id,
+                dir_rel=rel(book_dir),
+                old_sha256=_sha256_path(os.path.join(directory, "cover.jpg")),
+                new_sha256=hashlib.sha256(operation.data).hexdigest(),
+            )
+        if isinstance(operation, _CoverRemove):
+            return RecoveryOp(
+                kind="cover_remove",
+                book_id=operation.book_id,
+                dir_rel=rel(book_dir),
+                old_sha256=_sha256_path(os.path.join(directory, "cover.jpg")),
+            )
+        return None
+    if kind == "relayout":
+        book_id, old_rel, new_rel, renames, new_stem = entry
+        return RecoveryOp(
+            kind="relayout",
+            book_id=book_id,
+            old_rel_dir=old_rel,
+            new_rel_dir=new_rel,
+            renames=[list(pair) for pair in renames],
+            new_stem=new_stem,
+        )
+    if kind == "book_fs_op":
+        book_id, fmt, operation = entry
+        if isinstance(operation, _FormatRemove):
+            return RecoveryOp(
+                kind="format_remove",
+                book_id=book_id,
+                fmt=fmt,
+                mode="trash" if operation.trash else "permanent",
+                dir_rel=operation.relpath,
+                name=operation.name,
+            )
+        if isinstance(operation, _FormatRestore):
+            return RecoveryOp(
+                kind="format_restore",
+                book_id=book_id,
+                fmt=fmt,
+                src_rel=rel(operation.src),
+                dest_rel=rel(operation.dest),
+                new_size=operation.size,
+                name=operation.old_name,
+                new_stem=operation.new_name,
+            )
+        if isinstance(operation, _TrashCleanup):
+            return RecoveryOp(
+                kind="trash_cleanup",
+                book_id=book_id,
+                fmt=fmt,
+                entry_rel=rel(operation.trash_dir),
+                consumed_rel=rel(operation.consumed),
+                name=operation.old_name,
+                new_stem=operation.new_name,
+            )
+        if isinstance(operation, _BookRestore):
+            return RecoveryOp(
+                kind="book_restore",
+                book_id=book_id,
+                src_rel=rel(operation.trash_dir),
+                dest_rel=rel(operation.book_dir),
+            )
+        if isinstance(operation, _OriginalSave):
+            return RecoveryOp(
+                kind="original_save",
+                book_id=book_id,
+                fmt=fmt,
+                original_fmt=operation.original_fmt,
+                src_rel=rel(operation.src),
+                dest_rel=rel(operation.dest),
+                new_size=operation.size,
+                name=operation.old_name,
+                new_stem=operation.new_name,
+            )
+        if isinstance(operation, _OriginalRestore):
+            return RecoveryOp(
+                kind="original_restore",
+                book_id=book_id,
+                fmt=fmt,
+                original_fmt=operation.original_fmt,
+                src_rel=rel(operation.orig_path),
+                dest_rel=rel(operation.dest),
+                new_size=operation.size,
+            )
+        if isinstance(operation, _OriginalSweep):
+            return RecoveryOp(
+                kind="format_sweep",
+                book_id=book_id,
+                fmt=fmt,
+                original_fmt=operation.fmt,
+                target_rel=rel(operation.old_path),
+                name=operation.old_name,
+                new_stem=operation.new_name,
+            )
+        return None
+    if kind == "removal":
+        book_id, book_dir, mode = entry
+        return RecoveryOp(
+            kind="book_removal",
+            book_id=book_id,
+            dir_rel=rel(book_dir),
+            mode=mode,
+        )
+    return None  # "fs_op": a raw deferred closure stays unjournaled
+
+
+def _replay_queue_op(root: str, db: Any, op: Any) -> None:
+    """Replay one deferred queue operation from its journal record.
+
+    Runs the same typed record the flush runs, rebuilt from the
+    journal's library-relative fields; every replay body is idempotent
+    the way a retried flush always was. Raises OSError/ValueError on
+    divergence; recovery turns a raise into a held report.
+    """
+    if op.kind == "relayout":
+        _apply_relayout_core(
+            root,
+            op.old_rel_dir or "",
+            op.new_rel_dir or "",
+            [tuple(pair) for pair in (op.renames or [])],
+            op.new_stem or "",
+            resume=True,
+        )
+        return
+    if op.kind == "cover_write":
+        _CoverWrite(op.book_id, _replay_payload(root, op))(
+            _book_directory(root, _replay_book_path(db, op))
+        )
+        return
+    if op.kind == "cover_remove":
+        _CoverRemove(op.book_id)(_book_directory(root, _replay_book_path(db, op)))
+        return
+    if op.kind == "format_remove":
+        _FormatRemove(
+            op.book_id,
+            op.fmt or "",
+            root,
+            op.dir_rel or "",
+            op.name or "",
+            op.mode == "trash",
+        )()
+        return
+    if op.kind == "format_restore":
+        _FormatRestore(
+            op.book_id,
+            op.fmt or "",
+            os.path.join(root, op.src_rel or ""),
+            os.path.join(root, op.dest_rel or ""),
+            int(op.new_size or 0),
+        )()
+        return
+    if op.kind == "trash_cleanup":
+        _TrashCleanup(
+            op.book_id,
+            op.fmt or "",
+            os.path.join(root, op.entry_rel or ""),
+            os.path.join(root, op.consumed_rel or ""),
+        )()
+        return
+    if op.kind == "book_restore":
+        _BookRestore(
+            op.book_id,
+            os.path.join(root, op.src_rel or ""),
+            os.path.join(root, op.dest_rel or ""),
+        )()
+        return
+    if op.kind == "original_save":
+        _OriginalSave(
+            op.book_id,
+            op.fmt or "",
+            op.original_fmt or op.fmt or "",
+            os.path.join(root, op.src_rel or ""),
+            os.path.join(root, op.dest_rel or ""),
+            int(op.new_size or 0),
+        )()
+        return
+    if op.kind == "original_restore":
+        _OriginalRestore(
+            op.book_id,
+            op.fmt or "",
+            op.original_fmt or "",
+            os.path.join(root, op.src_rel or ""),
+            os.path.join(root, op.dest_rel or ""),
+            int(op.new_size or 0),
+        )()
+        return
+    if op.kind == "book_removal":
+        _remove_book_dir_path(
+            root,
+            op.book_id,
+            os.path.join(root, op.dir_rel or ""),
+            op.mode or "permanent",
+        )
+        return
+    if op.kind == "format_sweep":
+        with contextlib.suppress(OSError):
+            os.unlink(os.path.join(root, op.target_rel or ""))
+        return
+    raise ValueError(f"unknown queue kind {op.kind!r}")
+
+
+def _apply_relayout_core(
+    root: str,
+    old_rel: str,
+    new_rel: str,
+    renames: list[tuple[str, str]],
+    new_stem: str,
+    *,
+    resume: bool = False,
+) -> None:
+    """Move a book's files and rename stems to a relayout's after-state.
+
+    ``resume=True`` is recovery's replay half (issue #303): a crash
+    between the directory move and the stem renames leaves the directory
+    at its new place with old-named files, and a normal call would
+    return early (the old directory is gone). The resume pass finishes
+    the recorded renames against the moved directory instead. The normal
+    flush keeps ``resume=False`` and its exact prior behavior.
+    """
+    old_dir = _book_directory(root, old_rel) if old_rel else None
+    new_dir = _book_directory(root, new_rel)
+    old = Path(old_dir) if old_dir else None
+    new = Path(new_dir)
+    if resume and (old is None or not os.path.lexists(old)) and os.path.isdir(new_dir):
+        # The directory already moved: finish the recorded renames only.
+        old = new
+    same_directory = _check_relayout_destination(old, new)
+    if old is None or not os.path.lexists(old):
+        return  # A missing directory allows a catalogue-only correction.
+    if not old.is_dir():
+        raise ValueError(f"Book directory is invalid: {old}")
+    with contextlib.ExitStack() as undo:
+        if old != new and same_directory:
+            current = Path(root)
+            for old_seg, new_seg in zip(
+                old_rel.split("/"), new_rel.split("/"), strict=True
+            ):
+                previous = current / old_seg
+                following = current / new_seg
+                if old_seg != new_seg:
+                    os.replace(previous, following)
+                    undo.callback(os.replace, following, previous)
+                current = following
+        elif old != new:
+            new.parent.mkdir(parents=True, exist_ok=True)
+            _move_book_directory(old, new)
+            undo.callback(_move_book_directory, new, old)
+        # The fault matrix's mid-relayout checkpoint: a crash here leaves
+        # the directory at its new place with old-named files, the state
+        # only the resume replay finishes (#303 phase 2).
+        _maybe_crash("relayout_moved")
+        for fmt, old_name in renames:
+            src = _format_file_path(new_dir, old_name, fmt)
+            dest = _format_file_path(new_dir, new_stem, fmt)
+            if src == dest or not os.path.exists(src):
+                continue
+            if os.path.lexists(dest) and not os.path.samefile(src, dest):
+                if not os.path.isfile(dest):
+                    raise ValueError(f"Format destination is already occupied: {dest}")
+                # Keep both format files when the new stem is occupied (#27).
+                n = 1
+                while os.path.lexists(
+                    spared := os.path.join(
+                        new_dir, f"{new_stem}.collision-{n}.{fmt.lower()}"
+                    )
+                ):
+                    n += 1
+                os.rename(dest, spared)
+                undo.callback(os.rename, spared, dest)
+            os.replace(src, dest)
+            undo.callback(os.replace, dest, src)
+        undo.pop_all()
+    if old.parent not in (new.parent, Path(root)):
+        _remove_empty_directory(old.parent)
+
+
+def _remove_book_dir_path(root: str, book_id: int, book_dir: str, mode: str) -> None:
+    """The book-directory removal half of remove_book, extracted so
+    recovery's replay runs the same code as the flush. The trash root is
+    the module constant (the same ".caltrash" the mixin attribute and the
+    read side carry)."""
+    book_dir = _book_directory(root, os.path.relpath(book_dir, root))
+    if not os.path.isdir(book_dir):
+        # Idempotent: a retried flush (an earlier pass's flush failure
+        # leaves its queue populated) must not move or rmtree a
+        # directory that is already gone.
+        return
+    if mode == "trash":
+        trash_b = _contained_path(root, _TRASH_DIR_NAME, "b")
+        dest = _contained_path(trash_b, str(book_id))
+        os.makedirs(trash_b, exist_ok=True)
+        if os.path.lexists(dest):
+            raise ValueError(f"Book trash destination is already occupied: {dest}")
+        _move_book_directory(Path(book_dir), Path(dest))
+    else:  # permanent
+        shutil.rmtree(book_dir, ignore_errors=True)
+    # Upstream removes an emptied parent (the author directory) too.
+    parent = os.path.dirname(book_dir)
+    if parent != root:
+        with contextlib.suppress(OSError):
+            os.rmdir(parent)  # only succeeds when empty
+
+
 class _PathsMixin:
     def set_has_cover(self, book_id: int, has_cover: bool) -> bool:
         """Toggle the catalogued ``has_cover`` flag (the cover FILE itself is
@@ -292,6 +913,7 @@ class _PathsMixin:
             )
         with self.batch():
             self._require_book(book_id)
+            self._ensure_no_pending(book_id)
             book_dir = self._book_dir_path(book_id)
             if book_dir is None:
                 raise ValueError(f"Book {book_id} has no path to place a cover in")
@@ -302,16 +924,7 @@ class _PathsMixin:
                 (self._now(), book_id),
             )
             self._mark_dirty(book_id)
-
-            def _place(book_dir, data=data):
-                os.makedirs(book_dir, exist_ok=True)
-                _place_bytes(data, _contained_path(book_dir, "cover.jpg"))
-                with contextlib.suppress(OSError):
-                    os.unlink(_contained_path(book_dir, "cover.png"))
-
-            operation = _QueuedFileOperation(
-                _place, FileOperation("write_cover", book_id)
-            )
+            operation = _CoverWrite(book_id, data)
             self._pending_post_commit.append(("cover", (book_dir, operation)))
         return True
 
@@ -321,6 +934,7 @@ class _PathsMixin:
         Returns True when the catalogued flag actually changed."""
         with self.batch():
             self._require_book(book_id)
+            self._ensure_no_pending(book_id)
             current = self.conn.execute(
                 "SELECT has_cover FROM books WHERE id = ?", (book_id,)
             ).fetchone()["has_cover"]
@@ -336,15 +950,7 @@ class _PathsMixin:
             if book_dir is not None:
                 _contained_path(book_dir, "cover.jpg")
                 _contained_path(book_dir, "cover.png")
-
-                def _remove(book_dir):
-                    for name in ("cover.jpg", "cover.png"):
-                        with contextlib.suppress(OSError):
-                            os.unlink(_contained_path(book_dir, name))
-
-                operation = _QueuedFileOperation(
-                    _remove, FileOperation("delete_cover", book_id)
-                )
+                operation = _CoverRemove(book_id)
                 self._pending_post_commit.append(("cover", (book_dir, operation)))
         return changed
 
@@ -427,7 +1033,7 @@ class _PathsMixin:
             with self.batch():
                 return self.update_path(book_id)
 
-        ensure_no_pending(self.db_path, book_id)
+        self._ensure_no_pending(book_id)
         with self._write_tx():
             row = self.conn.execute(
                 "SELECT title FROM books WHERE id = ?", (book_id,)
@@ -687,11 +1293,17 @@ class _PathsMixin:
 
         If an operation fails, retry it and the remaining entries. Replaying
         a cover write after a successful move could recreate the old directory.
+        Journaled entries (#303, phase 2) note their install so recovery
+        replays only what a crash left undone.
         """
         pending = self._pending_post_commit
+        journals = getattr(self, "_queue_recovery_journals", None) or {}
         completed = 0
         try:
-            for kind, op in pending:
+            for index, (kind, op) in enumerate(pending):
+                journal = journals.get(index)
+                if journal is not None:
+                    _maybe_crash(f"queue_{kind}_{index}")
                 if kind == "removal":
                     self._remove_book_dir(*op)
                 elif kind == "relayout":
@@ -705,6 +1317,8 @@ class _PathsMixin:
                     apply()
                 else:  # "fs_op": the deferred closure itself
                     op()
+                if journal is not None:
+                    journal.note_installed(0)
                 completed += 1
         finally:
             del pending[:completed]
@@ -724,77 +1338,8 @@ class _PathsMixin:
         """Move a book's files in queue order and undo a partial relayout."""
         _book_id, old_rel, new_rel, renames, new_stem = op
         root = os.path.dirname(self.db_path)
-        old_dir, new_dir = self._relayout_directories(
-            old_rel, new_rel, renames, new_stem
-        )
-        old = Path(old_dir) if old_dir else None
-        new = Path(new_dir)
-        same_directory = _check_relayout_destination(old, new)
-        if old is None or not os.path.lexists(old):
-            return  # A missing directory allows a catalogue-only correction.
-        if not old.is_dir():
-            raise ValueError(f"Book directory is invalid: {old}")
-        with contextlib.ExitStack() as undo:
-            if old != new and same_directory:
-                current = Path(root)
-                for old_seg, new_seg in zip(
-                    old_rel.split("/"), new_rel.split("/"), strict=True
-                ):
-                    previous = current / old_seg
-                    following = current / new_seg
-                    if old_seg != new_seg:
-                        os.replace(previous, following)
-                        undo.callback(os.replace, following, previous)
-                    current = following
-            elif old != new:
-                new.parent.mkdir(parents=True, exist_ok=True)
-                _move_book_directory(old, new)
-                undo.callback(_move_book_directory, new, old)
-            for fmt, old_name in renames:
-                src = _format_file_path(new_dir, old_name, fmt)
-                dest = _format_file_path(new_dir, new_stem, fmt)
-                if src == dest or not os.path.exists(src):
-                    continue
-                if os.path.lexists(dest) and not os.path.samefile(src, dest):
-                    if not os.path.isfile(dest):
-                        raise ValueError(
-                            f"Format destination is already occupied: {dest}"
-                        )
-                    # Keep both format files when the new stem is occupied (#27).
-                    n = 1
-                    while os.path.lexists(
-                        spared := os.path.join(
-                            new_dir, f"{new_stem}.collision-{n}.{fmt.lower()}"
-                        )
-                    ):
-                        n += 1
-                    os.rename(dest, spared)
-                    undo.callback(os.rename, spared, dest)
-                os.replace(src, dest)
-                undo.callback(os.replace, dest, src)
-            undo.pop_all()
-        if old.parent not in (new.parent, Path(root)):
-            _remove_empty_directory(old.parent)
+        self._relayout_directories(old_rel, new_rel, renames, new_stem)
+        _apply_relayout_core(root, old_rel, new_rel, renames, new_stem)
 
     def _remove_book_dir(self, book_id: int, book_dir: str, mode: str) -> None:
-        root = os.path.dirname(self.db_path)
-        book_dir = _book_directory(root, os.path.relpath(book_dir, root))
-        if not os.path.isdir(book_dir):
-            # Idempotent: a retried flush (an earlier pass's flush failure
-            # leaves its queue populated) must not move or rmtree a
-            # directory that is already gone.
-            return
-        if mode == "trash":
-            trash_b = _contained_path(root, self._TRASH_DIR_NAME, "b")
-            dest = _contained_path(trash_b, str(book_id))
-            os.makedirs(trash_b, exist_ok=True)
-            if os.path.lexists(dest):
-                raise ValueError(f"Book trash destination is already occupied: {dest}")
-            _move_book_directory(Path(book_dir), Path(dest))
-        else:  # permanent
-            shutil.rmtree(book_dir, ignore_errors=True)
-        # Upstream removes an emptied parent (the author directory) too.
-        parent = os.path.dirname(book_dir)
-        if parent != os.path.dirname(self.db_path):
-            with contextlib.suppress(OSError):
-                os.rmdir(parent)  # only succeeds when empty
+        _remove_book_dir_path(os.path.dirname(self.db_path), book_id, book_dir, mode)

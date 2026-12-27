@@ -3,7 +3,7 @@
 The full per-method reference. The [README](README.md) keeps the hero, the
 quick-starts, and the search grammar; everything callable lives here.
 
-**Version:** 3.4.0
+**Version:** 3.5.0
 
 ## Public API
 
@@ -768,19 +768,19 @@ The separate, explicitly safe profile; the Calibre-parity exports stay verbatim.
 | `SafeNoteExport` | `html`, `inline_bytes`, `coverage`; `to_dict()` |
 | `NoteCoverage` | `kind` (`"active_content_dropped"`, `"remote_resource_dropped"`, `"attachment_oversize"`, `"attachment_missing"`, `"attachment_malformed"`, `"attachment_unreadable"`, `"total_budget_exceeded"`, `"unknown_tag_flattened"`, `"attribute_dropped"`, `"markup_dropped"`), `detail`; `to_dict()` |
 
-### Write recovery (from `cquarry._write_recovery`, surfaced on `WritableCalibreDB`, since 3.3.0)
+### Write recovery (from `cquarry._write_recovery`, surfaced on `WritableCalibreDB`, since 3.3.0; every deferred write since 3.5.0)
 
 | Member | Returns | Description |
 |--------|---------|-------------|
 | `recovery_status()` | `tuple[RecoveryReport, ...]` | Classify every unresolved journal against the real files and rows. Reads only. |
-| `recover_interrupted()` | `tuple[RecoveryReport, ...]` | Restore converged-before transactions to their recorded prior state, reap converged-after ones, and leave held records untouched. Idempotent. |
+| `recover_interrupted()` | `tuple[RecoveryReport, ...]` | Restore converged-before transactions to their recorded prior state, replay a committed queue's uninstalled work forward (idempotent, the way a retried flush always was), reap converged-after records, and leave held records untouched. Idempotent. |
 | `acknowledge_held(tx_id)` | `bool` | The sanctioned human escape for a held record: its bytes move to `<tx>.acknowledged` (kept on disk, no longer scanned). False when the id names no live journal. |
 
 | Type | Attributes |
 | --- | --- |
 | `RecoveryReport` | `tx_id`, `library_uuid`, `created`, `ops`, `verdict` (`"converged_before"`/`"converged_after"`/`"held"`/`"recovered"`), `reasons`, `foreign`; `to_dict()` |
-| `RecoveryOp` | `kind` (`"format_swap"` or `"path_repair"`), `book_id`, format/target/digest fields, `stage`; `to_dict()` |
-| `RecoveryPendingError` | Raised when a write names a book an unresolved journal covers, or any journal is unreadable |
+| `RecoveryOp` | `kind` (`"format_swap"`, `"path_repair"`, `"opf_write"`, `"format_create"`, `"book_stage"`, or the queue kinds `"relayout"`, `"cover_write"`, `"cover_remove"`, `"format_remove"`, `"format_sweep"`, `"format_restore"`, `"trash_cleanup"`, `"book_restore"`, `"original_save"`, `"original_restore"`, `"book_removal"`), `book_id`, per-kind path/digest/witness fields, `stage`; `to_dict()` |
+| `RecoveryPendingError` | Raised when a write names a book an unresolved journal covers (a writer's own mid-batch staging records never block its own verbs), or any journal is unreadable |
 
 ### Interrupted-transaction inspection (from `cquarry.recovery`, since 3.3.0)
 
