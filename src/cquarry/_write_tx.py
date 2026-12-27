@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import re
 import shutil
 import sqlite3
 import uuid as _uuid
 from collections.abc import Generator, Iterator, Mapping, Sequence
 from datetime import UTC, date, datetime
+from pathlib import Path
 from typing import Any, Self
 
 from cquarry.helpers import title_sort
@@ -236,6 +238,7 @@ class _TxMixin:
                         # that rename's directory move, and a removal queued
                         # after it trashes the RENAMED directory.
                         self._flush_pending_post_commit()
+                        self._complete_recovery_journals()
                     else:
                         with contextlib.suppress(sqlite3.Error):
                             self.conn.rollback()
@@ -282,29 +285,146 @@ class _TxMixin:
     def _commit_file_changes(self) -> None:
         # The write lock stays held while installing file changes. Keep
         # the changes reversible until SQLite confirms the rows are committed.
-        with contextlib.ExitStack() as cleanup, contextlib.ExitStack() as undo:
-            commit_started = False
-            receipts = []
-            try:
-                for change in self._pending_file_changes:
-                    receipt = change.install(cleanup, undo)
-                    if receipt is not None:
-                        receipts.append(receipt)
-                if not self.conn.in_transaction:
-                    raise sqlite3.ProgrammingError(
-                        "The file batch lost its transaction"
-                    )
-                commit_started = True
-                self.conn.commit()
-            except sqlite3.Error:
+        # Durable intent for the phase-1 kinds rides the journals first
+        # (issue #303): a SIGKILL between a destructive step and the commit
+        # leaves a record recovery can classify and converge from.
+        # Imported here: _write_books imports this module, so the recovery
+        # names stay out of module scope (no import cycle).
+        from cquarry._write_recovery import _maybe_crash
+
+        journals = self._open_recovery_journals()
+        landed = False
+        unlanded_failure = False
+        try:
+            with contextlib.ExitStack() as cleanup, contextlib.ExitStack() as undo:
                 commit_started = False
+                receipts = []
+                try:
+                    for index, change in enumerate(self._pending_file_changes):
+                        journal = journals.get(index)
+                        if journal is not None:
+                            receipt = change.install(
+                                cleanup, undo, journal=journal, op_index=0
+                            )
+                        else:
+                            receipt = change.install(cleanup, undo)
+                        if receipt is not None:
+                            receipts.append(receipt)
+                    if not self.conn.in_transaction:
+                        raise sqlite3.ProgrammingError(
+                            "The file batch lost its transaction"
+                        )
+                    commit_started = True
+                    _maybe_crash("pre_commit")
+                    self.conn.commit()
+                    # The commit has landed: from here nothing may undo
+                    # the files or abort the journals (#24's interrupt
+                    # guarantee, now journal-aware for #303).
+                    landed = True
+                    for journal in journals.values():
+                        journal.note_committed()
+                except BaseException as exc:
+                    # `landed` is set one statement after commit() returns;
+                    # an async interrupt in that window must not undo
+                    # committed rows. The connection is the witness: an
+                    # open transaction means the rows never landed, and a
+                    # SQLite error means the commit failed and rolled
+                    # back. Anything else (a KeyboardInterrupt after the
+                    # commit, a note_committed failure) keeps the files
+                    # and leaves the journals in flight, where recovery's
+                    # row witnesses classify them (#24, #303).
+                    if not landed and (
+                        self.conn.in_transaction or isinstance(exc, sqlite3.Error)
+                    ):
+                        commit_started = False
+                        unlanded_failure = True
+                    raise
+                finally:
+                    if commit_started and not self.conn.in_transaction:
+                        undo.pop_all()
+                        if receipts:
+                            self._last_format_install_receipts = tuple(receipts)
+                        self._retarget_repaired_covers()
+                    _maybe_crash("post_commit")
+        finally:
+            if unlanded_failure:
+                # Abort only after the undo stack has unwound (this
+                # finally runs once it has): aborting earlier would let a
+                # kill in the window destroy the recovery record while
+                # the files are still half-installed (#303).
+                self._abort_recovery_journals()
+
+    def _open_recovery_journals(self) -> dict[int, Any]:
+        """One durable intent per phase-1 file change (issue #303)."""
+        from cquarry._write_books import _FormatSwap
+        from cquarry._write_paths import _PathRepair
+        from cquarry._write_recovery import (
+            RecoveryJournal,
+            RecoveryOp,
+            abort_journals,
+        )
+        from cquarry._write_recovery import (
+            _sha256 as _sha256_file,
+        )
+
+        journals: dict[int, Any] = {}
+        if not hasattr(self, "_recovery_journals"):
+            self._recovery_journals = []
+        library_uuid = None
+        try:
+            row = self.conn.execute("SELECT uuid FROM library_id").fetchone()
+            library_uuid = row[0] if row else None
+        except sqlite3.Error:
+            library_uuid = None
+        root = Path(self.db_path).parent
+        for index, change in enumerate(self._pending_file_changes):
+            op = None
+            if isinstance(change, _FormatSwap) and not change.create:
+                target_rel = os.path.relpath(os.fspath(change.target), os.fspath(root))
+                old_digest = _sha256_file(os.fspath(change.target))
+                if old_digest is None:
+                    continue  # install's own guards will refuse first
+                op = RecoveryOp(
+                    kind="format_swap",
+                    book_id=change.book_id,
+                    fmt=change.fmt,
+                    target_rel=target_rel,
+                    old_sha256=old_digest,
+                    new_sha256=change.source_sha256,
+                    new_size=change.size,
+                )
+            elif isinstance(change, _PathRepair) and change.old_rel != change.new_rel:
+                op = RecoveryOp(
+                    kind="path_repair",
+                    book_id=change.book_id,
+                    old_rel_dir=change.old_rel,
+                    new_rel_dir=change.new_rel,
+                    renames=[list(pair) for pair in change.renames],
+                    new_stem=change.new_stem,
+                )
+            if op is None:
+                continue
+            try:
+                journal = RecoveryJournal.create(self.db_path, library_uuid, [op])
+            except BaseException:
+                # The batch cannot proceed with half its intents recorded;
+                # journals already written name untouched files and would
+                # block those books forever if left behind.
+                abort_journals(self)
                 raise
-            finally:
-                if commit_started and not self.conn.in_transaction:
-                    undo.pop_all()
-                    if receipts:
-                        self._last_format_install_receipts = tuple(receipts)
-                    self._retarget_repaired_covers()
+            self._recovery_journals.append(journal)
+            journals[index] = journal
+        return journals
+
+    def _abort_recovery_journals(self) -> None:
+        from cquarry._write_recovery import abort_journals
+
+        abort_journals(self)
+
+    def _complete_recovery_journals(self) -> None:
+        from cquarry._write_recovery import complete_journals
+
+        complete_journals(self)
 
     def maintain(
         self,
@@ -467,6 +587,7 @@ class _TxMixin:
         if flush and not self._batch_depth:
             # A flush failure occurs after commit. Keep its retry tail.
             self._flush_pending_post_commit()
+            self._complete_recovery_journals()
 
     @staticmethod
     def _now() -> str:

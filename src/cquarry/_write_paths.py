@@ -8,9 +8,11 @@ import shutil
 import sqlite3
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any
 
 from cquarry._atomic_files import _atomic_output
 from cquarry._write_preview import FileOperation, _QueuedFileOperation
+from cquarry._write_recovery import ensure_no_pending
 from cquarry.helpers import (
     _PATH_LIMIT,
     _ascii_filename,
@@ -179,7 +181,12 @@ class _PathRepair:
         return same_directory
 
     def install(
-        self, cleanup: contextlib.ExitStack, undo: contextlib.ExitStack
+        self,
+        cleanup: contextlib.ExitStack,
+        undo: contextlib.ExitStack,
+        *,
+        journal: Any = None,
+        op_index: int = 0,
     ) -> None:
         same_directory = self.preflight()
         old, new = self._directories()
@@ -215,6 +222,11 @@ class _PathRepair:
                     # contains the book, so the attempted rmdir leaves it intact.
                     cleanup.callback(_remove_empty_directory, old.parent)
 
+        if journal is not None:
+            # The intent record already carries the full manifest; the
+            # dir move is the destructive step, so it is checkpointed
+            # (issue #303).
+            journal.note_installed(op_index)
         for fmt, name in self.renames:
             source = Path(_format_file_path(os.fspath(new), name, fmt))
             target = Path(_format_file_path(os.fspath(new), self.new_stem, fmt))
@@ -415,6 +427,7 @@ class _PathsMixin:
             with self.batch():
                 return self.update_path(book_id)
 
+        ensure_no_pending(self.db_path, book_id)
         with self._write_tx():
             row = self.conn.execute(
                 "SELECT title FROM books WHERE id = ?", (book_id,)
@@ -664,6 +677,9 @@ class _PathsMixin:
             )
         pending = len(self._pending_post_commit)
         self._flush_pending_post_commit()
+        # A retry tail a flush failure left behind carries this batch's
+        # journals; a successful retry completes them like any exit.
+        self._complete_recovery_journals()
         return pending - len(self._pending_post_commit)
 
     def _flush_pending_post_commit(self) -> None:

@@ -58,6 +58,7 @@ from cquarry._write_preview import (
     SetDiff,
     _dry_run,
 )
+from cquarry._write_recovery import RecoveryMixin
 from cquarry._write_trash import (  # noqa: F401 -- explicit-import surface (issue #165)
     _read_trash_opf,
     _TrashMixin,
@@ -83,6 +84,7 @@ __all__ = [
 
 class WritableCalibreDB(
     _TxMixin,
+    RecoveryMixin,
     _EntitiesMixin,
     _CustomColumnsMixin,
     _PathsMixin,
