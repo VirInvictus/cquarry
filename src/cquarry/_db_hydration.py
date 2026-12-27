@@ -261,7 +261,7 @@ def _known_book_ids(db: Any, book_ids: Iterable[int]) -> tuple[int, ...]:
     selected = set(book_ids)
     if any(type(book_id) is not int for book_id in selected):
         raise TypeError("Book IDs must be integers")
-    missing = selected - {book["id"] for book in db.get_all_books()}
+    missing = selected - set(db._get_all_book_ids())
     if missing:
         shown = ", ".join(map(str, sorted(missing)[:10]))
         raise ValueError(f"No such book IDs ({len(missing)}): {shown}")
@@ -941,10 +941,10 @@ class _HydrationMixin:
     def format_hash(self, book_id: int, fmt: str) -> str:
         """A format file's SHA-256 hex digest (upstream ``Cache.format_hash``).
 
-        This is the file-changed detector: the FTS sidecar's
-        ``format_hash``/``text_hash`` columns are compared against it to
-        decide whether Calibre's extracted text is stale, and frontends use
-        it the same way to detect on-disk edits. Resolution rides
+        Compare two of these digests to detect a file change. The FTS
+        sidecar's ``format_hash`` is a SHA-1, so it never equals this value;
+        :func:`cquarry.fulltext.text_coverage` makes that comparison.
+        Resolution rides
         :meth:`get_format_path` (verified against disk), so its errors are
         this API's: ``ValueError`` for an unknown book or format,
         ``FileNotFoundError`` when the catalogued file is absent.

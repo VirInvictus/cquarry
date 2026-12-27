@@ -106,6 +106,7 @@ Standing rules for any lane, unchanged by the reopen:
 | Virtual-library plans, contributor export, and catalogue evidence | Imports that reuse a retired name count as new, hand-built contributors render whole, composite columns no longer block verification, and new modules declare their exports (#319, #320, #321, #323, #336) | 2026-12-26 | v2.23.3 |
 | Preference and entity helpers, and reference docs | One cached preferences read, one merge-numbering helper, one pruning helper, v28-shaped fixtures, and complete reference tables for the 2.21 to 2.23 types (#324, #325, #337, #338) | 2026-12-26 | v2.23.4 |
 | Integrity reports and curation dossiers | A registry-driven integrity runner with one finding shape and book scoping, and bounded read-only batch evidence for tags, series position, and editions (#299, #339) | 2026-12-26 | v2.24.0 |
+| Full-text coverage, metadata graph, and expected series | Source-checked text search outcomes, exact link traversal with reported limits, and comparison with supplied series lists (#305, #307, #309) | 2026-12-26 | v2.25.0 |
 
 ## The parity program (defined 2026-09-29)
 

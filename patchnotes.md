@@ -1,3 +1,10 @@
+## v2.25.0 (2026-12-26): Add full-text coverage, metadata graph, and expected-series reads
+
+- `search_text_evidence()` and `text_coverage()` in the new `cquarry.fulltext` module check extracted text against the files on disk. A search reports "no matches" only when every selected format was checked, and otherwise says the answer is inconclusive (#305).
+- The new `cquarry.graph` module reads exact links between books and authors, series, publishers, tags, languages, and custom values. Walks are bounded, and everything a limit leaves out is reported (#307).
+- The new `cquarry.expected_series` module compares the library with a series list you supply. It separates missing books from wrong numbering, handles optional, unreleased, and omnibus entries, and claims completeness only when the list supports it (#309).
+- The `format_hash()` documentation no longer says to compare its SHA-256 with the hash in Calibre's text index, which is a SHA-1 (#305).
+
 ## v2.24.0 (2026-12-26): Add scoped integrity reports and batch curation dossiers
 
 - `run_integrity_checks()` runs any named set of integrity checks, over the whole library or selected books, and returns one JSON-ready report. `INTEGRITY_CHECKS` lists the available checks. Checks that read files run only when named, and the existing `find_*` functions are unchanged (#339).
