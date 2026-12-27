@@ -1,3 +1,14 @@
+## v3.1.0 (2026-12-27): Add reading-state snapshots and passage locators
+
+- `snapshot_reading_state()` in the new `cquarry.reading_state` module records what reading state exists for one book format: annotations, bookmarks, last-read positions per user and device, viewer storage, and pending annotation writes, tied to the book UUID and the format file's SHA-256. The default answer carries presence, counts, and coverage only, and the counts are the same in both modes; `include_payload=True` adds the anchors and recorded rows for a reviewed local export (#301).
+- A missing or unreadable source table is recorded in the snapshot's coverage as its own state, never folded into an empty answer (#301, following #285).
+- `diff_reading_state()` grades an old-to-new anchor map you supply (Bindery's job) against before and after snapshots. Any live anchor the map cannot place, last-read positions included, makes the verdict `hold_required`. The hold is a verdict for your approval workflow, never a lock: no cquarry write path changed (#301).
+- `format_replacement_impact()` is the cheap pre-flight check for a planned format replacement: `none`, `recorded_state`, `live_positions`, or `unknown` when a source table cannot be read, so presence cannot be answered; it carries the coverage behind the verdict (#301).
+- `make_locator()` and `verify_locator()` in the new `cquarry.locators` module name one passage in one exact representation (book UUID, format, SHA-256) with a typed anchor: an EPUB CFI, an EPUB text offset, a PDF physical page with separately known printed facts, or a DjVu page. Verification reads the file on disk once and answers `verified`, `stale`, `ambiguous`, `unresolved`, `unsupported`, or `unknown`, each with a reason (#306).
+- Quote witnesses are SHA-256 digests of the exact passage text; a resolution matches on the digest, never on similarity. Offset conventions (`code_points` vs `utf16_units`) are recorded, and the conversions ship as `utf16_units()` and `codepoint_index()`, which refuse offsets that land inside a surrogate pair rather than guess (#306).
+- Resolution itself is injected: the resolver you supply (Bindery's EPUB engine, a PDF reader) does the anchor-to-passage work. cquarry never parses book markup, records printed page labels without inferring them, and checks the extraction index's freshness against the current bytes (#306).
+- `locators_from_snapshot()` turns a reading-state snapshot into verifiable locators, one per live CFI anchor (#301, #306).
+
 ## v3.0.0 (2026-12-26): Retire deprecated compatibility surfaces
 
 This major release removes the names deprecated during the 2.x line. Nothing else changes.
