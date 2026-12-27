@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from cquarry._write_paths import _reject_unsafe_format_parts
+from cquarry._write_recovery import JOURNAL_DIR, RecoveryPendingError
 from cquarry._write_schema import initialize_schema
 from cquarry.db import CalibreDB
 from cquarry.helpers import (
@@ -490,6 +491,20 @@ def restore_database(
     library = _directory(library_dir)
     if not library.is_dir() or library.is_symlink() or library.is_junction():
         raise ValueError(f"Invalid library directory: {library}")
+    # A restore replaces the catalogue the recovery journals classify
+    # against; a surviving record would classify its pre-restore rows
+    # against the restored catalogue, and its uninstalled file operations
+    # could mislead the on-disk scan itself. Refuse before scanning, for
+    # the dry-run plan and the apply alike, until it is resolved or
+    # acknowledged (#354).
+    journal_root = Path(library, JOURNAL_DIR)
+    live_records = list(journal_root.glob("*.json")) if journal_root.is_dir() else []
+    if live_records:
+        raise RecoveryPendingError(
+            "Resolve or acknowledge the unresolved write journal first "
+            f"({journal_root}); a restore would reclassify its records "
+            "against the restored catalogue"
+        )
     books, errors = _scan_books(library)
     prefs, custom = _recover_preferences(library, books, errors)
     conflicts = _link_conflicts(books)

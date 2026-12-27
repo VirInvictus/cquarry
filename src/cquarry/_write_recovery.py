@@ -56,7 +56,13 @@ from collections.abc import Collection
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from cquarry.helpers import _book_directory, _format_file_path
+from cquarry.helpers import (
+    _book_directory,
+    _contained_path,
+    _format_file_path,
+    is_safe_book_path,
+    is_safe_file_name,
+)
 
 __all__ = [
     "JOURNAL_DIR",
@@ -99,6 +105,18 @@ class RecoveryOp:
     old_sha256: str | None = None
     new_sha256: str | None = None
     new_size: int | None = None
+    # The target's pre-swap size (3.6.0, #356): with old_size == new_size
+    # the committed data-row size cannot witness the crash window, and
+    # the journal holds instead of guessing. Records predating 3.6.0
+    # leave None, and an ambiguous window holds too.
+    old_size: int | None = None
+    # The ORIGINAL_<fmt> copy a preserve_original swap created (3.6.0,
+    # #356): a converged-before restore removes it alongside the swap,
+    # so a rolled-back batch cannot strand an untracked original.
+    original_rel: str | None = None
+    # The swap's .cquarry-format-* staging directory (3.6.0, #356),
+    # reaped with the record: process death skips the in-process cleanup.
+    stage_dir_rel: str | None = None
     backup_rel: str | None = None  # set once the backup exists
     # path_repair / relayout
     old_rel_dir: str | None = None
@@ -150,6 +168,20 @@ class RecoveryReport:
 def journal_root(db_path: str) -> str:
     """The journal directory for a library (next to metadata.db)."""
     return os.path.join(os.path.dirname(db_path), JOURNAL_DIR)
+
+
+def _contained_join(root: str, rel: Any) -> str:
+    """Resolve one recorded relative path under the library root (#355).
+
+    Rejects non-strings, empties, absolute or backslash spellings, ``..``
+    components, drive prefixes, and any symlink beneath the root, so a
+    forged record can neither steer a read nor a replace outside the
+    library. Raises ValueError; classifiers turn that into ``held`` and
+    the restore paths catch it into a held reason.
+    """
+    if not isinstance(rel, str) or not is_safe_book_path(rel):
+        raise ValueError(f"recorded path escapes the library: {rel!r}")
+    return _contained_path(root, *rel.replace("\\", "/").split("/"))
 
 
 def _sha256(path: str) -> str | None:
@@ -249,6 +281,13 @@ class RecoveryJournal:
         self._set_op_stage(index, "noted", backup_rel=backup_rel)
         _maybe_crash("journal_noted")
 
+    def note_paths(self, index: int, **updates: Any) -> None:
+        """Record auxiliary paths (staging dir, created original) without
+        advancing the op stage -- the destructive-step gate is ``noted``,
+        and these ride the same record (3.6.0, #356)."""
+        self.payload["ops"][index].update(updates)
+        self._write()
+
     def stage_payload(self, index: int, data: bytes) -> None:
         """Durably stage bytes a replay may need (a queued cover write's
         new bytes). The payload file lives inside the journal directory
@@ -291,15 +330,29 @@ class RecoveryJournal:
         """
         self.payload["status"] = "completed"
         self._write()
+        library = os.path.dirname(self.db_path)
         for op in self.payload["ops"]:
             for key in ("backup_rel", "stage_rel"):
                 rel = op.get(key)
                 if not rel:
                     continue
-                target = os.path.join(os.path.dirname(self.db_path), rel)
+                target = os.path.join(library, rel)
                 with contextlib.suppress(OSError):
                     os.unlink(target)
                     _fsync_dir(os.path.dirname(target))
+            # The swap's staging directory is ours end to end (a fresh
+            # tempfile name the install recorded), so a crash-skipped
+            # cleanup is reaped here in every verdict (3.6.0, #356).
+            stage_dir = op.get("stage_dir_rel")
+            if (
+                stage_dir
+                and isinstance(stage_dir, str)
+                and is_safe_book_path(stage_dir)
+            ):
+                directory = os.path.join(library, stage_dir)
+                if os.path.isdir(directory) and not os.path.islink(directory):
+                    shutil.rmtree(directory, ignore_errors=True)
+                    _fsync_dir(os.path.dirname(directory))
         with contextlib.suppress(FileNotFoundError):
             os.unlink(self.path)
         _fsync_dir(journal_root(self.db_path))
@@ -319,11 +372,26 @@ def _validated_op(raw: Any) -> RecoveryOp | str:
         op = RecoveryOp(**raw)
     except TypeError:
         return "op record has unknown or missing fields"
+    for name in ("book_id",):
+        value = getattr(op, name)
+        if isinstance(value, bool) or not isinstance(value, int):
+            return f"{name} is not an integer"
+    for name in ("old_size", "new_size"):
+        value = getattr(op, name)
+        if value is not None and (
+            isinstance(value, bool) or not isinstance(value, int)
+        ):
+            return f"{name} is not an integer"
+    # Every recorded relative path: cross-platform component checks, not
+    # just the POSIX ones (a backslash or drive spelling escapes on
+    # Windows and means a forged record anywhere) (#355).
     recorded = (
         op.target_rel,
         op.old_rel_dir,
         op.new_rel_dir,
         op.backup_rel,
+        op.original_rel,
+        op.stage_dir_rel,
         op.dir_rel,
         op.src_rel,
         op.dest_rel,
@@ -335,17 +403,29 @@ def _validated_op(raw: Any) -> RecoveryOp | str:
     for path in recorded:
         if path is None:
             continue
-        if os.path.isabs(path) or ".." in os.path.normpath(path).split(os.sep):
+        if not is_safe_book_path(path):
             return "recorded path escapes the library"
-    if op.name is not None and (
-        os.path.sep in op.name or op.name in (".", "..") or "/" in op.name
-    ):
+    if op.name is not None and not is_safe_file_name(op.name):
         return "recorded name is not a single path component"
+    if op.new_stem is not None and not is_safe_file_name(op.new_stem):
+        return "recorded stem is not a single path component"
+    if not isinstance(op.renames, list):
+        return "recorded renames are not a list"
+    for pair in op.renames:
+        if (
+            not isinstance(pair, (list, tuple))
+            or len(pair) != 2
+            or not all(isinstance(part, str) for part in pair)
+            or not is_safe_file_name(pair[1])
+        ):
+            return "recorded renames are malformed"
     return op
 
 
 def load_journal(db_path: str, path: str) -> RecoveryJournal | str:
     """Parse one journal file; a string return is the load failure reason."""
+    if os.path.islink(path):
+        return "the journal file is a symlink"
     try:
         with open(path, encoding="utf-8") as stream:
             payload = json.load(stream)
@@ -360,23 +440,35 @@ def load_journal(db_path: str, path: str) -> RecoveryJournal | str:
         or not isinstance(payload.get("ops"), list)
     ):
         return "unsupported or malformed record"
+    # The in-file tx_id steers every later write and rename of this
+    # record: it must be a single safe component matching the scanned
+    # filename, or the record is forged and holds (#355).
+    stem = os.path.basename(path)[: -len(".json")]
+    if not is_safe_file_name(payload["tx_id"]) or payload["tx_id"] != stem:
+        return "the record's tx_id disagrees with its file"
     return RecoveryJournal(db_path, payload["tx_id"], payload)
 
 
 def scan_journals(db_path: str) -> list[tuple[str, RecoveryJournal | str]]:
     """Every journal file, oldest first, loaded (or its failure reason)."""
     root = journal_root(db_path)
+    if os.path.islink(root):
+        return [(root, "the journal directory is a symlink")]
     try:
         names = os.listdir(root)
     except FileNotFoundError:
         return []
+    except OSError as error:
+        # A non-directory or unreadable journal directory must block and
+        # hold, never read as "no journals" (#355).
+        return [(root, f"unreadable journal directory: {type(error).__name__}")]
     staged = []
     for name in names:
         if not name.endswith(".json"):
             continue
         path = os.path.join(root, name)
         try:
-            order = os.stat(path).st_mtime_ns
+            order = os.lstat(path).st_mtime_ns
         except OSError:
             order = 0
         staged.append((order, name, path))
@@ -425,7 +517,11 @@ def classify_journal(journal: RecoveryJournal, db: Any) -> RecoveryReport:
         and library_now
         and journal.payload["library_uuid"] != library_now
     )
-    verdict = "converged_after"
+    # Every op is classified (no early break): the strictest verdict wins
+    # and disagreeing ops hold the journal (#356 -- an op-0
+    # converged-before must never let recovery run over an op-1 external
+    # edit it never inspected).
+    verdicts: list[str] = []
     for index, raw in enumerate(journal.payload["ops"]):
         parsed = _validated_op(raw)
         if isinstance(parsed, str):
@@ -440,18 +536,23 @@ def classify_journal(journal: RecoveryJournal, db: Any) -> RecoveryReport:
             )
         op = parsed
         if foreign:
-            verdict = "held"
+            verdicts.append("held")
             reasons.append(f"op {index}: journal belongs to another library")
             continue
         committed = bool(journal.payload.get("committed"))
         verdict, reason = _classify_op(root, db, op, committed)
+        verdicts.append(verdict)
         if reason:
             reasons.append(f"op {index}: {reason}")
-        if verdict == "held":
-            break
-        if verdict == "converged_before":
-            # The most conservative overall verdict wins.
-            break
+    if "held" in verdicts:
+        verdict = "held"
+    elif "converged_before" in verdicts and "converged_after" in verdicts:
+        verdict = "held"
+        reasons.append("ops disagree on which side of the commit the crash landed")
+    elif "converged_before" in verdicts:
+        verdict = "converged_before"
+    else:
+        verdict = "converged_after"
     return RecoveryReport(
         tx_id=journal.tx_id,
         library_uuid=journal.payload.get("library_uuid") or "",
@@ -472,25 +573,52 @@ def _classify_swap(
 ) -> tuple[str, str]:
     if not op.target_rel or not op.old_sha256 or not op.new_sha256:
         return "held", "record is missing its swap fields"
-    target = os.path.join(root, op.target_rel)
+    try:
+        target = _contained_join(root, op.target_rel)
+    except ValueError as error:
+        return "held", str(error)
     digest = _sha256(target)
     if digest is None:
         return "held", "the target file is gone"
-    if digest == op.old_sha256:
-        if committed:
-            return "held", "rows committed but the file shows the old bytes"
-        return "converged_before", ""
     if digest == op.new_sha256:
         if committed:
+            # Identical-byte swaps land here too: committed new bytes are
+            # the after-state whatever the old digest said (#356).
             return "converged_after", ""
+        if op.old_sha256 == op.new_sha256:
+            # Byte-identical swap: converging to either recorded state
+            # leaves the same bytes on disk, so the reap is safe without
+            # a row witness (#356).
+            return "converged_before", ""
         # The crash window: installed, and the durable committed marker
         # never written. The commit may or may not have landed; the row
-        # size is the witness (#303: committed-state evidence).
+        # size is the witness (#303: committed-state evidence) -- except
+        # when a same-size swap makes both sides indistinguishable
+        # (#356): rolled-back rows and committed rows then carry the same
+        # size, and only the recorded pre-swap size can say so.
+        if (
+            op.old_size is not None
+            and op.new_size is not None
+            and op.old_size == op.new_size
+        ):
+            return (
+                "held",
+                "a same-size swap's row size cannot witness the commit window",
+            )
         row_size = _format_row_size(db, op.book_id, op.fmt or "")
         if row_size is None or row_size != op.new_size:
             # Rows rolled back (or disagree): the new bytes are the lie.
             return "converged_before", ""
+        if op.old_size is None:
+            # A pre-3.6.0 record without the pre-swap size: a matching row
+            # size may be a committed swap or a rolled-back same-size one,
+            # and this record cannot say which (#356).
+            return "held", "the record predates the pre-swap size witness"
         return "converged_after", ""
+    if digest == op.old_sha256:
+        if committed:
+            return "held", "rows committed but the file shows the old bytes"
+        return "converged_before", ""
     return "held", "the target matches neither recorded digest"
 
 
@@ -511,12 +639,19 @@ def _classify_repair(
         return "held", "both directories exist: an external edit or a crash mid-move"
     if not old_exists and not new_exists:
         return "held", "neither directory exists"
-    # Journaled repairs always change books.path, so the row itself is
-    # the commit witness -- stronger than the marker, which may be
-    # missing in the commit-to-note_committed window.
+    # Journaled repairs always change books.path, so the row is the
+    # commit witness. On the after side it must agree with the disk
+    # (#356): a row on the new path beside a disk still showing only the
+    # old directory is a disagreement recovery must not reap. On the
+    # before side both single-directory shapes converge-before -- an
+    # install that never ran, and one that ran and must move back --
+    # because the restore moves the directory only when it actually
+    # moved.
     rows = _row_state(db, op)
     if rows == op.new_rel_dir:
-        return "converged_after", ""
+        if new_exists and not old_exists:
+            return "converged_after", ""
+        return "held", "rows show the new path but the disk disagrees"
     if rows == op.old_rel_dir:
         return "converged_before", ""
     return "held", "rows point at neither recorded path"
@@ -738,7 +873,10 @@ def _classify_opf(root: str, op: RecoveryOp, committed: bool) -> tuple[str, str]
     under a committed marker holds instead of guessing."""
     if not op.target_rel or not op.new_sha256:
         return "held", "record is missing its opf fields"
-    digest = _sha256(os.path.join(root, op.target_rel))
+    try:
+        digest = _sha256(_contained_join(root, op.target_rel))
+    except ValueError as error:
+        return "held", str(error)
     if digest is None:
         if op.old_sha256 is None:
             return "converged_before", ""  # never existed, never installed
@@ -771,11 +909,15 @@ def _classify_create(root: str, db: Any, op: RecoveryOp) -> tuple[str, str]:
     remove."""
     if not op.target_rel or not op.new_sha256:
         return "held", "record is missing its creation fields"
+    try:
+        target = _contained_join(root, op.target_rel)
+    except ValueError as error:
+        return "held", str(error)
     if _data_row(db, op.book_id, op.fmt or ""):
-        if _sha256(os.path.join(root, op.target_rel)) is None:
+        if _sha256(target) is None:
             return "held", "the created file is gone"
         return "converged_after", ""
-    digest = _sha256(os.path.join(root, op.target_rel))
+    digest = _sha256(target)
     if digest is None:
         return "converged_before", ""  # never placed
     if digest == op.new_sha256:
@@ -797,14 +939,24 @@ def _classify_stage(db: Any, op: RecoveryOp) -> tuple[str, str]:
 
 
 def _restore_swap(root: str, op: RecoveryOp) -> str | None:
-    target = os.path.join(root, op.target_rel or "")
-    if _sha256(target) == op.old_sha256:
-        return None  # already the recorded before-state (an intent crash)
-    backup = os.path.join(root, op.backup_rel) if op.backup_rel else None
-    if backup is None or not os.path.isfile(backup):
-        return "the backup file is gone; restore it by hand from the report"
-    os.replace(backup, target)
-    _fsync_dir(os.path.dirname(target))
+    target = _contained_join(root, op.target_rel)
+    if _sha256(target) != op.old_sha256:
+        backup = _contained_join(root, op.backup_rel) if op.backup_rel else None
+        if backup is None or not os.path.isfile(backup):
+            return "the backup file is gone; restore it by hand from the report"
+        os.replace(backup, target)
+        _fsync_dir(os.path.dirname(target))
+    # A preserve_original swap created the ORIGINAL_<fmt> copy before the
+    # destructive step; with the rows rolled back the copy is untracked
+    # and ours to remove -- but only while it still holds the recorded
+    # prior bytes (#356).
+    if op.original_rel:
+        original = _contained_join(root, op.original_rel)
+        if os.path.lexists(original):
+            if _sha256(original) != op.old_sha256:
+                return "the untracked original holds foreign bytes; resolve it by hand"
+            os.unlink(original)
+            _fsync_dir(os.path.dirname(original))
     return None
 
 
@@ -933,7 +1085,7 @@ def _restore_op(root: str, op: RecoveryOp) -> str | None:
 
 
 def _restore_opf(root: str, op: RecoveryOp) -> str | None:
-    target = os.path.join(root, op.target_rel or "")
+    target = _contained_join(root, op.target_rel or "")
     if op.old_sha256 is None:
         # The intent recorded no prior sidecar: the before-state is its
         # absence, so an installed file is ours to remove.
@@ -943,7 +1095,7 @@ def _restore_opf(root: str, op: RecoveryOp) -> str | None:
         return None
     if _sha256(target) == op.old_sha256:
         return None  # already the recorded before-state (an intent crash)
-    backup = os.path.join(root, op.backup_rel) if op.backup_rel else None
+    backup = _contained_join(root, op.backup_rel) if op.backup_rel else None
     if backup is None or not os.path.isfile(backup):
         return "the backup file is gone; restore it by hand from the report"
     os.replace(backup, target)
@@ -959,7 +1111,7 @@ def _restore_stage(root: str, op: RecoveryOp) -> str | None:
     external bytes hold instead of being removed (#303: no uncertain
     deletes). A recorded file that is already gone is fine -- the crash
     may have landed mid-staging."""
-    directory = os.path.join(root, op.dir_rel or "")
+    directory = _contained_join(root, op.dir_rel or "")
     if not os.path.isdir(directory):
         return None
     recorded: dict[str, str | None] = {}
@@ -984,7 +1136,7 @@ def _restore_stage(root: str, op: RecoveryOp) -> str | None:
 def _restore_create(root: str, op: RecoveryOp) -> str | None:
     """Remove a rolled-back untracked-format publication, then the
     parent directories the install created (empty ones only)."""
-    target = os.path.join(root, op.target_rel or "")
+    target = _contained_join(root, op.target_rel or "")
     digest = _sha256(target)
     if digest is not None:
         if digest != op.new_sha256:
@@ -992,7 +1144,7 @@ def _restore_create(root: str, op: RecoveryOp) -> str | None:
         os.unlink(target)
         _fsync_dir(os.path.dirname(target))
     for rel in reversed(op.created_dirs or []):
-        path = os.path.join(root, rel)
+        path = _contained_join(root, rel)
         with contextlib.suppress(OSError):
             os.rmdir(path)  # only succeeds when empty
     return None
@@ -1057,9 +1209,14 @@ def pending_book_ids(db_path: str, ignore: Collection[str] = ()) -> set[int] | N
         if loaded.tx_id in ignore:
             continue
         for raw in loaded.payload["ops"]:
+            # A malformed op record blocks every write rather than being
+            # skipped: the conservative answer (#355).
+            if not isinstance(raw, dict):
+                return None
             book = raw.get("book_id")
-            if isinstance(book, int):
-                ids.add(book)
+            if isinstance(book, bool) or not isinstance(book, int):
+                return None
+            ids.add(book)
     return ids
 
 
@@ -1106,8 +1263,20 @@ class RecoveryMixin:
             self.db_path, book_id, own_in_flight=self._own_in_flight_ids()
         )
 
+    def _require_outside_batch(self, verb: str) -> None:
+        """Recovery verbs classify against COMMITTED rows and files; inside
+        batch() the connection's uncommitted state would steer them (a
+        classification could reap a record whose witness row is not yet
+        real). Refuse like maintain() does (#354)."""
+        self._require_live_writer()
+        if self._batch_depth:
+            raise RuntimeError(
+                f"{verb} cannot run inside batch(); commit or roll back first"
+            )
+
     def recovery_status(self) -> tuple[RecoveryReport, ...]:
         """Classify every unresolved journal. Reads only."""
+        self._require_outside_batch("recovery_status()")
         return recover_journals(self, self.db_path, apply=False)
 
     def recover_interrupted(self) -> tuple[RecoveryReport, ...]:
@@ -1118,6 +1287,7 @@ class RecoveryMixin:
         edits, unreadable records, foreign libraries) are never touched.
         Idempotent.
         """
+        self._require_outside_batch("recover_interrupted()")
         return recover_journals(self, self.db_path, apply=True)
 
     def acknowledge_held(self, tx_id: str) -> bool:
@@ -1128,6 +1298,12 @@ class RecoveryMixin:
         person has explicitly accepted whatever divergence the report
         described. Returns False when the id names no live journal.
         """
+        self._require_outside_batch("acknowledge_held()")
+        # The id is joined onto the journal directory and renamed: it must
+        # be a single safe component, or a caller could steer the rename
+        # at any .json file on disk (#355).
+        if not is_safe_file_name(tx_id):
+            raise ValueError(f"invalid transaction id: {tx_id!r}")
         root = journal_root(self.db_path)
         path = os.path.join(root, f"{tx_id}.json")
         if not os.path.exists(path):

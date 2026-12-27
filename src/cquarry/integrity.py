@@ -614,6 +614,12 @@ _TOP_LEVEL_IGNORES = frozenset(
         "full-text-search.db",
         ".caltrash",
         ".calnotes",
+        # cquarry's own crash-durable write journal (issue #303; the literal
+        # mirrors JOURNAL_DIR in _write_recovery without a write-side import).
+        # Recovery keeps it in place after converging, and acknowledge_held()
+        # retains *.acknowledged records inside it, so it is legitimate
+        # top-level state, never an author directory (issue #352).
+        ".cquarry-journal",
     }
 )
 

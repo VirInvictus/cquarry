@@ -405,12 +405,17 @@ class _TxMixin:
                 old_digest = _sha256_file(os.fspath(change.target))
                 if old_digest is None:
                     continue  # install's own guards will refuse first
+                try:
+                    old_size = os.path.getsize(os.fspath(change.target))
+                except OSError:
+                    continue  # install's own guards will refuse first
                 op = RecoveryOp(
                     kind="format_swap",
                     book_id=change.book_id,
                     fmt=change.fmt,
                     target_rel=target_rel,
                     old_sha256=old_digest,
+                    old_size=old_size,
                     new_sha256=change.source_sha256,
                     new_size=change.size,
                 )
@@ -453,7 +458,15 @@ class _TxMixin:
                     old_sha256=_sha256_file(os.fspath(target)),
                     new_sha256=hashlib.sha256(change.data).hexdigest(),
                 )
-            elif isinstance(change, _PathRepair) and change.old_rel != change.new_rel:
+            elif (
+                isinstance(change, _PathRepair)
+                and change.old_rel != change.new_rel
+                # A pathless book's repair is a db-only correction: the
+                # empty old_rel_dir would classify as permanently held
+                # against a malformed empty path (#356), so it never
+                # journals.
+                and change.old_rel
+            ):
                 op = RecoveryOp(
                     kind="path_repair",
                     book_id=change.book_id,

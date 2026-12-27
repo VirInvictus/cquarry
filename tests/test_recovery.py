@@ -118,6 +118,28 @@ class TestRecoveryBase(unittest.TestCase):
         with WritableCalibreDB(self.path) as wdb:
             return wdb.recover_interrupted()
 
+    def _forge(self, name, payload):
+        root = os.path.join(os.path.dirname(self.path), JOURNAL_DIR)
+        os.makedirs(root, exist_ok=True)
+        path = os.path.join(root, name)
+        with open(path, "w") as f:
+            json.dump(payload, f)
+        return path
+
+    def _swap_op(self, target, stage, old_bytes, new_bytes, book=None):
+        import hashlib
+
+        return {
+            "kind": "format_swap",
+            "book_id": self.book if book is None else book,
+            "fmt": "EPUB",
+            "target_rel": os.path.relpath(target, os.path.dirname(self.path)),
+            "old_sha256": hashlib.sha256(old_bytes).hexdigest(),
+            "new_sha256": hashlib.sha256(new_bytes).hexdigest(),
+            "new_size": len(new_bytes),
+            "stage": stage,
+        }
+
 
 class TestFormatSwapCrashMatrix(TestRecoveryBase):
     def test_intent_crash_converges_before(self):
@@ -1020,6 +1042,388 @@ class TestTrashRestoreCrashMatrix(TestRecoveryBase):
         self.assertTrue((Path(self.path).parent / rel).is_dir())
         self.assertFalse(trash_dir.exists())
         self.assertEqual(self._journals(), [])
+
+
+class TestPendingGuardRegressions(TestRecoveryBase):
+    """Issue #354: the write verbs v3.5.0's guard wave missed, the
+    recovery verbs' batch refusal, and the public type exports."""
+
+    def _leave_unresolved(self):
+        result = self._swap("journal_intent")
+        self.assertEqual(result.returncode, 97, result.stderr)
+        self.assertEqual(len(self._journals()), 1)
+
+    def test_relayout_setters_refuse_under_an_unresolved_journal(self):
+        self._leave_unresolved()
+        with WritableCalibreDB(self.path) as wdb:
+            with self.assertRaises(RecoveryPendingError):
+                wdb.update_title(self.book, "Beta")
+            with self.assertRaises(RecoveryPendingError):
+                wdb.set_authors(self.book, ["B"])
+            with self.assertRaises(RecoveryPendingError):
+                wdb.rename_entity("authors", "A", "B")
+            with self.assertRaises(RecoveryPendingError):
+                wdb.remove_entity_everywhere("authors", "A")
+        # Nothing moved: the format file still sits at the recorded path.
+        self.assertTrue(self.target.exists())
+
+    def test_format_row_verbs_refuse_under_an_unresolved_journal(self):
+        self._leave_unresolved()
+        with WritableCalibreDB(self.path) as wdb:
+            with self.assertRaises(RecoveryPendingError):
+                wdb.add_format(self.book, "PDF", "Alpha - A", 5)
+            with self.assertRaises(RecoveryPendingError):
+                wdb.set_format(self.book, "EPUB", "Alpha - A", 99)
+            with self.assertRaises(RecoveryPendingError):
+                wdb.save_original_format(self.book, "EPUB")
+            # The row-only path (delete_files=None) refuses like the
+            # file-removing one does.
+            with self.assertRaises(RecoveryPendingError):
+                wdb.remove_format(self.book, "EPUB")
+
+    def test_restore_database_refuses_under_an_unresolved_journal(self):
+        from cquarry.write import restore_database
+
+        self._leave_unresolved()
+        with self.assertRaises(RecoveryPendingError):
+            restore_database(os.path.dirname(self.path))
+
+    def test_recovery_verbs_refuse_inside_a_batch(self):
+        with WritableCalibreDB(self.path) as wdb, wdb.batch():
+            with self.assertRaises(RuntimeError):
+                wdb.recovery_status()
+            with self.assertRaises(RuntimeError):
+                wdb.recover_interrupted()
+            with self.assertRaises(RuntimeError):
+                wdb.acknowledge_held("no-such-tx")
+
+    def test_recovery_types_are_exported(self):
+        from cquarry.recovery import (
+            RecoveryOp as ReadRecoveryOp,
+        )
+        from cquarry.recovery import (
+            RecoveryPendingError as ReadPending,
+        )
+        from cquarry.recovery import (
+            RecoveryReport as ReadReport,
+        )
+        from cquarry.write import (
+            RecoveryOp,
+            RecoveryPendingError,
+            RecoveryReport,
+        )
+
+        self.assertIs(RecoveryPendingError, ReadPending)
+        self.assertIs(RecoveryReport, ReadReport)
+        self.assertIs(RecoveryOp, ReadRecoveryOp)
+
+
+class TestContainmentRegressions(TestRecoveryBase):
+    """Issue #355: forged ids and records hold; symlinks and traversal
+    never steer recovery I/O outside the library."""
+
+    def test_acknowledge_held_refuses_unsafe_ids(self):
+        victim = Path(self.root) / "lib" / "victim.json"
+        victim.write_text('{"important": true}')
+        with WritableCalibreDB(self.path) as wdb:
+            for bad in ("../victim", "/tmp/victim", "..", "a/b", ""):
+                with self.assertRaises(ValueError):
+                    wdb.acknowledge_held(bad)
+        self.assertTrue(victim.exists())
+
+    def test_a_forged_tx_id_holds_instead_of_writing_outside(self):
+        outside = Path(self.root) / "outside_victim"
+        outside.write_text("{}")
+        self._forge(
+            "legit.json",
+            {
+                "schema_version": 1,
+                "tx_id": f"../{outside.name}",
+                "library_uuid": None,
+                "created": "x",
+                "ops": [],
+                "status": "in_flight",
+            },
+        )
+        with WritableCalibreDB(self.path) as wdb:
+            report = wdb.recovery_status()
+        self.assertEqual([r.verdict for r in report], ["held"])
+        self.assertTrue(outside.exists())  # nothing renamed outside
+        # Convergence refuses to run and never crashes the pass.
+        with WritableCalibreDB(self.path) as wdb:
+            report = wdb.recover_interrupted()
+        self.assertEqual([r.verdict for r in report], ["held"])
+
+    def test_a_symlinked_journal_directory_holds(self):
+        root = os.path.dirname(self.path)
+        real = os.path.join(self.root, "elsewhere")
+        os.makedirs(os.path.join(real, JOURNAL_DIR), exist_ok=True)
+        os.rmdir(os.path.join(root, JOURNAL_DIR))  # setUp's add_book left it
+        os.symlink(real, os.path.join(root, JOURNAL_DIR))
+        with WritableCalibreDB(self.path) as wdb:
+            report = wdb.recovery_status()
+        self.assertEqual([r.verdict for r in report], ["held"])
+        with (
+            self.assertRaises(RecoveryPendingError),
+            WritableCalibreDB(self.path) as wdb,
+        ):
+            wdb.set_format(self.book, "EPUB", "Alpha - A", 5)
+
+    def test_a_symlinked_journal_file_holds(self):
+        root = os.path.join(os.path.dirname(self.path), JOURNAL_DIR)
+        os.makedirs(root, exist_ok=True)
+        os.symlink(
+            os.path.join(self.root, "real.json"), os.path.join(root, "link.json")
+        )
+        with WritableCalibreDB(self.path) as wdb:
+            report = wdb.recovery_status()
+        self.assertEqual([r.verdict for r in report], ["held"])
+
+    def test_a_non_directory_journal_directory_blocks_writes(self):
+        root = os.path.dirname(self.path)
+        blocker = os.path.join(root, JOURNAL_DIR)
+        os.rmdir(blocker)  # setUp's add_book left the real directory
+        with open(blocker, "w") as f:
+            f.write("not a directory")
+        with (
+            self.assertRaises(RecoveryPendingError),
+            WritableCalibreDB(self.path) as wdb,
+        ):
+            wdb.set_format(self.book, "EPUB", "Alpha - A", 5)
+        with WritableCalibreDB(self.path) as wdb:
+            report = wdb.recovery_status()
+        self.assertEqual([r.verdict for r in report], ["held"])
+
+    def test_malformed_op_records_fail_closed(self):
+        good = self._format_path()
+        old = b"ORIGINAL-BYTES"
+        cases = [
+            ["not an object"],
+            [{"kind": "format_swap", "book_id": True, "fmt": "EPUB"}],
+            [{"kind": "format_swap", "fmt": "EPUB"}],
+            [{"kind": "format_swap", "book_id": 1, "target_rel": 123}],
+            [{"kind": "relayout", "book_id": 1, "renames": "bad"}],
+            [{"kind": "relayout", "book_id": 1, "renames": [["EPUB", "../escape"]]}],
+            [self._swap_op(good, "installed", old, b"NEW", book="../x")],
+        ]
+        for ops in cases:
+            self._forge(
+                "malformed.json",
+                {
+                    "schema_version": 1,
+                    "tx_id": "malformed",
+                    "library_uuid": None,
+                    "created": "x",
+                    "ops": ops,
+                    "status": "in_flight",
+                },
+            )
+            with WritableCalibreDB(self.path) as wdb:
+                report = wdb.recovery_status()
+            self.assertEqual([r.verdict for r in report], ["held"], ops)
+            with WritableCalibreDB(self.path) as wdb:
+                wdb.recover_interrupted()  # must not raise
+            os.unlink(
+                os.path.join(os.path.dirname(self.path), JOURNAL_DIR, "malformed.json")
+            )
+
+    def test_a_backslash_traversal_recorded_path_holds(self):
+        self._forge(
+            "backslash.json",
+            {
+                "schema_version": 1,
+                "tx_id": "backslash",
+                "library_uuid": None,
+                "created": "x",
+                "ops": [
+                    {
+                        "kind": "format_swap",
+                        "book_id": self.book,
+                        "fmt": "EPUB",
+                        "target_rel": "..\\..\\outside",
+                        "old_sha256": "a" * 64,
+                        "new_sha256": "b" * 64,
+                        "new_size": 3,
+                        "stage": "installed",
+                    }
+                ],
+                "status": "in_flight",
+            },
+        )
+        with WritableCalibreDB(self.path) as wdb:
+            report = wdb.recovery_status()
+        self.assertEqual([r.verdict for r in report], ["held"])
+        self.assertIn("escapes the library", report[0].reasons[0])
+
+
+class TestClassificationRegressions(TestRecoveryBase):
+    """Issue #356: strictest-verdict aggregation and the witnesses that
+    used to misclassify same-size swaps, disagreed repairs, and stranded
+    preserve_original artifacts."""
+
+    def test_a_multi_op_journal_holds_when_any_op_was_externally_edited(self):
+        t1 = self._format_path()
+        t2 = Path(self.root) / "second.epub"
+        t2.write_bytes(b"SECOND-BYTES")
+        with WritableCalibreDB(self.path) as wdb:
+            b2 = wdb.add_book("Beta", ["B"], formats=[str(t2)])
+        t2 = self._format_path_for(b2)
+        t2.write_bytes(b"EXTERNAL-EDIT-MUST-NOT-BE-OVERWRITTEN")
+        self._forge(
+            "multi.json",
+            {
+                "schema_version": 1,
+                "tx_id": "multi",
+                "library_uuid": None,
+                "created": "x",
+                "ops": [
+                    self._swap_op(t1, "intent", b"ORIGINAL-BYTES", b"NEW-BYTES-1"),
+                    self._swap_op(
+                        t2, "installed", b"SECOND-BYTES", b"NEW-BYTES-2", book=b2
+                    ),
+                ],
+                "status": "in_flight",
+            },
+        )
+        with WritableCalibreDB(self.path) as wdb:
+            report = wdb.recovery_status()
+        self.assertEqual([r.verdict for r in report], ["held"])
+        with WritableCalibreDB(self.path) as wdb:
+            wdb.recover_interrupted()
+        self.assertEqual(t2.read_bytes(), b"EXTERNAL-EDIT-MUST-NOT-BE-OVERWRITTEN")
+
+    def _format_path_for(self, book):
+        with CalibreDB(self.path) as db:
+            return Path(db.get_format_path(book, "EPUB"))
+
+    def _same_size_child(self, crash_at):
+        same = Path(self.root) / "same.epub"
+        same.write_bytes(b"REPLACEMENT-AA")  # 14 bytes, like the original
+        work = f"        wdb.replace_format_file({self.book}, 'EPUB', {str(same)!r})"
+        return _child(self.src, self.path, work, crash_at)
+
+    def test_a_same_size_uncommitted_swap_never_converges_after(self):
+        result = self._same_size_child("journal_installed")
+        self.assertEqual(result.returncode, 97, result.stderr)
+        with WritableCalibreDB(self.path) as wdb:
+            report = wdb.recovery_status()
+        self.assertEqual([r.verdict for r in report], ["held"])
+        # The ambiguous new bytes stay in place (nothing was restored).
+        self.assertEqual(self._digest(self.target), self._digest_of(b"REPLACEMENT-AA"))
+
+    def test_an_identical_byte_committed_swap_converges_after(self):
+        import hashlib
+
+        digest = hashlib.sha256(b"ORIGINAL-BYTES").hexdigest()
+        self._forge(
+            "identical.json",
+            {
+                "schema_version": 1,
+                "tx_id": "identical",
+                "library_uuid": None,
+                "created": "x",
+                "committed": True,
+                "ops": [
+                    {
+                        "kind": "format_swap",
+                        "book_id": self.book,
+                        "fmt": "EPUB",
+                        "target_rel": os.path.relpath(
+                            self._format_path(), os.path.dirname(self.path)
+                        ),
+                        "old_sha256": digest,
+                        "new_sha256": digest,
+                        "new_size": 14,
+                        "stage": "installed",
+                    }
+                ],
+                "status": "in_flight",
+            },
+        )
+        with WritableCalibreDB(self.path) as wdb:
+            report = wdb.recovery_status()
+        self.assertEqual([r.verdict for r in report], ["converged_after"])
+
+    def test_a_repair_with_rows_on_the_new_path_but_only_the_old_dir_holds(self):
+        drifted = "A/Wrong Name (1)"
+        self._forge(
+            "repair.json",
+            {
+                "schema_version": 1,
+                "tx_id": "repair",
+                "library_uuid": None,
+                "created": "x",
+                "ops": [
+                    {
+                        "kind": "path_repair",
+                        "book_id": self.book,
+                        "old_rel_dir": drifted,
+                        "new_rel_dir": "A/Alpha (1)",
+                        "renames": [],
+                        "new_stem": "Alpha - A",
+                        "stage": "intent",
+                    }
+                ],
+                "status": "in_flight",
+            },
+        )
+        # The row says the NEW path but only the OLD directory exists.
+        with WritableCalibreDB(self.path) as wdb:
+            wdb.conn.execute(
+                "UPDATE books SET path = ? WHERE id = ?", (drifted, self.book)
+            )
+        os.makedirs(os.path.join(os.path.dirname(self.path), drifted), exist_ok=True)
+        with WritableCalibreDB(self.path) as wdb:
+            report = wdb.recovery_status()
+        self.assertEqual([r.verdict for r in report], ["held"])
+
+    def test_a_pathless_repair_never_journals(self):
+        from cquarry._write_paths import _PathRepair
+
+        with WritableCalibreDB(self.path) as wdb:
+            wdb._pending_file_changes.append(
+                _PathRepair(
+                    book_id=self.book,
+                    root=Path(self.path).parent,
+                    old_rel="",
+                    new_rel="A/Alpha (1)",
+                    renames=[],
+                    new_stem="Alpha - A",
+                    has_formats=True,
+                )
+            )
+            # The journal-open pass skips the no-disk repair entirely: the
+            # empty old_rel_dir would otherwise strand a permanently held
+            # record (#356).
+            wdb._open_recovery_journals()
+            self.assertEqual(wdb._recovery_journals, [])
+        self.assertEqual(scan_journals(self.path), [])
+
+    def test_a_crashed_preserve_original_swap_cleans_up(self):
+        repl = Path(self.root) / "repl.epub"
+        repl.write_bytes(b"PRESERVE-REPLACEMENT")
+        work = (
+            f"        wdb.replace_format_file({self.book}, 'EPUB', {str(repl)!r},"
+            " preserve_original=True)"
+        )
+        result = _child(self.src, self.path, work, "journal_installed")
+        self.assertEqual(result.returncode, 97, result.stderr)
+        book_dir = self._format_path().parent
+        untracked = list(book_dir.glob("*.original_epub"))
+        staging = list(book_dir.glob(".cquarry-format-*"))
+        self.assertEqual(len(untracked), 1)
+        self.assertEqual(len(staging), 1)
+        report = self._recover()
+        self.assertEqual([r.verdict for r in report], ["recovered"])
+        self.assertEqual(list(book_dir.glob("*.original_epub")), [])
+        self.assertEqual(list(book_dir.glob(".cquarry-format-*")), [])
+        # The stranded artifacts no longer block a later swap.
+        with WritableCalibreDB(self.path) as wdb:
+            self.assertTrue(
+                wdb.replace_format_file(
+                    self.book, "EPUB", str(repl), preserve_original=True
+                )
+            )
 
 
 if __name__ == "__main__":

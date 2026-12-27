@@ -58,7 +58,12 @@ from cquarry._write_preview import (
     SetDiff,
     _dry_run,
 )
-from cquarry._write_recovery import RecoveryMixin
+from cquarry._write_recovery import (
+    RecoveryMixin,
+    RecoveryOp,
+    RecoveryPendingError,
+    RecoveryReport,
+)
 from cquarry._write_trash import (  # noqa: F401 -- explicit-import surface (issue #165)
     _read_trash_opf,
     _TrashMixin,
@@ -71,6 +76,9 @@ __all__ = [
     "FieldDiff",
     "FileOperation",
     "FormatInstallReceipt",
+    "RecoveryOp",
+    "RecoveryPendingError",
+    "RecoveryReport",
     "SetDiff",
     "WritableCalibreDB",
     "clone_library",

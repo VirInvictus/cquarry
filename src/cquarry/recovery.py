@@ -17,6 +17,8 @@ import os
 from typing import TYPE_CHECKING, Any
 
 from cquarry._write_recovery import (
+    RecoveryOp,
+    RecoveryPendingError,
     RecoveryReport,
     classify_journal,
     scan_journals,
@@ -25,7 +27,15 @@ from cquarry._write_recovery import (
 if TYPE_CHECKING:
     from cquarry.db import CalibreDB
 
-__all__ = ["interrupted_transactions"]
+# RecoveryOp / RecoveryPendingError / RecoveryReport ride since 3.6.0
+# (#354): the report types a frontend renders, re-exported beside the
+# inspection verb that produces their data.
+__all__ = [
+    "RecoveryOp",
+    "RecoveryPendingError",
+    "RecoveryReport",
+    "interrupted_transactions",
+]
 
 
 def interrupted_transactions(db: CalibreDB) -> tuple[dict[str, Any], ...]:
