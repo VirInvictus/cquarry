@@ -642,3 +642,78 @@ class TestCustomSeriesReCaseAndNumericGuards(unittest.TestCase):
             self.assertEqual(db.field(self.book, "#myseries_index"), 2.0)
             self.assertEqual(db.field(second, "#myseries_index"), 3.0)
             self.assertEqual(db.field(survivor, "#myseries_index"), 1.0)
+
+
+class TestCustomItemEdits(unittest.TestCase):
+    """Issue #327: split renames that keep the source, one-item series
+    sequences, and column numbers held by an orphaned link table."""
+
+    def setUp(self):
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        self.db_path = create_library(os.path.join(root, "lib"))
+        self.wdb = self.enterContext(WritableCalibreDB(self.db_path))
+        self.wdb.create_custom_column("tags2", "Tags2", "text", is_multiple=True)
+        self.wdb.create_custom_column("arc", "Arc", "series")
+        self.one = self.wdb.add_book("One", ["A"])
+        self.two = self.wdb.add_book("Two", ["A"])
+
+    def _items(self, book):
+        with CalibreDB(self.db_path) as db:
+            return sorted(db.field(book, "#tags2") or [])
+
+    def _dirty(self):
+        return [
+            r[0] for r in self.wdb.conn.execute("SELECT book FROM metadata_dirtied")
+        ]
+
+    def test_split_recases_the_source_and_adds_the_rest(self):
+        self.wdb.set_custom_column(self.one, "#tags2", ["sci-fi"])
+        changed = self.wdb.rename_entity(
+            "#tags2", "sci-fi", "Sci-Fi, Fantasy, fantasy", split_multi=True
+        )
+        self.assertEqual(changed, 1)
+        self.assertEqual(self._items(self.one), ["Fantasy", "Sci-Fi"])
+
+    def test_split_that_only_recases_still_counts(self):
+        self.wdb.set_custom_column(self.one, "#tags2", ["sci-fi", "Fantasy"])
+        changed = self.wdb.rename_entity(
+            "#tags2", "sci-fi", "Sci-Fi, Fantasy", split_multi=True
+        )
+        self.assertEqual(changed, 1)
+        self.assertEqual(self._items(self.one), ["Fantasy", "Sci-Fi"])
+
+    def test_scoped_split_leaves_other_books_alone(self):
+        for book in (self.one, self.two):
+            self.wdb.set_custom_column(book, "#tags2", ["sci-fi"])
+        self.wdb.conn.execute("DELETE FROM metadata_dirtied")
+        self.wdb.conn.commit()
+        changed = self.wdb.rename_entity(
+            "#tags2",
+            "sci-fi",
+            "Sci-Fi, Fantasy",
+            split_multi=True,
+            restrict_to_book_ids=[self.one],
+        )
+        self.assertEqual(changed, 1)
+        self.assertEqual(self._items(self.one), ["Fantasy", "sci-fi"])
+        self.assertEqual(self._items(self.two), ["sci-fi"])
+        self.assertEqual(self._dirty(), [self.one])
+
+    def test_one_item_series_sequence_matches_the_scalar(self):
+        self.wdb.set_custom_column(self.one, "#arc", "Saga", series_index=4.0)
+        for value in (["Saga"], ("Saga",)):
+            self.wdb.set_custom_column(self.two, "#arc", None)
+            self.wdb.set_custom_column(self.two, "#arc", value, series_index="auto")
+            with CalibreDB(self.db_path) as db:
+                self.assertEqual(db.field(self.two, "#arc"), "Saga")
+                self.assertEqual(db.field(self.two, "#arc_index"), 5.0)
+        for value in ([""], [None], ["  "]):
+            with self.assertRaisesRegex(ValueError, "nonempty custom series"):
+                self.wdb.set_custom_column(self.two, "#arc", value, series_index=2.0)
+
+    def test_new_column_skips_an_orphaned_link_table_number(self):
+        self.wdb.conn.execute(
+            "CREATE TABLE books_custom_column_9_link (book INTEGER, value INTEGER)"
+        )
+        self.wdb.conn.commit()
+        self.assertEqual(self.wdb.create_custom_column("late", "Late", "text"), 10)

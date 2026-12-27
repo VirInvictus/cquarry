@@ -195,13 +195,21 @@ def _scan_books(library: Path) -> tuple[list[_RecoveredBook], list[dict]]:
                 continue
             book_id = int(match[1])
             relpath = path.relative_to(library).as_posix()
-            opf_path = Path(
-                _contained_path(
-                    os.fspath(library),
-                    *path.relative_to(library).parts,
-                    "metadata.opf",
+            try:
+                opf_path = Path(
+                    _contained_path(
+                        os.fspath(library),
+                        *path.relative_to(library).parts,
+                        "metadata.opf",
+                    )
                 )
-            )
+            except (OSError, ValueError) as error:
+                # A linked sidecar is never followed, and one bad folder
+                # must not stop recovery of the rest (issue #328).
+                errors.append(
+                    {"book_id": book_id, "path": relpath, "error": str(error)}
+                )
+                continue
             if not opf_path.is_file():
                 errors.append(
                     {

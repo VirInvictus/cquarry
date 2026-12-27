@@ -16,6 +16,7 @@ from cquarry._db_search_provider import (
     _canonical_pref_name,
     _custom_locations_from_columns,
 )
+from cquarry._write_tx import _reject_boolean_numbers
 from cquarry.helpers import read_preferences_map
 from cquarry.search import (
     SearchEngine,
@@ -146,7 +147,12 @@ class _PrefsMixin:
         tables = ("annotations_fts", "annotations_fts_stemmed")
         if not all(self._table_exists(table) for table in tables):
             raise ValueError("Schema is missing annotations_fts tables")
-        ids = None if book_ids is None else {int(book_id) for book_id in book_ids}
+        ids = None
+        if book_ids is not None:
+            requested = list(book_ids)
+            for book_id in requested:
+                _reject_boolean_numbers(book_id=book_id)
+            ids = {int(book_id) for book_id in requested}
         if ids is not None and not ids:
             return 0
         with self._write_tx():
@@ -542,7 +548,10 @@ class _PrefsMixin:
                     if (
                         not isinstance(member, (list, tuple))
                         or len(member) < 2
-                        or not str(member[0]).strip()
+                        or not all(
+                            isinstance(part, str) and part.strip()
+                            for part in member[:2]
+                        )
                     ):
                         raise ValueError(
                             f"user_categories: {name!r} has a malformed member "
