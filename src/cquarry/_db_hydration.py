@@ -1826,7 +1826,7 @@ class _HydrationMixin:
     def list_books(
         self,
         *,
-        ids: list[int] | None = None,
+        ids: Iterable[int] | None = None,
         sort: str | Sequence[str] = "sort",
         descending: bool = False,
         offset: int = 0,

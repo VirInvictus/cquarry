@@ -1,3 +1,12 @@
+## v2.23.4 (2026-12-26): Consolidate preference and entity helpers and repair the reference docs
+
+- `get_virtual_libraries()`, `get_saved_searches()`, and `get_vl_ui_state()` share the cached preferences read. Call `refresh()` to see a saved search or layout change made by another program (#338).
+- Built-in and custom series merges use one numbering helper, and unused values are pruned in one place. Merge results are unchanged (#338).
+- `list_books(ids=...)` is typed for any iterable of book IDs, matching what it already accepted (#324).
+- The API reference names every field of the virtual-library, catalogue, and contributor types, and documents `CatalogueEvidenceError`. The maintainer guide covers all three (#324).
+- The longest API entries and the README search summary now describe current behavior without the release history. Broken sentences and stray dashes are repaired across the docs (#325).
+- The shared test fixtures carry the same constraints as a real Calibre database, and every test class has a unique name. New tests keep both true (#337).
+
 ## v2.23.3 (2026-12-26): Correct virtual-library plans, contributor export, and catalogue evidence
 
 - A virtual-library plan that renames or deletes a library and imports another under the old name now reports the import as new. Layout entries follow the renamed library, or stay with a name that survives, instead of being dropped (#319).

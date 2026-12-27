@@ -17,6 +17,9 @@ from cquarry._write_tx import (
 )
 from cquarry.helpers import _next_series_number, author_to_author_sort, title_sort
 
+# Merge numbering without a preference: one more than the series maximum.
+_APPEND_TO_SERIES = object()
+
 
 def _clean_identifier(id_type: str, value: str | None) -> tuple[str, str | None]:
     id_type = (id_type or "").lower().replace(":", "").replace(",", "").strip()
@@ -355,9 +358,22 @@ class _EntitiesMixin:
         cleaned the book's links first.
         """
         link_table, fk = self._ENTITY_TABLES[table]
-        self.conn.execute(
-            f"DELETE FROM {table} WHERE id NOT IN (SELECT {fk} FROM {link_table})"
-        )
+        self._prune_unlinked(table, link_table, fk)
+
+    def _prune_unlinked(
+        self, table: str, links: str, fk: str, item_id: int | None = None
+    ) -> None:
+        """Delete unreferenced value rows: one item, or the whole table."""
+        if item_id is None:
+            self.conn.execute(
+                f"DELETE FROM {table} WHERE id NOT IN (SELECT {fk} FROM {links})"
+            )
+        else:
+            self.conn.execute(
+                f"DELETE FROM {table} WHERE id = ? AND NOT EXISTS "
+                f"(SELECT 1 FROM {links} WHERE {fk} = ?)",
+                (item_id, item_id),
+            )
 
     # Entities whose tables carry a `sort` column (tags/languages do not).
     _HAS_SORT = {
@@ -820,19 +836,9 @@ class _EntitiesMixin:
                         "books_series_link", "series", survivor, affected, series_policy
                     )
                 elif table == "series":
-                    for book_id in affected:
-                        # Next free index over the survivor's OTHER books
-                        # (the moving book's stale index must not count).
-                        nxt = self.conn.execute(
-                            "SELECT COALESCE(MAX(series_index), 0) + 1 AS nxt "
-                            "FROM books_series_link l JOIN books b ON b.id = l.book "
-                            "WHERE l.series = ? AND b.id != ?",
-                            (survivor, book_id),
-                        ).fetchone()["nxt"]
-                        self.conn.execute(
-                            "UPDATE books SET series_index = ? WHERE id = ?",
-                            (nxt, book_id),
-                        )
+                    self._renumber_series_items(
+                        "books_series_link", "series", survivor, affected
+                    )
             else:
                 self.conn.execute(
                     f"UPDATE {table} SET {name_col} = ? WHERE id = ?",
@@ -948,7 +954,7 @@ class _EntitiesMixin:
                     "UPDATE books SET series_index = 1.0 WHERE id = ?",
                     ((book_id,) for book_id in affected),
                 )
-            self._prune_entity_item(table, f"books_{table}_link", fk, row["id"])
+            self._prune_unlinked(table, f"books_{table}_link", fk, row["id"])
             for book_id in affected:
                 if kind == "authors":
                     self._recompute_books_author_sort(book_id)
@@ -964,13 +970,6 @@ class _EntitiesMixin:
                         self._first_author_name(book_id),
                     )
         return len(affected)
-
-    def _prune_entity_item(self, table: str, links: str, fk: str, item_id: int) -> None:
-        self.conn.execute(
-            f"DELETE FROM {table} WHERE id = ? AND NOT EXISTS "
-            f"(SELECT 1 FROM {links} WHERE {fk} = ?)",
-            (item_id, item_id),
-        )
 
     def _split_tag_item(self, old: str, new: str, scope: Iterable[int] | None) -> int:
         names = list(
@@ -1014,24 +1013,46 @@ class _EntitiesMixin:
                 if self.conn.total_changes != before:
                     self._touch_book(book_id)
                     changed += 1
-            self._prune_entity_item("tags", "books_tags_link", "tag", old_id)
+            self._prune_unlinked("tags", "books_tags_link", "tag", old_id)
             return changed
 
     def _renumber_series_items(
-        self, links: str, fk: str, target: int, books: list[int], policy: object
+        self,
+        links: str,
+        fk: str,
+        target: int,
+        books: list[int],
+        policy: object = _APPEND_TO_SERIES,
     ) -> None:
+        """Number books that joined ``target`` in a merge.
+
+        By default each book takes one more than the highest index among the
+        series' other books. A ``policy`` applies Calibre's own preference.
+        """
         if policy == "no_change":
             return
         changing = set(books)
         if fk == "series":
-            sql = (
-                f"SELECT l.book, b.series_index FROM {links} l "
-                f"JOIN books b ON b.id = l.book WHERE l.{fk} = ?"
-            )
+            index_column = "b.series_index"
+            source = f"{links} l JOIN books b ON b.id = l.book"
             update = "UPDATE books SET series_index = ? WHERE id = ?"
+            scope: tuple[int, ...] = ()
         else:
-            sql = f"SELECT book, extra FROM {links} WHERE {fk} = ?"
-            update = f"UPDATE {links} SET extra = ? WHERE book = ?"
+            index_column = "l.extra"
+            source = f"{links} l"
+            update = f"UPDATE {links} SET extra = ? WHERE book = ? AND {fk} = ?"
+            scope = (target,)
+        if policy is _APPEND_TO_SERIES:
+            for book_id in books:
+                # The moving book's own stale index must not count.
+                (index,) = self.conn.execute(
+                    f"SELECT COALESCE(MAX({index_column}), 0) + 1 FROM {source} "
+                    f"WHERE l.{fk} = ? AND l.book != ?",
+                    (target, book_id),
+                ).fetchone()
+                self.conn.execute(update, (index, book_id, *scope))
+            return
+        sql = f"SELECT l.book, {index_column} FROM {source} WHERE l.{fk} = ?"
         indices = [
             float(index)
             for book_id, index in self.conn.execute(sql, (target,))
@@ -1039,7 +1060,7 @@ class _EntitiesMixin:
         ]
         for book_id in books:
             index = _next_series_number(indices, policy)
-            self.conn.execute(update, (index, book_id))
+            self.conn.execute(update, (index, book_id, *scope))
             indices.append(index)
 
     def set_author_sort_name(

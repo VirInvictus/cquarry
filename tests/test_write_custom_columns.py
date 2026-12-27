@@ -438,7 +438,7 @@ class TestCustomColumnMetaOldSchema(unittest.TestCase):
             self.assertIn("predates", str(cm.exception))
 
 
-class TestCustomSeriesIndex(unittest.TestCase):
+class TestWriteCustomSeriesIndex(unittest.TestCase):
     """The custom-series index writer + the fresh-assignment seed
     (1.26, Phase 17's D2)."""
 
@@ -717,3 +717,37 @@ class TestCustomItemEdits(unittest.TestCase):
         )
         self.wdb.conn.commit()
         self.assertEqual(self.wdb.create_custom_column("late", "Late", "text"), 10)
+
+
+class TestSeriesMergeScope(unittest.TestCase):
+    """Issue #338: merge numbering touches only the merged series' rows."""
+
+    def test_builtin_and_custom_merges_number_alike(self):
+        from cquarry.write import create_library
+
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        with WritableCalibreDB(create_library(os.path.join(root, "lib"))) as wdb:
+            wdb.create_custom_column("saga", "Saga", "series")
+            books = [wdb.add_book(f"Book {n}", ["A"]) for n in range(4)]
+            for book, name, index in zip(
+                books, ("New", "New", "Old", "Old"), (1, 4, 2, 9), strict=True
+            ):
+                wdb.set_series(book, name, index)
+                wdb.set_custom_column(book, "#saga", name, series_index=index)
+            wdb.rename_entity("series", "Old", "New")
+            wdb.rename_entity("#saga", "Old", "New")
+            builtin = [
+                row[0]
+                for row in wdb.conn.execute(
+                    "SELECT series_index FROM books ORDER BY id"
+                )
+            ]
+            custom = [
+                row[0]
+                for row in wdb.conn.execute(
+                    "SELECT extra FROM books_custom_column_1_link ORDER BY book"
+                )
+            ]
+            self.assertEqual(builtin, custom)
+            self.assertEqual(builtin[:2], [1.0, 4.0])
+            self.assertEqual(len(set(builtin)), 4)

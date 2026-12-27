@@ -120,7 +120,7 @@ class _CustomColumnsMixin:
                     f"DELETE FROM {links} WHERE book = ? AND value = ?",
                     ((book_id, source_id) for book_id in books),
                 )
-                self._prune_entity_item(table, links, "value", source_id)
+                self._prune_unlinked(table, links, "value", source_id)
                 for book_id in books:
                     self._touch_book(book_id)
                 return len(books)
@@ -242,23 +242,12 @@ class _CustomColumnsMixin:
                         self._series_write_preference(),
                     )
                 else:
-                    # The default merge renumbers incoming books to
-                    # max+1 over the survivor's others (issue #250,
-                    # matching builtin rename_entity("series", ...)'s
-                    # no-preference arm): leaving colliding indices
-                    # silently reordered series reading order.
-                    survivor = next(iter(targets))
-                    for book_id in books:
-                        nxt = self.conn.execute(
-                            "SELECT COALESCE(MAX(l.extra), 0) + 1 AS nxt "
-                            f"FROM {links} l WHERE l.value = ? AND l.book != ?",
-                            (survivor, book_id),
-                        ).fetchone()["nxt"]
-                        self.conn.execute(
-                            f"UPDATE {links} SET extra = ? WHERE book = ? AND value = ?",
-                            (nxt, book_id, survivor),
-                        )
-            self._prune_entity_item(table, links, "value", source_id)
+                    # Leaving colliding indices would silently reorder the
+                    # series (issue #250).
+                    self._renumber_series_items(
+                        links, "value", next(iter(targets)), books
+                    )
+            self._prune_unlinked(table, links, "value", source_id)
             return changed
 
     def set_custom_column(
@@ -346,17 +335,11 @@ class _CustomColumnsMixin:
                 self._touch_book(book_id)
             return changed
 
-    def _clear_pattern_a(
-        self, link_table: str, value_table: str, book_id: int, keep_values: bool = True
-    ) -> None:
+    def _clear_pattern_a(self, link_table: str, value_table: str, book_id: int) -> None:
         self.conn.execute(f"DELETE FROM {link_table} WHERE book = ?", (book_id,))
         # Value rows are shared across books only via is_multiple joins;
         # single-valued columns can orphan rows once no link references them.
-        if keep_values:
-            self.conn.execute(
-                f"DELETE FROM {value_table} WHERE id NOT IN "
-                f"(SELECT value FROM {link_table})"
-            )
+        self._prune_unlinked(value_table, link_table, "value")
 
     def _resolve_or_create_pattern_a_value(
         self, datatype, link_table, value_table, value
@@ -517,7 +500,7 @@ class _CustomColumnsMixin:
                     f"UPDATE {link_table} SET value = ? WHERE book = ?",
                     (target_id, book_id),
                 )
-                self._prune_entity_item(value_table, link_table, "value", own)
+                self._prune_unlinked(value_table, link_table, "value", own)
             else:
                 self.conn.execute(
                     f"UPDATE {value_table} SET value = ? WHERE id = ?",

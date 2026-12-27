@@ -104,6 +104,7 @@ Standing rules for any lane, unchanged by the reopen:
 | Occupied restores and write input | Trash restores refuse occupied paths, recovery survives a linked OPF, custom-item splits keep their scope, and author, annotation, and category input is validated (#326, #327, #328, #329) | 2026-12-26 | v2.23.1 |
 | Read errors, category expressions, and regex screening | Lock and I/O errors surface from every read, node expressions reproduce their books or stay empty, composite sweeps hydrate once, and variable-width regex repeats are screened (#322, #330, #331, #332, #333, #334, #335) | 2026-12-26 | v2.23.2 |
 | Virtual-library plans, contributor export, and catalogue evidence | Imports that reuse a retired name count as new, hand-built contributors render whole, composite columns no longer block verification, and new modules declare their exports (#319, #320, #321, #323, #336) | 2026-12-26 | v2.23.3 |
+| Preference and entity helpers, and reference docs | One cached preferences read, one merge-numbering helper, one pruning helper, v28-shaped fixtures, and complete reference tables for the 2.21 to 2.23 types (#324, #325, #337, #338) | 2026-12-26 | v2.23.4 |
 
 ## The parity program (defined 2026-09-29)
 
@@ -144,7 +145,7 @@ columns evaluate through the scoped `cquarry.template` subset since 1.31.0/1.32.
 and save-to-disk filename templates plan through `cquarry.export` since 2.7.0;
 what stays invisible to every ecosystem tool is everything beyond that subset:
 `template:` searches, `program:`/`python:` and nested-function templates, and the
-full GPM function library. spec §7 (as amended) keeps that remainder out of scope;
+full GPM function library. Spec §7 (as amended) keeps that remainder out of scope;
 the parity ledger records it as the boundary's standing cost, revisitable only by a
 new decision.
 
@@ -223,7 +224,7 @@ the known deviations.
 ## Consumer-side debts (re-homed 2026-09-29)
 
 Each consumer roadmap now carries its own queue; this section is the pointer map, not
-the queue. cquarry's half of every item is phased above.
+the queue. The cquarry half of every item is phased above.
 
 - **CalibreQuarry**: its Phase 20 (opened 2026-09-29) carries the orchestration verbs
   (`backup-metadata`, `restore-database`, `clone`, `fts-index`, catalog plugin builds,
@@ -264,7 +265,7 @@ shipped in v2.8.0; the native OPF sidecar writer shipped in v2.7.0.
   headless OPF writer, not a resident daemon.
 - **Composite/GPM template evaluation**: spec §7 permanent non-goal (search, reads,
   and categories all reference the same boundary); **AMENDED 2026-12-01 (Brandon)**:
-  §7 moves to the SCOPED cquarry.template commitment -- the minimal read-only subset
+  §7 moves to the SCOPED cquarry.template commitment, the minimal read-only subset
   ships, everything beyond it stays out.
 - **LibraryCache-style memoization in cquarry**: declined at the Phase 9 design
   (contradicts the documented short-lived single-threaded connection design).
