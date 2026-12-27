@@ -209,5 +209,25 @@ class TestFullText(unittest.TestCase):
         self.assertEqual(before, [path.read_bytes() for path in paths])
 
 
+class TestFulltext363Regressions(unittest.TestCase):
+    """Issue #363: validation."""
+
+    def test_bool_max_books_and_non_string_queries_are_refused(self):
+        import tempfile
+
+        from cquarry.db import CalibreDB
+        from cquarry.fulltext import search_text_evidence
+        from cquarry.write import create_library
+
+        root = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, root, True)
+        path = create_library(root + "/lib")
+        with CalibreDB(path) as db:
+            with self.assertRaises(ValueError):
+                search_text_evidence(db, "x", book_ids=[1], max_books=True)
+            with self.assertRaises(TypeError):
+                search_text_evidence(db, 123, book_ids=[1])
+
+
 if __name__ == "__main__":
     unittest.main()

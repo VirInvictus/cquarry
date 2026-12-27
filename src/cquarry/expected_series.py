@@ -85,7 +85,8 @@ class ExpectedSeries:
         if not self.entries:
             raise ValueError("An expected series needs at least one entry")
         keys = [entry.key for entry in self.entries]
-        if not all(keys) or len(set(keys)) != len(keys):
+        if not all(key.strip() for key in keys) or len(set(keys)) != len(keys):
+            # Whitespace-only keys are not identifiers (#363).
             raise ValueError("Entry keys must be non-empty and unique")
         for entry in self.entries:
             if not entry.title.strip():
@@ -104,7 +105,9 @@ class ExpectedSeries:
     def from_dict(cls, payload: Mapping[str, Any]) -> ExpectedSeries:
         """Read the version 1 form written by :meth:`to_dict`."""
         data = dict(payload)
-        if data.pop("schema_version", None) != 1:
+        version = data.pop("schema_version", None)
+        if version != 1 or isinstance(version, bool):
+            # True == 1 in Python; a boolean is not the version (#363).
             raise ValueError("Unsupported expected-series schema version")
         try:
             checked = data.pop("checked", None)
@@ -260,10 +263,20 @@ def compare_expected_series(
     """
     if (as_of is None) != (max_age_days is None):
         raise ValueError("Pass as_of and max_age_days together")
+    if max_age_days is not None and (
+        isinstance(max_age_days, bool)
+        or not isinstance(max_age_days, int)
+        or max_age_days <= 0
+    ):
+        # True, 0, and negative ages would silently widen or disable the
+        # freshness gate (#363).
+        raise ValueError("max_age_days must be a positive integer")
     library = _Library(db)
     confirmed: dict[str, dict[int, str]] = {}
     keys = {entry.key for entry in expected.entries}
     for item in confirmations:
+        if not item.key.strip():
+            raise ValueError("Confirmation keys must be non-empty")
         if item.key not in keys:
             raise ValueError(f"Confirmation for unknown entry {item.key!r}")
         if item.book_id not in library.rows:
@@ -300,7 +313,13 @@ def compare_expected_series(
     # nothing else says what the book at that position is.
     for entry in expected.entries:
         number = _number(entry.position)
-        writers = {_fold(name) for name in entry.authors or expected.authors}
+        writers = {
+            # The stored rows are unpiped on comparison, so the
+            # expected side is too, and the Unknown placeholder names
+            # no writer for any position (#363).
+            _fold(unpipe_author(name))
+            for name in (entry.authors or expected.authors)
+        } - {"unknown"}
         for book_id in in_series if number is not None else ():
             row = library.rows[book_id]
             if (
@@ -354,14 +373,17 @@ def compare_expected_series(
     if any(e.holding == "ambiguous" for e in wanted):
         blockers.append("a core entry has only ambiguous matches")
     writers = {
-        _fold(name)
+        # Same rule as the position matching: unpiped, and the Unknown
+        # placeholder names nobody (#363).
+        _fold(unpipe_author(name))
         for entry in expected.entries
         for name in (entry.authors or expected.authors)
-    }
+    } - {"unknown"}
     unexpected = [
         i
         for i in sorted(set(in_series) - matched)
-        if writers & {_fold(unpipe_author(a)) for a in library.rows[i]["authors"]}
+        if writers
+        & {_fold(unpipe_author(a)) for a in library.rows[i]["authors"]} - {"unknown"}
     ]
     return SeriesCoverage(
         library_uuid=db.get_library_uuid(),

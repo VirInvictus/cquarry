@@ -199,5 +199,81 @@ class TestExpectedSeries(unittest.TestCase):
                 ExpectedSeries.from_dict(good | change)
 
 
+class TestExpectedSeries363Regressions(unittest.TestCase):
+    """Issue #363: validation and the author-matching rules."""
+
+    def _series(self, **overrides):
+        import datetime as _dt
+
+        from cquarry.expected_series import ExpectedEntry, ExpectedSeries
+
+        fields = {
+            "name": "The Cycle",
+            "source": "publisher",
+            "checked": _dt.date(2026, 1, 1),
+            "entries": (ExpectedEntry(key="k1", title="One", position="1"),),
+        }
+        fields.update(overrides)
+        return ExpectedSeries(**fields)
+
+    def test_bool_schema_version_and_blank_keys_are_refused(self):
+        from cquarry.expected_series import ExpectedEntry, ExpectedSeries
+
+        payload = self._series().to_dict()
+        payload["schema_version"] = True
+        with self.assertRaises(ValueError):
+            ExpectedSeries.from_dict(payload)
+        with self.assertRaises(ValueError):
+            self._series(entries=(ExpectedEntry(key="   ", title="X", position="1"),))
+
+    def test_blank_confirmation_keys_and_bad_ages_are_refused(self):
+        import tempfile
+
+        from cquarry.db import CalibreDB
+        from cquarry.expected_series import Confirmation, compare_expected_series
+        from cquarry.write import WritableCalibreDB, create_library
+
+        root = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, root, True)
+        path = create_library(root + "/lib")
+        with WritableCalibreDB(path) as wdb:
+            wdb.add_book("One", ["A"], series="The Cycle", series_index=1.0)
+        with CalibreDB(path) as db:
+            for bad_age in (True, 0, -5):
+                with self.assertRaises(ValueError):
+                    compare_expected_series(
+                        db,
+                        self._series(),
+                        confirmations=(),
+                        as_of=__import__("datetime").date(2026, 1, 1),
+                        max_age_days=bad_age,
+                    )
+            with self.assertRaises(ValueError):
+                compare_expected_series(
+                    db, self._series(), confirmations=(Confirmation("  ", 1),)
+                )
+
+    def test_piped_expected_authors_match_and_unknown_does_not(self):
+        import tempfile
+
+        from cquarry.db import CalibreDB
+        from cquarry.expected_series import ExpectedEntry, compare_expected_series
+        from cquarry.write import WritableCalibreDB, create_library
+
+        root = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, root, True)
+        path = create_library(root + "/lib")
+        with WritableCalibreDB(path) as wdb:
+            wdb.add_book("One", ["Leckie, Ann"], series="The Cycle", series_index=1.0)
+            wdb.add_book("Two", ["Unknown"], series="The Cycle", series_index=2.0)
+        series = self._series(
+            entries=(ExpectedEntry(key="k1", title="One", position="1"),),
+            authors=("Ann Leckie",),
+        )
+        with CalibreDB(path) as db:
+            coverage = compare_expected_series(db, series, confirmations=())
+        self.assertEqual(coverage.unexpected, ())  # neither book is unexpected
+
+
 if __name__ == "__main__":
     unittest.main()
