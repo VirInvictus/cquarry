@@ -3,7 +3,7 @@
 The full per-method reference. The [README](README.md) keeps the hero, the
 quick-starts, and the search grammar; everything callable lives here.
 
-**Version:** 2.24.0
+**Version:** 2.25.0
 
 ## Public API
 
@@ -60,7 +60,7 @@ with CalibreDB("/path/to/metadata.db") as db:
 | `has_format(book_id, fmt)` | `bool` | Check whether the book has the named catalogued format, case-insensitively. |
 | `get_formats(book_id)` | `dict[str, dict[str, Any]]` | Per-format detail: `{fmt: {path, size_bytes, name}}` (path unverified; size from the catalogued uncompressed size). `{}` for unknown books. Invalid catalogue paths raise `ValueError`. Blank and trailing-dot format codes are skipped, as `get_book()` skips them. |
 | `get_formats_bulk(book_ids=None)` | `dict[int, dict[str, dict[str, Any]]]` | Stored per-format rows for many books in one map (since 2.10.0, issue #139): the bulk shape of `get_formats()`, each per-book value what the per-book reader returns. `book_ids=None` means the whole library; a sequence scopes it; an empty sequence is `{}`. Books with no resolvable rows (formatless books, unknown IDs, empty format values, unresolvable catalogued paths) are absent. `size_bytes` is the STORED `uncompressed_size`, never the file's on-disk size (pair with `format_metadata()` for disk facts). One SQL read feeds every call shape, cached like `format_path_index()` (`refresh()` clears it); unresolvable catalogue rows are skipped as `format_path_index()` skips them (the one divergence from the per-book reader, which raises for its own book's invalid row), and the outer map is copied on return with inner per-book maps shared, as `get_all_books()` shares its rows. |
-| `format_hash(book_id, fmt)` | `str` | The format file's SHA-256 hex digest (since 1.25.0, upstream `Cache.format_hash`): the file-changed detector the FTS sidecar's `format_hash`/`text_hash` columns are compared against. Rides `get_format_path`'s verified resolution, so its errors apply (`ValueError` unknown book/format, `FileNotFoundError` when the catalogued file is absent). |
+| `format_hash(book_id, fmt)` | `str` | The format file's SHA-256 hex digest (since 1.25.0, upstream `Cache.format_hash`): compare two digests to detect a file change. The FTS sidecar's `format_hash` is a SHA-1, so use `cquarry.fulltext.text_coverage()` to check extracted text. Rides `get_format_path`'s verified resolution, so its errors apply (`ValueError` unknown book/format, `FileNotFoundError` when the catalogued file is absent). |
 | `format_metadata(book_id, fmt)` | `dict[str, Any]` | `{"path", "size", "mtime"}` from the file on disk (since 1.25.0, upstream `Cache.format_metadata`): the verified path, the real byte count (which can drift from the catalogued `uncompressed_size` until Calibre rescans), and a timezone-aware UTC mtime. Unresolvable pairs raise, never an empty dict. |
 | `get_cover_path(book_id, verify=True)` | `str \| None` | Resolved cover image path, always `cover.jpg` (since 1.28.3: `cover.jpg` ONLY, matching upstream's `COVER_FILE_NAME`; the pre-1.28.3 `cover.png` fallback is gone; upstream never displays a `cover.png`, issue #10, so a legacy png-only book resolves None, healable with one `set_cover` call) from the original DB location. With `verify` (default) returns None when no file exists on disk; with verification disabled, returns the `.jpg` path for a book with a valid directory even when the file is missing. Raises `ValueError` for unknown books. A pathless book returns `None` even with verification disabled. Invalid catalogue paths raise `ValueError`. |
 | `get_cover_bytes(book_id)` | `bytes \| None` | The cover image's raw bytes (since 1.25.0, upstream `Cache.cover()`'s bytestring mode; what web frontends serve and thumbnailers consume): same `cover.jpg`-only resolution and unknown-book `ValueError` as `get_cover_path()`. `None` when no cover file exists on disk, catalogued flag or not. |
@@ -597,6 +597,110 @@ An `"exact"` candidate shares an edition identifier and a title or author. A
 identifiers are valid ISBNs in either length, ASINs, DOI, Goodreads, Google,
 and OCLC. A shared classification number is never evidence. The count fields
 are full totals when a list is shortened.
+
+### Full-text evidence (from `cquarry.fulltext`)
+
+`search_book_text()` returns an empty result both when nothing matches and when
+nothing was indexed. These functions check an explicit scope and keep the two
+apart. They read and hash each indexed format file, write nothing, and queue
+nothing.
+
+| Member | Returns | Description |
+|--------|---------|-------------|
+| `text_coverage(db, *, book_ids, formats=None, max_books=500)` | `TextCoverage` | Compare every catalogued format's extracted text with the file on disk. |
+| `search_text_evidence(db, query, *, book_ids, formats=None, offset=0, limit=50, snippet_size=32, max_books=500)` | `TextSearchReport` | Search the extracted text and report whether the answer can be relied on. Matching ignores case, accents, and differences in white space. |
+
+An empty scope, a blank query, an unknown ID, or a scope above `max_books`
+raises `ValueError`.
+
+| Type | Attributes |
+| --- | --- |
+| `TextSearchReport` | `query`, `outcome`, `total_matches`, `verified_matches`, `offset`, `limit`, `matches`, `coverage`; `to_dict()` |
+| `TextMatch` | `book_id`, `format`, `status`, `snippet` |
+| `TextCoverage` | `library_uuid`, `sidecar` (`"available"`, `"missing"`, or `"unreadable"`), `scope`, `formats`, `entries`, `uncovered_ids`; `counts`, `complete`, `to_dict()` |
+| `FormatTextEvidence` | `book_id`, `book_uuid`, `format`, `status`, `reason`, `indexed_sha1`, `indexed_size`, `indexed_at`, `text_sha1`, `source_sha1`, `source_sha256`, `source_size` |
+
+| Status | Meaning |
+| --- | --- |
+| `verified` | Extracted from the bytes now on disk, and the text is intact |
+| `dirty` | Queued for extraction |
+| `stale` | The file changed after extraction |
+| `failed` | Calibre recorded an extraction error |
+| `absent` | No extraction is recorded, which also covers a file with no text |
+| `unreadable` | The format file could not be read |
+| `unsupported` | A comic format, which Calibre does not extract |
+| `unknown` | The recorded hashes or the index cannot be checked |
+
+The outcome is `"found"` when a verified format matches, and `"no_matches"`
+only when every scoped book and format is verified. Anything else is
+`"inconclusive"`. The answer is about Calibre's extraction, which can itself
+lose or garble text.
+
+### Metadata graph (from `cquarry.graph`)
+
+Exact links from the catalogue's own link tables. Similar names stay separate
+nodes, a dotted tag is one node with no parent, and no relationship is inferred.
+
+| Member | Returns | Description |
+|--------|---------|-------------|
+| `metadata_graph(db, seeds, *, hops=1, fields=None, book_ids=None, max_nodes=500, max_links=100, max_seconds=None)` | `MetadataGraph` | Walk outward from the seeds. One hop goes from books to entities or from entities to books. `max_links` applies to one node in one field. |
+| `linked_nodes(db, ref, field=None, *, book_ids=None, offset=0, limit=100)` | `LinkPage` | Page through one node's direct links in a fixed order. |
+| `find_entities(db, field, label)` | `tuple[GraphNode, ...]` | Every entity whose label matches, ignoring case and accents, exact label first. More than one result means the name is ambiguous. |
+
+| Type | Attributes |
+| --- | --- |
+| `NodeRef` | `kind` (`"book"`, `"authors"`, `"series"`, `"publisher"`, `"tags"`, `"languages"`, or a custom `#label`), `id` |
+| `GraphNode` | `ref`, `label`, `uuid` (books only) |
+| `GraphEdge` | `id`, `book_id`, `target`, `link_id`, `position`, `index` |
+| `MetadataGraph` | `library_uuid`, `scope`, `seeds`, `nodes`, `edges`, `coverage`, `truncated`, `limits`; `complete`, `to_dict()` |
+| `TruncatedLinks` | `ref`, `field`, `shown`, `total` |
+| `LinkPage` | `library_uuid`, `ref`, `field`, `offset`, `total`, `edges`, `nodes` |
+
+IDs are valid only within the library named by `library_uuid`. Unknown nodes,
+fields, and book IDs raise `ValueError`. `book_ids` limits every step of the
+walk. Custom columns appear when Calibre stores their values as shared rows.
+The catalogue records no contributor roles, so none are given.
+
+### Expected series (from `cquarry.expected_series`)
+
+Compares the library with a series list you supply. `find_series_gaps()` still
+answers the narrower question about numbers already held.
+
+| Member | Returns | Description |
+|--------|---------|-------------|
+| `compare_expected_series(db, expected, *, confirmations=(), as_of=None, max_age_days=None)` | `SeriesCoverage` | One result per expected entry, plus unexpected books and a completeness answer when the evidence supports one. |
+
+| Type | Attributes |
+| --- | --- |
+| `ExpectedSeries` | `name`, `source`, `checked`, `entries`, `authors=()`, `exhaustive=False`; `to_dict()`, `from_dict()` |
+| `ExpectedEntry` | `key`, `title`, `position=""`, `order="core"` (or `"optional"`, `"branch"`, `"alternate"`), `release="unknown"` (or `"released"`, `"announced"`, `"cancelled"`), `identifiers=()`, `authors=()`, `excluded=""` |
+| `Confirmation` | `key`, `book_id`, `relation="equivalent"` (or `"contains"`) |
+| `SeriesCoverage` | `library_uuid`, `series`, `entries`, `unexpected`, `wanted`, `covered`, `complete`, `blockers`; `to_dict()` |
+| `EntryCoverage` | `entry`, `holding`, `matches` |
+| `SeriesMatch` | `evidence`, `numbering`, `book` |
+
+`holding` is `"held"` (shared edition identifier), `"confirmed"`, `"contained"`,
+`"other_edition"` (same title and author), `"ambiguous"`, or `"absent"`.
+`numbering` compares the library's own number with the expected position.
+`"differs"` is a metadata problem, not a missing book.
+
+`complete` is None unless the list is exhaustive and dated, every core entry has
+a known release status, and no wanted entry is ambiguous. `blockers` lists what
+is missing. `wanted` counts released core entries that are not excluded.
+
+```python
+from datetime import date
+
+from cquarry.expected_series import ExpectedEntry, ExpectedSeries
+
+expected = ExpectedSeries(
+    name="Example Saga",
+    source="publisher's series page",
+    checked=date(2026, 12, 1),
+    entries=(ExpectedEntry("1", "First Book", position="1", release="released"),),
+    authors=("Example Author",),
+)
+```
 
 ### Analytics (from `cquarry.analytics`)
 

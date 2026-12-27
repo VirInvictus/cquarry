@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 2.24.0
+**Version:** 2.25.0
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -692,6 +692,27 @@ the same work. Every record cites book IDs. The number of queries does not grow 
 batch, a selection above the limit is refused, and shortened lists carry their full
 totals. The match levels state what was compared. They are not decisions, and the module
 never proposes a value.
+
+### 3.12 Full-text evidence (`fulltext.py`, cquarry ≥ 2.25)
+
+`text_coverage()` and `search_text_evidence()` tie Calibre's extracted text to the files
+on disk. Calibre's index records the SHA-1 and size of the file it extracted and the
+SHA-1 of the text. A format is verified only when all three still agree and it is not
+queued. "No matches" requires every scoped format to be verified. The existing
+`search_book_text()` keeps its behavior.
+
+### 3.13 Metadata graph (`graph.py`, cquarry ≥ 2.25)
+
+The graph projects existing link rows by ID. It never merges names, splits dotted tags,
+or infers a relationship. Each step runs one query per field, applies the book scope and
+the per-node limit in SQL, and records everything a limit left out.
+
+### 3.14 Expected series (`expected_series.py`, cquarry ≥ 2.25)
+
+The expected list, its source, and its date come from the caller. A shared edition
+identifier or a full title with an author matches a book to an entry. A series number
+never does. A completeness answer needs an exhaustive, dated list with known release
+statuses and no ambiguous match. Otherwise the answer is unknown, with reasons.
 
 ## 4. Field location table
 

@@ -536,3 +536,12 @@ for release history.
 - **Curation evidence (2.24.0, issue #299).** `_Library` indexes the cached rows once per
   call. Add new evidence to that index instead of querying per book. Keep the match levels
   conservative: a shared identifier alone, or a title alone, stays `"ambiguous"`.
+- **Full-text evidence (2.25.0, issue #305).** Calibre hashes format files for its index with
+  SHA-1, while `format_hash()` is SHA-256. The scan reads the index rows, hashes files
+  without holding a transaction on the sidecar, then reads each text and rejects it if the
+  row changed meanwhile. Any doubt lowers the status. It never raises one to `"verified"`.
+- **Metadata graph (2.25.0, issue #307).** Window functions apply `max_links` per node inside
+  SQL, so a language linked to every book stays cheap. A missing table is `"absent"`
+  coverage and makes the graph incomplete.
+- **Expected series (2.25.0, issue #309).** Matching goes through `_Library.compare()`, the
+  same rules as curation dossiers. A book that matches two entries settles neither.

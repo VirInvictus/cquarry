@@ -295,47 +295,47 @@ class _Library:
             conflicts=self.cite(conflicts[:max_conflicts]),
         )
 
-    def candidates(self, book_id: int) -> list[tuple[str, tuple[str, ...], int]]:
-        row = self.rows[book_id]
+    def compare(self, row: dict[str, Any]) -> dict[int, tuple[str, tuple[str, ...]]]:
+        """``{book_id: (match, evidence)}`` for a row, held or described."""
         editions = _edition_keys(row)
         title = _duplicate_title_key(row["title"] or "")
         authors = {_fold(unpipe_author(a)) for a in row["authors"]} - {"unknown"}
         same_title = set(self.by_title.get(title, ())) if title else set()
-        found = {i for key in editions for i in self.by_edition[key]} | same_title
+        same_edition = {i for key in editions for i in self.by_edition.get(key, ())}
         whole = _whole_title_key(row)
-        out = []
-        for other in sorted(found - {book_id}):
-            same_work = (
-                other in same_title and _whole_title_key(self.rows[other]) == whole
-            )
-            theirs = _edition_keys(self.rows[other])
-            shared = [editions[key] for key in sorted(editions.keys() & theirs)]
-            shared_authors = sorted(
-                {
-                    unpipe_author(a)
-                    for a in self.rows[other]["authors"]
-                    if _fold(unpipe_author(a)) in authors
-                }
-            )
-            evidence = [
-                *shared,
-                *(["title"] if same_work else []),
-                *(
-                    ["title-before-colon"]
-                    if other in same_title and not same_work
-                    else []
-                ),
-                *(f"author:{name}" for name in shared_authors),
+        out = {}
+        for other in sorted(same_title | same_edition):
+            held = self.rows[other]
+            shared = [
+                editions[key]
+                for key in sorted(editions.keys() & _edition_keys(held).keys())
             ]
+            names = {unpipe_author(a) for a in held["authors"]}
+            shared_authors = sorted(n for n in names if _fold(n) in authors)
+            same_work = other in same_title and _whole_title_key(held) == whole
+            evidence = list(shared)
+            if same_work:
+                evidence.append("title")
+            elif other in same_title:
+                evidence.append("title-before-colon")
+            evidence.extend(f"author:{name}" for name in shared_authors)
             if shared and (other in same_title or shared_authors):
                 match = "exact"
             elif same_work and shared_authors:
                 match = "work"
             else:
                 match = "ambiguous"
-            out.append((match, tuple(evidence), other))
+            out[other] = (match, tuple(evidence))
+        return out
+
+    def candidates(self, book_id: int) -> list[tuple[str, tuple[str, ...], int]]:
+        found = self.compare(self.rows[book_id])
+        found.pop(book_id, None)
         order = ("exact", "work", "ambiguous")
-        return sorted(out, key=lambda c: (order.index(c[0]), c[2]))
+        return sorted(
+            ((match, evidence, other) for other, (match, evidence) in found.items()),
+            key=lambda c: (order.index(c[0]), c[2]),
+        )
 
 
 def _limit(name: str, value: int) -> int:
