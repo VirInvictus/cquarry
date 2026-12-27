@@ -24,12 +24,12 @@ import contextlib
 import os
 import re
 import uuid
-from collections.abc import Sequence
+from collections.abc import Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
-from cquarry._db_hydration import _duplicate_title_key
+from cquarry._db_hydration import _duplicate_title_key, _known_book_ids
 from cquarry.helpers import (
     SENTINEL_DATE_PREFIXES,
     _book_directory,
@@ -46,7 +46,12 @@ if TYPE_CHECKING:
     from cquarry.db import CalibreDB
 
 __all__ = [
+    "INTEGRITY_CHECKS",
     "DuplicateGroup",
+    "IntegrityCheck",
+    "IntegrityCheckResult",
+    "IntegrityFinding",
+    "IntegrityReport",
     "check_library_disk",
     "find_authorless",
     "find_bad_language_codes",
@@ -65,6 +70,7 @@ __all__ = [
     "find_series_gaps",
     "find_unrated",
     "find_untagged",
+    "run_integrity_checks",
 ]
 
 
@@ -934,3 +940,269 @@ def check_library_disk(
                         }
                     )
     return out
+
+
+# ---------------------------------------------------------------------------
+# One runner over the predicates above (issue #339).
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class IntegrityCheck:
+    """One named check. ``default`` checks run when none are selected."""
+
+    name: str
+    category: Literal["metadata", "sidecar", "disk"]
+    description: str
+    default: bool = True
+
+
+INTEGRITY_CHECKS: tuple[IntegrityCheck, ...] = (
+    IntegrityCheck("untagged", "metadata", "Books with no tags"),
+    IntegrityCheck("unrated", "metadata", "Books with no rating"),
+    IntegrityCheck("authorless", "metadata", "Books with no author, or only Unknown"),
+    IntegrityCheck("formatless", "metadata", "Books with no catalogued format"),
+    IntegrityCheck("coverless", "metadata", "Books without the cover flag"),
+    IntegrityCheck("identifierless", "metadata", "Books with no identifiers"),
+    IntegrityCheck("invalid_uuids", "metadata", "Books with an unusable UUID"),
+    IntegrityCheck(
+        "sentinel_pubdates", "metadata", "Books with an undefined publication date"
+    ),
+    IntegrityCheck(
+        "bad_language_codes", "metadata", "Books with a malformed language code"
+    ),
+    IntegrityCheck(
+        "deprecated_formats",
+        "metadata",
+        "Books held only in the caller's deprecated formats",
+        default=False,
+    ),
+    IntegrityCheck(
+        "duplicate_books", "metadata", "Books sharing a title and first author"
+    ),
+    IntegrityCheck(
+        "duplicate_groups",
+        "metadata",
+        "Ranked duplicates by title and first author",
+        default=False,
+    ),
+    IntegrityCheck("series_gaps", "metadata", "Series with missing whole numbers"),
+    IntegrityCheck(
+        "failed_text_extraction", "sidecar", "Formats Calibre could not index"
+    ),
+    IntegrityCheck(
+        "missing_cover_files", "disk", "Flagged covers absent on disk", default=False
+    ),
+    IntegrityCheck(
+        "missing_format_files",
+        "disk",
+        "Catalogued formats absent on disk",
+        default=False,
+    ),
+    IntegrityCheck(
+        "low_res_covers", "disk", "Covers below the minimum size", default=False
+    ),
+    IntegrityCheck(
+        "library_disk", "disk", "Files the catalogue does not know", default=False
+    ),
+)
+
+
+@dataclass(frozen=True)
+class IntegrityFinding:
+    """One problem and every book it involves.
+
+    ``detail`` holds sorted ``(name, value)`` pairs of JSON-compatible values,
+    and is empty for a check that only flags the book.
+    """
+
+    check: str
+    book_ids: tuple[int, ...]
+    detail: tuple[tuple[str, Any], ...] = ()
+
+
+@dataclass(frozen=True)
+class IntegrityCheckResult:
+    """The findings of one completed check, in a stable order."""
+
+    check: str
+    category: Literal["metadata", "sidecar", "disk"]
+    findings: tuple[IntegrityFinding, ...]
+
+    @property
+    def book_ids(self) -> tuple[int, ...]:
+        """Every book named by a finding, sorted."""
+        return tuple(sorted({i for f in self.findings for i in f.book_ids}))
+
+
+@dataclass(frozen=True)
+class IntegrityReport:
+    """Results in registry order. ``scope`` is None for the whole library."""
+
+    scope: tuple[int, ...] | None
+    results: tuple[IntegrityCheckResult, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return the report as JSON-compatible lists and dictionaries."""
+        return {
+            "scope": None if self.scope is None else list(self.scope),
+            "results": [
+                {
+                    "check": result.check,
+                    "category": result.category,
+                    "findings": [
+                        {
+                            "book_ids": list(finding.book_ids),
+                            "detail": {
+                                name: list(value) if isinstance(value, tuple) else value
+                                for name, value in finding.detail
+                            },
+                        }
+                        for finding in result.findings
+                    ],
+                }
+                for result in self.results
+            ],
+        }
+
+
+class _ScopedRows:
+    """The reads the per-book predicates use, limited to the selected books."""
+
+    def __init__(self, db: CalibreDB, scope: frozenset[int]) -> None:
+        self._db = db
+        self._scope = scope
+        self.db_path = db.db_path
+
+    def get_all_books(self) -> list[dict[str, Any]]:
+        return [b for b in self._db.get_all_books() if b["id"] in self._scope]
+
+    def format_path_index(self) -> dict[str, int]:
+        index = self._db.format_path_index()
+        return {path: book for path, book in index.items() if book in self._scope}
+
+    def get_text_extractions(self) -> list[dict[str, Any]]:
+        return [r for r in self._db.get_text_extractions() if r["book"] in self._scope]
+
+
+_FLAG_CHECKS = {
+    "untagged": find_untagged,
+    "unrated": find_unrated,
+    "authorless": find_authorless,
+    "formatless": find_formatless,
+    "coverless": find_coverless,
+    "identifierless": find_identifierless,
+    "invalid_uuids": find_invalid_uuids,
+    "sentinel_pubdates": find_sentinel_pubdates,
+    "bad_language_codes": find_bad_language_codes,
+    "missing_cover_files": find_missing_cover_files,
+    "missing_format_files": find_missing_format_files,
+}
+
+
+def _integrity_findings(
+    name: str,
+    db: CalibreDB,
+    rows: Any,
+    min_cover_dimension: int,
+    deprecated_formats: Collection[str],
+) -> Iterator[tuple[tuple[int, ...], dict[str, Any]]]:
+    if name in _FLAG_CHECKS:
+        for book_id in _FLAG_CHECKS[name](rows):
+            yield (book_id,), {}
+    elif name == "deprecated_formats":
+        for book_id in find_deprecated_formats(rows, tuple(deprecated_formats)):
+            yield (book_id,), {}
+    elif name == "low_res_covers":
+        for book_id, (width, height) in sorted(
+            find_low_res_covers(rows, min_cover_dimension).items()
+        ):
+            yield (book_id,), {"height": height, "width": width}
+    elif name == "failed_text_extraction":
+        for book_id, errors in find_failed_text_extraction(rows).items():
+            for fmt, message in errors.items():
+                yield (book_id,), {"error": message, "format": fmt}
+    elif name == "duplicate_books":
+        for (title, author), ids in sorted(find_duplicate_books(db).items()):
+            yield tuple(ids), {"author": author, "title": title}
+    elif name == "duplicate_groups":
+        for group in find_duplicate_groups(db):
+            yield (
+                group.book_ids,
+                {
+                    "canonical_id": group.canonical_id,
+                    "key": group.key,
+                    "rule": group.rule,
+                },
+            )
+    elif name == "series_gaps":
+        members: dict[str, list[int]] = {}
+        for book in _books(db):
+            if book["series"]:
+                members.setdefault(book["series"], []).append(book["id"])
+        for series, missing in find_series_gaps(db).items():
+            yield (
+                tuple(sorted(members[series])),
+                {"missing": tuple(missing), "series": series},
+            )
+    else:
+        for kind, entries in check_library_disk(db).items():
+            for entry in sorted(entries, key=lambda e: (e["path"], e["book_id"])):
+                detail = {k: v for k, v in entry.items() if k != "book_id"}
+                ids = (entry["book_id"],) if entry["book_id"] else ()
+                yield ids, {"kind": kind, **detail}
+
+
+def run_integrity_checks(
+    db: CalibreDB,
+    *,
+    checks: Iterable[str] | None = None,
+    book_ids: Iterable[int] | None = None,
+    min_cover_dimension: int = 500,
+    deprecated_formats: Collection[str] = (),
+) -> IntegrityReport:
+    """Run named checks and return their findings in one shape.
+
+    With no ``checks``, every default entry of :data:`INTEGRITY_CHECKS` runs,
+    plus ``deprecated_formats`` when that argument is given. Checks that read
+    files run only when named. An unknown name raises ``ValueError``.
+
+    ``book_ids`` limits the report. A check about one book looks at only those
+    books. Duplicates, series gaps, and the disk walk look at the whole
+    library and keep a finding when it involves a selected book, so a finding
+    can also name books outside the selection. An ID that is not in the
+    library raises ``ValueError``.
+    """
+    if isinstance(deprecated_formats, str):
+        raise TypeError("deprecated_formats must be a collection of names")
+    if checks is None:
+        selected = {c.name for c in INTEGRITY_CHECKS if c.default}
+        if deprecated_formats:
+            selected.add("deprecated_formats")
+    else:
+        selected = {checks} if isinstance(checks, str) else set(checks)
+        unknown = selected - {c.name for c in INTEGRITY_CHECKS}
+        if unknown:
+            raise ValueError(
+                f"Unknown integrity checks: {', '.join(sorted(map(repr, unknown)))}. "
+                f"Available: {', '.join(c.name for c in INTEGRITY_CHECKS)}"
+            )
+        if "deprecated_formats" in selected and not deprecated_formats:
+            raise ValueError(
+                "The deprecated_formats check needs the deprecated_formats argument"
+            )
+    scope = None if book_ids is None else _known_book_ids(db, book_ids)
+    rows: Any = db if scope is None else _ScopedRows(db, frozenset(scope))
+    results = []
+    for check in INTEGRITY_CHECKS:
+        if check.name not in selected:
+            continue
+        findings = tuple(
+            IntegrityFinding(check.name, ids, tuple(sorted(detail.items())))
+            for ids, detail in _integrity_findings(
+                check.name, db, rows, min_cover_dimension, deprecated_formats
+            )
+            if scope is None or not set(scope).isdisjoint(ids)
+        )
+        results.append(IntegrityCheckResult(check.name, check.category, findings))
+    return IntegrityReport(scope, tuple(results))

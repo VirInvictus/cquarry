@@ -3,7 +3,7 @@
 The full per-method reference. The [README](README.md) keeps the hero, the
 quick-starts, and the search grammar; everything callable lives here.
 
-**Version:** 2.23.4
+**Version:** 2.24.0
 
 ## Public API
 
@@ -545,6 +545,58 @@ check reads image headers via `get_image_size()`. Every id list is sorted.
 | `find_invalid_uuids(db)` | `list[int]` | Books whose `uuid` is empty or does not parse as a UUID (since 1.21.0; the reader degrades pre-`uuid`-column schemas to `""`, which reports honestly). |
 | `find_sentinel_pubdates(db)` | `list[int]` | Books whose `pubdate` is the undefined-date sentinel `0101-01-01` (or the `0100-01-01` ancestor, the same pair the search engine treats as dateless; since 1.21.0). |
 | `find_bad_language_codes(db)` | `list[int]` | Books linked to a language code that is not an ISO 639-2 code (not exactly three lowercase ASCII letters: bare names like `English`, two-letter codes, empty strings; since 1.21.0; shape check only, so a valid rare code never false-positives). |
+
+#### Integrity reports
+
+| Member | Returns | Description |
+|--------|---------|-------------|
+| `run_integrity_checks(db, *, checks=None, book_ids=None, min_cover_dimension=500, deprecated_formats=())` | `IntegrityReport` | Run named checks and return their findings in one shape. With no `checks`, every default check runs, plus `deprecated_formats` when that argument is given. An unknown check name or book ID raises `ValueError`. |
+| `INTEGRITY_CHECKS` | `tuple[IntegrityCheck, ...]` | The available checks, each with `name`, `category` (`"metadata"`, `"sidecar"`, or `"disk"`), `description`, and `default`. Names match the functions above without `find_` or `check_`. Checks that read files are never defaults. |
+| `IntegrityReport` | Frozen report | `scope` (sorted IDs, or None for the whole library) and `results` in registry order. `to_dict()` gives JSON-compatible data. |
+| `IntegrityCheckResult` | Frozen result | `check`, `category`, and `findings`. The `book_ids` property lists every book named by a finding. |
+| `IntegrityFinding` | Frozen finding | `check`, `book_ids`, and `detail`, a sorted tuple of `(name, value)` pairs. A check that only flags a book has an empty `detail`. |
+
+With `book_ids`, a check about one book reads only the selected books.
+`duplicate_books`, `duplicate_groups`, `series_gaps`, and `library_disk` look
+at the whole library and keep a finding that involves a selected book. Those
+findings can name books outside the selection. Disk findings that belong to no
+book appear only in a whole-library report.
+
+```python
+from cquarry.integrity import run_integrity_checks
+
+report = run_integrity_checks(db, checks=["untagged", "series_gaps"])
+for result in report.results:
+    print(result.check, len(result.findings))
+```
+
+### Curation evidence (from `cquarry.curation`)
+
+Read-only evidence for curating a batch. Records cite the books they came from,
+and nothing here chooses a tag, an edition, or a value.
+
+| Member | Returns | Description |
+|--------|---------|-------------|
+| `curation_dossiers(db, *, book_ids=None, query=None, max_books=200, max_tags=12, max_examples=5, max_neighbours=2, max_candidates=10)` | `tuple[CurationDossier, ...]` | One dossier per selected book, ordered by ID. Pass exactly one of `book_ids` and `query`. An unknown ID or a selection above `max_books` raises `ValueError`. |
+| `author_precedents(db, authors, *, exclude_ids=(), max_tags=12, max_examples=5)` | `tuple[AuthorPrecedent, ...]` | How each named author's books are tagged, one record per stored author. `precedent_tags()` remains the plain list of names. |
+
+| Type | Attributes |
+| --- | --- |
+| `CurationDossier` | `book`, `precedents`, `series`, `candidate_count`, `candidates`; `to_dict()` |
+| `HeldBook` | `book_id`, `title`, `authors`, `tags`, `series`, `series_index`, `formats`, `languages`, `publisher`, `pubdate`, `identifiers` |
+| `AuthorPrecedent` | `query`, `author_id`, `author`, `match` (`"exact"` or `"folded"`), `book_count`, `tag_count`, `tags`, `examples` |
+| `TagCount` | `tag`, `count` |
+| `SeriesPlacement` | `series`, `index`, `book_count`, `before`, `after`, `conflict_count`, `conflicts` |
+| `EditionCandidate` | `match` (`"exact"`, `"work"`, or `"ambiguous"`), `evidence`, `book` |
+
+A `"folded"` author differs by accents and may be a different person. Two
+people who share one stored name cannot be told apart, so check the examples.
+An `"exact"` candidate shares an edition identifier and a title or author. A
+`"work"` candidate shares the full title and an author. Anything weaker is
+`"ambiguous"`, including titles that agree only up to a colon. Edition
+identifiers are valid ISBNs in either length, ASINs, DOI, Goodreads, Google,
+and OCLC. A shared classification number is never evidence. The count fields
+are full totals when a list is shortened.
 
 ### Analytics (from `cquarry.analytics`)
 

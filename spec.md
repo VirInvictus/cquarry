@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 2.23.4
+**Version:** 2.24.0
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -621,6 +621,13 @@ upstream's curated book-extension list.
 Use `find_failed_text_extraction()` for extraction failures and
 `find_duplicate_groups()` for deterministic duplicate groups.
 
+`run_integrity_checks()` (cquarry ≥ 2.24) runs any named subset of these checks and
+returns one frozen finding shape. The registry `INTEGRITY_CHECKS` names every predicate.
+Checks that read files run only when named. A scope limits single-book checks to the
+selected books, while duplicates, series gaps, and the disk walk are judged against the
+whole library and kept when they involve a selected book. The runner reports and never
+repairs.
+
 ### 3.8 Analytics derivations (`analytics.py`, cquarry ≥ 1.8)
 
 Derivations promoted from CalibreQuarry's `--analytics` frontend; the frontend keeps
@@ -675,6 +682,16 @@ invalid records remain visible. Rendering evidence or applying selected rows
 as authors requires an explicit call. Catalogue writes use the sanctioned
 author mutation. EPUB 3 refinement parsing is outside the Calibre sidecar
 contract.
+
+### 3.11 Curation evidence (`curation.py`, cquarry ≥ 2.24)
+
+`curation_dossiers()` gathers read-only evidence for a batch chosen by IDs or by one
+search: tag precedents for each author with counts and example books, the books around a
+series position with any index conflicts, and held books that may be the same edition or
+the same work. Every record cites book IDs. The number of queries does not grow with the
+batch, a selection above the limit is refused, and shortened lists carry their full
+totals. The match levels state what was compared. They are not decisions, and the module
+never proposes a value.
 
 ## 4. Field location table
 

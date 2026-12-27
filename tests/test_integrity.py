@@ -5,15 +5,18 @@ library style test_db.py uses, extended with cover files on disk (minimal
 PNGs, which get_image_size can sniff) and a gapped series.
 """
 
+import json
 import os
 import shutil
 import sqlite3
 import tempfile
 import unittest
 import uuid
+from unittest import mock
 
 from cquarry.db import CalibreDB
 from cquarry.integrity import (
+    INTEGRITY_CHECKS,
     check_library_disk,
     find_authorless,
     find_bad_language_codes,
@@ -31,7 +34,9 @@ from cquarry.integrity import (
     find_series_gaps,
     find_unrated,
     find_untagged,
+    run_integrity_checks,
 )
+from cquarry.write import WritableCalibreDB, create_library
 
 
 def _png(width: int, height: int) -> bytes:
@@ -953,6 +958,108 @@ class TestFindDuplicateGroups(unittest.TestCase):
             find_duplicate_groups(self.db, keys=("bogus",))
         with self.assertRaises(ValueError):
             find_duplicate_groups(self.db, tiebreak=("nope",))
+
+
+class TestIntegrityRunner(unittest.TestCase):
+    """Issue #339: one runner, one finding shape."""
+
+    def setUp(self):
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        self.path = create_library(os.path.join(root, "lib"))
+        with WritableCalibreDB(self.path) as wdb:
+            self.first = wdb.add_book("Twin", ["A"])
+            self.second = wdb.add_book("Twin", ["A"])
+            self.tagged = wdb.add_book("Solo", ["B"])
+            wdb.set_tags(self.tagged, ["T"])
+            wdb.set_series(self.first, "Saga", 1)
+            wdb.set_series(self.tagged, "Saga", 4)
+
+    def _run(self, **kwargs):
+        with CalibreDB(self.path) as db:
+            return run_integrity_checks(db, **kwargs)
+
+    def test_defaults_match_the_predicates_and_skip_the_disk(self):
+        report = self._run()
+        names = [r.check for r in report.results]
+        self.assertEqual(names, [c.name for c in INTEGRITY_CHECKS if c.default])
+        self.assertNotIn("disk", {r.category for r in report.results})
+        by_name = {r.check: r for r in report.results}
+        with CalibreDB(self.path) as db:
+            self.assertEqual(list(by_name["untagged"].book_ids), find_untagged(db))
+        (gap,) = by_name["series_gaps"].findings
+        self.assertEqual(gap.book_ids, (self.first, self.tagged))
+        self.assertEqual(gap.detail, (("missing", (2, 3)), ("series", "Saga")))
+        (twins,) = by_name["duplicate_books"].findings
+        self.assertEqual(twins.book_ids, (self.first, self.second))
+
+    def test_every_registered_check_runs_and_serializes(self):
+        report = self._run(
+            checks=[c.name for c in INTEGRITY_CHECKS], deprecated_formats=["LIT"]
+        )
+        self.assertEqual(len(report.results), len(INTEGRITY_CHECKS))
+        payload = report.to_dict()
+        self.assertEqual(json.loads(json.dumps(payload)), payload)
+        self.assertEqual(
+            report,
+            self._run(
+                checks=[c.name for c in reversed(INTEGRITY_CHECKS)],
+                deprecated_formats=["LIT"],
+            ),
+        )
+
+    def test_scope_limits_books_but_keeps_group_members(self):
+        report = self._run(
+            checks=["untagged", "duplicate_books", "series_gaps"],
+            book_ids=[self.second],
+        )
+        self.assertEqual(report.scope, (self.second,))
+        untagged, twins, gaps = report.results
+        self.assertEqual(untagged.book_ids, (self.second,))
+        self.assertEqual(twins.book_ids, (self.first, self.second))
+        self.assertEqual(gaps.findings, ())
+
+    def test_scoped_disk_checks_look_only_at_selected_books(self):
+        root = os.path.dirname(self.path)
+        with WritableCalibreDB(self.path) as wdb:
+            for book in (self.first, self.second):
+                wdb.set_cover(book, _png(10, 10))
+        sniffed = []
+
+        def size(path):
+            sniffed.append(path)
+            return (10, 10)
+
+        with mock.patch("cquarry.integrity.get_image_size", side_effect=size):
+            report = self._run(checks="low_res_covers", book_ids=[self.first])
+        self.assertEqual(len(sniffed), 1)
+        (finding,) = report.results[0].findings
+        self.assertEqual(finding.detail, (("height", 10), ("width", 10)))
+        os.makedirs(os.path.join(root, "Stray"))
+        self.assertTrue(self._run(checks=["library_disk"]).results[0].findings)
+        report = self._run(checks=["library_disk"], book_ids=[self.first])
+        self.assertEqual(report.results[0].findings, ())
+
+    def test_bad_requests_are_refused(self):
+        with self.assertRaisesRegex(ValueError, "'nope'.*Available: untagged"):
+            self._run(checks=["untagged", "nope"])
+        with self.assertRaisesRegex(ValueError, "deprecated_formats argument"):
+            self._run(checks=["deprecated_formats"])
+        with self.assertRaisesRegex(ValueError, "No such book IDs"):
+            self._run(book_ids=[999])
+        with self.assertRaises(TypeError):
+            self._run(deprecated_formats="LIT")
+        report = self._run(deprecated_formats=["LIT"])
+        self.assertIn("deprecated_formats", [r.check for r in report.results])
+
+    def test_registry_covers_every_predicate(self):
+        from cquarry import integrity
+
+        predicates = {
+            name.removeprefix("find_").removeprefix("check_")
+            for name in integrity.__all__
+            if name.startswith(("find_", "check_"))
+        }
+        self.assertEqual({c.name for c in INTEGRITY_CHECKS}, predicates)
 
 
 if __name__ == "__main__":
