@@ -362,7 +362,9 @@ class TestObservations(unittest.TestCase):
         after = self._observe()
         diff = compare_observations(before, after)
         ((key, _old, new_digest),) = diff.digest_changed
-        self.assertEqual(key, after.observations[0].identity.key)
+        # The reporting key carries the kind since #362: the same native
+        # id on two annotation kinds must never collide.
+        self.assertEqual(key, (*after.observations[0].identity.key, "highlight"))
         self.assertIsNotNone(new_digest)
 
     def test_digest_is_deterministic_for_the_same_records(self):
@@ -372,6 +374,195 @@ class TestObservations(unittest.TestCase):
         observed = self._observe()
         other = replace(self._observe(), observed_at=observed.observed_at)
         self.assertEqual(observed.digest(), other.digest())
+
+
+class TestObservations362Regressions(TestObservations):
+    """Issue #362: identity keys, scope semantics, bounded records."""
+
+    def test_the_same_native_id_across_kinds_does_not_collide(self):
+        self._annot(
+            [
+                (
+                    self.book,
+                    "EPUB",
+                    "local",
+                    "viewer",
+                    1.0,
+                    "same-id",
+                    "highlight",
+                    (
+                        '{"type": "highlight", "highlighted_text": "q",'
+                        ' "start_cfi": "/4/2", "end_cfi": "/4/4"}'
+                    ),
+                ),
+                (
+                    self.book,
+                    "EPUB",
+                    "local",
+                    "viewer",
+                    2.0,
+                    "same-id",
+                    "bookmark",
+                    '{"type": "bookmark", "pos": "/4/6"}',
+                ),
+            ]
+        )
+        observed = self._observe(include_text=True)
+        self.assertEqual(len(observed.observations), 2)
+        before = observed
+        # Editing the highlight's note changes exactly that record.
+        self._run(
+            "UPDATE annotations SET annot_data = ? WHERE annot_type = 'bookmark'",
+            ('{"type": "bookmark", "pos": "/4/6", "notes": "new note"}',),
+        )
+        after = self._observe(include_text=True)
+        diff = compare_observations(before, after)
+        self.assertEqual(len(diff.changed), 1)
+        change = diff.changed[0]
+        self.assertEqual(change.kinds, ("note",))
+        self.assertEqual(change.key[-1], "bookmark")  # the bookmark's key, not a merge
+
+    def test_deleting_one_kind_is_a_removal_not_a_fabricated_change(self):
+        self._annot(
+            [
+                (
+                    self.book,
+                    "EPUB",
+                    "local",
+                    "viewer",
+                    1.0,
+                    "same-id",
+                    "highlight",
+                    '{"type": "highlight", "start_cfi": "/4/2"}',
+                ),
+                (
+                    self.book,
+                    "EPUB",
+                    "local",
+                    "viewer",
+                    2.0,
+                    "same-id",
+                    "bookmark",
+                    '{"type": "bookmark", "pos": "/4/6"}',
+                ),
+            ]
+        )
+        before = self._observe()
+        self._run("DELETE FROM annotations WHERE annot_type = 'bookmark'")
+        after = self._observe()
+        diff = compare_observations(before, after)
+        self.assertEqual(diff.changed, ())
+        self.assertEqual(len(diff.removed), 1)
+        self.assertEqual(diff.removed[0].kind, "bookmark")
+
+    def test_cross_scope_compare_never_reports_deletions(self):
+        other = self._book("Beta", b"epub-bytes-beta")
+        self._annot(
+            [
+                (
+                    self.book,
+                    "EPUB",
+                    "local",
+                    "viewer",
+                    1.0,
+                    "a1",
+                    "bookmark",
+                    '{"type": "bookmark", "pos": "/4/2"}',
+                ),
+                (
+                    other,
+                    "EPUB",
+                    "local",
+                    "viewer",
+                    1.0,
+                    "b2-id",
+                    "bookmark",
+                    '{"type": "bookmark", "pos": "/4/2"}',
+                ),
+            ]
+        )
+        before = self._observe()
+        after = self._observe(book_ids=[self.book])
+        diff = compare_observations(before, after)
+        self.assertEqual(diff.removed, ())
+        self.assertEqual(len(diff.removed_partial), 1)
+        self.assertEqual(diff.removed_partial[0].identity.native_id, "b2-id")
+
+    def test_bool_and_string_book_ids_are_refused(self):
+        for bad in ([True], ["1"], [1.0]):
+            with self.assertRaises(TypeError, msg=bad):
+                self._observe(book_ids=bad)
+
+    def test_partial_schema_reports_unreadable_never_complete(self):
+        self._annot(
+            [
+                (
+                    self.book,
+                    "EPUB",
+                    "local",
+                    "viewer",
+                    1.0,
+                    "a1",
+                    "bookmark",
+                    '{"type": "bookmark", "pos": "/4/2"}',
+                )
+            ]
+        )
+        self._run("DROP TABLE annotations")
+        self._run(
+            "CREATE TABLE annotations (id INTEGER PRIMARY KEY, book INTEGER,"
+            " format TEXT)"
+        )
+        self._run(
+            "INSERT INTO annotations (id, book, format) VALUES (1, ?, 'EPUB')",
+            (self.book,),
+        )
+        observed = self._observe()
+        self.assertEqual(observed.coverage[0].status, "unreadable")
+        self.assertFalse(observed.complete)
+
+    def test_oversized_notes_are_bounded_and_counted(self):
+        self._annot(
+            [
+                (
+                    self.book,
+                    "EPUB",
+                    "local",
+                    "viewer",
+                    1.0,
+                    "a1",
+                    "bookmark",
+                    '{"type": "bookmark", "pos": "/4/2", "notes": "'
+                    + "n" * 30000
+                    + '"}',
+                )
+            ]
+        )
+        observed = self._observe(include_text=True)
+        self.assertEqual(len(observed.observations[0].note), 20000)
+        self.assertEqual(observed.text_truncated, 1)
+        self.assertFalse(observed.complete)
+
+    def test_capture_scope_difference_is_not_a_note_edit(self):
+        self._annot(
+            [
+                (
+                    self.book,
+                    "EPUB",
+                    "local",
+                    "viewer",
+                    1.0,
+                    "a1",
+                    "bookmark",
+                    '{"type": "bookmark", "pos": "/4/2", "notes": "authored"}',
+                )
+            ]
+        )
+        before = self._observe()  # metadata-only
+        after = self._observe(include_text=True)
+        diff = compare_observations(before, after)
+        self.assertEqual(len(diff.changed), 1)
+        self.assertEqual(diff.changed[0].kinds, ("capture_scope",))
 
 
 if __name__ == "__main__":

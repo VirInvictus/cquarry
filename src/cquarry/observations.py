@@ -324,6 +324,11 @@ def _observation(
     # default carries none of it (issue #310).
     note = data.get("notes") if include_text else None
     note = note if isinstance(note, str) else None
+    if note and len(note) > _MAX_TEXT:
+        # Bounded like the excerpt: a canonical record never carries an
+        # unbounded field (#362; quotes were already bounded). The loop
+        # counts the drop into the set's text_truncated coverage.
+        note = note[:_MAX_TEXT]
     excerpt: CapturedExcerpt | None = None
     if include_text:
         text = data.get("highlighted_text") if kind == "highlight" else None
@@ -384,6 +389,11 @@ def observe_annotations(
     if book_ids is None:
         scope = tuple(sorted(known))
     else:
+        for b in book_ids:
+            # True is an int in Python; a bool or a digit string used to
+            # coerce into a scope it never named (#362).
+            if isinstance(b, bool) or not isinstance(b, int):
+                raise TypeError("book_ids must be integers")
         scope = tuple(sorted({int(b) for b in book_ids}))
         unknown = [book for book in scope if book not in known]
         if unknown:
@@ -406,8 +416,11 @@ def observe_annotations(
     ]
     observations: list[AnnotationObservation] = []
     text_truncated = 0
+    reader_read = 0
     if coverage[0].status == "available" and scope:
-        for row in db.get_annotations(book_ids=list(scope)):
+        annotation_rows = db.get_annotations(book_ids=list(scope))
+        reader_read = len(annotation_rows)
+        for row in annotation_rows:
             if user_type is not None and row.get("user_type") != user_type:
                 continue
             if user is not None and row.get("user") != user:
@@ -434,9 +447,27 @@ def observe_annotations(
                 )
                 if isinstance(text, str) and len(text) > _MAX_TEXT:
                     text_truncated += 1
+                note_text = data.get("notes") if isinstance(data, dict) else None
+                if isinstance(note_text, str) and len(note_text) > _MAX_TEXT:
+                    text_truncated += 1
             observed = _observation(db, row, uuids, digests, include_text)
             if observed is not None:
                 observations.append(observed)
+    # Coherence: a source the count probe can read but the row reader
+    # cannot (a partial schema) is effectively unreadable -- "available
+    # with zero rows read" would report presence never observed, and a
+    # complete flag built on it would license deletion (#362). The
+    # reader's own row count decides, before any user filter narrows the
+    # observations.
+    if coverage[0].status == "available" and coverage[0].count > 0 and reader_read == 0:
+        coverage = [
+            SourceCoverage(
+                "annotations",
+                "unreadable",
+                0,
+                "schema mismatch: the count probe saw rows the reader cannot",
+            )
+        ]
     observations.sort(
         key=lambda o: (
             o.identity.book_uuid,
@@ -460,14 +491,21 @@ def compare_observations(
 ) -> ObservationDiff:
     """Compare two observation sets by identity, never by text (#310).
 
-    Removals from an incomplete ``after`` set are ``removed_partial``:
-    absence on a partial snapshot is not deletion. A changed
-    representation digest is reported separately; the record survives but
-    describes different bytes. Changed notes, styles, locators, and
-    tombstones are per-identity change kinds.
+    The comparison key is the identity PLUS the annotation kind (#362):
+    a highlight and a bookmark sharing one native id are two records,
+    not one colliding pair. Removals from an incomplete ``after`` set --
+    or one whose book scope differs from the before set's -- are
+    ``removed_partial``: absence on a partial snapshot, or outside the
+    compared scope, is not deletion (#362). A changed representation
+    digest is reported separately; the record survives but describes
+    different bytes. Changed notes, styles, locators, and tombstones are
+    per-identity change kinds; a side that captured no text at all
+    against a side that did reports ``capture_scope`` instead of a
+    phantom note edit (#362).
     """
-    before_map = {o.identity.key: o for o in before.observations}
-    after_map = {o.identity.key: o for o in after.observations}
+    before_map = {(o.identity.key, o.kind): o for o in before.observations}
+    after_map = {(o.identity.key, o.kind): o for o in after.observations}
+    same_scope = set(before.scope) == set(after.scope)
 
     def order(key: tuple[Any, ...]) -> tuple[str, ...]:
         # Identities carry None-valued scope parts; sort on text forms.
@@ -477,14 +515,35 @@ def compare_observations(
         after_map[k] for k in sorted(after_map, key=order) if k not in before_map
     )
     removed_keys = [k for k in sorted(before_map, key=order) if k not in after_map]
-    removed_partial = tuple(before_map[k] for k in removed_keys if not after.complete)
-    removed = tuple(before_map[k] for k in removed_keys if after.complete)
+    removed_partial = tuple(
+        before_map[k] for k in removed_keys if not after.complete or not same_scope
+    )
+    removed = tuple(
+        before_map[k] for k in removed_keys if after.complete and same_scope
+    )
+    # Capture mode is a set-level fact: a set that captured no text
+    # anywhere cannot be compared at text level with a set that captured
+    # some, and the honest per-record report is capture_scope, not a
+    # phantom note edit (#362). An observation with no text inside a
+    # text-capturing set (a bookmark without a note) compares normally.
+    before_captures_text = any(
+        o.note is not None or o.excerpt is not None for o in before.observations
+    )
+    after_captures_text = any(
+        o.note is not None or o.excerpt is not None for o in after.observations
+    )
+    capture_mode_differs = before_captures_text != after_captures_text
     changed: list[ObservationChange] = []
-    digest_changed: list[tuple[str | None, str | None]] = []
+    digest_changed: list[tuple[tuple[Any, ...], str | None, str | None]] = []
     for key in sorted(set(before_map) & set(after_map), key=order):
         old, new = before_map[key], after_map[key]
         kinds = []
-        if old.note != new.note:
+        if capture_mode_differs and (
+            (old.note is not None or old.excerpt is not None)
+            != (new.note is not None or new.excerpt is not None)
+        ):
+            kinds.append("capture_scope")
+        elif old.note != new.note:
             kinds.append("note")
         if old.style != new.style:
             kinds.append("style")
@@ -503,7 +562,7 @@ def compare_observations(
         if old.identity.representation_digest != new.identity.representation_digest:
             digest_changed.append(
                 (
-                    old.identity.key,
+                    (*old.identity.key, old.kind),
                     old.identity.representation_digest,
                     new.identity.representation_digest,
                 )
