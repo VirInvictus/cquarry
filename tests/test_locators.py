@@ -287,15 +287,15 @@ class TestVerify(unittest.TestCase):
             self.uuid = db.get_book(self.book)["uuid"]
             self.digest = db.format_hash(self.book, "EPUB")
 
-    def _sidecar_row(self, sha1=None):
+    def _sidecar_row(self, sha1=None, size=None):
         sidecar = os.path.join(os.path.dirname(self.path), "full-text-search.db")
         with closing(sqlite3.connect(sidecar)) as conn, conn:
             conn.executescript(_SCHEMA)
             if sha1 is not None:
                 conn.execute(
                     "INSERT OR REPLACE INTO books_text (book, timestamp, format,"
-                    " format_hash) VALUES (?, 1.0, 'EPUB', ?)",
-                    (self.book, sha1),
+                    " format_hash, format_size) VALUES (?, 1.0, 'EPUB', ?, ?)",
+                    (self.book, sha1, len(self.data) if size is None else size),
                 )
 
     def _locator(self, **kwargs):
@@ -492,6 +492,158 @@ class TestFromSnapshot(unittest.TestCase):
             )
             with self.assertRaises(ValueError):
                 locators_from_snapshot(db, digestless)
+
+    def test_the_same_annot_id_across_users_does_not_swap_quotes(self):
+        # Two annotations sharing one annot_id, from different users:
+        # keying rows by annot_id alone swapped or dropped quotes (#361).
+        with closing(sqlite3.connect(self.path)) as conn, conn:
+            conn.execute(
+                "INSERT INTO annotations (book, format, user_type, user,"
+                " timestamp, annot_id, annot_type, annot_data)"
+                " VALUES (?, 'EPUB', 'local', 'other-reader', 0.5, 'a1',"
+                " 'bookmark', ?)",
+                (self.book, '{"type": "bookmark", "pos": "epubcfi(/6/4!/4/4)"}'),
+            )
+        with CalibreDB(self.path) as db:
+            snapshot = snapshot_reading_state(
+                db, self.book, "EPUB", include_payload=True
+            )
+            locators = locators_from_snapshot(db, snapshot)
+        by_cfi = {locator.anchor.cfi: locator for locator in locators}
+        self.assertEqual(by_cfi["epubcfi(/6/4!/4/2:0)"].quote.text, "kept words")
+        self.assertEqual(by_cfi["epubcfi(/6/4!/4/2:9)"].quote.text, "kept words")
+        # The bookmark keeps its own locator, with no borrowed quote.
+        self.assertIsNone(by_cfi["epubcfi(/6/4!/4/4)"].quote)
+
+
+class TestLocators361Regressions(TestVerify):
+    """Issue #361: full-parse anchors, strict construction, resolver
+    verdicts, and the honest text-index states."""
+
+    def test_trailing_garbage_is_not_a_parseable_cfi(self):
+        for bad in (
+            "/4/2<script>alert(1)</script>",
+            "epubcfi(/4/2)extra",
+            "/4/2 xyz",
+            "/4/2junk",
+            "/4/2\n",
+        ):
+            with self.assertRaises(ValueError, msg=bad):
+                make_locator(
+                    book_uuid="b",
+                    format="EPUB",
+                    representation_digest="a" * 64,
+                    anchor=EpubCfi(bad),
+                )
+
+    def test_wrong_types_raise_typeerror_per_the_contract(self):
+        for kwargs, exc in (
+            ({"book_uuid": 123}, TypeError),
+            ({"library_uuid": 123}, TypeError),
+            ({"extraction_version": 123}, TypeError),
+            ({"anchor": EpubCfi(123)}, TypeError),
+            ({"max_quote_chars": True}, TypeError),
+        ):
+            base = {
+                "book_uuid": "b",
+                "format": "EPUB",
+                "representation_digest": "a" * 64,
+                "anchor": EpubCfi("/4/2"),
+            }
+            base.update(kwargs)
+            with self.assertRaises(exc, msg=kwargs):
+                make_locator(**base)
+        with self.assertRaises(ValueError):
+            make_locator(
+                book_uuid="b",
+                format="EPUB",
+                representation_digest="a" * 64,
+                anchor=EpubCfi("/4/2"),
+                max_quote_chars=-5,
+            )
+        with self.assertRaises(ValueError):
+            make_locator(
+                book_uuid="b",
+                format="EPUB",
+                representation_digest="a" * 64,
+                anchor=PdfPage(1, printed_label="   "),
+            )
+
+    def test_a_lone_surrogate_quote_is_refused(self):
+        with self.assertRaises(ValueError):
+            make_locator(
+                book_uuid="b",
+                format="EPUB",
+                representation_digest="a" * 64,
+                anchor=EpubCfi("/4/2"),
+                quote=BoundedQuote("\ud800word", "code_points", _witness("x")),
+            )
+
+    def test_an_unknown_resolver_outcome_never_verifies(self):
+        locator = self._locator()
+        for answer in (
+            ResolverAnswer("bogus", ()),
+            None,
+            {"outcome": "resolved"},
+        ):
+            result = self._verify(
+                locator,
+                resolvers=lambda *a, _answer=answer: _answer,
+            )
+            self.assertEqual(result.status, "unknown", answer)
+
+    def test_text_index_states_honor_dirty_failed_and_size(self):
+        import hashlib as _hashlib
+
+        locator = self._locator()
+        self._sidecar_row(_hashlib.sha1(self.data).hexdigest())
+        result = self._verify(locator)
+        self.assertEqual(result.text_index, "aligned")
+        # A queued re-extraction means the index is not aligned even
+        # though the hash matches (#361).
+        with (
+            closing(
+                sqlite3.connect(
+                    os.path.join(os.path.dirname(self.path), "full-text-search.db")
+                )
+            ) as conn,
+            conn,
+        ):
+            conn.execute(
+                "INSERT OR REPLACE INTO dirtied_formats (book, format)"
+                " VALUES (?, 'EPUB')",
+                (self.book,),
+            )
+        self.assertEqual(self._verify(locator).text_index, "dirty")
+        # A recorded error is failed, and a size drift is stale.
+        with (
+            closing(
+                sqlite3.connect(
+                    os.path.join(os.path.dirname(self.path), "full-text-search.db")
+                )
+            ) as conn,
+            conn,
+        ):
+            conn.execute("DELETE FROM dirtied_formats")
+            conn.execute(
+                "UPDATE books_text SET err_msg = 'boom', format_size = 0"
+                " WHERE book = ?",
+                (self.book,),
+            )
+        self.assertEqual(self._verify(locator).text_index, "failed")
+        with (
+            closing(
+                sqlite3.connect(
+                    os.path.join(os.path.dirname(self.path), "full-text-search.db")
+                )
+            ) as conn,
+            conn,
+        ):
+            conn.execute(
+                "UPDATE books_text SET err_msg = '', format_size = 999 WHERE book = ?",
+                (self.book,),
+            )
+        self.assertEqual(self._verify(locator).text_index, "stale")
 
 
 if __name__ == "__main__":
