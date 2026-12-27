@@ -8,8 +8,6 @@ __all__ = [
     "SENTINEL_DATE_PREFIXES",
     "author_sort_key",
     "author_to_author_sort",
-    "calibre_rating_to_stars",
-    "color",
     "construct_book_path",
     "db_uri_ro",
     "detect_series_gap_runs",
@@ -56,7 +54,6 @@ from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any, BinaryIO
 from urllib.parse import quote
-from warnings import deprecated
 
 from cquarry.config import (
     CALIBRE_RATING_SCALE,
@@ -86,12 +83,6 @@ def read_preferences_map(conn) -> dict[str, Any]:
 # books without a date (the 1.01 ancestor precedes Calibre's own 0101
 # form; both compare before every real date).
 SENTINEL_DATE_PREFIXES = ("0101-01-01", "0100-01-01")
-
-C_HEADER = "1;33"  # Bold Yellow
-C_TITLE = "1;36"  # Bold Cyan
-C_ERR = "1;31"  # Bold Red
-C_WARN = "1;35"  # Bold Magenta
-C_DIM = "2"  # Dim
 
 
 def db_uri_ro(path: str) -> str:
@@ -626,18 +617,6 @@ def _data_directory(library: str, book_path: str) -> str:
     return _book_file(library, book_path, "data")
 
 
-@deprecated(
-    "cquarry.helpers.color() is deprecated. Use the consumer's terminal styling."
-)
-def color(text: str, code: str) -> str:
-    """Wrap text in ANSI color codes if stdout is a TTY and NO_COLOR is
-    unset (the https://no-color.org convention, issue #31: an empty value
-    counts as unset, any non-empty value suppresses)."""
-    if sys.stdout.isatty() and not os.environ.get("NO_COLOR"):
-        return f"\033[{code}m{text}\033[0m"
-    return text
-
-
 # SOF markers that carry frame dimensions (baseline, progressive, lossless, ...).
 # DHP (0xC4), DAC (0xCC) and the RST/SOI/EOI markers are deliberately excluded.
 _JPEG_SOF_MARKERS = frozenset(
@@ -750,14 +729,6 @@ def normalize_rating(rating: int | None) -> float | None:
     if rating is None or rating == 0:
         return None
     return rating / CALIBRE_RATING_SCALE
-
-
-@deprecated(
-    "cquarry.helpers.calibre_rating_to_stars() is deprecated. Use normalize_rating()."
-)
-def calibre_rating_to_stars(rating: int | None) -> float | None:
-    """Deprecated alias for :func:`normalize_rating`."""
-    return normalize_rating(rating)
 
 
 def strip_html(html: str | None) -> str:

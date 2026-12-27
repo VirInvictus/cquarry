@@ -40,6 +40,19 @@ class TestModuleExports(unittest.TestCase):
         self.assertIn("GenreDistribution", cquarry.analytics.__all__)
         self.assertIn("DC", cquarry.opf.__all__)
 
+    def test_names_retired_in_3_0_stay_gone(self):
+        from cquarry.db import CalibreDB
+        from cquarry.write import WritableCalibreDB
+
+        for owner, name in (
+            (cquarry.helpers, "color"),
+            (cquarry.helpers, "C_HEADER"),
+            (cquarry.helpers, "calibre_rating_to_stars"),
+            (CalibreDB, "custom_column_links"),
+            (WritableCalibreDB, "transaction"),
+        ):
+            self.assertFalse(hasattr(owner, name), name)
+
     def test_star_import_matches_all(self):
         for name in _MODULES:
             with self.subTest(module=name):

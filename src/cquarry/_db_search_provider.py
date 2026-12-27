@@ -11,7 +11,6 @@ import sys
 from collections.abc import Iterable, Iterator, Sequence
 from datetime import datetime
 from typing import Any
-from warnings import deprecated
 
 from cquarry._db_hydration import _is_schema_error
 from cquarry.helpers import (
@@ -984,51 +983,6 @@ class _SearchProviderMixin:
                 c["label"].lower(): c for c in self.get_custom_columns().values()
             }
         return self._custom_label_cache
-
-    @deprecated(
-        "CalibreDB.custom_column_links() is deprecated. Use get_all_link_maps_for_book()."
-    )
-    def custom_column_links(self, col_name: str) -> dict[int, str]:
-        """Deprecated: the normalized value table's ``link`` column as ``{book_id: url}``.
-
-        Lossy for multi-valued columns (retains one arbitrary URL per book).
-        Use :meth:`get_all_link_maps_for_book` for accurate per-value links.
-        """
-        col = self.find_custom_column(col_name)
-        if col is None or col["datatype"] == "composite":
-            return {}
-        cid = int(col["id"])
-        link_table = f"books_custom_column_{cid}_link"
-        cur = self.conn.cursor()
-        try:
-            has_link = bool(
-                cur.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
-                    (link_table,),
-                ).fetchone()
-            )
-            if not has_link:
-                return {}
-            value_cols = {
-                r[1]
-                for r in self.conn.execute(f"PRAGMA table_info(custom_column_{cid})")
-            }
-            if "link" not in value_cols:
-                return {}
-            cur.execute(
-                f"SELECT l.book, c.link AS clink "
-                f"FROM {link_table} l "
-                f"JOIN custom_column_{cid} c ON c.id = l.value"
-            )
-            out: dict[int, str] = {}
-            for row in cur.fetchall():
-                if row["clink"]:
-                    out[row["book"]] = row["clink"]
-            return out
-        except sqlite3.OperationalError as exc:
-            if not _is_schema_error(exc):
-                raise
-            return {}
 
     def _custom_comments_value_one(self, book_id: int, col: dict[str, Any]) -> Any:
         """One book's comments-column value WITHOUT the sweep-shape bulk

@@ -194,11 +194,11 @@ class TestAnalytics(unittest.TestCase):
         # Alice(2) + Bob(1) account for every authorable book.
         self.assertEqual(sum(s["book_count"] for s in author_stats(self.db)), 3)
 
-    def test_genre_distribution_rollup_tree_order_untagged_last(self):
+    def test_genre_distribution_rollup_tree_order(self):
         dist = genre_distribution(self.db)
         # 4 books: book 1 → Fic + two Fic.* siblings, book 3 → Fic +
         # NonFic.History, books 2 and 4 untagged. Parents precede children,
-        # siblings sort share-descending then name, "untagged" last.
+        # siblings sort share-descending then name.
         self.assertEqual(
             dist,
             {
@@ -207,10 +207,10 @@ class TestAnalytics(unittest.TestCase):
                 "Fic.SciFi": 0.25,
                 "NonFic": 0.25,
                 "NonFic.History": 0.25,
-                "untagged": 0.5,
             },
         )
-        self.assertEqual(list(dist)[-1], "untagged")
+        self.assertEqual(list(dist)[-1], "NonFic.History")
+        self.assertEqual(dist.untagged, 0.5)
 
     def test_genre_distribution_counts_a_book_once_per_ancestor(self):
         # Book 1 carries two Fic.* tags: Fic counts one book, not two
@@ -389,11 +389,20 @@ class TestGenreDistributionShape(unittest.TestCase):
         self.assertAlmostEqual(dist.untagged, 2 / 3)  # the synthetic bucket
         self.assertEqual(dist.total, 3)
 
-    def test_untagged_key_agrees_without_collision(self):
+    def test_no_tags_share_is_not_a_node(self):
+        # Issue #228: only real tag paths are keys.
         db = self._db()
         self._tag(db, "Fic", 1)
         dist = genre_distribution(db)
-        self.assertAlmostEqual(dist["untagged"], 2 / 3)
+        self.assertEqual(list(dist), ["Fic"])
+        self.assertAlmostEqual(dist.untagged, 2 / 3)
+
+    def test_paths_under_a_real_untagged_root_are_kept(self):
+        db = self._db()
+        self._tag(db, "untagged.later", 1)
+        dist = genre_distribution(db)
+        self.assertEqual(list(dist), ["untagged", "untagged.later"])
+        self.assertAlmostEqual(dist["untagged"], 1 / 3)
         self.assertAlmostEqual(dist.untagged, 2 / 3)
 
 

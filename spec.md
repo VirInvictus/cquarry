@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 2.25.0
+**Version:** 3.0.0
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -49,7 +49,11 @@ These are invariants. Violating any of them is a spec breach.
   raise the leash) and the failed snapshot's temp artifacts are cleaned up on the spot;
   committed copies clean their temp files on `close()` and on context manager exit.
 
-The `color()` helper, its ANSI constants, and the `transaction()` alias are deprecated as of 2.1.0. `CalibreDB.custom_column_links()` and `helpers.calibre_rating_to_stars()` are deprecated as of 2.2.0 (use `get_all_link_maps_for_book()` and `normalize_rating()`). Frontends supply terminal styling and write callers use `batch()`. Read the untagged share from `GenreDistribution.untagged`. The legacy synthetic mapping key is deprecated for removal in 3.0 (#228).
+Version 3.0.0 removed the surfaces deprecated in 2.1.0, 2.2.0, and 2.19.0: the `color()`
+helper and its ANSI constants, `transaction()`, `custom_column_links()`,
+`calibre_rating_to_stars()`, and the synthetic `"untagged"` key of `GenreDistribution`.
+Frontends supply terminal styling. The replacements are `batch()`,
+`get_all_link_maps_for_book()`, `normalize_rating()`, and `GenreDistribution.untagged`.
 
 ## 3. Architecture
 
@@ -368,7 +372,7 @@ Domain-specific utilities shared across the ecosystem. These are public API; dow
   attempts to save the path for future invocations. If saving raises `OSError`,
   discovery reports the failure on stderr and returns the resolved path. The prompt
   confirms the save only when it succeeds.
-- **Rating conversion** (`normalize_rating`, alias `calibre_rating_to_stars`, `format_stars`): Calibre stores ratings on a 0-10 scale; the portfolio displays them on 0.0-5.0 with Unicode star glyphs.
+- **Rating conversion** (`normalize_rating`, `format_stars`): Calibre stores ratings on a 0-10 scale; the portfolio displays them on 0.0-5.0 with Unicode star glyphs.
 - **Author formatting** (`normalize_author_display`, `author_sort_key`): comma-separated to ampersand-joined display, with a `primary_only` mode.
 - **Series analysis** (`detect_series_gaps`): given a series' known indices, return the missing integers.
 - **Image dimensions** (`get_image_size`, `get_jpeg_size`, `get_png_size`): header-only
@@ -381,7 +385,6 @@ Domain-specific utilities shared across the ecosystem. These are public API; dow
   whitespace, converts block boundaries to newlines. Consumers must run raw HTML through
   this before terminal or GTK label rendering.
 - **Taxonomy parsing** (`tags_to_tree`): builds nested dictionaries from dot-delimited hierarchical tags for tree rendering.
-- **Terminal color**. `color()` and its ANSI constants are deprecated as of 2.1.0. Terminal styling belongs in frontends.
 
 ### 3.4 URI encoding (`db_uri_ro`)
 
@@ -459,8 +462,8 @@ when a schema lacks them. `write_metadata_db_prefs_backup()` atomically
 exports stored preferences. `conversion_options_payload()` reads one
 conversion recipe. `mark_for_pages_recount()` queues page scans and
 `pages_needs_scan()` lists queued books. `refresh_format_sizes()` reads the
-file sizes back into the catalogue. `transaction()` is deprecated as of
-2.1.0. Use `batch()` for compound writes.
+file sizes back into the catalogue. Use `batch()` for
+compound writes.
 
 **Catalogue write validation (cquarry ≥ 2.21.2).** Entity kind names
 are stripped and case-insensitive before dispatch. Writing a different
@@ -641,11 +644,10 @@ floats ascending, `"unrated"` last), `genre_distribution(db, sep=None)` (every d
 node of the tag hierarchy as a fraction of the whole library: subtree rollup with a book
 counted once per node even when its tags share an ancestor, so multi-genre books push
 the sum over 1.0; depth-first, parents before children, siblings share-descending then
-name, `"untagged"` last; `sep` (since 2.17.2, issue #183) reads the library's tags
-separator when omitted; the rollup-plus-denominator delta over `get_tag_counts`; since
-2.19.0 (issue #228) the synthetic `"untagged"` mapping key is deprecated for removal in
-3.0.0, with the synthetic no-tags share living on the `.untagged` attribute and, after
-that removal, the mapping carrying only real tag paths), and `vl_overlap(db, names=None,
+name; `sep` (since 2.17.2, issue #183) reads the library's tags
+separator when omitted; the rollup-plus-denominator delta over `get_tag_counts`; the share
+of books with no tags is the `.untagged` attribute, and since 3.0.0, issue #228, the
+mapping carries only real tag paths), and `vl_overlap(db, names=None,
 *, max_arity=None)` (books in two or more virtual libraries as `{(wing, ...): [ids]}`,
 unknown names raising through `resolve_vl`; `max_arity` since 1.30.0, issue #31, caps
 the combination size, `None` staying unbounded).

@@ -216,28 +216,6 @@ class FindDbChainTests(unittest.TestCase):
                     helpers.find_db()
 
 
-class ColorTests(unittest.TestCase):
-    def test_tty_gets_ansi_wrapping(self):
-        with (
-            mock.patch.dict(os.environ, {"NO_COLOR": ""}),
-            mock.patch.object(sys, "stdout") as out,
-            self.assertWarns(DeprecationWarning),
-        ):
-            out.isatty.return_value = True
-            self.assertEqual(helpers.color("x", "31"), "\033[31mx\033[0m")
-
-    def test_color_remains_callable_with_deprecation_warning(self):
-        with self.assertWarnsRegex(DeprecationWarning, "terminal styling"):
-            helpers.color("x", "31")
-
-    def test_piped_output_stays_plain(self):
-        with (
-            contextlib.redirect_stdout(io.StringIO()),
-            self.assertWarns(DeprecationWarning),
-        ):
-            self.assertEqual(helpers.color("x", "31"), "x")
-
-
 class TemplateTests(unittest.TestCase):
     def test_renders_fields_and_keeps_literal_text(self):
         self.assertEqual(

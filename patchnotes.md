@@ -1,3 +1,18 @@
+## v3.0.0 (2026-12-26): Retire deprecated compatibility surfaces
+
+This major release removes the names deprecated during the 2.x line. Nothing else changes.
+
+| Removed | Use instead |
+| --- | --- |
+| `GenreDistribution["untagged"]` for books with no tags | `GenreDistribution.untagged` (#228) |
+| `helpers.color()` and `C_HEADER`, `C_TITLE`, `C_ERR`, `C_WARN`, `C_DIM` | Styling in the frontend (#340) |
+| `helpers.calibre_rating_to_stars()` | `helpers.normalize_rating()` (#340) |
+| `CalibreDB.custom_column_links()` | `CalibreDB.get_all_link_maps_for_book()` (#340) |
+| `WritableCalibreDB.transaction()` | `WritableCalibreDB.batch()` (#340) |
+
+- A real tag named `untagged` keeps its own entry in the genre report.
+- `get_all_link_maps_for_book()` returns one URL per value for one book. The removed method kept a single URL per book.
+
 ## v2.25.0 (2026-12-26): Add full-text coverage, metadata graph, and expected-series reads
 
 - `search_text_evidence()` and `text_coverage()` in the new `cquarry.fulltext` module check extracted text against the files on disk. A search reports "no matches" only when every selected format was checked, and otherwise says the answer is inconclusive (#305).
