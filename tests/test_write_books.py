@@ -377,6 +377,20 @@ class TestAddBook(_WriteSideFixture, unittest.TestCase):
             ):
                 wdb.add_format_file(1, "EPUB", source, adopt_untracked=True)
 
+    def test_add_book_refuses_bare_string_sequence_seeds(self):
+        # A bare string iterated character by character used to split
+        # "sci-fi" into letters and "b.epub" into format paths (#358);
+        # the authors guard's shape extends to the other sequence seeds.
+        with self._wdb() as wdb:
+            with self.assertRaisesRegex(TypeError, "tags must be an iterable"):
+                wdb.add_book("T", ["A"], tags="sci-fi")
+            with self.assertRaisesRegex(TypeError, "languages must be an iterable"):
+                wdb.add_book("T", ["A"], languages="eng")
+            with self.assertRaisesRegex(TypeError, "formats must be an iterable"):
+                wdb.add_book("T", ["A"], formats="b.epub")
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(len(db.get_all_books()), 2)  # nothing was written
+
     def test_catalogued_format_path_on_write_handle(self):
         source = self._epub(b"first")
         with self._wdb() as wdb:

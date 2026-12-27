@@ -1272,6 +1272,17 @@ class _BooksMixin:
         title = (title or "").strip() or "Unknown"
         if isinstance(authors, (str, bytes)):
             raise TypeError("authors must be an iterable of author names, not a string")
+        # The same guard for the other sequence seeds (#358): a bare
+        # string iterated character by character used to split "sci-fi"
+        # into letters at the cleaner and "b.epub" into format paths.
+        if tags is not None and isinstance(tags, (str, bytes)):
+            raise TypeError("tags must be an iterable of tag names, not a string")
+        if languages is not None and isinstance(languages, (str, bytes)):
+            raise TypeError(
+                "languages must be an iterable of language codes, not a string"
+            )
+        if formats is not None and isinstance(formats, (str, bytes)):
+            raise TypeError("formats must be an iterable of file paths, not a string")
         cleaned_authors: list[str] = []
         for name in authors or []:
             # Display-normalized like set_authors (1.27, upstream's

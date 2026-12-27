@@ -71,6 +71,15 @@ class _ExtrasMixin:
             num = 0
             while True:
                 conflict = "merge conflict" if num == 0 else f"merge conflict {num}"
+                conflict_entry = os.path.join(data_dir, *parts[:-1], conflict)
+                if os.path.lexists(conflict_entry) and not os.path.isdir(
+                    conflict_entry
+                ):
+                    # A regular file occupies upstream's conflict-directory
+                    # name: the next number's directory is the writable
+                    # shape, not a FileExistsError from makedirs (#358).
+                    num += 1
+                    continue
                 candidate = _contained_path(data_dir, *parts[:-1], conflict, basename)
                 if not os.path.lexists(candidate):
                     dest = candidate
