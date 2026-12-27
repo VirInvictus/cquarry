@@ -1,0 +1,378 @@
+"""Canonical annotation observations (issue #310)."""
+
+import hashlib
+import os
+import sqlite3
+import tempfile
+import unittest
+from contextlib import closing
+from dataclasses import replace
+
+from cquarry.db import CalibreDB
+from cquarry.observations import (
+    compare_observations,
+    observe_annotations,
+    to_web_annotation,
+)
+from cquarry.write import WritableCalibreDB, create_library
+
+_HL_A = (
+    '{"type": "highlight", "highlighted_text": "quoted words",'
+    ' "notes": "first note", "style": {"kind": "color", "which": "yellow"},'
+    ' "start_cfi": "epubcfi(/6/4!/4/2:0)", "end_cfi": "epubcfi(/6/4!/4/2:100)"}'
+)
+_HL_B = (
+    '{"type": "highlight", "highlighted_text": "quoted words",'
+    ' "notes": "second note", "start_cfi": "epubcfi(/6/8!/4/2:0)",'
+    ' "end_cfi": "epubcfi(/6/8!/4/2:100)"}'
+)
+_MARK = '{"type": "bookmark", "title": "Mark", "pos": "epubcfi(/4/2:12)"}'
+_REMOVED = (
+    '{"type": "highlight", "removed": true, "highlighted_text": "gone",'
+    ' "start_cfi": "epubcfi(/6/4!/4/2:0)"}'
+)
+
+
+class TestObservations(unittest.TestCase):
+    def setUp(self):
+        self.root = self.enterContext(tempfile.TemporaryDirectory())
+        self.path = create_library(os.path.join(self.root, "lib"))
+        self.book = self._book("Alpha", b"epub-bytes-alpha")
+        self.uuid = self._uuid(self.book)
+
+    def _book(self, title, data, fmt="EPUB"):
+        source = os.path.join(self.root, f"{title}.{fmt.lower()}")
+        with open(source, "wb") as f:
+            f.write(data)
+        with WritableCalibreDB(self.path) as wdb:
+            return wdb.add_book(title, ["A"], formats=[source])
+
+    def _uuid(self, book):
+        with CalibreDB(self.path) as db:
+            return db.get_book(book)["uuid"]
+
+    def _insert(self, sql, rows):
+        with closing(sqlite3.connect(self.path)) as conn, conn:
+            conn.executemany(sql, rows)
+
+    def _run(self, sql, params=()):
+        with closing(sqlite3.connect(self.path)) as conn, conn:
+            conn.execute(sql, params)
+
+    def _annot(self, rows):
+        self._insert(
+            "INSERT INTO annotations (book, format, user_type, user, timestamp,"
+            " annot_id, annot_type, annot_data) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            rows,
+        )
+
+    def _observe(self, **kwargs):
+        with CalibreDB(self.path) as db:
+            return observe_annotations(db, **kwargs)
+
+    def _key(self, observation):
+        return observation.identity.key
+
+    def test_duplicate_quote_stays_two_observations(self):
+        # Same highlighted words in different chapters: the text does not
+        # merge them, the native ids keep them apart (#310).
+        self._annot(
+            [
+                (self.book, "EPUB", "local", "viewer", 1.0, "a1", "highlight", _HL_A),
+                (self.book, "EPUB", "local", "viewer", 2.0, "a2", "highlight", _HL_B),
+            ]
+        )
+        observed = self._observe()
+        self.assertEqual(len(observed.observations), 2)
+        self.assertEqual(
+            {o.identity.native_id for o in observed.observations}, {"a1", "a2"}
+        )
+
+    def test_same_annot_id_different_users_stay_separate(self):
+        self._annot(
+            [
+                (self.book, "EPUB", "local", "viewer", 1.0, "a1", "highlight", _HL_A),
+                (self.book, "EPUB", "web", "tablet", 2.0, "a1", "highlight", _HL_B),
+            ]
+        )
+        observed = self._observe(include_text=True)
+        self.assertEqual(len(observed.observations), 2)
+        keys = {self._key(o) for o in observed.observations}
+        self.assertEqual(len(keys), 2)
+        scopes = {
+            (o.identity.user_type, o.identity.user) for o in observed.observations
+        }
+        self.assertEqual(scopes, {("local", "viewer"), ("web", "tablet")})
+
+    def test_changed_note_and_style_are_named(self):
+        self._annot(
+            [(self.book, "EPUB", "local", "viewer", 1.0, "a1", "highlight", _HL_A)]
+        )
+        before = self._observe(include_text=True)
+        self._run(
+            "UPDATE annotations SET annot_data = ? WHERE annot_id = 'a1'",
+            (
+                _HL_A.replace('"first note"', '"edited note"').replace(
+                    '"yellow"', '"pink"'
+                ),
+            ),
+        )
+        after = self._observe(include_text=True)
+        diff = compare_observations(before, after)
+        self.assertEqual(len(diff.changed), 1)
+        self.assertIn("note", diff.changed[0].kinds)
+        self.assertIn("style", diff.changed[0].kinds)
+
+    def test_tombstone_is_removal_on_complete_snapshots(self):
+        self._annot(
+            [
+                (self.book, "EPUB", "local", "viewer", 1.0, "a1", "highlight", _HL_A),
+                (self.book, "EPUB", "local", "viewer", 2.0, "a2", "highlight", _HL_B),
+            ]
+        )
+        before = self._observe()
+        self._run("DELETE FROM annotations WHERE annot_id = 'a2'")
+        after_full = self._observe()
+        diff = compare_observations(before, after_full)
+        self.assertEqual(len(diff.removed), 1)
+        self.assertEqual(diff.removed[0].identity.native_id, "a2")
+        self.assertEqual(diff.removed_partial, ())
+
+    def test_absence_on_a_partial_snapshot_is_not_deletion(self):
+        self._annot(
+            [
+                (self.book, "EPUB", "local", "viewer", 1.0, "a1", "highlight", _HL_A),
+                (self.book, "EPUB", "local", "viewer", 2.0, "a2", "highlight", _HL_B),
+            ]
+        )
+        before = self._observe()
+        with closing(sqlite3.connect(self.path)) as conn, conn:
+            conn.execute("DROP TABLE annotations")
+        after = self._observe()
+        self.assertFalse(after.complete)
+        diff = compare_observations(before, after)
+        self.assertEqual(len(diff.removed_partial), 2)
+        self.assertEqual(diff.removed, ())
+
+    def test_tombstoned_row_observed_as_tombstone(self):
+        self._annot(
+            [(self.book, "EPUB", "local", "viewer", 1.0, "dead", "highlight", _REMOVED)]
+        )
+        observed = self._observe()
+        (record,) = observed.observations
+        self.assertTrue(record.tombstone)
+        self.assertFalse(record.identity.native_id == "")
+
+    def test_unknown_time_recorded_as_known(self):
+        self._annot(
+            [
+                (
+                    self.book,
+                    "EPUB",
+                    "local",
+                    "viewer",
+                    "not-a-time",
+                    "a1",
+                    "highlight",
+                    _HL_A,
+                )
+            ]
+        )
+        observed = self._observe()
+        (record,) = observed.observations
+        self.assertEqual(record.created, "not-a-time")
+
+    def test_wrong_edition_changes_the_digest_not_the_identity(self):
+        self._annot(
+            [(self.book, "EPUB", "local", "viewer", 1.0, "a1", "highlight", _HL_A)]
+        )
+        before = self._observe()
+        with CalibreDB(self.path) as db:
+            stored = db.get_format_path(self.book, "EPUB")
+        with open(stored, "wb") as f:
+            f.write(b"epub-bytes-alpha-second-edition")
+        after = self._observe()
+        diff = compare_observations(before, after)
+        self.assertEqual(diff.changed, ())
+        self.assertEqual(len(diff.digest_changed), 1)
+        _key, old_digest, new_digest = diff.digest_changed[0]
+        self.assertNotEqual(old_digest, new_digest)
+        self.assertIsNotNone(new_digest)
+
+    def test_malformed_payload_preserved_as_unknown_field(self):
+        self._annot(
+            [
+                (
+                    self.book,
+                    "EPUB",
+                    "local",
+                    "viewer",
+                    1.0,
+                    "raw",
+                    "highlight",
+                    "not-json",
+                )
+            ]
+        )
+        observed = self._observe()
+        (record,) = observed.observations
+        self.assertEqual(record.kind, "highlight")
+        # Privacy default: presence and size, never the raw text (#310).
+        # The size is the JSON-serialized form's length.
+        self.assertEqual(record.unknown_fields, (("annot_data", "<opaque: 10 chars>"),))
+        full = self._observe(include_text=True)
+        (record,) = full.observations
+        # The text mode carries the JSON-serialized value.
+        self.assertEqual(record.unknown_fields, (("annot_data", '"not-json"'),))
+
+    def test_unknown_book_ids_raise(self):
+        with self.assertRaises(ValueError):
+            self._observe(book_ids=[424242])
+
+    def test_unknown_fields_carry_opaque_values(self):
+        payload = (
+            '{"type": "highlight", "highlighted_text": "words",'
+            ' "vendor_color": "#123456", "start_cfi": "epubcfi(/6/4:0)"}'
+        )
+        self._annot(
+            [(self.book, "EPUB", "local", "viewer", 1.0, "a1", "highlight", payload)]
+        )
+        observed = self._observe()
+        (record,) = observed.observations
+        self.assertEqual(
+            record.unknown_fields, (("vendor_color", "<opaque: 9 chars>"),)
+        )
+
+    def test_privacy_default_excludes_text(self):
+        self._annot(
+            [(self.book, "EPUB", "local", "viewer", 1.0, "a1", "highlight", _HL_A)]
+        )
+        default = self._observe()
+        (record,) = default.observations
+        self.assertIsNone(record.excerpt)
+        self.assertIsNone(record.note)  # note text is payload too
+        self.assertEqual(record.locator[0], "epubcfi(/6/4!/4/2:0)")
+        full = self._observe(include_text=True)
+        (record,) = full.observations
+        self.assertEqual(record.excerpt.text, "quoted words")
+        self.assertEqual(
+            record.excerpt.witness_digest,
+            hashlib.sha256(b"quoted words").hexdigest(),
+        )
+        self.assertEqual(record.note, "first note")
+
+    def test_complete_and_coverage(self):
+        self._annot(
+            [(self.book, "EPUB", "local", "viewer", 1.0, "a1", "highlight", _HL_A)]
+        )
+        self.assertTrue(self._observe().complete)
+        with closing(sqlite3.connect(self.path)) as conn, conn:
+            conn.execute("DROP TABLE annotations")
+        observed = self._observe()
+        self.assertFalse(observed.complete)
+        self.assertEqual(observed.coverage[0].status, "table_missing")
+        self.assertEqual(observed.observations, ())
+
+    def test_to_web_annotation_maps_only_proven_semantics(self):
+        self._annot(
+            [
+                (self.book, "EPUB", "local", "viewer", 1.0, "a1", "highlight", _HL_A),
+                (
+                    self.book,
+                    "EPUB",
+                    "local",
+                    "viewer",
+                    2.0,
+                    "zap",
+                    "vendor-thing",
+                    '{"vendor_kind": "custom"}',
+                ),
+            ]
+        )
+        observed = self._observe(include_text=True)
+        by_id = {o.identity.native_id: o for o in observed.observations}
+        anno = to_web_annotation(by_id["a1"])
+        self.assertEqual(anno["type"], "Annotation")
+        self.assertEqual(anno["motivation"], "highlighting")
+        self.assertEqual(anno["body"]["value"], "quoted words")
+        self.assertIn("cfi", anno["target"]["sourceLocator"])
+        self.assertNotIn("selector", anno["target"])
+        zap = to_web_annotation(by_id["zap"])
+        self.assertNotIn("motivation", zap)
+
+    def test_corrupt_epoch_recorded_not_crashing(self):
+        self._annot(
+            [
+                (
+                    self.book,
+                    "EPUB",
+                    "local",
+                    "viewer",
+                    1e308,
+                    "a1",
+                    "highlight",
+                    _HL_A,
+                )
+            ]
+        )
+        observed = self._observe()
+        (record,) = observed.observations
+        self.assertIn("e+308", record.created)
+
+    def test_truncated_excerpt_witnesses_the_stored_text(self):
+        long_text = "x" * 25000
+        payload = (
+            '{"type": "highlight", "highlighted_text": "' + long_text + '",'
+            ' "start_cfi": "epubcfi(/6/4:0)"}'
+        )
+        self._annot(
+            [(self.book, "EPUB", "local", "viewer", 1.0, "a1", "highlight", payload)]
+        )
+        observed = self._observe(include_text=True)
+        (record,) = observed.observations
+        self.assertEqual(record.excerpt.text, "x" * 20000)
+        self.assertEqual(
+            record.excerpt.witness_digest, hashlib.sha256(b"x" * 20000).hexdigest()
+        )
+        self.assertEqual(observed.text_truncated, 1)
+
+    def test_excerpt_change_is_named_between_text_snapshots(self):
+        self._annot(
+            [(self.book, "EPUB", "local", "viewer", 1.0, "a1", "highlight", _HL_A)]
+        )
+        before = self._observe(include_text=True)
+        self._run(
+            "UPDATE annotations SET annot_data = ? WHERE annot_id = 'a1'",
+            (_HL_A.replace("quoted words", "rewritten words"),),
+        )
+        after = self._observe(include_text=True)
+        diff = compare_observations(before, after)
+        self.assertEqual(len(diff.changed), 1)
+        self.assertIn("excerpt", diff.changed[0].kinds)
+
+    def test_digest_changes_carry_their_identity(self):
+        self._annot(
+            [(self.book, "EPUB", "local", "viewer", 1.0, "a1", "highlight", _HL_A)]
+        )
+        before = self._observe()
+        with CalibreDB(self.path) as db:
+            stored = db.get_format_path(self.book, "EPUB")
+        with open(stored, "wb") as f:
+            f.write(b"a different edition")
+        after = self._observe()
+        diff = compare_observations(before, after)
+        ((key, _old, new_digest),) = diff.digest_changed
+        self.assertEqual(key, after.observations[0].identity.key)
+        self.assertIsNotNone(new_digest)
+
+    def test_digest_is_deterministic_for_the_same_records(self):
+        self._annot(
+            [(self.book, "EPUB", "local", "viewer", 1.0, "a1", "highlight", _HL_A)]
+        )
+        observed = self._observe()
+        other = replace(self._observe(), observed_at=observed.observed_at)
+        self.assertEqual(observed.digest(), other.digest())
+
+
+if __name__ == "__main__":
+    unittest.main()
