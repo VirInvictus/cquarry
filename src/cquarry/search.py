@@ -660,6 +660,13 @@ class _Parser:
 
 
 _UNBOUNDED_QUANT = re.compile(r"[*+]|\{\d*,\}")
+# One whole quantifier with its lazy or possessive marker. ``?`` and
+# ``{m,n}`` vary in width, so a repeated group can split the same text many
+# ways around them; ``{n}`` cannot.
+_QUANTIFIER = re.compile(
+    r"(?:(?P<unbounded>[*+]|\{\d*,\})|(?P<optional>\?)"
+    r"|\{(?P<low>\d*),(?P<high>\d+)\}|\{\d+\})[?+]?"
+)
 
 
 def _skip_regex_class(pattern: str, i: int, n: int) -> int:
@@ -691,7 +698,7 @@ class _RegexGroup:
 
 
 def _regex_has_nested_unbounded_quantifier(pattern: str) -> bool:
-    """Conservatively screen repeated groups with repeats or alternatives."""
+    """Conservatively screen repeated groups with variable-width contents."""
     end = len(pattern)
     stack = [_RegexGroup(verbose=False)]
 
@@ -735,7 +742,8 @@ def _regex_has_nested_unbounded_quantifier(pattern: str) -> bool:
                     stack[-1].verbose = verbose
                     continue
             else:
-                i += 1
+                # A "?" opening the group is its header, not a quantifier.
+                i += 2 if pattern.startswith("(?", i) else 1
             stack.append(_RegexGroup(verbose))
             continue
         if ch == ")" and len(stack) > 1:
@@ -748,8 +756,18 @@ def _regex_has_nested_unbounded_quantifier(pattern: str) -> bool:
             stack[-1].has_alternation |= group.has_alternation
         elif ch == "|":
             stack[-1].has_alternation = True
-        elif _UNBOUNDED_QUANT.match(pattern, i):
-            stack[-1].has_repeat = True
+        elif quantifier := _QUANTIFIER.match(pattern, i):
+            if (
+                quantifier["unbounded"]
+                or quantifier["optional"]
+                or (
+                    quantifier["high"] is not None
+                    and int(quantifier["low"] or 0) != int(quantifier["high"])
+                )
+            ):
+                stack[-1].has_repeat = True
+            i = quantifier.end()
+            continue
         i += 1
     return False
 

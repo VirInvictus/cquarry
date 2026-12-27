@@ -144,7 +144,11 @@ def _list_trash_entries(db_path: str, conn: sqlite3.Connection) -> list[dict[str
         for bid, (title, _) in list(live_books.items()):
             alist = authors_by_book.get(bid)
             live_books[bid] = (title, " & ".join(alist) if alist else None)
-    except sqlite3.OperationalError, sqlite3.ProgrammingError:
+    except sqlite3.OperationalError as exc:
+        if not _is_schema_error(exc):
+            raise
+        live_books = {}
+    except sqlite3.ProgrammingError:
         live_books = {}
 
     out: list[dict[str, Any]] = []
@@ -342,7 +346,9 @@ class _HydrationMixin:
                 amap.setdefault(bid, []).append(row["name"])
                 asortmap.setdefault(bid, []).append(row["sort"] or "")
                 alinkmap.setdefault(bid, []).append(row["link"] or "")
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not _is_schema_error(exc):
+                raise
             for row in self.conn.execute(
                 "SELECT bal.book, a.name FROM books_authors_link bal "
                 "JOIN authors a ON a.id = bal.author ORDER BY bal.id"
@@ -369,7 +375,9 @@ class _HydrationMixin:
                     "ORDER BY bll.book, bll.item_order, bll.id"
                 )
             )
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not _is_schema_error(exc):
+                raise
             lang_rows = self.conn.execute(
                 "SELECT bll.book, l.lang_code FROM books_languages_link bll "
                 "JOIN languages l ON l.id = bll.lang_code ORDER BY bll.book, bll.id"
@@ -383,7 +391,9 @@ class _HydrationMixin:
             format_rows = self.conn.execute(
                 "SELECT book, format, uncompressed_size + 0 AS size FROM data"
             )
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not _is_schema_error(exc):
+                raise
             format_rows = self.conn.execute(
                 "SELECT book, format, NULL AS size FROM data"
             )
@@ -444,8 +454,10 @@ class _HydrationMixin:
                 "SELECT book, pages FROM books_pages_link WHERE pages IS NOT NULL"
             ):
                 pages[row["book"]] = int(row["pages"])
-        except sqlite3.OperationalError:
-            pass  # schema predates the native table
+        except sqlite3.OperationalError as exc:
+            if not _is_schema_error(exc):
+                raise
+            # schema predates the native table
         if not pages:
             col = self._pages_column()
             if col is not None:
@@ -483,7 +495,9 @@ class _HydrationMixin:
         sql += " ORDER BY book"
         try:
             rows = self.conn.execute(sql, params).fetchall()
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not _is_schema_error(exc):
+                raise
             return {}  # schema predates the native table
         out: dict[int, dict[str, Any]] = {}
         for row in rows:
@@ -496,7 +510,9 @@ class _HydrationMixin:
         cur = self.conn.cursor()
         try:
             cur.execute("SELECT type, val FROM identifiers WHERE book = ?", (book_id,))
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not _is_schema_error(exc):
+                raise
             return {}  # schema predates the identifiers table
         return {row["type"]: row["val"] for row in cur.fetchall()}
 
@@ -532,7 +548,9 @@ class _HydrationMixin:
             b["authors"] = [r["name"] for r in rows]
             b["author_sorts"] = [r["sort"] or "" for r in rows]
             b["author_links"] = [r["link"] or "" for r in rows]
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not _is_schema_error(exc):
+                raise
             cur.execute(
                 "SELECT a.name FROM books_authors_link bal "
                 "JOIN authors a ON a.id = bal.author WHERE bal.book = ? "
@@ -559,7 +577,9 @@ class _HydrationMixin:
                     (book_id,),
                 )
             )
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not _is_schema_error(exc):
+                raise
             lang_rows = cur.execute(
                 "SELECT l.lang_code FROM books_languages_link bll "
                 "JOIN languages l ON l.id = bll.lang_code WHERE bll.book = ? "
@@ -575,7 +595,9 @@ class _HydrationMixin:
                 "SELECT format, uncompressed_size FROM data WHERE book = ?",
                 (book_id,),
             ).fetchall()
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not _is_schema_error(exc):
+                raise
             fmt_rows = [
                 {"format": r["format"], "uncompressed_size": None}
                 for r in cur.execute(
@@ -659,7 +681,9 @@ class _HydrationMixin:
                 row["book"]: row["text"] or ""
                 for row in self.conn.execute("SELECT book, text FROM comments")
             }
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not _is_schema_error(exc):
+                raise
             return {}  # schema predates the comments table
 
     def search_books(self, query: str) -> list[dict[str, Any]]:
@@ -733,14 +757,20 @@ class _HydrationMixin:
                 "SELECT format, name, uncompressed_size FROM data WHERE book = ?",
                 (book_id,),
             ).fetchall()
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not _is_schema_error(exc):
+                raise
             rows = cur.execute(
                 "SELECT format, name, NULL as uncompressed_size FROM data WHERE book = ?",
                 (book_id,),
             ).fetchall()
         for row in rows:
             fmt = row["format"]
-            if not fmt:
+            if not _usable_format_code(fmt) and (
+                not isinstance(fmt, str) or not fmt.strip() or is_safe_file_name(fmt)
+            ):
+                # Blank and trailing-dot codes name no file, so every reader
+                # skips them (issue #335). An unsafe code still raises below.
                 continue
             out[fmt.upper()] = {
                 "path": _format_file_path(
@@ -789,7 +819,9 @@ class _HydrationMixin:
                     " d.name AS name, d.uncompressed_size AS size"
                     " FROM data d JOIN books b ON b.id = d.book"
                 ).fetchall()
-            except sqlite3.OperationalError:
+            except sqlite3.OperationalError as exc:
+                if not _is_schema_error(exc):
+                    raise
                 rows = self.conn.execute(
                     "SELECT d.book AS book, b.path AS book_path, d.format AS fmt,"
                     " d.name AS name, NULL AS size"
@@ -1069,7 +1101,9 @@ class _HydrationMixin:
                     f"JOIN {etable} e ON e.id = l.{fk} WHERE l.book = ?",
                     (book_id,),
                 ).fetchall()
-            except sqlite3.OperationalError:
+            except sqlite3.OperationalError as exc:
+                if not _is_schema_error(exc):
+                    raise
                 continue  # table or link column predates this schema
             if field == "authors":
                 # Display-form keys, matching the custom-column values and
@@ -1098,7 +1132,9 @@ class _HydrationMixin:
                     f"WHERE l.book = ? AND c.link != ''",
                     (book_id,),
                 ).fetchall()
-            except sqlite3.OperationalError:
+            except sqlite3.OperationalError as exc:
+                if not _is_schema_error(exc):
+                    raise
                 # Direct-storage column (no link table), or the value
                 # table predates the link column.
                 continue
@@ -1225,7 +1261,9 @@ class _HydrationMixin:
             rows = self.conn.execute(
                 "SELECT book, upper(format) AS fmt, uncompressed_size FROM data"
             ).fetchall()
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not _is_schema_error(exc):
+                raise
             return groups
         for row in rows:
             fmt = row["fmt"]
@@ -1308,11 +1346,13 @@ class _HydrationMixin:
                 "SELECT d.book AS book, d.format AS format, d.name AS name, "
                 "b.path AS path FROM data d JOIN books b ON b.id = d.book"
             ).fetchall()
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not _is_schema_error(exc):
+                raise
             rows = []
         for row in rows:
             fmt = row["format"]
-            if not fmt:
+            if not _usable_format_code(fmt):
                 continue
             try:
                 # One validated resolution per distinct books.path (issue
@@ -1527,21 +1567,22 @@ class _HydrationMixin:
             "plugin_data": self.get_plugin_data(book_id),
             "conversion_overrides": self.get_conversion_profiles(book_id),
         }
-        for meta in self.get_custom_columns().values():
-            label = "#" + (meta.get("label") or "")
-            if (meta.get("datatype") or "").lower() == "comments":
-                # Huge text: the lazy single-book read, not field()'s
-                # sweep-shape bulk load -- a one-book dossier must not
-                # pull the column's whole table (1.29.3 review; the
-                # values stay identical either way).
-                value = self._custom_comments_value_one(book_id, meta)
-            else:
-                value = self.field(book_id, label)
-            dossier["custom_columns"][label] = {
-                "name": meta.get("name", ""),
-                "datatype": meta.get("datatype", ""),
-                "value": value,
-            }
+        with self._composite_seed(book):
+            for meta in self.get_custom_columns().values():
+                label = "#" + (meta.get("label") or "")
+                if (meta.get("datatype") or "").lower() == "comments":
+                    # Huge text: the lazy single-book read, not field()'s
+                    # sweep-shape bulk load -- a one-book dossier must not
+                    # pull the column's whole table (1.29.3 review; the
+                    # values stay identical either way).
+                    value = self._custom_comments_value_one(book_id, meta)
+                else:
+                    value = self.field(book_id, label)
+                dossier["custom_columns"][label] = {
+                    "name": meta.get("name", ""),
+                    "datatype": meta.get("datatype", ""),
+                    "value": value,
+                }
         if include_comments:
             html = self.get_comments(book_id).get(book_id, "")
             dossier["comments"] = {"html": html, "plain": strip_html(html)}
@@ -1618,7 +1659,9 @@ class _HydrationMixin:
         """
         try:
             row = self.conn.execute("SELECT uuid FROM library_id LIMIT 1").fetchone()
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not _is_schema_error(exc):
+                raise
             return None
         return row["uuid"] if row else None
 
@@ -1626,7 +1669,9 @@ class _HydrationMixin:
         """Read SQLite's schema version, or None if the file has no version."""
         try:
             version = self.conn.execute("PRAGMA user_version").fetchone()[0]
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not _is_schema_error(exc):
+                raise
             return None
         return int(version) if version else None
 
@@ -1644,7 +1689,9 @@ class _HydrationMixin:
                 "COALESCE(SUM(uncompressed_size), 0) AS bytes "
                 "FROM data GROUP BY upper(format) ORDER BY fmt"
             ).fetchall()
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not _is_schema_error(exc):
+                raise
             return {}
         return {
             row["fmt"]: {"count": row["count"], "bytes": row["bytes"]}
@@ -2055,7 +2102,9 @@ class _HydrationMixin:
                 f"FROM {table} e LEFT JOIN {link_table} l ON l.{fk} = e.{pk} "
                 f"GROUP BY e.{pk} ORDER BY {order_expr} COLLATE NOCASE"
             ).fetchall()
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not _is_schema_error(exc):
+                raise
             return []
         return [dict(row) for row in rows]
 
@@ -2226,7 +2275,9 @@ class _HydrationMixin:
                 "SELECT name, val FROM books_plugin_data WHERE book = ?",
                 (book_id,),
             ).fetchall()
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not _is_schema_error(exc):
+                raise
             return {}
         out: dict[str, Any] = {}
         for r in rows:
@@ -2249,7 +2300,9 @@ class _HydrationMixin:
         cur = self.conn.cursor()
         try:
             cur.execute("SELECT DISTINCT book FROM metadata_dirtied ORDER BY book")
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not _is_schema_error(exc):
+                raise
             return []
         return [row["book"] for row in cur.fetchall()]
 
@@ -2264,7 +2317,9 @@ class _HydrationMixin:
         cur = self.conn.cursor()
         try:
             cur.execute("SELECT DISTINCT book FROM annotations_dirtied ORDER BY book")
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not _is_schema_error(exc):
+                raise
             return []
         return [row["book"] for row in cur.fetchall()]
 
@@ -2287,7 +2342,9 @@ class _HydrationMixin:
             rows = conn.execute(
                 "SELECT book, format FROM dirtied_formats ORDER BY book, format"
             ).fetchall()
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not _is_schema_error(exc):
+                raise
             return []  # sidecar lost its table mid-session: degrade
         return [(row["book"], (row["format"] or "").upper()) for row in rows]
 
@@ -2303,5 +2360,7 @@ class _HydrationMixin:
                 "SELECT id, title, script FROM feeds ORDER BY title COLLATE NOCASE"
             )
             return [dict(row) for row in cur.fetchall()]
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not _is_schema_error(exc):
+                raise
             return []

@@ -13,7 +13,11 @@ from cquarry._db_annotations import _extract_folded_snippet
 from cquarry.db import CalibreDB
 from cquarry.export import _export_component, plan_export
 from cquarry.helpers import db_uri_ro
-from cquarry.integrity import check_library_disk, find_formatless
+from cquarry.integrity import (
+    check_library_disk,
+    find_formatless,
+    find_missing_format_files,
+)
 from cquarry.search import ParseException, SearchEngine
 from cquarry.write import WritableCalibreDB, create_library
 
@@ -235,6 +239,39 @@ class TestCatalogueReadRegressions(unittest.TestCase):
             ("get_annotations", "FROM annotations", (self.first,)),
             ("_annotations_text", "FROM annotations", (self.first,)),
             ("field", "FROM comments", (self.first, "comments")),
+            ("field", "books_custom_column_1_link", (self.first, "#saga_index")),
+            ("field", "FROM books_pages_link", (self.first, "pages")),
+            ("get_all_books", "a.sort", ()),
+            ("get_all_books", "item_order", ()),
+            ("get_all_books", "uncompressed_size", ()),
+            ("get_book", "a.sort", (self.first,)),
+            ("get_book", "item_order", (self.first,)),
+            ("get_book", "uncompressed_size", (self.first,)),
+            ("get_formats", "uncompressed_size", (self.first,)),
+            ("get_formats_bulk", "uncompressed_size", ()),
+            ("format_path_index", "FROM data", ()),
+            ("_format_size_groups", "FROM data", ()),
+            ("get_format_stats", "FROM data", ()),
+            ("get_categories", "FROM custom_column_1", ()),
+            ("get_tag_browser_counts", "sqlite_master", ()),
+            ("get_tag_browser_counts", "FROM custom_columns", ()),
+            ("get_tag_browser_counts", "tag_browser_tags", ()),
+            ("get_entities", "FROM tags", ("tags",)),
+            ("get_comments", "FROM comments", ()),
+            ("get_identifiers", "FROM identifiers", (self.first,)),
+            ("get_page_metadata", "books_pages_link", ()),
+            ("get_all_link_maps_for_book", "FROM books_tags_link", (self.first,)),
+            (
+                "get_all_link_maps_for_book",
+                "books_custom_column_1_link",
+                (self.first,),
+            ),
+            ("get_library_uuid", "FROM library_id", ()),
+            ("schema_version", "user_version", ()),
+            ("get_plugin_data", "FROM books_plugin_data", (self.first,)),
+            ("get_dirtied_books", "FROM metadata_dirtied", ()),
+            ("get_annotations_dirtied_books", "FROM annotations_dirtied", ()),
+            ("get_feeds", "FROM feeds", ()),
         ):
             for message in ("database is locked", "disk I/O error"):
                 with (
@@ -246,7 +283,34 @@ class TestCatalogueReadRegressions(unittest.TestCase):
                         self.assertRaisesRegex(sqlite3.OperationalError, message),
                     ):
                         getattr(db, method)(*args)
-                    self.assertIsNotNone(getattr(db, method)(*args))
+                    # The failure must leave no degraded value in a cache.
+                    with CalibreDB(self.db_path) as fresh:
+                        self.assertEqual(
+                            getattr(db, method)(*args), getattr(fresh, method)(*args)
+                        )
+
+    def test_trailing_dot_format_codes_are_skipped_by_every_reader(self):
+        with WritableCalibreDB(self.db_path) as writer:
+            writer.conn.execute(
+                "INSERT INTO data (book, format, name, uncompressed_size) "
+                "VALUES (?, 'epub.', 'Second', 42)",
+                (self.second,),
+            )
+            writer.conn.commit()
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(db.get_book(self.second)["formats"], [])
+            self.assertEqual(db.get_formats(self.second), {})
+            self.assertNotIn(self.second, db.get_formats_bulk())
+            self.assertNotIn(self.second, db.format_path_index().values())
+            self.assertIn(self.second, find_formatless(db))
+            self.assertNotIn(
+                self.second, [r["book_id"] for r in find_missing_format_files(db)]
+            )
+        with WritableCalibreDB(self.db_path) as writer:
+            writer.conn.execute("UPDATE data SET format = '../x' WHERE name = 'Second'")
+            writer.conn.commit()
+        with CalibreDB(self.db_path) as db, self.assertRaises(ValueError):
+            db.get_formats(self.second)
 
     def test_content_search_rejects_folded_empty_queries_and_surfaces_io(self):
         with CalibreDB(self.db_path) as db:

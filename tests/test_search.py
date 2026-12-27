@@ -2318,5 +2318,62 @@ class TestCompiledQueryCombinators(unittest.TestCase):
             self.assertIs(q1.__or__(object()), NotImplemented)
 
 
+class TestVariableWidthRegexScreen(unittest.TestCase):
+    """Issue #331: ``?`` and ``{m,n}`` inside an unbounded group backtrack
+    exponentially just like a nested ``+``."""
+
+    def test_variable_width_contents_are_refused(self):
+        from cquarry.search import _regex_has_nested_unbounded_quantifier as nested
+
+        for pattern in (
+            "^(a?a?)+$",
+            "^(a{1,2})+$",
+            "(a{,2})*",
+            "(a?)+",
+            "((ab)?c)+",
+            "((?:ab){0,3})+",
+            "(a??)+",
+            "(a+?)+",
+            "(?x)( a ? )+",
+        ):
+            with self.subTest(pattern=pattern):
+                self.assertTrue(nested(pattern))
+
+    def test_fixed_width_and_sequential_forms_pass(self):
+        from cquarry.search import _regex_has_nested_unbounded_quantifier as nested
+
+        for pattern in (
+            r"(\d{4})+",
+            "(a{2,2})+",
+            r"([0-9]{2}-)+",
+            r"(\d{4}-\d{2})+",
+            "(ab{2})+",
+            "a+(bc)+",
+            "a+?",
+            "a?",
+            "a{1,2}",
+            "a?(bc)+",
+            "(a?b)",
+            "(?:ab)+",
+            "(?=ab)+",
+            "(?<!ab)c+",
+            "(?P<name>ab)+",
+            r"(\?a)+",
+            "([?]a)+",
+        ):
+            with self.subTest(pattern=pattern):
+                self.assertFalse(nested(pattern))
+
+    def test_search_raises_through_the_public_path(self):
+        from cquarry.write import create_library
+
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        with CalibreDB(create_library(os.path.join(root, "lib"))) as db:
+            for expression in ('title:~"^(a?a?)+$"', 'title:~"^(a{1,2})+$"'):
+                with self.assertRaises(ParseException):
+                    db.search(expression, safe_regex=True)
+            self.assertEqual(db.search(r'title:~"(\\d{4})+"', safe_regex=True), set())
+
+
 if __name__ == "__main__":
     unittest.main()

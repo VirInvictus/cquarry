@@ -1198,17 +1198,22 @@ def detect_series_gaps(
     runs as pairs (issue #184): the returned list is the flattened runs
     CAPPED at ``cap`` entries -- 1000 by default -- because one bad row
     (a lone book at 99999999) used to build a 3.75 GB list before any
-    consumer touched it. Callers that need the compact truth take
+    consumer touched it. A ``cap`` of zero or less returns no entries.
+    Callers that need the compact truth take
     :func:`detect_series_gap_runs`; :func:`cquarry.integrity.
     find_series_gaps` reports the runs form alongside. A non-finite
     max_index returns no gaps rather than crashing (there is no finite
     top to compare against).
     """
     missing: list[int] = []
+    if cap <= 0:
+        return missing
     for start, end in detect_series_gap_runs(indices_str, max_index):
-        missing.extend(range(start, end + 1))
+        # Cut the run before expanding it (issue #322): one bad index must
+        # not materialize millions of integers that the cap then drops.
+        missing.extend(range(start, min(end + 1, start + cap - len(missing))))
         if len(missing) >= cap:
-            return missing[:cap]
+            break
     return missing
 
 

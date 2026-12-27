@@ -602,5 +602,32 @@ class TestSafeDataRelpath(unittest.TestCase):
                 self.assertIsNone(safe_data_relpath(value))
 
 
+class TestSeriesGapCap(unittest.TestCase):
+    """Issue #322: the cap applies before a run is expanded."""
+
+    def test_huge_index_allocates_only_the_cap(self):
+        import tracemalloc
+
+        from cquarry.helpers import detect_series_gaps
+
+        for top in (3_000_000.0, 10_000_000.0):
+            tracemalloc.start()
+            try:
+                gaps = detect_series_gaps("1.0", top)
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+            self.assertEqual(gaps, list(range(2, 1002)))
+            self.assertLess(peak, 1_000_000)
+
+    def test_cap_spans_runs_and_refuses_nothing_below_one(self):
+        from cquarry.helpers import detect_series_gaps
+
+        self.assertEqual(detect_series_gaps("3,6", 9.0, cap=4), [1, 2, 4, 5])
+        self.assertEqual(detect_series_gaps("3,6", 9.0, cap=3), [1, 2, 4])
+        for cap in (0, -1):
+            self.assertEqual(detect_series_gaps("1.0", 3_000_000.0, cap=cap), [])
+
+
 if __name__ == "__main__":
     unittest.main()
