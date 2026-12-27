@@ -46,6 +46,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from typing import Any
 
+from cquarry._internal import canonical_json
 from cquarry.helpers import is_safe_book_path
 
 SCHEMA_VERSION = 1
@@ -92,13 +93,7 @@ _FORBIDDEN_KEY_PARTS = ("password", "token", "secret", "credential", "key")
 
 def _canonical(payload: Any) -> str:
     """Deterministic JSON: sorted keys, no whitespace variance, UTF-8."""
-    return json.dumps(
-        payload,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-        allow_nan=False,
-    )
+    return canonical_json(payload)
 
 
 def receipt_digest(payload: dict[str, Any]) -> str:
@@ -768,9 +763,33 @@ class PreservationStore:
                     raise ValueError(f"event {target!r} is already superseded")
                 superseded.add(target)
             known_events.add(receipt.event_id)
-        digests = []
-        for receipt in staged:
-            digests.append(self.append(receipt, library_uuid=library_uuid))
+        # One buffered append for the whole validated batch (#365): the
+        # pre-checks above already ran every refusal append() would run
+        # (schema, identity scope, duplicates against the same single
+        # initial read, predecessor and supersede chains in staged order),
+        # so the per-receipt re-read-append-fsync loop was O(N*(M+N)) disk
+        # work re-proving what this method has already proven.
+        digests: list[str] = []
+        if staged:
+            self._ensure_parent()
+            lead = ""
+            if os.path.exists(self.path) and os.path.getsize(self.path):
+                with open(self.path, "rb") as raw_stream:
+                    raw_stream.seek(-1, os.SEEK_END)
+                    if raw_stream.read(1) != b"\n":
+                        # A torn final line stays isolated: the batch
+                        # starts on its own line and the tear stays
+                        # reportable (the same rule append() applies).
+                        lead = "\n"
+            lines = []
+            for receipt in staged:
+                payload = receipt.to_payload()
+                digests.append(receipt_digest(payload))
+                lines.append(_canonical(payload) + "\n")
+            with open(self.path, "a", encoding="utf-8") as stream:
+                stream.write(lead + "".join(lines))
+                stream.flush()
+                os.fsync(stream.fileno())
         return tuple(digests)
 
 

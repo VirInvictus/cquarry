@@ -619,5 +619,79 @@ class TestPreservationAuditRegressions(unittest.TestCase):
         self.assertNotIn("fixity", obj["characteristics"])
 
 
+class TestImportEventsSinglePass(unittest.TestCase):
+    """Bulk import is O(M+N) (#365): one read, one buffered append, one
+    fsync, however many receipts the blob carries."""
+
+    def _blob(self, count: int, library_uuid: str) -> str:
+        import json
+
+        lines = []
+        for n in range(count):
+            receipt = make_receipt(
+                library_uuid=library_uuid,
+                record_uuid=f"record-{n}",
+                action="observation",
+                outcome="completed",
+                completed="2026-12-27T00:00:00+00:00",
+                facts={"n": n},
+            )
+            lines.append(json.dumps(receipt.to_payload()))
+        return "\n".join(lines) + "\n"
+
+    def test_import_reads_the_ledger_once(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            store = PreservationStore(os.path.join(td, "ledger.jsonl"))
+            library_uuid = "lib-uuid"
+            blob = self._blob(5, library_uuid)
+            reads = 0
+            original_read = PreservationStore.read
+
+            def counting_read(store_self, **kwargs):
+                nonlocal reads
+                reads += 1
+                return original_read(store_self, **kwargs)
+
+            with mock.patch.object(PreservationStore, "read", counting_read):
+                digests = store.import_events(blob, library_uuid=library_uuid)
+            self.assertEqual(len(digests), 5)
+            self.assertEqual(reads, 1)
+
+    def test_import_appends_with_one_fsync(self):
+        import json
+        import os as os_mod
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            path = os_mod.path.join(td, "ledger.jsonl")
+            store = PreservationStore(path)
+            blob = self._blob(4, "lib-uuid")
+            fsyncs = 0
+            real_fsync = os_mod.fsync
+
+            def counting_fsync(fd):
+                nonlocal fsyncs
+                fsyncs += 1
+                return real_fsync(fd)
+
+            with mock.patch.object(os_mod, "fsync", counting_fsync):
+                store.import_events(blob, library_uuid="lib-uuid")
+            self.assertEqual(fsyncs, 1)
+            with open(path, "rb") as stream:
+                lines = [ln for ln in stream.read().decode().splitlines() if ln]
+            self.assertEqual(len(lines), 4)
+            payloads = [json.loads(ln) for ln in lines]
+            self.assertEqual([p["facts"]["n"] for p in payloads], [0, 1, 2, 3])
+
+    def test_import_of_nothing_touches_no_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "ledger.jsonl")
+            store = PreservationStore(path)
+            self.assertEqual(store.import_events("", library_uuid="lib"), ())
+            self.assertFalse(os.path.exists(path))
+
+
 if __name__ == "__main__":
     unittest.main()

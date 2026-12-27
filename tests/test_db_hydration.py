@@ -3810,3 +3810,100 @@ class TestBookToOpfPreExtraSeriesLink(unittest.TestCase):
         self.assertIn("<dc:title>Titled</dc:title>", opf)
         self.assertIn("The Cycle", opf)
         self.assertIn("#extra#&quot;: null", opf)  # degraded, not crashed
+
+
+class TestWarmCacheBookReads(unittest.TestCase):
+    """The warm-cache fast path (#365): a hydrated library answers
+    single-book reads with zero SQL, defensively copied, and refresh()
+    drops the index with the rest."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp_dir = self.tmp.name
+        _make_library(self.tmp_dir)
+        self.db = CalibreDB(os.path.join(self.tmp_dir, "metadata.db"))
+
+    def tearDown(self):
+        self.db.close()
+        self.tmp.cleanup()
+
+    def _selects(self, fn, *args, **kwargs):
+        statements: list[str] = []
+        self.db.conn.set_trace_callback(statements.append)
+        try:
+            result = fn(*args, **kwargs)
+        finally:
+            self.db.conn.set_trace_callback(None)
+        return result, statements
+
+    def test_warm_get_book_issues_no_queries(self):
+        cold_row = self.db.get_book(1)
+        self.db.get_all_books()  # warm the cache
+        row, statements = self._selects(self.db.get_book, 1)
+        self.assertEqual(statements, [])
+        self.assertEqual(row, cold_row)
+
+    def test_warm_get_book_include_comments_only_reads_comments(self):
+        self.db.get_all_books()
+        _row, statements = self._selects(self.db.get_book, 1, include_comments=True)
+        self.assertEqual(
+            [s for s in statements if "SELECT" in s.upper() and "comment" in s],
+            statements,
+        )
+
+    def test_warm_get_book_returns_a_defensive_copy(self):
+        self.db.get_all_books()
+        row = self.db.get_book(1)
+        assert row is not None
+        original_title = row["title"]
+        row["title"] = "MUTATED"
+        row["tags"].append("ghost-tag")
+        # The cache (and every later reader) saw none of that.
+        by_id = {b["id"]: b for b in self.db.get_all_books()}
+        self.assertEqual(by_id[1]["title"], original_title)
+        fresh = self.db.get_book(1)
+        assert fresh is not None
+        self.assertEqual(fresh["title"], original_title)
+        self.assertNotIn("ghost-tag", fresh["tags"])
+
+    def test_warm_get_book_unknown_id_is_none(self):
+        self.db.get_all_books()
+        row, statements = self._selects(self.db.get_book, 99999)
+        self.assertIsNone(row)
+        self.assertEqual(statements, [])
+
+    def test_warm_get_book_by_uuid_issues_no_queries(self):
+        # The fixture's books carry no uuids, and the read-only handle
+        # snapshots at open time: a sideband writer must land BEFORE the
+        # handle opens, or the write is invisible to the snapshot.
+        self.db.close()
+        with contextlib.closing(
+            sqlite3.connect(os.path.join(self.tmp_dir, "metadata.db"))
+        ) as con:
+            con.execute("UPDATE books SET uuid = 'uuid-one' WHERE id = 1")
+            con.commit()
+        self.db = CalibreDB(os.path.join(self.tmp_dir, "metadata.db"))
+        self.db.get_all_books()  # warm
+        row, statements = self._selects(self.db.get_book_by_uuid, "uuid-one")
+        self.assertEqual(statements, [])
+        assert row is not None
+        self.assertEqual(row["id"], 1)
+
+    def test_refresh_invalidates_the_id_index(self):
+        self.db.get_all_books()
+        self.assertIsNotNone(self.db._books_by_id)
+        self.db.refresh()
+        self.assertIsNone(self.db._books_by_id)
+        self.assertIsNone(self.db._books_cache)
+        # The rebuilt cache answers again, shape-identical.
+        self.db.get_all_books()
+        row = self.db.get_book(1)
+        self.assertIsNotNone(row)
+
+    def test_warm_export_annotations_markdown_skips_the_title_query(self):
+        self.db.get_all_books()
+        _, statements = self._selects(self.db.export_annotations_markdown)
+        self.assertNotIn(
+            True,
+            [s.startswith("SELECT id, title FROM books") for s in statements],
+        )

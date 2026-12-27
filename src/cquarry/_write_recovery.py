@@ -46,7 +46,6 @@ names their book.
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import json
 import os
 import shutil
@@ -56,6 +55,7 @@ from collections.abc import Collection
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
+from cquarry._internal import file_sha256
 from cquarry.helpers import (
     _book_directory,
     _contained_path,
@@ -186,11 +186,7 @@ def _contained_join(root: str, rel: Any) -> str:
 
 def _sha256(path: str) -> str | None:
     try:
-        digest = hashlib.sha256()
-        with open(path, "rb") as stream:
-            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                digest.update(chunk)
-        return digest.hexdigest()
+        return file_sha256(path)
     except OSError:
         return None
 

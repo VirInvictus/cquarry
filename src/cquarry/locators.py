@@ -17,7 +17,6 @@ full-text export happens by default.
 from __future__ import annotations
 
 import hashlib
-import json
 import math
 import sqlite3
 from collections.abc import Mapping
@@ -25,6 +24,7 @@ from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 from urllib.parse import unquote
 
+from cquarry._internal import canonical_json
 from cquarry.annotations import (
     _parse_epubcfi,
     _parse_path,
@@ -196,13 +196,7 @@ class PassageLocator:
 
     def digest(self) -> str:
         """A deterministic SHA-256 over the locator's recorded facts."""
-        body = json.dumps(
-            asdict(self),
-            sort_keys=True,
-            separators=(",", ":"),
-            ensure_ascii=False,
-            allow_nan=False,
-        )
+        body = canonical_json(asdict(self))
         return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
     def to_dict(self) -> dict[str, Any]:

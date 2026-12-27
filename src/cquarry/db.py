@@ -33,7 +33,6 @@ from cquarry._db_snapshot import (
     _close_ro_handle,
     _discard_snapshot,
     _open_ro_with_snapshot,
-    _snapshot_copy,  # noqa: F401 -- explicit-import surface (issue #165)
 )
 from cquarry.search import SearchEngine
 
@@ -78,7 +77,8 @@ class CalibreDB(
     """
 
     #: Seconds a held write lock may delay the lock-escape snapshot before
-    #: it fails with an actionable OperationalError (see :func:`_snapshot_copy`;
+    #: it fails with an actionable OperationalError (see
+    #: :func:`cquarry._db_snapshot._snapshot_copy`;
     #: since 1.29.9 there is no raw file-copy fallback -- a raw main-file
     #: copy can read uncommitted rows). Class attribute so embedders and
     #: tests can tune it.
@@ -134,6 +134,9 @@ class CalibreDB(
         """(Re)initialize every lazy cache; __init__ and refresh() share it."""
         self._vl_for_books_cache: dict[int, tuple[str, ...]] | None = None
         self._books_cache: list[dict[str, Any]] | None = None
+        # Lazy {id: cached_row} off _books_cache for warm single-book
+        # reads (#365); refresh() drops it with the rest.
+        self._books_by_id: dict[int, dict[str, Any]] | None = None
         self._all_ids_cache: set[int] | None = None
         self._all_formats_cache: dict[int, list[str]] | None = None
         # Lazy {uuid.lower(): book_id} for get_book_by_uuid (1.30.0,

@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from cquarry._db_hydration import _is_schema_error
 from cquarry._write_paths import _PathRepair, _place_bytes
 from cquarry._write_recovery import RecoveryPendingError
 from cquarry.annotations import _clean_annotation
@@ -95,10 +96,7 @@ class _OpfWritesMixin:
         try:
             data = reader.book_to_opf(book_id, include_annotations=True)
         except sqlite3.OperationalError as error:
-            if not any(
-                message in str(error).lower()
-                for message in ("no such table", "no such column")
-            ):
+            if not _is_schema_error(error):
                 raise
             # Old or partial catalogues may lack fields required for modern
             # hydration. Keep the core row and any available author links.

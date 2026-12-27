@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from cquarry.helpers import read_preferences_map
+from cquarry.helpers import db_uri_ro, read_preferences_map
 
 if TYPE_CHECKING:
     from cquarry.write import WritableCalibreDB
@@ -382,7 +382,7 @@ def _dry_run(source: WritableCalibreDB):
         contextlib.closing(sqlite3.connect(":memory:")) as baseline,
         contextlib.closing(sqlite3.connect(":memory:")) as working,
         contextlib.closing(
-            sqlite3.connect(database.as_uri() + "?mode=ro&immutable=1", uri=True)
+            sqlite3.connect(db_uri_ro(str(database), immutable=True), uri=True)
         ) as reader,
     ):
         # Immutable mode avoids writes to WAL bookkeeping. Reject any

@@ -85,18 +85,22 @@ def read_preferences_map(conn) -> dict[str, Any]:
 SENTINEL_DATE_PREFIXES = ("0101-01-01", "0100-01-01")
 
 
-def db_uri_ro(path: str) -> str:
+def db_uri_ro(path: str, *, immutable: bool = False) -> str:
     """Build the read-only SQLite ``file:`` URI for a database path.
 
     The path must be percent-encoded: '?' and '#' are URI syntax, so a library
     at "Books #2/metadata.db" interpolated raw opens some other file entirely
     and fails later with "no such table: books". quote() leaves '/' alone, so
-    path separators survive.
+    path separators survive. ``immutable=True`` adds SQLite's
+    ``immutable=1`` (a never-written snapshot read).
     """
     # A leading double slash is a filesystem spelling. Percent-encode
     # its first slash so SQLite does not interpret the path as an authority.
     encoded = "%2F" + quote(path[1:]) if path.startswith("//") else quote(path)
-    return f"file:{encoded}?mode=ro"
+    uri = f"file:{encoded}?mode=ro"
+    if immutable:
+        uri += "&immutable=1"
+    return uri
 
 
 # Calibre's quote pairs: a title wrapped in a matching pair loses both

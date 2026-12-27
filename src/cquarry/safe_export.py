@@ -47,7 +47,6 @@ __all__ = [
     "render_safe_note_html",
 ]
 
-_MAX_TEXT = 20000
 _DEFAULT_ATTACHMENT_BYTES = 2 * 1024 * 1024
 _DEFAULT_TOTAL_ATTACHMENT_BYTES = 16 * 1024 * 1024
 

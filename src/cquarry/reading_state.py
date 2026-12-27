@@ -16,11 +16,12 @@ when a replacement must hold, but the hold is a verdict, never a lock.
 from __future__ import annotations
 
 import hashlib
-import json
 import sqlite3
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, Literal
+
+from cquarry._internal import canonical_json
 
 if TYPE_CHECKING:
     from cquarry.db import CalibreDB
@@ -433,13 +434,7 @@ def snapshot_digest(snapshot: ReadingStateSnapshot) -> str:
     the captured content only: a summary snapshot does not commit to
     payload it never retained.
     """
-    body = json.dumps(
-        snapshot.to_dict(),
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-        allow_nan=False,
-    )
+    body = canonical_json(snapshot.to_dict())
     return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
 

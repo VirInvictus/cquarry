@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import json
 import os
 import re
@@ -16,6 +15,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from cquarry._atomic_files import _atomic_output
+from cquarry._internal import file_sha256
 from cquarry.helpers import (
     DEFAULT_HIERARCHY_SEPARATOR,
     SENTINEL_DATE_PREFIXES,
@@ -447,6 +447,7 @@ class _HydrationMixin:
             b["identifiers"] = imap.get(b["id"], {})
 
         self._books_cache = books
+        self._books_by_id = {b["id"]: b for b in books}
         # Same shallow-copy contract as the cached return above (issue #36).
         return list(self._books_cache)
 
@@ -538,7 +539,39 @@ class _HydrationMixin:
         not exist. Rows deliberately omit comment text (it can be huge);
         pass ``include_comments=True`` to add a ``comments`` key with the
         raw stored HTML, or use :meth:`get_comments` for bulk reads.
+
+        When ``get_all_books()`` has already hydrated the library, this is
+        a zero-query fast path (#365): the cached row answers directly as
+        a defensive COPY (caller mutation cannot reach the cache), and
+        only ``include_comments=True`` touches SQLite, for its one lazy
+        comment read. The cold single-book SQL path is unchanged, so a
+        one-book fetch on a cold handle still never hydrates the library.
         """
+        if self._books_cache is not None:
+            if self._books_by_id is None:
+                self._books_by_id = {b["id"]: b for b in self._books_cache}
+            row = self._books_by_id.get(book_id)
+            if row is None:
+                return None
+            # A two-level copy, not dict(row): the cached row's list and
+            # dict payloads (tags, authors, identifiers, ...) would
+            # otherwise stay shared, and a caller mutating a returned
+            # list would corrupt the cache for every later reader (#365).
+            b = {
+                k: (
+                    dict(v)
+                    if isinstance(v, dict)
+                    else list(v)
+                    if isinstance(v, list)
+                    else v
+                )
+                for k, v in row.items()
+            }
+            if include_comments:
+                # The lazy single-book read, not field(): field() bulk-loads
+                # the whole comments table for the search sweeps (issue #21).
+                b["comments"] = self.get_comments(book_id).get(book_id, "")
+            return b
         cur = self.conn.cursor()
         cur.execute(_BOOK_SELECT + " WHERE b.id = ?", (book_id,))
         row = cur.fetchone()
@@ -950,11 +983,7 @@ class _HydrationMixin:
         ``FileNotFoundError`` when the catalogued file is absent.
         """
         path = self.get_format_path(book_id, fmt)
-        sha = hashlib.sha256()
-        with open(path, "rb") as f:
-            for chunk in iter(lambda: f.read(1024 * 1024), b""):
-                sha.update(chunk)
-        return sha.hexdigest()
+        return file_sha256(str(path))
 
     def format_metadata(self, book_id: int, fmt: str) -> dict[str, Any]:
         """A format file's on-disk facts (upstream ``Cache.format_metadata``):

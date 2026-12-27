@@ -458,10 +458,6 @@ class _EntitiesMixin:
                 row = self.conn.execute(nocase, (piped,)).fetchone()
         return row
 
-    def _resolve_author_id(self, name: str) -> int | None:
-        row = self._resolve_entity_row("authors", "name", name)
-        return row["id"] if row is not None else None
-
     def _resolve_or_create(
         self, table: str, name_col: str, name: str, *, case_change: bool = True
     ) -> tuple[int, list[int]]:
@@ -1094,14 +1090,10 @@ class _EntitiesMixin:
             raise ValueError("Author name must not be empty")
         affected: list[int] = []
         with self.batch():
-            aid = self._resolve_author_id(name)
-            row = (
-                None
-                if aid is None
-                else self.conn.execute(
-                    "SELECT id, sort FROM authors WHERE id = ?", (aid,)
-                ).fetchone()
-            )
+            # One resolution carries both facts the caller needs (#367):
+            # the row's id AND its current sort, so the old
+            # resolve-then-reSELECT pair collapses into a single lookup.
+            row = self._resolve_entity_row("authors", "name", name, columns="id, sort")
             if row is None:
                 raise ValueError(f"No author row matching {name!r}")
             cols = {r[1] for r in self.conn.execute("PRAGMA table_info(authors)")}
