@@ -440,7 +440,11 @@ for release history.
 - **Optional read schemas (2.21.1, issue #285).** Missing optional tables
   and columns still produce empty reads. After the connection opens,
   SQLite lock and I/O errors propagate from those reads, and caches are
-  populated only when the query succeeds or the schema is missing.
+  populated only when the query succeeds or the schema is missing. Gate
+  every degrade arm on `_is_schema_error()`, fallback queries included.
+- **Composite reads.** `_composite_row()` serves two books singly, then
+  hydrates the library once. A dossier lends its fetched row through
+  `_composite_seed()`, so building one does not hydrate the library.
 - **Entity notes.** The `.calnotes/notes.db` reader uses plain tables.   `cquarry.writenotes`
   delegates indexing and writes to `calibre-debug` for   Calibre's FTS tokenizer. Snapshot and
   restore trees must be free of   symlinks and junctions. Stage the restored tree before
@@ -497,7 +501,8 @@ for release history.
   the native search bar (spec §5 documented-deviation territory) and was declined. What #249
   DID change is the `safe_regex` screen only: quantified groups with top-level alternation
   (`(a|ab)+`; safe rephrase is a class like `[ab]+`), `]` in first position inside classes,
-  and `(?#...)` comments. And since issue #235 the screen covers expanded stored bodies too:
+  and `(?#...)` comments. Variable-width contents (`?`, `{m,n}`) of an unbounded group are
+  refused too (issue #331); fixed counts pass. And since issue #235 the screen covers expanded stored bodies too:
   `_evaluate_reference` screens the body's REGEXP operands exactly like the compile walk's
   `_validate`, so a catastrophic regex planted in a saved search or virtual library is refused
   from a screened entry point while a quoted literal that merely looks like a pattern

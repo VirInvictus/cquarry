@@ -1,3 +1,13 @@
+## v2.23.2 (2026-12-26): Correct read errors, category expressions, and regex screening
+
+- Lock and I/O errors now reach the caller from every catalogue read. Some reads returned empty or partial results and cached them. Missing tables and columns in old libraries still produce empty reads (#334).
+- `safe_regex=True` also refuses `?` and `{m,n}` inside an unbounded group, such as `(a?a?)+`. Fixed counts such as `(\d{4})+` still pass (#331).
+- `get_categories()` leaves the search expression empty for authors that differ only in comma spacing and for blank identifier keys. `user_categories_for_books()` now includes supported composite columns, matching `@Name` searches (#330).
+- Searching a composite column hydrates the library once instead of querying every book separately. `get_book_dossier()` reuses the row it already fetched (#333).
+- `get_formats()` and `format_path_index()` skip blank and trailing-dot format codes, as the other readers do (#335).
+- Annotations with an unusable position or spine index sort last instead of before the first chapter (#332).
+- `detect_series_gaps()` applies its cap before expanding a gap, so one bad index no longer uses gigabytes of memory. A cap of zero or less returns an empty list (#322).
+
 ## v2.23.1 (2026-12-26): Refuse occupied restores and validate write input
 
 - Restoring a trashed book refuses a destination that is already occupied, on disk or by another book's stored path, before anything commits. It used to delete whatever was there. A path that appears after the commit is kept, and the restore stays queued for retry (#326).

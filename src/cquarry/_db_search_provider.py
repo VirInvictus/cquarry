@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
 import sqlite3
 import sys
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from datetime import datetime
 from typing import Any
 from warnings import deprecated
@@ -35,6 +36,9 @@ from cquarry.search import (
 # Sentinel distinguishing "cache not populated" from a cached None result.
 _UNSET = object()
 
+
+# Single-book composite reads allowed before a handle hydrates in bulk.
+_COMPOSITE_SINGLE_LIMIT = 2
 
 _COMPOSITE_CUSTOM_REF_RE = re.compile(r"#[A-Za-z0-9_]+")
 
@@ -487,6 +491,14 @@ class _SearchProviderMixin:
                 cached = self._composite_single_cache.get(book_id)
                 if cached is not None:
                     return cached
+                if len(self._composite_single_cache) >= _COMPOSITE_SINGLE_LIMIT:
+                    # Several books on one handle is a sweep: hydrate once
+                    # instead of paying get_book() per candidate (#333).
+                    self._composite_single_cache = None
+                    self._composite_rows_cache = {
+                        row["id"]: row for row in self.get_all_books()
+                    }
+                    return self._composite_rows_cache.get(book_id)
             row = self.get_book(book_id)
             if row is None:
                 return None
@@ -494,6 +506,23 @@ class _SearchProviderMixin:
                 self._composite_single_cache = {}
             return self._composite_single_cache.setdefault(book_id, row)
         return self._composite_rows_cache.get(book_id)
+
+    @contextlib.contextmanager
+    def _composite_seed(self, book: dict[str, Any]) -> Iterator[None]:
+        """Lend an already fetched row to composite evaluation (issue #333).
+
+        The row belongs to the caller, so it leaves the memo on exit.
+        """
+        memo = self._composite_single_cache
+        if self._books_cache is not None or (memo and book["id"] in memo):
+            yield
+            return
+        self._composite_single_cache = {**(memo or {}), book["id"]: book}
+        try:
+            yield
+        finally:
+            if self._composite_single_cache is not None:
+                self._composite_single_cache.pop(book["id"], None)
 
     def _resolve_template_custom(self, book_id: int, template: str) -> dict[str, Any]:
         custom: dict[str, Any] = {}
@@ -794,7 +823,8 @@ class _SearchProviderMixin:
         book actually holds.
 
         Location aliases and exact text comparisons use the search engine's
-        rules. Unknown, composite, and invalid member lookups yield no matches.
+        rules, including supported composite columns. Unknown and invalid
+        member lookups yield no matches.
         ``book_ids=None`` means every book.
         """
         categories = self.get_user_categories()
@@ -805,11 +835,6 @@ class _SearchProviderMixin:
         if not categories:
             return output
         engine = SearchEngine(self)
-        composites = {
-            "#" + col["label"].lower()
-            for col in self.get_custom_columns().values()
-            if col["datatype"] == "composite"
-        }
         matches_by_member: dict[tuple[str, str], set[int]] = {}
         for name, members in categories.items():
             if not isinstance(members, list):
@@ -823,7 +848,7 @@ class _SearchProviderMixin:
                     continue
                 value, location = str(member[0]), member[1]
                 canonical = engine._canonical(location)
-                if canonical in composites or engine._datatype(canonical) is None:
+                if engine._datatype(canonical) is None:
                     continue
                 key = (value, canonical)
                 if key not in matches_by_member:
@@ -1080,7 +1105,7 @@ class _SearchProviderMixin:
                         self._custom_val_cache[base_token] = self.load_custom_column(
                             base["name"]
                         )
-                    except ValueError, sqlite3.OperationalError:
+                    except ValueError:
                         self._custom_val_cache[base_token] = {}
                 return self._custom_series_indices.get(base_label, {}).get(book_id)
         col = self._custom_by_label().get(label)

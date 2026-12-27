@@ -284,5 +284,36 @@ class TestChapterGroupAndExport(unittest.TestCase):
             shutil.rmtree(tmp)
 
 
+class TestMalformedAnnotationOrder(unittest.TestCase):
+    """Issue #332: unusable positions sort last, never before chapter 0."""
+
+    def test_invalid_positions_sort_after_valid_ones(self):
+        from cquarry.annotations import (
+            NO_CFI_SORT_KEY,
+            annotation_sort_key,
+            sort_annotations,
+        )
+
+        def highlight(spine, cfi="/4/2"):
+            return {"type": "highlight", "spine_index": spine, "start_cfi": cfi}
+
+        def bookmark(pos):
+            return {"type": "bookmark", "pos_type": "epubcfi", "pos": pos}
+
+        good = [highlight(0), highlight(1), highlight("3"), bookmark("epubcfi(/8/4)")]
+        bad = [
+            highlight(-1),
+            highlight("bad"),
+            highlight(True),
+            highlight(1, "epubcfi(not-valid)"),
+            bookmark("epubcfi(not-valid)"),
+            bookmark("nonsense"),
+        ]
+        for annot in bad:
+            with self.subTest(annot=annot):
+                self.assertEqual(annotation_sort_key(annot), NO_CFI_SORT_KEY)
+        self.assertEqual(sort_annotations(bad + good[::-1]), good + bad)
+
+
 if __name__ == "__main__":
     unittest.main()

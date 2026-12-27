@@ -1282,3 +1282,62 @@ class TestCustomLocationMapParity(unittest.TestCase):
             locs = db.custom_locations()
         self.assertEqual(locs.get("#myser"), "text")
         self.assertEqual(locs.get("#myser_index"), "float")
+
+
+class TestCompositeQueryBudget(unittest.TestCase):
+    """Issue #333: a composite sweep hydrates once, and a dossier reuses
+    the row it already fetched."""
+
+    def setUp(self):
+        from cquarry.write import WritableCalibreDB, create_library
+
+        self.root = self.enterContext(tempfile.TemporaryDirectory())
+        self.create, self.writer = create_library, WritableCalibreDB
+
+    def _library(self, name, books):
+        path = self.create(os.path.join(self.root, name))
+        with self.writer(path) as wdb:
+            wdb.create_custom_column(
+                "summary",
+                "Summary",
+                "composite",
+                display={"composite_template": "{title} by {authors}"},
+            )
+            ids = [wdb.add_book(f"Book {n}", ["Author"]) for n in range(books)]
+        return path, ids
+
+    def _count(self, path, call):
+        with CalibreDB(path) as db:
+            statements = []
+            db.conn.set_trace_callback(statements.append)
+            result = call(db)
+            db.conn.set_trace_callback(None)
+            return result, len(statements)
+
+    def test_search_cost_does_not_grow_with_the_library(self):
+        costs = []
+        for name, size in (("small", 10), ("large", 40)):
+            path, ids = self._library(name, size)
+            found, cost = self._count(path, lambda db: db.search("#summary:Book"))
+            self.assertEqual(found, set(ids))
+            costs.append(cost)
+        self.assertEqual(costs[0], costs[1])
+
+    def test_dossiers_reuse_their_row_and_never_hydrate(self):
+        from unittest.mock import patch
+
+        path, ids = self._library("lib", 5)
+        with CalibreDB(path) as db:
+            with (
+                patch.object(db, "get_book", wraps=db.get_book) as single,
+                patch.object(db, "get_all_books", wraps=db.get_all_books) as bulk,
+            ):
+                for book_id in ids:
+                    dossier = db.get_book_dossier(book_id)
+                    self.assertTrue(
+                        dossier["custom_columns"]["#summary"]["value"].startswith(
+                            dossier["book"]["title"]
+                        )
+                    )
+            self.assertEqual(single.call_count, len(ids))
+            bulk.assert_not_called()

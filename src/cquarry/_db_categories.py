@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import re
 import sqlite3
 from collections import Counter
@@ -10,6 +9,7 @@ from collections.abc import Callable, Sequence
 from datetime import datetime
 from typing import Any
 
+from cquarry._db_hydration import _is_schema_error
 from cquarry._db_search_provider import _is_names_column
 from cquarry.helpers import (
     _next_series_number,
@@ -18,7 +18,7 @@ from cquarry.helpers import (
     title_sort,
     unpipe_author,
 )
-from cquarry.search import _fold, canonical_language
+from cquarry.search import _exact_author_value, _fold, canonical_language
 
 
 class _CategoriesMixin:
@@ -299,13 +299,13 @@ class _CategoriesMixin:
                     "AND name LIKE 'tag_browser_%'"
                 )
             ]
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not _is_schema_error(exc):
+                raise
             return {}
-        label_by_id: dict[int, str] = {}
-        with contextlib.suppress(sqlite3.Error):
-            label_by_id = {
-                col["id"]: col["label"] for col in self.get_custom_columns().values()
-            }
+        label_by_id: dict[int, str] = {
+            col["id"]: col["label"] for col in self.get_custom_columns().values()
+        }
         out: dict[str, list[dict[str, Any]]] = {}
         # tag_browser_series calls title_sort() — a UDF that only exists
         # inside Calibre's process. Supply the stdlib equivalent on this
@@ -345,7 +345,9 @@ class _CategoriesMixin:
                             select + "ORDER BY 2 COLLATE NOCASE"
                         ).fetchall()
                         break
-                    except sqlite3.OperationalError:
+                    except sqlite3.OperationalError as exc:
+                        if not _is_schema_error(exc):
+                            raise
                         continue  # depends on a Calibre-process function
                 if rows is None:
                     continue
@@ -467,8 +469,9 @@ class _CategoriesMixin:
             # under issue #227). Upstream's identifier cleaning strips
             # colons and commas but not these, so such keys are ordinary
             # data the grammar has no form for; the node keeps its id_set
-            # and carries an empty expression instead.
-            if any(ch.isspace() or ch in '"\\():' for ch in key):
+            # and carries an empty expression instead. An empty key has no
+            # form either: "=" alone reads as a literal (issue #330).
+            if not key or any(ch.isspace() or ch in '"\\():' for ch in key):
                 return False
             if key.startswith("."):
                 return False
@@ -485,8 +488,13 @@ class _CategoriesMixin:
             # spelling; only the expression yields.
             if name.startswith("."):
                 return ""
-            probe = _fold(name)
-            if any(other != name and _fold(other) == probe for other in spellings):
+            # Exact author queries also ignore padding around commas, so
+            # "Rivera,Sam" and "Rivera, Sam" collide too (issue #330).
+            normal = _exact_author_value if location == "authors" else str
+            probe = _fold(normal(name))
+            if any(
+                other != name and _fold(normal(other)) == probe for other in spellings
+            ):
                 return ""
             return f'{location}:="{_escape(name)}"'
 
@@ -712,7 +720,7 @@ class _CategoriesMixin:
             location = "#" + col["label"]
             try:
                 values = self.load_custom_column(col["name"])
-            except ValueError, sqlite3.OperationalError:
+            except ValueError:
                 continue
             value_ids: dict[Any, int] = {}
             if col["normalized"]:
@@ -724,7 +732,9 @@ class _CategoriesMixin:
                             f"SELECT id, value FROM custom_column_{cid}"
                         )
                     }
-                except sqlite3.OperationalError:
+                except sqlite3.OperationalError as exc:
+                    if not _is_schema_error(exc):
+                        raise
                     value_ids = {}
             is_names = _is_names_column(col)
             buckets: dict[Any, set[int]] = {}

@@ -372,13 +372,28 @@ def _unwrap_annot(annot: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     return atype, annot
 
 
+def _placed(key: CFISortKey) -> CFISortKey:
+    """Sort an unparseable CFI last instead of before chapter 0 (issue #332)."""
+    return NO_CFI_SORT_KEY if key == _EMPTY_SORT_KEY else key
+
+
+def _spine_index(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        index = int(value)
+    except TypeError, ValueError, OverflowError:
+        return None
+    return index if index >= 0 else None
+
+
 def bookmark_sort_key(bookmark: dict[str, Any]) -> CFISortKey:
     """Reading-order sort key for a bookmark (raw annot_data or DB row)."""
     _atype, data = _unwrap_annot(bookmark)
     if data.get("pos_type") == "epubcfi":
         pos = data.get("pos")
         if isinstance(pos, str) and pos:
-            return cfi_sort_key(pos, only_path=False)
+            return _placed(cfi_sort_key(pos, only_path=False))
     return NO_CFI_SORT_KEY
 
 
@@ -388,10 +403,12 @@ def highlight_sort_key(highlight: dict[str, Any]) -> CFISortKey:
     cfi = data.get("start_cfi")
     if isinstance(cfi, str) and cfi:
         if cfi.startswith("epubcfi("):
-            return cfi_sort_key(cfi, only_path=False)
-        si = data.get("spine_index")
-        prefix = NO_CFI if si is None else f"/{si}"
-        return cfi_sort_key(prefix + cfi, only_path=True)
+            return _placed(cfi_sort_key(cfi, only_path=False))
+        if data.get("spine_index") is None:
+            return _placed(cfi_sort_key(NO_CFI + cfi, only_path=True))
+        index = _spine_index(data["spine_index"])
+        if index is not None:
+            return _placed(cfi_sort_key(f"/{index}{cfi}", only_path=True))
     return NO_CFI_SORT_KEY
 
 
@@ -432,11 +449,8 @@ def format_annotation_timestamp(ts: str, *, local: bool = False) -> str:
 def _highlight_link_cfi(cfi: str, spine: Any) -> str | None:
     if cfi.startswith("epubcfi(") and cfi.endswith(")"):
         return cfi
-    try:
-        index = int(spine)
-    except TypeError, ValueError, OverflowError:
-        return None
-    return f"epubcfi(/{(index + 1) * 2}{cfi})" if index >= 0 else None
+    index = _spine_index(spine)
+    return None if index is None else f"epubcfi(/{(index + 1) * 2}{cfi})"
 
 
 def render_highlight_as_text(

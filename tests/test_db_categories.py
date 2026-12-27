@@ -852,3 +852,53 @@ class TestIdentifierNodeExpressions(unittest.TestCase):
             expr = nodes["goodreads"]["search_expression"]
             self.assertEqual(expr, "identifiers:=goodreads:true")
             self.assertEqual(db.search(expr), set(nodes["goodreads"]["id_set"]))
+
+
+class TestNodeExpressionHonesty(unittest.TestCase):
+    """Issue #330: a node's expression reproduces its books or is empty,
+    and the user-category map agrees with ``@Name`` on composites."""
+
+    def setUp(self):
+        from cquarry.write import WritableCalibreDB, create_library
+
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        self.db_path = create_library(os.path.join(root, "lib"))
+        with WritableCalibreDB(self.db_path) as wdb:
+            self.one = wdb.add_book("B1", ["Rivera,Sam", "Solo, Ann"])
+            self.two = wdb.add_book("B2", ["Rivera, Sam"])
+            wdb.conn.executemany(
+                "INSERT INTO identifiers (book, type, val) VALUES (?, ?, ?)",
+                [(self.one, "", "123"), (self.two, "a=b", "456")],
+            )
+            wdb.conn.commit()
+            wdb.create_custom_column(
+                "comp", "Comp", "composite", display={"composite_template": "{title}"}
+            )
+            wdb.set_preference("user_categories", {"CompCat": [["B1", "#comp"]]})
+
+    def test_expressions_reproduce_their_nodes_or_are_empty(self):
+        with CalibreDB(self.db_path) as db:
+            categories = db.get_categories()
+            for category, nodes in categories.items():
+                for node in nodes:
+                    if node["search_expression"]:
+                        with self.subTest(category=category, node=node["name"]):
+                            self.assertEqual(
+                                db.search(node["search_expression"]), node["id_set"]
+                            )
+            authors = {n["name"]: n["search_expression"] for n in categories["authors"]}
+            self.assertEqual(authors["Rivera,Sam"], "")
+            self.assertEqual(authors["Rivera, Sam"], "")
+            self.assertEqual(authors["Solo, Ann"], 'authors:="Solo, Ann"')
+            identifiers = {
+                n["name"]: n["search_expression"] for n in categories["identifiers"]
+            }
+            self.assertEqual(identifiers[""], "")
+            self.assertEqual(identifiers["a=b"], "identifiers:=a=b:true")
+
+    def test_composite_user_category_members_agree_with_search(self):
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(db.search("@CompCat:true"), {self.one})
+            membership = db.user_categories_for_books()
+            self.assertEqual(membership[self.one]["CompCat"], [["B1", "#comp"]])
+            self.assertEqual(membership[self.two]["CompCat"], [])
