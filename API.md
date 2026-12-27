@@ -3,7 +3,7 @@
 The full per-method reference. The [README](README.md) keeps the hero, the
 quick-starts, and the search grammar; everything callable lives here.
 
-**Version:** 3.1.0
+**Version:** 3.2.0
 
 ## Public API
 
@@ -732,6 +732,41 @@ Resolution is injected: cquarry never parses book markup.
 Printed page labels are recorded, never inferred. `resolvers` is one callable for
 every anchor kind or a mapping by anchor type; without a resolver the status is
 `"unsupported"` with representation facts still verified.
+
+### Annotation observations (from `cquarry.observations`, since 3.2.0)
+
+The additive canonical observation schema beside the unchanged Calibre-parity
+annotation reads.
+
+| Member | Returns | Description |
+|--------|---------|-------------|
+| `observe_annotations(db, *, book_ids=None, user_type=None, user=None, include_text=False)` | `ObservationSet` | Canonical records for the annotation surface. The default carries metadata and locators only; `include_text=True` adds the bounded excerpt and the note. Unknown book ids raise `ValueError`. |
+| `compare_observations(before, after)` | `ObservationDiff` | Identity-keyed comparison. Removals from an incomplete `after` are `removed_partial`, never deletions; representation-digest changes are reported separately, each carrying its identity key. Note and excerpt comparisons need `include_text` snapshots. |
+| `to_web_annotation(observation)` | `dict` | Conservative W3C projection (advisory only): id, type, motivation for the two known kinds, body values when present. Recorded CFIs ride as a `sourceLocator` extension without selector semantics; unknown kinds, styles, and fields are omitted, and no conformance is claimed. |
+
+| Type | Attributes |
+| --- | --- |
+| `ObservationSet` | `observed_at` (UTC ISO of the capture), `coverage`, `observations`, `text_truncated`, `scope`; `complete`, `digest()`, `to_dict()` |
+| `AnnotationObservation` | `identity`, `kind`, `locator`, `style`, `note` (None without text), `excerpt` (None without text), `created` (as recorded, ISO when the row is an epoch), `tombstone`, `unknown_fields`; `to_dict()` |
+| `ObservationIdentity` | `book_uuid`, `format`, `representation_digest`, `user_type`, `user`, `native_id`, `row_id` (local alias, never identity); `key`, `to_dict()` |
+| `CapturedExcerpt` | `text`, `witness_digest` (SHA-256 of the exact text), `start_cfi`, `end_cfi`; `to_dict()` |
+| `ObservationDiff` | `added`, `removed`, `removed_partial`, `changed`, `digest_changed` (each entry carries its identity key); `to_dict()` |
+| `ObservationChange` | `key`, `kinds` (subset of `note`/`style`/`locator`/`tombstone`/`created`/`excerpt`), `before`, `after` |
+
+### Safe evidence projection (from `cquarry.safe_export`, since 3.2.0)
+
+The separate, explicitly safe profile; the Calibre-parity exports stay verbatim.
+
+| Member | Returns | Description |
+|--------|---------|-------------|
+| `escape_markdown_literal(text)` | `str` | One untrusted run rendered literally: line-start structure, inline specials, wiki/transclusion shapes, HTML, and control characters all lose their powers. |
+| `render_safe_markdown(observations, *, heading=None)` | `str` | A reading journal from observation records: escaped quotes with witness lines, escaped notes with their own witnesses. |
+| `render_safe_note_html(db, colname, item_id, *, max_attachment_bytes=2 MiB, max_total_attachment_bytes=16 MiB)` | `SafeNoteExport` or None | The safe companion to `export_note_html`: stored note HTML rebuilt from a tag allowlist, event handlers/script content/remote resources/link targets gone, `calres://` images inlined only as bounded `data:` URIs. None when the note is absent, mirroring the parity exporter. |
+
+| Type | Attributes |
+| --- | --- |
+| `SafeNoteExport` | `html`, `inline_bytes`, `coverage`; `to_dict()` |
+| `NoteCoverage` | `kind` (`"active_content_dropped"`, `"remote_resource_dropped"`, `"attachment_oversize"`, `"attachment_missing"`, `"attachment_malformed"`, `"attachment_unreadable"`, `"total_budget_exceeded"`, `"unknown_tag_flattened"`, `"attribute_dropped"`, `"markup_dropped"`), `detail`; `to_dict()` |
 
 ### Analytics (from `cquarry.analytics`)
 

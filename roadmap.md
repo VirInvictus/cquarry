@@ -109,6 +109,7 @@ Standing rules for any lane, unchanged by the reopen:
 | Full-text coverage, metadata graph, and expected series | Source-checked text search outcomes, exact link traversal with reported limits, and comparison with supplied series lists (#305, #307, #309) | 2026-12-26 | v2.25.0 |
 | Deprecated surfaces retired | Removed the synthetic untagged key, terminal styling, transaction(), custom_column_links(), and calibre_rating_to_stars() (#228, #340) | 2026-12-26 | v3.0.0 |
 | Reading-state snapshots and passage locators | Format-scoped reading-state snapshots with digest exports and an anchor-map diff for replacements (#301), and verified passage locators with bounded quote witnesses and injected resolution (#306) | 2026-12-27 | v3.1.0 |
+| Annotation observations and safe evidence export | Canonical observation records with scope-keyed identity and privacy-default text (#310), and the explicit safe projection with escaped Markdown and allowlisted note HTML (#311) | 2026-12-27 | v3.2.0 |
 
 ## The parity program (defined 2026-09-29)
 

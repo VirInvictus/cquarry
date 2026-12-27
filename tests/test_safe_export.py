@@ -1,0 +1,344 @@
+"""Safe reading-evidence projections (issue #311)."""
+
+import hashlib
+import json
+import os
+import sqlite3
+import tempfile
+import unittest
+from contextlib import closing
+
+from cquarry.db import CalibreDB
+from cquarry.observations import (
+    AnnotationObservation,
+    CapturedExcerpt,
+    ObservationIdentity,
+)
+from cquarry.safe_export import (
+    escape_markdown_literal,
+    render_safe_markdown,
+    render_safe_note_html,
+)
+from cquarry.write import WritableCalibreDB, create_library
+
+_TRANSCLUSION_QUOTE = "see ![[Other Book]] and [click here](https://evil.example)"
+_FENCE_QUOTE = "# Heading\n```py\ncode\n```"
+
+
+def _witness(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _observation(note=None, excerpt=None):
+    return AnnotationObservation(
+        identity=ObservationIdentity(
+            book_uuid="uuid-1",
+            format="EPUB",
+            representation_digest="a" * 64,
+            user_type="local",
+            user="viewer",
+            native_id="a1",
+        ),
+        kind="highlight",
+        locator=("epubcfi(/6/4!/4/2:0)",),
+        style=None,
+        note=note,
+        excerpt=excerpt,
+        created="2026-12-27T00:00:00+00:00",
+        tombstone=False,
+        unknown_fields=(),
+    )
+
+
+class TestMarkdownEscaping(unittest.TestCase):
+    def test_line_start_constructs_lose_power(self):
+        escaped = escape_markdown_literal("# Heading\n> quote\n- item\n| cell")
+        for line in escaped.split("\n"):
+            # A raw structural opener never survives at a line start;
+            # `>` is entity-escaped, the others backslash-escaped.
+            self.assertFalse(line.lstrip().startswith(("#", ">", "-", "|")))
+        self.assertIn("\\#", escaped)
+        self.assertIn("&gt; quote", escaped)
+        self.assertIn("\\- item", escaped)
+        self.assertIn("\\| cell", escaped)
+
+    def test_fence_and_inline_code_stay_text(self):
+        escaped = escape_markdown_literal(_FENCE_QUOTE)
+        self.assertNotIn("```", escaped.replace("\\`", ""))
+
+    def test_wikilink_and_transclusion_stay_text(self):
+        escaped = escape_markdown_literal(_TRANSCLUSION_QUOTE)
+        self.assertNotIn("![[", escaped)
+        self.assertNotIn("](", escaped)
+        # The characters survive escaped, so the rendered text is literal.
+        self.assertIn("\\!\\[\\[Other Book\\]\\]", escaped)
+
+    def test_html_and_entities_stay_text(self):
+        escaped = escape_markdown_literal("<script>alert(1)</script> &amp; more")
+        self.assertNotIn("<script>", escaped)
+        self.assertIn("&lt;script&gt;", escaped)
+        self.assertIn("&amp;amp;", escaped)
+
+    def test_control_characters_become_visible(self):
+        escaped = escape_markdown_literal("a\x00b\x1fc\x7f")
+        self.assertNotIn("\x00", escaped)
+        self.assertIn("\\x00", escaped)
+        self.assertIn("\\x1f", escaped)
+        self.assertIn("\\x7f", escaped)
+
+    def test_newlines_and_tabs_pass_through(self):
+        escaped = escape_markdown_literal("a\tb\nc")
+        self.assertEqual(escaped, "a\tb\nc")
+
+    def test_ordered_list_markers_lose_power(self):
+        escaped = escape_markdown_literal("1. buy milk\n2) other")
+        self.assertNotIn("\n1. buy", "\n" + escaped)
+        self.assertIn("1\\. buy milk", escaped)
+        self.assertIn("2\\) other", escaped)
+
+    def test_setext_underlines_lose_power(self):
+        escaped = escape_markdown_literal("Title\n===")
+        self.assertNotIn("\n===", "\n" + escaped)
+        self.assertIn("\\===", escaped)
+
+
+class TestSafeMarkdown(unittest.TestCase):
+    def test_hostile_metadata_is_flattened_and_escaped(self):
+        # kind and created come from stored rows: they must not carry
+        # newlines, fences, or HTML into the journal (review, 2026-12-27).
+        hostile = AnnotationObservation(
+            identity=ObservationIdentity(
+                book_uuid="uuid-1",
+                format="EPUB",
+                representation_digest="a" * 64,
+                user_type="local",
+                user="viewer",
+                native_id="a1",
+            ),
+            kind="highlight\n\n<img src=x onerror=alert(1)>",
+            locator=(),
+            style=None,
+            note=None,
+            excerpt=None,
+            created="x\n```fence",
+            tombstone=False,
+            unknown_fields=(),
+        )
+        rendered = render_safe_markdown([hostile])
+        self.assertNotIn("<img", rendered)
+        self.assertNotIn("```", rendered.replace("\\`", ""))
+        self.assertNotIn("\n\n", rendered)
+        self.assertIn("alert\\(1\\)", rendered)  # as escaped text, inert
+
+    def test_quote_note_distinct_with_witnesses(self):
+        excerpt = CapturedExcerpt(_TRANSCLUSION_QUOTE, _witness(_TRANSCLUSION_QUOTE))
+        note = "#own heading\n[[wikilink]]"
+        rendered = render_safe_markdown([_observation(note=note, excerpt=excerpt)])
+        self.assertIn("\\!\\[\\[Other Book\\]\\]", rendered)
+        self.assertNotIn("![[", rendered)
+        # The note's leading heading marker is escaped; a mid-line # in a
+        # note is inert already and stays verbatim.
+        self.assertIn("\\#own heading", rendered)
+        self.assertNotIn("[[wikilink]]", rendered)
+        self.assertIn("\\[\\[wikilink\\]\\]", rendered)
+        self.assertIn(f"witness: sha256-{_witness(_TRANSCLUSION_QUOTE)}", rendered)
+        self.assertIn(f"note witness: sha256-{_witness(note)}", rendered)
+
+    def test_legacy_export_stays_raw(self):
+        # The parity surface is unchanged: a transclusion-looking excerpt
+        # passes through verbatim there (issue #311: separate profiles).
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        path = create_library(os.path.join(root, "lib"))
+        source = os.path.join(root, "Alpha.epub")
+        with open(source, "wb") as f:
+            f.write(b"epub bytes")
+        with WritableCalibreDB(path) as wdb:
+            book = wdb.add_book("Alpha", ["A"], formats=[source])
+        with closing(sqlite3.connect(path)) as conn, conn:
+            conn.execute(
+                "INSERT INTO annotations (book, format, user_type, user,"
+                " timestamp, annot_id, annot_type, annot_data)"
+                " VALUES (?, 'EPUB', 'local', 'viewer', 1.0, 'a1', 'highlight', ?)",
+                (
+                    book,
+                    json.dumps(
+                        {
+                            "type": "highlight",
+                            "highlighted_text": _TRANSCLUSION_QUOTE,
+                            "start_cfi": "epubcfi(/6/4:0)",
+                        }
+                    ),
+                ),
+            )
+        with CalibreDB(path) as db:
+            raw = db.export_annotations_markdown(book)
+        self.assertIn(_TRANSCLUSION_QUOTE, raw)  # verbatim, deliberate parity
+        self.assertNotIn("\\!\\[\\[", raw)
+
+    def test_empty_set_renders_a_named_nothing(self):
+        rendered = render_safe_markdown([], heading="Journal")
+        self.assertIn("Journal", rendered)
+        self.assertIn("(no observations)", rendered)
+
+
+class TestSafeNoteHtml(unittest.TestCase):
+    def setUp(self):
+        self.root = self.enterContext(tempfile.TemporaryDirectory())
+        self.path = create_library(os.path.join(self.root, "lib"))
+        source = os.path.join(self.root, "Alpha.epub")
+        with open(source, "wb") as f:
+            f.write(b"epub bytes")
+        with WritableCalibreDB(self.path) as wdb:
+            self.book = wdb.add_book("Alpha", ["A"], formats=[source])
+        notes_dir = os.path.join(os.path.dirname(self.path), ".calnotes")
+        res_dir = os.path.join(notes_dir, "resources", "ab")
+        os.makedirs(res_dir)
+        self.small_png = os.path.join(res_dir, "xxh64-abcdef12")
+        with open(self.small_png, "wb") as f:
+            f.write(b"\x89PNG" + b"\x00" * 32)
+        with open(self.small_png + ".metadata", "w", encoding="utf-8") as f:
+            json.dump({"name": "portrait.png"}, f)
+        # A second resource under its own digest-prefix directory, for
+        # the oversize and budget tests.
+        fe_dir = os.path.join(
+            os.path.dirname(self.path), ".calnotes", "resources", "fe"
+        )
+        os.makedirs(fe_dir)
+        self.big_png = os.path.join(fe_dir, "xxh64-fedcba98")
+        with open(self.big_png, "wb") as f:
+            f.write(b"\x00" * 64)
+        with closing(sqlite3.connect(os.path.join(notes_dir, "notes.db"))) as nc, nc:
+            nc.executescript(
+                """
+                CREATE TABLE notes (
+                    id INTEGER PRIMARY KEY, item INTEGER, colname TEXT,
+                    doc TEXT, searchable_text TEXT, ctime REAL, mtime REAL
+                );
+                CREATE TABLE resources (hash TEXT PRIMARY KEY, name TEXT);
+                CREATE TABLE notes_resources_link (note INTEGER, resource TEXT);
+                """
+            )
+
+    def _note_doc(self, doc):
+        with (
+            closing(
+                sqlite3.connect(
+                    os.path.join(os.path.dirname(self.path), ".calnotes", "notes.db")
+                )
+            ) as nc,
+            nc,
+        ):
+            nc.execute("DELETE FROM notes")
+            nc.execute(
+                "INSERT INTO notes (item, colname, doc, searchable_text, ctime,"
+                " mtime) VALUES (1, 'authors', ?, '', 1.0, 1.0)",
+                (doc,),
+            )
+
+    def _render(self, **kwargs):
+        with CalibreDB(self.path) as db:
+            return render_safe_note_html(db, "authors", 1, **kwargs)
+
+    def test_note_absent_returns_none(self):
+        self.assertIsNone(self._render())
+
+    def test_inert_by_construction(self):
+        self._note_doc(
+            '<p onclick="alert(1)">bio <script>alert(2)</script>'
+            '<img src="https://tracker.example/x.png" onerror="p()">'
+            '<a href="https://evil.example">a link</a>'
+            "<style>x{}</style><iframe src=//x></iframe></p>"
+        )
+        export = self._render()
+        self.assertEqual(export.inline_bytes, 0)
+        kinds = {c.kind for c in export.coverage}
+        self.assertIn("attribute_dropped", kinds)
+        self.assertIn("active_content_dropped", kinds)
+        self.assertIn("remote_resource_dropped", kinds)
+        self.assertNotIn("onclick", export.html)
+        self.assertNotIn("<script", export.html)
+        self.assertNotIn("alert(2)", export.html)
+        self.assertNotIn("https://evil.example", export.html)
+        self.assertIn("a link", export.html)  # link text survives, target does not
+        self.assertIn("bio", export.html)
+
+    def test_calres_attachment_inlines_within_bounds(self):
+        self._note_doc('<p>Café bio <img src="calres://xxh64/abcdef12"></p>')
+        export = self._render()
+        self.assertIn("data:image/png;base64,", export.html)
+        self.assertEqual(export.inline_bytes, 36)
+        self.assertIn("Café bio", export.html)
+
+    def test_oversize_and_missing_and_malformed_named(self):
+        self._note_doc(
+            '<img src="calres://xxh64/fedcba98">'
+            '<img src="calres://xxh64/00000000">'
+            '<img src="calres://bad/../../etc/passwd">'
+        )
+        export = self._render(max_attachment_bytes=16)
+        kinds = {c.kind for c in export.coverage}
+        self.assertIn("attachment_oversize", kinds)
+        self.assertIn("attachment_missing", kinds)
+        self.assertIn("attachment_malformed", kinds)
+        self.assertEqual(export.inline_bytes, 0)
+        self.assertEqual(export.html.count("img"), 0)
+
+    def test_total_budget_stops_inlining(self):
+        self._note_doc(
+            '<img src="calres://xxh64/abcdef12"><img src="calres://xxh64/fedcba98">'
+        )
+        export = self._render(max_total_attachment_bytes=40)
+        self.assertLessEqual(export.inline_bytes, 40)
+        self.assertIn("total_budget_exceeded", {c.kind for c in export.coverage})
+
+    def test_void_embed_does_not_eat_the_rest(self):
+        self._note_doc("<p>before</p><embed src=//x.example><p>after</p>tail")
+        export = self._render()
+        self.assertIn("before", export.html)
+        self.assertIn("after", export.html)
+        self.assertIn("tail", export.html)
+        self.assertIn("active_content_dropped", {c.kind for c in export.coverage})
+
+    def test_duplicate_attachment_charged_once(self):
+        self._note_doc(
+            '<p>x <img src="calres://xxh64/abcdef12"> '
+            '<img src="calres://xxh64/abcdef12?placement=12345678-1234-1234-1234-'
+            '123456789abc"></p>'
+        )
+        export = self._render()
+        self.assertEqual(export.inline_bytes, 36)  # one image, two references
+        self.assertEqual(export.html.count("data:image/png"), 2)
+
+    def test_data_uri_passes_through_within_budget(self):
+        payload = "data:image/png;base64," + "A" * 40
+        self._note_doc(f'<p>y <img src="{payload}"></p>')
+        export = self._render()
+        self.assertEqual(export.inline_bytes, len(payload))
+        self.assertIn(payload, export.html)
+        big = "data:image/png;base64," + "B" * 4000
+        self._note_doc(f'<p>z <img src="{big}"></p>')
+        export = self._render(max_attachment_bytes=64)
+        self.assertEqual(export.inline_bytes, 0)
+        self.assertIn("attachment_oversize", {c.kind for c in export.coverage})
+
+    def test_unknown_tag_flattened_to_text(self):
+        self._note_doc("<p>before <marquee>scrolling</marquee> after</p>")
+        export = self._render()
+        self.assertNotIn("<marquee>", export.html)
+        self.assertIn("scrolling", export.html)
+        self.assertIn("unknown_tag_flattened", {c.kind for c in export.coverage})
+
+    def test_parity_exporter_unchanged(self):
+        # export_note_html keeps its documented behavior: inline data URIs
+        # and raise on malformed hashes (issue #311: separate profiles).
+        self._note_doc('<p>Café <img src="calres://xxh64/abcdef12"></p>')
+        with CalibreDB(self.path) as db:
+            rendered = db.export_note_html("authors", 1)
+        self.assertIn("data:image/png;base64,", rendered)
+        self._note_doc('<p>bad <img src="calres://bad/../../etc/passwd"></p>')
+        with CalibreDB(self.path) as db, self.assertRaises(ValueError):
+            db.export_note_html("authors", 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

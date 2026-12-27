@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 3.1.0
+**Version:** 3.2.0
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -737,6 +737,27 @@ bytes, extraction-index freshness, uniqueness, and the quote witness, and report
 `verified`/`stale`/`ambiguous`/`unresolved`/`unsupported`/`unknown` instead of guessing.
 Printed page labels are recorded, never inferred; offset conventions are stated and
 convertible, refusing offsets that land inside a surrogate pair (#306).
+
+### 3.17 Annotation observations (`observations.py`, cquarry ≥ 3.2)
+
+The additive observation schema sits beside the Calibre-parity annotation reads, which
+are unchanged. Identity is the native annotation id plus its scope (book UUID, format,
+reader); the representation digest is recorded per observation but is not identity, so
+an edition change is a reported digest change, not a different annotation. Text --
+excerpt and authored note alike -- appears only with `include_text=True`; the default
+answer is metadata and locators. Comparison keys on identity, never on text: absence
+from an incomplete snapshot is never deletion, and a locator change is a reanchor
+candidate until a verified map proves otherwise (#310).
+
+### 3.18 Safe evidence projection (`safe_export.py`, cquarry ≥ 3.2)
+
+The separate, explicitly safe profile; the parity exports stay verbatim by design.
+Markdown structure in quotes and notes is escaped (headings, fences, links,
+wiki/transclusion shapes, control characters made visible), and every quote and note
+keeps a SHA-256 witness so the literal bytes stay checkable. Stored note HTML is
+rebuilt from a tag allowlist: event handlers, script/style content, remote resources,
+and link targets never survive; `calres://` attachments inline only as bounded
+`data:` URIs, and everything dropped is named in the export's coverage (#311).
 
 ## 4. Field location table
 

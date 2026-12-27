@@ -1,3 +1,13 @@
+## v3.2.0 (2026-12-27): Add annotation observation records and safe evidence export
+
+- `observe_annotations()` in the new `cquarry.observations` module records annotations as canonical observations keyed by native annotation id and full scope (book UUID, format, reader). The representation digest is recorded but is not identity, so a changed edition is a reported digest change, not a different annotation (#310).
+- The default answer carries metadata and locators only. Captured excerpts and authored notes -- kept distinct from each other -- appear only with `include_text=True`, and every text carries the SHA-256 witness of its exact bytes (#310).
+- `compare_observations()` compares by identity, never by text: a duplicate quote is not the same annotation, divergent notes stay separate, and absence from an incomplete snapshot is reported as `removed_partial`, never as a deletion (#310).
+- Unknown annotation payloads and unknown fields are preserved as opaque `unknown_fields`, and `to_web_annotation()` offers a conservative W3C Web Annotation projection (advisory only, no conformance claim): CFIs ride as a source-specific extension without selector semantics (#310).
+- `escape_markdown_literal()` and `render_safe_markdown()` in the new `cquarry.safe_export` module render observations as a reading journal in which nothing structural survives: headings, fences, links, wiki and transclusion shapes, and control characters are all escaped, and every quote and note keeps its witness line (#311).
+- `render_safe_note_html()` is the safe companion to `export_note_html`: the stored note HTML is rebuilt from a tag allowlist, event handlers, script content, remote resources, and link targets never survive, and `calres://` attachments inline only as bounded `data:` URIs. Everything dropped is named in the export's coverage (#311).
+- The Calibre-parity exports are deliberately unchanged: `export_annotations_markdown()` still appends captured text verbatim, and `export_note_html()` still inlines attachments as before. The safe profile is separate and explicit (#311).
+
 ## v3.1.0 (2026-12-27): Add reading-state snapshots and passage locators
 
 - `snapshot_reading_state()` in the new `cquarry.reading_state` module records what reading state exists for one book format: annotations, bookmarks, last-read positions per user and device, viewer storage, and pending annotation writes, tied to the book UUID and the format file's SHA-256. The default answer carries presence, counts, and coverage only, and the counts are the same in both modes; `include_payload=True` adds the anchors and recorded rows for a reviewed local export (#301).
