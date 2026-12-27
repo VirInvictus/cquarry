@@ -43,7 +43,10 @@ import json
 import os
 import uuid
 from dataclasses import asdict, dataclass, field
+from datetime import datetime
 from typing import Any
+
+from cquarry.helpers import is_safe_book_path
 
 SCHEMA_VERSION = 1
 
@@ -191,18 +194,30 @@ class EventReceipt:
 
 def _digest_ok(digest: str | None) -> bool:
     return digest is None or (
-        len(digest) == 64 and all(c in "0123456789abcdef" for c in digest)
+        isinstance(digest, str)
+        and len(digest) == 64
+        and all(c in "0123456789abcdef" for c in digest)
     )
 
 
+def _iso_ok(value: str) -> bool:
+    try:
+        datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
+
+
 def _storage_ref_ok(ref: str | None) -> bool:
-    # The real guard is relative-and-inside; credential words are
-    # screened on facts/claims KEY names, never on paths -- real
+    # The real guard is relative-and-inside on every platform; credential
+    # words are screened on facts/claims KEY names, never on paths -- real
     # libraries contain The Secret History and monkey.epub (review,
-    # 2026-12-27).
+    # 2026-12-27). is_safe_book_path carries the cross-platform component
+    # checks (backslash steps, drive prefixes, NUL, "."/".."), which the
+    # hand-rolled POSIX split missed (#357).
     if ref is None:
         return True
-    return not os.path.isabs(ref) and ".." not in os.path.normpath(ref).split(os.sep)
+    return is_safe_book_path(ref)
 
 
 def _payload_ok(key: str) -> str | None:
@@ -212,6 +227,33 @@ def _payload_ok(key: str) -> str | None:
     return None
 
 
+def _credential_key_problem(node: Any) -> str | None:
+    """Screen every mapping key at any depth (#357).
+
+    Credential-shaped keys nested inside facts/claims mappings -- or
+    wrapped in lists -- face the same refusal a top-level key does, and
+    a non-string key is a rejection rather than an ``AttributeError``.
+    """
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, dict):
+            for key, value in current.items():
+                if not isinstance(key, str):
+                    return "field names must be strings"
+                problem = _payload_ok(key)
+                if problem:
+                    return problem
+                stack.append(value)
+        elif isinstance(current, list):
+            stack.extend(current)
+    return None
+
+
+def _reject_json_constant(name: str) -> None:
+    raise ValueError(f"{name} is not valid interchange JSON")
+
+
 def _validated_payload(payload: dict[str, Any]) -> EventReceipt | str:
     """Every contract predicate, applied to a raw payload.
 
@@ -219,7 +261,10 @@ def _validated_payload(payload: dict[str, Any]) -> EventReceipt | str:
     interchange line faces exactly the refusals a builder call faces
     (#304). A string return is the rejection reason.
     """
-    if payload.get("schema_version") != SCHEMA_VERSION:
+    if (
+        isinstance(payload.get("schema_version"), bool)
+        or payload.get("schema_version") != SCHEMA_VERSION
+    ):
         return (
             f"unknown schema version {payload.get('schema_version')!r}; "
             f"this contract speaks {SCHEMA_VERSION}"
@@ -228,15 +273,19 @@ def _validated_payload(payload: dict[str, Any]) -> EventReceipt | str:
         value = payload.get(field_name)
         if not isinstance(value, str) or not value.strip():
             return f"{field_name} must be a non-empty string"
-    if payload["action"] not in ACTIONS:
-        return f"unknown action {payload['action']!r}"
-    if payload["outcome"] not in OUTCOMES:
-        return f"unknown outcome {payload['outcome']!r}"
+    # .get, not [ ]: a line missing action or outcome is a rejection, not
+    # a KeyError (#357).
+    if payload.get("action") not in ACTIONS:
+        return f"unknown action {payload.get('action')!r}"
+    if payload.get("outcome") not in OUTCOMES:
+        return f"unknown outcome {payload.get('outcome')!r}"
     started, completed = payload.get("started"), payload.get("completed")
-    if started is not None and not isinstance(started, str):
-        return "started must be an ISO string or None"
-    if completed is not None and not isinstance(completed, str):
-        return "completed must be an ISO string or None"
+    if started is not None and (not isinstance(started, str) or not _iso_ok(started)):
+        return "started must be an ISO timestamp string or None"
+    if completed is not None and (
+        not isinstance(completed, str) or not _iso_ok(completed)
+    ):
+        return "completed must be an ISO timestamp string or None"
     if payload["outcome"] == "completed" and completed is None:
         return "a completed receipt carries its completion timestamp"
     plan = payload.get("approval_plan_digest")
@@ -247,6 +296,11 @@ def _validated_payload(payload: dict[str, Any]) -> EventReceipt | str:
         not isinstance(recovery_ref, str) or not recovery_ref.strip()
     ):
         return "recovery_ref must be a non-empty string or None"
+    superseded_by = payload.get("superseded_by")
+    if superseded_by is not None and (
+        not isinstance(superseded_by, str) or not superseded_by.strip()
+    ):
+        return "superseded_by must be a non-empty string or None"
     tool = payload.get("tool") or {}
     if not isinstance(tool, dict) or any(
         not isinstance(k, str) or not isinstance(v, str) for k, v in tool.items()
@@ -258,6 +312,8 @@ def _validated_payload(payload: dict[str, Any]) -> EventReceipt | str:
     for obj in objects:
         if not isinstance(obj, dict):
             return "each object must be a mapping"
+        if not isinstance(obj.get("object_id"), str) or not obj["object_id"].strip():
+            return "each object needs a non-empty object_id"
         if obj.get("algorithm", "sha256") not in OBJECT_ALGORITHMS:
             return f"unknown digest algorithm {obj.get('algorithm')!r}"
         if not _digest_ok(obj.get("digest")):
@@ -284,17 +340,22 @@ def _validated_payload(payload: dict[str, Any]) -> EventReceipt | str:
         return "predecessors must be non-empty event-id strings"
     invariants = payload.get("invariants", [])
     for invariant in invariants:
-        if len(invariant) != 3 or any(not isinstance(part, str) for part in invariant):
+        # A bare "abc" string has len 3 and string parts; only a real
+        # 3-tuple carries the (name, expected, observed) shape (#357).
+        if (
+            not isinstance(invariant, (list, tuple))
+            or len(invariant) != 3
+            or any(not isinstance(part, str) for part in invariant)
+        ):
             return "invariants are (name, expected, observed) strings"
     facts = payload.get("facts") or {}
     claims = payload.get("claims") or {}
     if not isinstance(facts, dict) or not isinstance(claims, dict):
         return "facts and claims must be mappings"
     for name, section in (("facts", facts), ("claims", claims)):
-        for key in section:
-            problem = _payload_ok(key)
-            if problem:
-                return problem
+        problem = _credential_key_problem(section)
+        if problem:
+            return problem
         try:
             _canonical(section)
         except TypeError, ValueError:
@@ -364,6 +425,22 @@ def make_receipt(
     ``ValueError``. An idempotency key and event id are minted when the
     caller has none.
     """
+    for obj in objects:
+        # A non-receipt entry is a caller bug: refuse it instead of
+        # silently dropping the object from the record (#357).
+        if not isinstance(obj, EventObject):
+            # Every contract refusal is a ValueError by design (#357).
+            raise ValueError("objects must be EventObject records")  # noqa: TRY004
+    for invariant in invariants:
+        # list("abc") would silently reinterpret a bare string as the
+        # 3-part shape; the (name, expected, observed) tuple is checked
+        # before the conversion (#357).
+        if (
+            not isinstance(invariant, (list, tuple))
+            or len(invariant) != 3
+            or any(not isinstance(part, str) for part in invariant)
+        ):
+            raise ValueError("invariants are (name, expected, observed) strings")
     payload = {
         "schema_version": SCHEMA_VERSION,
         "event_id": event_id or uuid.uuid4().hex,
@@ -372,7 +449,7 @@ def make_receipt(
         "record_uuid": record_uuid,
         "action": action,
         "outcome": outcome,
-        "objects": [obj.to_dict() for obj in objects if isinstance(obj, EventObject)],
+        "objects": [obj.to_dict() for obj in objects],
         "predecessors": list(predecessors),
         "started": started,
         "completed": completed,
@@ -493,13 +570,21 @@ class PreservationStore:
         for predecessor in payload["predecessors"]:
             if predecessor not in seen_events:
                 raise ValueError(f"missing predecessor event {predecessor!r}")
+        superseded_target = payload.get("superseded_by")
+        if superseded_target is not None:
+            # A supersede names an event that must already exist and
+            # cannot be the superseding receipt itself (#357).
+            if superseded_target == payload["event_id"]:
+                raise ValueError("an event cannot supersede itself")
+            if superseded_target not in seen_events:
+                raise ValueError(
+                    f"superseded event {superseded_target!r} does not exist"
+                )
         already_superseded = {
             r["superseded_by"] for r in existing.receipts if r["superseded_by"]
         }
-        if payload.get("superseded_by") in already_superseded:
-            raise ValueError(
-                f"event {payload.get('superseded_by')!r} is already superseded"
-            )
+        if superseded_target is not None and superseded_target in already_superseded:
+            raise ValueError(f"event {superseded_target!r} is already superseded")
         digest = receipt_digest(payload)
         self._ensure_parent()
         lead = ""
@@ -533,15 +618,27 @@ class PreservationStore:
         seen: set[str] = set()
         total = 0
         try:
-            with open(self.path, encoding="utf-8") as stream:
-                for number, line in enumerate(stream, 1):
+            # Binary iteration with a per-line decode: a torn final line
+            # with truncated UTF-8 reports as torn instead of crashing
+            # the whole read (#357).
+            with open(self.path, "rb") as stream:
+                for number, line_bytes in enumerate(stream, 1):
                     total = number
+                    try:
+                        line = line_bytes.decode("utf-8")
+                    except UnicodeDecodeError:
+                        torn.append(number)
+                        continue
                     raw = line.strip()
                     if not raw:
                         continue
                     try:
-                        payload = json.loads(raw)
-                    except json.JSONDecodeError:
+                        # parse_constant refuses NaN/Infinity: a ledger
+                        # line carrying them is a torn or foreign line,
+                        # never a receipt, and must not poison
+                        # chain_digest() or export later (#357).
+                        payload = json.loads(raw, parse_constant=_reject_json_constant)
+                    except ValueError:
                         torn.append(number)
                         continue
                     if not isinstance(payload, dict):
@@ -553,6 +650,11 @@ class PreservationStore:
                         foreign.append(number)
                         continue
                     event_id = payload.get("event_id")
+                    # An unhashable event_id (a JSON array) is a torn
+                    # line, not a TypeError (#357).
+                    if not isinstance(event_id, str):
+                        torn.append(number)
+                        continue
                     if event_id in seen:
                         duplicates.append(event_id)
                         continue
@@ -610,9 +712,9 @@ class PreservationStore:
             if not line.strip():
                 continue
             try:
-                payload = json.loads(line)
-            except json.JSONDecodeError as error:
-                raise ValueError(f"line {number} is not JSON: {error.msg}") from error
+                payload = json.loads(line, parse_constant=_reject_json_constant)
+            except ValueError as error:
+                raise ValueError(f"line {number} is not JSON: {error}") from error
             if not isinstance(payload, dict):
                 raise TypeError(f"line {number} is not a receipt")
             if payload.get("library_uuid") != library_uuid:
@@ -631,7 +733,11 @@ class PreservationStore:
             seen_keys.add(parsed.idempotency_key)
             staged.append(parsed)
         # Store-level pre-checks before the first append, so a refusal
-        # anywhere leaves the ledger untouched (review, 2026-12-27).
+        # anywhere leaves the ledger untouched (review, 2026-12-27). The
+        # predecessor and supersede checks run IN append order against
+        # the events visible at each position (#357): a receipt naming a
+        # later staged event is an ordering error the per-receipt append
+        # would reject mid-import, after earlier receipts had persisted.
         existing = self.read(library_uuid=library_uuid)
         store_ids = {r["event_id"] for r in existing.receipts}
         store_keys = {r["idempotency_key"] for r in existing.receipts}
@@ -644,11 +750,24 @@ class PreservationStore:
                 )
             store_ids.add(receipt.event_id)
             store_keys.add(receipt.idempotency_key)
-        known_events = set(store_ids)
+        known_events = {r["event_id"] for r in existing.receipts}
+        superseded = {
+            r["superseded_by"] for r in existing.receipts if r["superseded_by"]
+        }
         for receipt in staged:
             for predecessor in receipt.predecessors:
                 if predecessor not in known_events:
                     raise ValueError(f"missing predecessor event {predecessor!r}")
+            target = receipt.superseded_by
+            if target is not None:
+                if target == receipt.event_id:
+                    raise ValueError("an event cannot supersede itself")
+                if target not in known_events:
+                    raise ValueError(f"superseded event {target!r} does not exist")
+                if target in superseded:
+                    raise ValueError(f"event {target!r} is already superseded")
+                superseded.add(target)
+            known_events.add(receipt.event_id)
         digests = []
         for receipt in staged:
             digests.append(self.append(receipt, library_uuid=library_uuid))
@@ -670,6 +789,21 @@ def check_plan(receipt: EventReceipt, plan_digest: str) -> str | None:
     return None
 
 
+def _premis_characteristics(obj: dict[str, Any]) -> dict[str, Any]:
+    # Size is a fact of its own: an object without a digest still
+    # carries its byte count instead of dropping it (#357).
+    characteristics: dict[str, Any] = {}
+    if obj.get("digest"):
+        characteristics["fixity"] = {
+            "messageDigestAlgorithm": obj.get("algorithm"),
+            "messageDigest": obj.get("digest"),
+            "messageDigestOriginator": "cquarry preservation ledger",
+        }
+    if obj.get("size") is not None:
+        characteristics["size"] = obj.get("size")
+    return characteristics
+
+
 def to_premis_summary(payload: dict[str, Any]) -> dict[str, Any]:
     """A PREMIS-aligned view of one receipt (advisory, no conformance).
 
@@ -681,19 +815,8 @@ def to_premis_summary(payload: dict[str, Any]) -> dict[str, Any]:
         "premis": "aligned, not conformant",
         "objects": [
             {
-                "identifier": obj["object_id"],
-                "characteristics": (
-                    {
-                        "fixity": {
-                            "messageDigestAlgorithm": obj.get("algorithm"),
-                            "messageDigest": obj.get("digest"),
-                            "messageDigestOriginator": "cquarry preservation ledger",
-                        },
-                        "size": obj.get("size"),
-                    }
-                    if obj.get("digest")
-                    else {}
-                ),
+                "identifier": obj.get("object_id"),
+                "characteristics": _premis_characteristics(obj),
                 "storage": (
                     {"contentLocation": {"value": obj["storage_ref"]}}
                     if obj.get("storage_ref")
@@ -708,7 +831,9 @@ def to_premis_summary(payload: dict[str, Any]) -> dict[str, Any]:
             "outcome": payload.get("outcome"),
             "dateTime": payload.get("completed") or payload.get("started"),
         },
-        "agent": {"identifier": payload.get("tool", {}).get("name", "unknown")},
+        # A receipt whose tool block is None or missing still maps to the
+        # unknown agent instead of crashing the summary (#357).
+        "agent": {"identifier": (payload.get("tool") or {}).get("name", "unknown")},
     }
 
 
