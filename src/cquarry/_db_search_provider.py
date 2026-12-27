@@ -344,50 +344,23 @@ class _SearchProviderMixin:
     def get_virtual_libraries(self) -> dict[str, str]:
         """Return {name: search_expression} from Calibre preferences.
 
-        A corrupt or non-dict stored payload degrades to ``{}`` (the same
-        treatment ``_preferences`` and ``get_vl_ui_state`` apply); it used
-        to crash every read that touched virtual libraries.
+        A corrupt or non-dict stored payload degrades to ``{}``. Like every
+        preference read, the result is cached until :meth:`refresh`.
         """
-        if self._vl_cache is not None:
-            return self._vl_cache
-        cur = self.conn.cursor()
-        try:
-            cur.execute("SELECT val FROM preferences WHERE key = 'virtual_libraries'")
-            row = cur.fetchone()
-        except sqlite3.OperationalError as exc:
-            if not _is_schema_error(exc):
-                raise
-            row = None  # schema predates the table
-        decoded: Any = None
-        if row and isinstance(row["val"], str) and row["val"].strip():
-            try:
-                decoded = json.loads(row["val"])
-            except json.JSONDecodeError:
-                decoded = None
-        self._vl_cache = decoded if isinstance(decoded, dict) else {}
-        return self._vl_cache
+        return self._pref_dict("virtual_libraries")
+
+    def _pref_dict(self, key: str) -> dict[str, Any]:
+        value = self._preferences().get(key)
+        return value if isinstance(value, dict) else {}
 
     def get_saved_searches(self) -> dict[str, str]:
         """Return {name: search_expression} from Calibre preferences.
 
         Saved searches can reference other saved searches via ``search:"name"``
-        and are interpolated by the search engine with cycle detection.
+        and are interpolated by the search engine with cycle detection. The
+        result is cached until :meth:`refresh`.
         """
-        cur = self.conn.cursor()
-        try:
-            cur.execute("SELECT val FROM preferences WHERE key = 'saved_searches'")
-            row = cur.fetchone()
-        except sqlite3.OperationalError as exc:
-            if not _is_schema_error(exc):
-                raise
-            return {}  # schema predates the table
-        decoded: Any = None
-        if row and isinstance(row["val"], str) and row["val"].strip():
-            try:
-                decoded = json.loads(row["val"])
-            except json.JSONDecodeError:
-                decoded = None
-        return decoded if isinstance(decoded, dict) else {}
+        return dict(self._pref_dict("saved_searches"))
 
     def get_vl_ui_state(self) -> dict[str, Any]:
         """Return Calibre's virtual-library sidebar layout state.
@@ -400,29 +373,13 @@ class _SearchProviderMixin:
           ordering/sort metadata for the VL tabs).
         """
         out: dict[str, Any] = {"hidden": [], "order": {}}
-        cur = self.conn.cursor()
-
-        def _pref(key: str) -> Any:
-            try:
-                cur.execute("SELECT val FROM preferences WHERE key = ?", (key,))
-                row = cur.fetchone()
-            except sqlite3.OperationalError as exc:
-                if not _is_schema_error(exc):
-                    raise
-                return None
-            if not row:
-                return None
-            try:
-                return json.loads(row["val"])
-            except json.JSONDecodeError, TypeError:
-                return None
-
-        hidden = _pref("virt_libs_hidden")
+        prefs = self._preferences()
+        hidden = prefs.get("virt_libs_hidden")
         if isinstance(hidden, list):
             out["hidden"] = [str(h) for h in hidden]
-        order = _pref("virt_libs_order")
+        order = prefs.get("virt_libs_order")
         if isinstance(order, dict):
-            out["order"] = order
+            out["order"] = dict(order)
         elif isinstance(order, list):
             # Older Calibre builds stored a plain ordered list of names.
             out["order"] = {str(name): i for i, name in enumerate(order)}

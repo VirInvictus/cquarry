@@ -2783,7 +2783,7 @@ class _ReadSide1293(unittest.TestCase):
         con.commit()
 
 
-class TestCatalogueReadRegressions(_ReadSide1293):
+class TestHydrationReadRegressions(_ReadSide1293):
     def _update(self, statement, params=()):
         with contextlib.closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.execute(statement, params)
@@ -3781,3 +3781,17 @@ class TestBackupPathIndexSymlinks(unittest.TestCase):
         os.symlink(real, os.path.join(opf_dir, "metadata.opf"))
         with CalibreDB(self.db_path) as db:
             self.assertEqual(db.backup_path_index(), {})
+
+
+class TestListBooksIterableIds(unittest.TestCase):
+    def test_any_iterable_of_ids_works(self):
+        from cquarry.write import WritableCalibreDB, create_library
+
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        path = create_library(os.path.join(root, "lib"))
+        with WritableCalibreDB(path) as wdb:
+            ids = [wdb.add_book(f"Book {n}", ["A"]) for n in range(3)]
+        with CalibreDB(path) as db:
+            rows = db.list_books(sort="ids", ids=iter([ids[2], ids[0]]))
+            self.assertEqual([row["id"] for row in rows], [ids[2], ids[0]])
+            self.assertEqual(len(db.list_books(ids={ids[1]})), 1)

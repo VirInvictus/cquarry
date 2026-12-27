@@ -49,10 +49,10 @@ for release history.
   `refresh()` after an external write or its caches contradict each other (and the database).
   New caches must be added to `_init_caches()` so `refresh()` covers them
   (`get_custom_columns`'s schema mapping joined them in 1.29.3, issue #21).
-- **Custom-series lookup.** Check for an actual matching column before   resolving a derived
-  `_index` suffix. Cache the derived result under the   base series label and read the index
-  from the link table's `extra` value.   Schemas without `extra` return `None`. The link-map
-  reader fetches per-value   URLs from storage. Preserve the deprecated book-keyed helper's
+- **Custom-series lookup.** Check for an actual matching column before resolving a derived
+  `_index` suffix. Cache the derived result under the base series label and read the index
+  from the link table's `extra` value. Schemas without `extra` return `None`. The link-map
+  reader fetches per-value URLs from storage. Preserve the deprecated book-keyed helper's
   shape.
 - **Read-side O(1) paths (1.29.3, issue #21).** `get_categories` reads identifiers off the
   hydrated rows (no per-book `get_identifiers` probes); `export_rows` resolves its column list
@@ -127,7 +127,7 @@ for release history.
   roll back even after successful plan collection. Eager filesystem verbs stay outside the
   preview, and uncheckpointed WAL frames prevent a snapshot that would omit committed edits.
   Since 2.19.3 (issue #253, extended 2.19.4) the previewed verbs carry the same read-only disk
-  preflights the live verbs apply -- an occupied repair destination, a missing source
+  preflights the live verbs apply: an occupied repair destination, a missing source
   directory, a symlinked `.caltrash/b`, an empty merge source, and an untracked file occupying
   a format path refuse at plan time, so a plan never describes work the apply would refuse;
   new previewed verbs get this for free only if their refusals run in the verb body, not
@@ -163,7 +163,7 @@ for release history.
   repair tables because v28's UNIQUE makes case-variant duplicates unreachable through real
   writes.
 - **`set_format` (1.17).** Sanctioned remove+add of one `data` row in a single transaction
-  (the identical row (same format, name, and size) writes NO row and returns False -- but
+  (the identical row (same format, name, and size) writes NO row and returns False, but
   since 1.29.8 (issue #29) that path still queues FTS re-extraction + pages rescan and touches
   the book, because two distinct files can share a byte length and the caller may have swapped
   same-size bytes on disk; only the row write is skipped behind the False return); the file
@@ -179,7 +179,7 @@ for release history.
   preserved beside the book as `<stem>.collision-<n>.<ext>` instead of being silently
   overwritten by the rename (case-only renames rename in place), update
   `books.path`/`data.name` in-transaction, and apply the fs half (dir rename, file renames,
-  emptied-parent removal) only after the commit -- inside a batch deferred via the
+  emptied-parent removal) only after the commit; inside a batch deferred via the
   `_pending_post_commit` FIFO to the outermost commit, for a bare setter flushed right after
   its own commit (1.20.1: a failed commit leaves rows and files in agreement, and never leaves
   its fs op queued), dropped on rollback. Occupied target dirs are refused, never removed (see
@@ -203,10 +203,10 @@ for release history.
   Directory moves require a filesystem rename. A move across filesystem
   boundaries raises and preserves the source. Original-format copies
   reserve both the base and original formats until the queue flushes.
-- **Entity-wide mutations.** Move or deduplicate referencing links before   deleting the
-  source row. Entity merges preserve the destination's link URL   and fill it from the source
-  only when the destination URL is empty. Path   relayout for a first-author change follows
-  the same rollback boundary as   the individual author setter.
+- **Entity-wide mutations.** Move or deduplicate referencing links before deleting the
+  source row. Entity merges preserve the destination's link URL and fill it from the source
+  only when the destination URL is empty. Path relayout for a first-author change follows
+  the same rollback boundary as the individual author setter.
 - **Scoped entity renames (2.0.0).** A partial scope relinks selected books
   and preserves the original row. A partial series merge appends to the target
   series using its existing maximum index. Omit `restrict_to_book_ids` for
@@ -226,7 +226,7 @@ for release history.
   display-normalize incoming pipes to commas before resolution (upstream's authors-only write
   adapter; the other verbs deliberately do NOT normalize so a stored piped spelling still
   targets the piped row), and the layout builders (`_first_author_name`) show the display
-  form, so directories and format stems read `Leckie, Ann/...` for piped-stored authors too --
+  form, so directories and format stems read `Leckie, Ann/...` for piped-stored authors too;
   pre-1.27 underscore directories converge on each book's next write, no bulk migration. Reuse
   keeps the row's sort; a raw comma match wins over a piped variant and the orphaned piped row
   then falls to the standard prune. The creation flip's assembly is upstream's exact shape
@@ -245,11 +245,11 @@ for release history.
 - **Case-different writes re-case the shared row (1.28; issue #6).** The name-taking state
   setters (`set_authors`, `set_series`, `set_publisher`, `add_tag`, and the text-family
   Pattern-A custom-column writers) match a NOCASE hit that differs only by case and REWRITE
-  the row's name to the requested spelling -- upstream's `change_case` under `set_field`'s
+  the row's name to the requested spelling, upstream's `change_case` under `set_field`'s
   `allow_case_change=True` default (the spec's old §5.12 claimed upstream defaulted False; it
   had read the legacy API's wrapper). Every book linked to the renamed row is touched +
   queued; authors also leave the row's `sort` untouched (upstream's `change_case` writes only
-  the name column -- its asort_map recompute is session memory that reverts on reopen -- so
+  the name column; its asort_map recompute is session memory that reverts on reopen, so
   hand-tuned sorts survive; `set_author_sort_name` stays the re-keying verb), update each
   linked book's `author_sort` only when it matched modulo case (upstream's strcmp rule), and
   re-lay paths. `add_tag` used to INSERT a duplicate case-variant row instead (the only
@@ -265,17 +265,17 @@ for release history.
   (issue #19) the resolver under every name-taking setter is exact-spelling-first with the
   NOCASE fallback second (the old NOCASE-only probe picked a lower-id case variant and the
   re-case UPDATE then collided with the exact spelling's own row on binary-UNIQUE tables), and
-  the author re-case UPDATE stores the PIPED create shape -- it wrote the raw comma, breaking
+  the author re-case UPDATE stores the PIPED create shape; it wrote the raw comma, breaking
   the serialization invariant the INSERT path and upstream's AuthorsTable write keep.
-- **Link and sort writes.** The per-author setter recomputes book sort via   each book's
-  ordered authors when requested. Link URL writes target the   entity value table and dirty
+- **Link and sort writes.** The per-author setter recomputes book sort via each book's
+  ordered authors when requested. Link URL writes target the entity value table and dirty
   every linked book when the value changes.
 - **Blob writers (1.25; 1.26 shapes).** `set_plugin_data` / `set_conversion_options` /
   `set_book_storage` store payloads over the three sidecar-shaped tables (plugin metrics,
   conversion recipes, viewer localStorage): upstream's json.dumps serialization (EVERY payload
   since 1.26; the 1.25 str-verbatim shortcut stored strings upstream's json.loads reader
   cannot decode) / upstream's deterministic protocol-2 BINSTRING frame around the caller's
-  payload (`b'\x80\x02T'` + LE length + payload + `b'.'` -- written as plain bytes, no pickle
+  payload (`b'\x80\x02T'` + LE length + payload + `b'.'`, written as plain bytes, no pickle
   module, and required for Calibre's unpickling reader to see the row at all) / the bare
   str->str JSON map in the data column (the timestamp lives in its own column; validated like
   upstream's rule, newest-timestamp-wins) respectively, `None` deletes, none of them queue OPF
@@ -286,8 +286,8 @@ for release history.
   conversion-option carriage rides `set_conversion_options` (unwrapped from the source's
   stored frame, re-framed by the writer); plugin data is not copied, matching upstream's
   copy_one_book.
-- **Cross-library copy.** Read the source through its public read handle and   use the
-  destination writer for all mutations. Source values take precedence   over defaults, and
+- **Cross-library copy.** Read the source through its public read handle and use the
+  destination writer for all mutations. Source values take precedence over defaults, and
   custom columns match by label and storage type.
 - **Data-directory (extra-files) verbs (1.25; hardened 2.3.0).**
   `list_data_files`/`get_data_file`/`copy_data_file_to` read the book's `data/` dir;
@@ -298,16 +298,16 @@ for release history.
   atomically through a temp file.
 - **`set_pages` (1.25).** The page-count row writer (upstream `set_pages`): one
   `books_pages_link` row per book (the book column is the table's PRIMARY KEY, so an existing
-  row replaces), `needs_scan` lands 0 -- a recorded value is what the pending rescan waited
+  row replaces), `needs_scan` lands 0: a recorded value is what the pending rescan waited
   for. The read-side `#pages` custom-column fallback is untouched; pages writes are
   native-table only.
 - **Passthrough sort setters (1.19).** `set_author_sort`/`set_title_sort` store verbatim
   corrections (empty raises); `set_timestamp` normalizes like `set_pubdate`. A later
-  `set_authors`/`update_title`/author rename RECOMPUTES over the override by design -- the
+  `set_authors`/`update_title`/author rename RECOMPUTES over the override by design; the
   passthrough is for hand-tuned corrections, not a lock.
 - **Cover management (1.19; cover.jpg-only 1.28.3, issue #10).** `set_cover(book_id, data)`
   keeps the add_book sniff-or-raise rule (unparseable image raises, it is not transcoded) and
-  writes the file ALWAYS as `cover.jpg` -- upstream reads only `COVER_FILE_NAME`, and a
+  writes the file ALWAYS as `cover.jpg`; upstream reads only `COVER_FILE_NAME`, and a
   written `cover.png` was invisible in the GUI/devices/every cover query; PNG source data
   lands verbatim inside `cover.jpg` (upstream's own `no_processing` shape; its default path
   re-encodes via PIL, the recorded spec §5 deviation), and any stale `cover.png` is swept so
@@ -334,22 +334,22 @@ for release history.
   accepted, <= 0 expires all). Pure filesystem verbs: trashed rows are already gone, so
   nothing here touches the database.
 - **Restore from trash.** Read and stage the source before installing files.
-  `move_book_from_trash()` refuses symlinks and junctions throughout the book   trash tree.
-  Keep the trash entry available until the catalogue commit and   file installation succeed.
+  `move_book_from_trash()` refuses symlinks and junctions throughout the book trash tree.
+  Keep the trash entry available until the catalogue commit and file installation succeed.
 - **Custom-column schema management (1.20).** `create_custom_column(label, name, datatype, *,
   is_multiple, editable, display)` mirrors upstream's DDL (storage patterns per the writer's
   Pattern A/B split, fkc triggers, the series extra column, the tag_browser views including
   the filtered_ one; label rules are upstream's lowercase word chars; since 2.11.0 (issue
   #146) a label ending in `_index` is refused outright with upstream's exact message, Calibre
   9.21's reserved-suffix guard (4bad6a3151; the suffix is a series column's `#<label>_index`
-  index location and a column under one can leave the library unable to reopen) -- the former
+  index location and a column under one can leave the library unable to reopen); the former
   `strict` opt-in flag is removed, and pre-existing such columns still read; note the rebuild
   verbs: `clone_library()`/`restore_database()` recreate column schema through this creator,
   so they refuse the same way for a library holding a live legacy `_index` column (upstream
-  9.21's restore path is identical) -- heal the source first). Column numbers allocate past
+  9.21's restore path is identical); heal the source first). Column numbers allocate past
   the highest row id AND storage-table number so a new column never collides with a
   purge-pending flag-deleted column's tables. `delete_custom_column(label)` only sets
-  mark_for_delete=1 -- the physical purge is Calibre's next-startup job, and the flagged
+  mark_for_delete=1; the physical purge is Calibre's next-startup job, and the flagged
   column stays listed and functional until then (the reader's documented faithfulness).
   Created columns work end to end immediately; long-lived readers need refresh().
   `set_custom_column_metadata(label, *, name, editable, display)` (1.24) edits an existing
@@ -366,10 +366,10 @@ for release history.
   `remove_book` clears the doomed book's entries alongside
   `metadata_dirtied`/`annotations_dirtied` (1.20.1). The sidecar is attached as `fts_db`
   BEFORE the transaction opens (`_ensure_fts_attached`; every batch-opening verb that queues
-  -- set_format, add_format, remove_format, save/restore_original_format, add_book,
-  remove_book -- attaches first, 1.20.1 closed the save_original_format gap) and the queue
+  (set_format, add_format, remove_format, save/restore_original_format, add_book,
+  remove_book) attaches first, 1.20.1 closed the save_original_format gap) and the queue
   writes roll back with the batch; a missing/unattachable sidecar degrades only the EXTRACTION
-  queue to a no-op -- since 1.29.2 (issue #14) `_mark_fts_dirty` flips
+  queue to a no-op. Since 1.29.2 (issue #14) `_mark_fts_dirty` flips
   `books_pages_link.needs_scan` BEFORE the sidecar gate, because page scanning is independent
   of the content index (remove_format always queued its rescan; the rescan used to silently
   vanish in sidecar-less libraries). (Pre-3.21.0 SQLite builds forbid ATTACH inside a
@@ -380,9 +380,9 @@ for release history.
   (upstream `dirty_book`/`dirty_existing`/`remove_dirty`/`clear_all_dirty`); upstream
   `fts_unindex`'s index-row deletion is process-bound by the same tokenizer fact, and stays
   Calibre's job.
-- **Add preflight.** An occupied destination directory is a refusal in both   live writes and
-  previews. Compare candidate duplicate seeds by format,   size, and file bytes before
-  changing the catalogue. Track directories the   writer actually creates for compensation.
+- **Add preflight.** An occupied destination directory is a refusal in both live writes and
+  previews. Compare candidate duplicate seeds by format, size, and file bytes before
+  changing the catalogue. Track directories the writer actually creates for compensation.
 - **Pubdate is TEXT.** `set_pubdate` stores `datetime.isoformat(' ')` in UTC (naive = UTC);
   `None` means the `0101-01-01 00:00:00+00:00` undefined-date sentinel. Never write unix
   integers to date columns.
@@ -445,13 +445,13 @@ for release history.
 - **Composite reads.** `_composite_row()` serves two books singly, then
   hydrates the library once. A dossier lends its fetched row through
   `_composite_seed()`, so building one does not hydrate the library.
-- **Entity notes.** The `.calnotes/notes.db` reader uses plain tables.   `cquarry.writenotes`
-  delegates indexing and writes to `calibre-debug` for   Calibre's FTS tokenizer. Snapshot and
-  restore trees must be free of   symlinks and junctions. Stage the restored tree before
-  moving the live   sidecar, retain the snapshot after a verification mismatch, and validate
+- **Entity notes.** The `.calnotes/notes.db` reader uses plain tables. `cquarry.writenotes`
+  delegates indexing and writes to `calibre-debug` for Calibre's FTS tokenizer. Snapshot and
+  restore trees must be free of symlinks and junctions. Stage the restored tree before
+  moving the live sidecar, retain the snapshot after a verification mismatch, and validate
   resource paths before delegating GC.
-- **Full-text sidecar.** Read the plain `books_text` table in   `full-text-search.db`. FTS5
-  index tables require Calibre's tokenizer.   `refresh()` drops this connection and snapshot
+- **Full-text sidecar.** Read the plain `books_text` table in `full-text-search.db`. FTS5
+  index tables require Calibre's tokenizer. `refresh()` drops this connection and snapshot
   with the catalogue caches.
 - **`get_book_dossier()` composes, it does not re-query.** Its pieces are the existing
   single-purpose APIs (`get_book`, `get_formats`, `get_cover_path` with defaults, `field()`
@@ -461,7 +461,7 @@ for release history.
   from `get_custom_columns()`'s display-name entries; the label comes from the VALUE's `label`
   field, not the dict key.
 - **`integrity`/`analytics` are pure over the cache.** They take a `CalibreDB`, never a path;
-  no SQL of their own -- since 1.30.0 (issue #31) the disk predicates ride the cached rows'
+  no SQL of their own; since 1.30.0 (issue #31) the disk predicates ride the cached rows'
   `books.path` + the sanctioned bulk helpers (`format_path_index`'s one query; cover paths
   joined in Python from the rows, `get_image_size` for the sniff). Frontends render; these
   modules only derive. Don't add a fourth copy of a predicate in a consumer; promote it here.
@@ -470,7 +470,7 @@ for release history.
   duplicate screening (ISBN rule, then normalized title + folded first author); the file half
   stays in the frontend (embedded metadata readers are bindery-cli/CQ territory, not this
   library). `CalibreDB.export_rows()` yields one flat dict per book with custom columns as
-  `#label` keys -- consumers must not re-add inline export SQL for what it already covers.
+  `#label` keys; consumers must not re-add inline export SQL for what it already covers.
   `integrity.find_identifierless()` joins the predicate family.
 - **Calibre schema facts.** `books_authors_link` is N:M with `UNIQUE(book, author)`. The
   publisher and series links are 1:N with `UNIQUE(book)`. Annotation FTS5 queries use
@@ -493,7 +493,7 @@ for release history.
   callers are unchanged; the id-set twin's sep landed in 2.12.1 after the downstream cascade
   caught the miss). `set_preference()` validates both keys; `hierarchy_components()` is the
   shared level splitter.
-- **The `@category:` lexer span is verified upstream parity (2.19.2, issue #249 -- do not
+- **The `@category:` lexer span is verified upstream parity (2.19.2, issue #249; do not
   re-file).** `_TOKEN_RE`'s `@.+?:[^")\s]+` token copies upstream `search_query_parser.py:194`
   verbatim, and upstream mangles `@foo title:bar` (one token spanning to the next colon) and
   rejects `@foo (title:bar)` exactly like cquarry; the observed 2026-12-22 audit claims were
@@ -506,6 +506,26 @@ for release history.
   `_evaluate_reference` screens the body's REGEXP operands exactly like the compile walk's
   `_validate`, so a catastrophic regex planted in a saved search or virtual library is refused
   from a screened entry point while a quoted literal that merely looks like a pattern
-  (`title:"(a|b)+"`) still evaluates -- the operand-scoped shape keeps compile and evaluate in
+  (`title:"(a|b)+"`) still evaluates; the operand-scoped shape keeps compile and evaluate in
   agreement (a raw body-text scan would refuse regex-free bodies; the 2.19.2 review caught
   exactly that).
+- **Virtual-library plans (2.22.0).** `_read_view()` reads through the caller's open
+  transaction when there is one, so inspection inside `dry_run()` or a batch sees uncommitted
+  rows. Renames edit the parsed source spans of real `vl:` operands and leave the rest of the expression as written;
+  a reference reached through a grouped search is refused instead of guessed.
+  `apply_virtual_library_plan()` rebuilds the plan under the write lock and refuses any
+  difference from the preview. An import that reuses a renamed or deleted name is a new
+  library, and layout entries follow the names that survive (2.23.3, issue #319).
+- **Catalogue evidence (2.23.0).** `_consistent_read()` holds one read transaction for all of
+  `metadata.db`. The notes and FTS sidecars are separate databases with their own snapshots,
+  so a capture never claims they are simultaneous. Digests cover logical values, never row
+  IDs or storage order, and version 1 digests must stay stable for unchanged data. Report
+  storage that should exist and does not as `unavailable.<field>`. A composite column needs no
+  storage (2.23.3, issue #321).
+- **OPF contributors (2.23.0).** Parsed `OPFContributor` rows render back with their exact
+  attribute spellings and namespaces. Rows built in code with empty `attributes` get the
+  standard ones, and disagreement between the two raises (2.23.3, issue #320). Mapping
+  contributors to authors is always an explicit selection.
+- **Preference reads (2.23.4, issue #338).** Every `CalibreDB` preference reader goes through
+  `_preferences()`, so one query fills one cache and `refresh()` clears it. Validate the shape
+  at the reader: a corrupt payload degrades to that reader's empty value.

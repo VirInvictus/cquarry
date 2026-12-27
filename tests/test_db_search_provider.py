@@ -1341,3 +1341,39 @@ class TestCompositeQueryBudget(unittest.TestCase):
                     )
             self.assertEqual(single.call_count, len(ids))
             bulk.assert_not_called()
+
+
+class TestSharedPreferenceReads(unittest.TestCase):
+    """Issue #338: the named readers share one cached preferences read."""
+
+    def test_one_query_serves_every_reader(self):
+        from cquarry.write import create_library
+
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        path = create_library(os.path.join(root, "lib"))
+        with WritableCalibreDB(path) as wdb:
+            wdb.set_preference("virtual_libraries", {"One": "title:a"})
+            wdb.set_preference("saved_searches", {"Two": "title:b"})
+            wdb.conn.execute(
+                "INSERT INTO preferences (key, val) VALUES ('virt_libs_order', ?)",
+                ('{"One": 0}',),
+            )
+            wdb.conn.commit()
+        with CalibreDB(path) as db:
+            statements = []
+            db.conn.set_trace_callback(statements.append)
+            for _ in range(2):
+                self.assertEqual(db.get_virtual_libraries(), {"One": "title:a"})
+                self.assertEqual(db.get_saved_searches(), {"Two": "title:b"})
+                self.assertEqual(
+                    db.get_vl_ui_state(), {"hidden": [], "order": {"One": 0}}
+                )
+            db.conn.set_trace_callback(None)
+            self.assertEqual(len(statements), 1, statements)
+            db.get_saved_searches().clear()
+            self.assertEqual(db.get_saved_searches(), {"Two": "title:b"})
+            self.assertEqual(db.get_virtual_libraries(), {"One": "title:a"})
+            with WritableCalibreDB(path) as wdb:
+                wdb.set_preference("saved_searches", {"Three": "title:c"})
+            db.refresh()
+            self.assertEqual(db.get_saved_searches(), {"Three": "title:c"})

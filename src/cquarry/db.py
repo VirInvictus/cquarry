@@ -132,7 +132,6 @@ class CalibreDB(
 
     def _init_caches(self) -> None:
         """(Re)initialize every lazy cache; __init__ and refresh() share it."""
-        self._vl_cache: dict[str, str] | None = None
         self._vl_for_books_cache: dict[int, tuple[str, ...]] | None = None
         self._books_cache: list[dict[str, Any]] | None = None
         self._all_ids_cache: set[int] | None = None

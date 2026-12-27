@@ -124,7 +124,9 @@ class _Batch3Fixture(unittest.TestCase):
                 (3, "Book One", "Book One", "alice", "Alice/Book One (3)"),
             ],
         )
-        conn.execute("INSERT INTO authors VALUES (1, 'Alice', 'alice')")
+        conn.execute(
+            "INSERT INTO authors (id, name, sort) VALUES (1, 'Alice', 'alice')"
+        )
         conn.executemany(
             "INSERT INTO books_authors_link (book, author) VALUES (?, 1)",
             [(1,), (2,), (3,)],
@@ -344,7 +346,9 @@ class TestBatchSavepointSemantics(_Batch3Fixture):
 
     def test_noop_setter_release_then_write_commits(self):
         conn = sqlite3.connect(self.db_path)
-        conn.execute("INSERT INTO publishers VALUES (1, 'Same', 'Same')")
+        conn.execute(
+            "INSERT INTO publishers (id, name, sort) VALUES (1, 'Same', 'Same')"
+        )
         conn.execute("INSERT INTO books_publishers_link VALUES (1, 1, 1)")
         conn.commit()
         conn.close()

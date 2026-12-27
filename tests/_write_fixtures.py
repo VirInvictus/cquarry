@@ -59,7 +59,7 @@ CREATE TABLE books (
     sort TEXT COLLATE NOCASE, author_sort TEXT COLLATE NOCASE,
     timestamp TEXT, pubdate TEXT, series_index REAL NOT NULL DEFAULT 1,
     has_cover INTEGER DEFAULT 0, uuid TEXT, path TEXT NOT NULL DEFAULT '',
-    last_modified TEXT
+    last_modified TIMESTAMP NOT NULL DEFAULT '2000-01-01 00:00:00+00:00'
 );
 CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE NOT NULL UNIQUE, sort TEXT COLLATE NOCASE, link TEXT NOT NULL DEFAULT '');
 CREATE TABLE books_authors_link (id INTEGER PRIMARY KEY, book INTEGER NOT NULL, author INTEGER NOT NULL, UNIQUE(book, author));
@@ -85,7 +85,7 @@ CREATE TABLE custom_columns (
 );
 CREATE TABLE custom_column_1 (id INTEGER PRIMARY KEY, value TEXT NOT NULL COLLATE NOCASE UNIQUE, link TEXT NOT NULL DEFAULT '');
 CREATE TABLE books_custom_column_1_link (book INTEGER NOT NULL, value INTEGER NOT NULL, UNIQUE(book, value));
-CREATE TABLE custom_column_2 (id INTEGER PRIMARY KEY, book INTEGER, value BOOL NOT NULL);
+CREATE TABLE custom_column_2 (id INTEGER PRIMARY KEY, book INTEGER NOT NULL, value BOOL NOT NULL, UNIQUE(book));
 CREATE TABLE custom_column_3 (id INTEGER PRIMARY KEY, value TEXT NOT NULL COLLATE NOCASE UNIQUE, link TEXT NOT NULL DEFAULT '');
 CREATE TABLE books_custom_column_3_link (book INTEGER NOT NULL, value INTEGER NOT NULL, UNIQUE(book, value));
 CREATE TABLE metadata_dirtied (id INTEGER PRIMARY KEY, book INTEGER NOT NULL UNIQUE);
@@ -194,7 +194,7 @@ CREATE TABLE books_pages_link (
     book INTEGER PRIMARY KEY,
     pages INTEGER DEFAULT 0 NOT NULL,
     algorithm INTEGER DEFAULT 0 NOT NULL,
-    format TEXT DEFAULT '' NOT NULL,
+    format TEXT COLLATE NOCASE DEFAULT '' NOT NULL,
     format_size INTEGER DEFAULT 0 NOT NULL,
     timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     needs_scan INTEGER NOT NULL DEFAULT 0 CHECK(needs_scan IN (0, 1))
@@ -209,7 +209,7 @@ BEGIN
 END;
 CREATE TRIGGER books_pages_link_create_trigger AFTER INSERT ON books FOR EACH ROW
 BEGIN
-    INSERT INTO books_pages_link(book) VALUES (NEW.id);
+    INSERT OR IGNORE INTO books_pages_link(book) VALUES (NEW.id);
 END;
 """
 )
@@ -285,31 +285,32 @@ CREATE TABLE books (
     sort TEXT COLLATE NOCASE, author_sort TEXT COLLATE NOCASE,
     timestamp TEXT, pubdate TEXT, series_index REAL NOT NULL DEFAULT 1,
     has_cover INTEGER DEFAULT 0, uuid TEXT, path TEXT NOT NULL DEFAULT '',
-    last_modified TEXT
+    last_modified TIMESTAMP NOT NULL DEFAULT '2000-01-01 00:00:00+00:00'
 );
-CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE NOT NULL UNIQUE, sort TEXT COLLATE NOCASE);
+CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE NOT NULL UNIQUE, sort TEXT COLLATE NOCASE, link TEXT NOT NULL DEFAULT '');
 CREATE TABLE books_authors_link (id INTEGER PRIMARY KEY, book INTEGER NOT NULL, author INTEGER NOT NULL, UNIQUE(book, author));
-CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE NOT NULL UNIQUE);
+CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE NOT NULL UNIQUE, link TEXT NOT NULL DEFAULT '');
 CREATE TABLE books_tags_link (id INTEGER PRIMARY KEY, book INTEGER NOT NULL, tag INTEGER NOT NULL, UNIQUE(book, tag));
-CREATE TABLE publishers (id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE NOT NULL UNIQUE, sort TEXT COLLATE NOCASE);
+CREATE TABLE publishers (id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE NOT NULL UNIQUE, sort TEXT COLLATE NOCASE, link TEXT NOT NULL DEFAULT '');
 CREATE TABLE books_publishers_link (id INTEGER PRIMARY KEY, book INTEGER NOT NULL, publisher INTEGER NOT NULL, UNIQUE(book));
-CREATE TABLE series (id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE NOT NULL UNIQUE, sort TEXT COLLATE NOCASE);
+CREATE TABLE series (id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE NOT NULL UNIQUE, sort TEXT COLLATE NOCASE, link TEXT NOT NULL DEFAULT '');
 CREATE TABLE books_series_link (id INTEGER PRIMARY KEY, book INTEGER NOT NULL, series INTEGER NOT NULL, UNIQUE(book));
-CREATE TABLE ratings (id INTEGER PRIMARY KEY, rating INTEGER NOT NULL UNIQUE CHECK(rating BETWEEN 0 AND 10));
+CREATE TABLE ratings (id INTEGER PRIMARY KEY, rating INTEGER NOT NULL UNIQUE CHECK(rating BETWEEN 0 AND 10), link TEXT NOT NULL DEFAULT '');
 CREATE TABLE books_ratings_link (id INTEGER PRIMARY KEY, book INTEGER NOT NULL, rating INTEGER NOT NULL, UNIQUE(book, rating));
-CREATE TABLE languages (id INTEGER PRIMARY KEY, lang_code TEXT COLLATE NOCASE NOT NULL UNIQUE);
+CREATE TABLE languages (id INTEGER PRIMARY KEY, lang_code TEXT COLLATE NOCASE NOT NULL UNIQUE, link TEXT NOT NULL DEFAULT '');
 CREATE TABLE books_languages_link (id INTEGER PRIMARY KEY, book INTEGER NOT NULL, lang_code INTEGER NOT NULL, item_order INTEGER NOT NULL DEFAULT 0, UNIQUE(book, lang_code));
 CREATE TABLE custom_columns (
     id INTEGER PRIMARY KEY, label TEXT NOT NULL UNIQUE, name TEXT NOT NULL, datatype TEXT NOT NULL,
     mark_for_delete BOOL NOT NULL DEFAULT 0, editable BOOL NOT NULL DEFAULT 1,
     display TEXT NOT NULL DEFAULT '{}', is_multiple BOOL NOT NULL DEFAULT 0,
-    normalized BOOL NOT NULL DEFAULT 0
+    normalized BOOL NOT NULL
 );
 CREATE TABLE metadata_dirtied (id INTEGER PRIMARY KEY,
     book INTEGER NOT NULL, UNIQUE(book));
 CREATE TABLE data (id INTEGER PRIMARY KEY, book INTEGER NOT NULL,
     format TEXT COLLATE NOCASE NOT NULL, uncompressed_size INTEGER NOT NULL, name TEXT NOT NULL,
     UNIQUE(book, format));
+CREATE TABLE comments (id INTEGER PRIMARY KEY, book INTEGER NOT NULL UNIQUE, text TEXT NOT NULL);
 CREATE TRIGGER books_delete_trg AFTER DELETE ON books
 BEGIN
     DELETE FROM books_authors_link WHERE book = OLD.id;
@@ -319,5 +320,73 @@ BEGIN
     DELETE FROM books_ratings_link WHERE book = OLD.id;
     DELETE FROM books_languages_link WHERE book = OLD.id;
     DELETE FROM data WHERE book = OLD.id;
+    DELETE FROM comments WHERE book = OLD.id;
+    DELETE FROM metadata_dirtied WHERE book = OLD.id;
+END;
+CREATE TRIGGER fkc_insert_books_authors_link BEFORE INSERT ON books_authors_link
+WHEN NOT EXISTS (SELECT id FROM books WHERE id = NEW.book)
+    OR NOT EXISTS (SELECT id FROM authors WHERE id = NEW.author)
+BEGIN
+    SELECT RAISE(ABORT, 'Invalid catalogue reference');
+END;
+CREATE TRIGGER fkc_delete_on_authors BEFORE DELETE ON authors
+WHEN EXISTS (SELECT id FROM books_authors_link WHERE author = OLD.id)
+BEGIN
+    SELECT RAISE(ABORT, 'Invalid catalogue reference');
+END;
+CREATE TRIGGER fkc_insert_books_tags_link BEFORE INSERT ON books_tags_link
+WHEN NOT EXISTS (SELECT id FROM books WHERE id = NEW.book)
+    OR NOT EXISTS (SELECT id FROM tags WHERE id = NEW.tag)
+BEGIN
+    SELECT RAISE(ABORT, 'Invalid catalogue reference');
+END;
+CREATE TRIGGER fkc_delete_on_tags BEFORE DELETE ON tags
+WHEN EXISTS (SELECT id FROM books_tags_link WHERE tag = OLD.id)
+BEGIN
+    SELECT RAISE(ABORT, 'Invalid catalogue reference');
+END;
+CREATE TRIGGER fkc_insert_books_series_link BEFORE INSERT ON books_series_link
+WHEN NOT EXISTS (SELECT id FROM books WHERE id = NEW.book)
+    OR NOT EXISTS (SELECT id FROM series WHERE id = NEW.series)
+BEGIN
+    SELECT RAISE(ABORT, 'Invalid catalogue reference');
+END;
+CREATE TRIGGER fkc_delete_on_series BEFORE DELETE ON series
+WHEN EXISTS (SELECT id FROM books_series_link WHERE series = OLD.id)
+BEGIN
+    SELECT RAISE(ABORT, 'Invalid catalogue reference');
+END;
+CREATE TRIGGER fkc_insert_books_publishers_link BEFORE INSERT ON books_publishers_link
+WHEN NOT EXISTS (SELECT id FROM books WHERE id = NEW.book)
+    OR NOT EXISTS (SELECT id FROM publishers WHERE id = NEW.publisher)
+BEGIN
+    SELECT RAISE(ABORT, 'Invalid catalogue reference');
+END;
+CREATE TRIGGER fkc_delete_on_publishers BEFORE DELETE ON publishers
+WHEN EXISTS (SELECT id FROM books_publishers_link WHERE publisher = OLD.id)
+BEGIN
+    SELECT RAISE(ABORT, 'Invalid catalogue reference');
+END;
+CREATE TRIGGER fkc_insert_books_ratings_link BEFORE INSERT ON books_ratings_link
+WHEN NOT EXISTS (SELECT id FROM books WHERE id = NEW.book)
+    OR NOT EXISTS (SELECT id FROM ratings WHERE id = NEW.rating)
+BEGIN
+    SELECT RAISE(ABORT, 'Invalid catalogue reference');
+END;
+CREATE TRIGGER fkc_delete_on_ratings BEFORE DELETE ON ratings
+WHEN EXISTS (SELECT id FROM books_ratings_link WHERE rating = OLD.id)
+BEGIN
+    SELECT RAISE(ABORT, 'Invalid catalogue reference');
+END;
+CREATE TRIGGER fkc_insert_books_languages_link BEFORE INSERT ON books_languages_link
+WHEN NOT EXISTS (SELECT id FROM books WHERE id = NEW.book)
+    OR NOT EXISTS (SELECT id FROM languages WHERE id = NEW.lang_code)
+BEGIN
+    SELECT RAISE(ABORT, 'Invalid catalogue reference');
+END;
+CREATE TRIGGER fkc_delete_on_languages BEFORE DELETE ON languages
+WHEN EXISTS (SELECT id FROM books_languages_link WHERE lang_code = OLD.id)
+BEGIN
+    SELECT RAISE(ABORT, 'Invalid catalogue reference');
 END;
 """
