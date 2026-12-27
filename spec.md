@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 3.2.0
+**Version:** 3.3.0
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -758,6 +758,31 @@ keeps a SHA-256 witness so the literal bytes stay checkable. Stored note HTML is
 rebuilt from a tag allowlist: event handlers, script/style content, remote resources,
 and link targets never survive; `calres://` attachments inline only as bounded
 `data:` URIs, and everything dropped is named in the export's coverage (#311).
+
+### 3.19 Crash-durable write recovery (`_write_recovery.py` + `recovery.py`, cquarry ≥ 3.3)
+
+Format swaps and `update_path()` repairs record a fsynced intent in `<library>/.cquarry-journal/`
+before any destructive step: transaction id, library UUID, exact old/new paths -- with
+SHA-256 digests for swaps and row-state classification for repairs, whose renames
+never mutate content -- plus a durable committed marker written only after SQLite
+confirms the rows. Recovery is explicit (`WritableCalibreDB.recovery_status()` /
+`recover_interrupted()`): classification compares the record with the real files and
+the committed rows -- `books.path` witnesses a repair, the `data` row size witnesses a
+swap, so the crash window between the commit and the durable marker cannot misclassify
+-- and answers `converged_before`, `converged_after`, or `held`; held records --
+external edits, unreadable or malformed journals, foreign libraries -- are never
+touched, the affected write verbs refuse to run while an unresolved journal names
+their book (`RecoveryPendingError`), and `acknowledge_held(tx_id)` is the one
+sanctioned human escape, retiring the record's bytes on disk unchanged. Nothing runs
+automatically on open, reads never require recovery, and the read-only
+`cquarry.recovery.interrupted_transactions()` reports the same plan without a write
+handle. Phase 1 journals the two highest-risk operations: replace-format swaps of
+existing files and `update_path()` directory repairs; create-swaps, same-directory
+stem-only repairs, and the rename setters' deferred file work are later expansion. Process-crash convergence is proven with real
+process death at every checkpoint; power-loss convergence additionally depends on
+the filesystem honoring fsyncs, which is documented, not claimed. The rename
+setters' deferred file work is future expansion; there is no global-atomicity promise
+across filesystems or attached databases (#303).
 
 ## 4. Field location table
 

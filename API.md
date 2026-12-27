@@ -3,7 +3,7 @@
 The full per-method reference. The [README](README.md) keeps the hero, the
 quick-starts, and the search grammar; everything callable lives here.
 
-**Version:** 3.2.0
+**Version:** 3.3.0
 
 ## Public API
 
@@ -767,6 +767,26 @@ The separate, explicitly safe profile; the Calibre-parity exports stay verbatim.
 | --- | --- |
 | `SafeNoteExport` | `html`, `inline_bytes`, `coverage`; `to_dict()` |
 | `NoteCoverage` | `kind` (`"active_content_dropped"`, `"remote_resource_dropped"`, `"attachment_oversize"`, `"attachment_missing"`, `"attachment_malformed"`, `"attachment_unreadable"`, `"total_budget_exceeded"`, `"unknown_tag_flattened"`, `"attribute_dropped"`, `"markup_dropped"`), `detail`; `to_dict()` |
+
+### Write recovery (from `cquarry._write_recovery`, surfaced on `WritableCalibreDB`, since 3.3.0)
+
+| Member | Returns | Description |
+|--------|---------|-------------|
+| `recovery_status()` | `tuple[RecoveryReport, ...]` | Classify every unresolved journal against the real files and rows. Reads only. |
+| `recover_interrupted()` | `tuple[RecoveryReport, ...]` | Restore converged-before transactions to their recorded prior state, reap converged-after ones, and leave held records untouched. Idempotent. |
+| `acknowledge_held(tx_id)` | `bool` | The sanctioned human escape for a held record: its bytes move to `<tx>.acknowledged` (kept on disk, no longer scanned). False when the id names no live journal. |
+
+| Type | Attributes |
+| --- | --- |
+| `RecoveryReport` | `tx_id`, `library_uuid`, `created`, `ops`, `verdict` (`"converged_before"`/`"converged_after"`/`"held"`/`"recovered"`), `reasons`, `foreign`; `to_dict()` |
+| `RecoveryOp` | `kind` (`"format_swap"` or `"path_repair"`), `book_id`, format/target/digest fields, `stage`; `to_dict()` |
+| `RecoveryPendingError` | Raised when a write names a book an unresolved journal covers, or any journal is unreadable |
+
+### Interrupted-transaction inspection (from `cquarry.recovery`, since 3.3.0)
+
+| Member | Returns | Description |
+|--------|---------|-------------|
+| `interrupted_transactions(db)` | `tuple[dict, ...]` | The read-side recovery plan: one JSON-ready record per unresolved journal with its verdict and reasons, classified exactly as the writer would. Never blocks a read, never writes. |
 
 ### Analytics (from `cquarry.analytics`)
 

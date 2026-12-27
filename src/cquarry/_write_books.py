@@ -28,6 +28,7 @@ from cquarry._write_paths import (
 )
 from cquarry._write_prefs import _unframe_conversion_blob
 from cquarry._write_preview import FileOperation, _QueuedFileOperation
+from cquarry._write_recovery import ensure_no_pending
 from cquarry._write_trash import _trash_format_code
 from cquarry._write_tx import _normalize_pubdate, _normalize_ws, _reject_boolean_numbers
 from cquarry.helpers import (
@@ -89,7 +90,12 @@ class _FormatSwap:
     adopted: bool = False
 
     def install(
-        self, cleanup: contextlib.ExitStack, undo: contextlib.ExitStack
+        self,
+        cleanup: contextlib.ExitStack,
+        undo: contextlib.ExitStack,
+        *,
+        journal: Any = None,
+        op_index: int = 0,
     ) -> FormatInstallReceipt:
         _contained_path(
             os.fspath(self.library), *self.target.relative_to(self.library).parts
@@ -155,10 +161,22 @@ class _FormatSwap:
             os.link(self.target, backup)
         except OSError:
             shutil.copy2(self.target, backup)
+        if journal is not None:
+            # Durable intent BEFORE the destructive step (issue #303): the
+            # backup is the rollback data, so its path goes to disk first.
+            journal.note_backup(
+                op_index,
+                os.path.relpath(os.fspath(backup), os.fspath(self.library)),
+            )
         if self.original is not None:
             self._save_original(backup, self.original, undo)
         os.replace(staged, self.target)
+        # The undo entry exists BEFORE the journal notes the install: a
+        # journal-write failure (disk full) after the destructive step
+        # must still leave the restore registered (review, 2026-12-27).
         undo.callback(os.replace, backup, self.target)
+        if journal is not None:
+            journal.note_installed(op_index)
         return receipt
 
     @staticmethod
@@ -801,6 +819,7 @@ class _BooksMixin:
         fmt = fmt.strip().upper()
         if not fmt or not fmt.replace("_", "").isalnum() or fmt.startswith("ORIGINAL_"):
             raise ValueError(f"cannot replace format {fmt!r}")
+        ensure_no_pending(self.db_path, book_id)
         replacement = Path(source).resolve(strict=True)
         if not replacement.is_file() or not (size := replacement.stat().st_size):
             raise ValueError(f"replacement must be a nonempty regular file: {source}")
@@ -2037,6 +2056,10 @@ class _BooksMixin:
                 f"delete_files must be None, 'permanent', or 'trash', "
                 f"got {delete_files!r}"
             )
+        # A pending journal's rollback data lives in the book's directory;
+        # deleting that directory would orphan the recovery (review,
+        # 2026-12-27).
+        ensure_no_pending(self.db_path, book_id)
         # ATTACH must precede the transaction (see _ensure_fts_attached):
         # the dirtied_formats clears below join it.
         self._ensure_fts_attached()
