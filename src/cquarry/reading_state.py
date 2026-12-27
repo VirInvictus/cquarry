@@ -273,7 +273,14 @@ def _read_state(
     anchors: list[LiveAnchor] = []
     kinds: dict[str, int] = {}
     live = tombstoned = 0
-    for row in db.get_annotations(book_id):
+    # A busy or foreign-erroring source degrades to zero rows here; the
+    # coverage probes in snapshot_reading_state record the source as
+    # unreadable, so the snapshot reports instead of crashing (#360).
+    try:
+        annotation_rows = db.get_annotations(book_id)
+    except sqlite3.OperationalError:
+        annotation_rows = []
+    for row in annotation_rows:
         if (row.get("format") or "").upper() != fmt:
             continue
         annotations.append(row)
@@ -292,10 +299,12 @@ def _read_state(
                 live=_live(data),
             )
         )
+    try:
+        position_rows = db.get_last_read_positions(book_id)
+    except sqlite3.OperationalError:
+        position_rows = []
     last_read = [
-        row
-        for row in db.get_last_read_positions(book_id)
-        if (row.get("format") or "").upper() == fmt
+        row for row in position_rows if (row.get("format") or "").upper() == fmt
     ]
     for row in last_read:
         cfi = row.get("cfi")
@@ -329,6 +338,8 @@ def snapshot_reading_state(
     verification). A missing or unreadable source table is recorded in
     ``sources``, never swallowed into an empty answer (#301, #285).
     """
+    if isinstance(book_id, bool) or not isinstance(book_id, int):
+        raise TypeError("book_id must be an integer")
     book = db.get_book(book_id)
     if book is None:
         raise ValueError(f"no book with id {book_id}")
@@ -347,24 +358,29 @@ def snapshot_reading_state(
         digest, format_state = None, "absent"
     except OSError:
         digest, format_state = None, "unreadable"
+    except ValueError:
+        # A linked format path is not a readable regular file (the same
+        # containment guard the write path applies) (#360).
+        digest, format_state = None, "unreadable"
 
     sources = (
         _cover(
             db,
             "annotations",
-            "SELECT COUNT(*) FROM annotations WHERE book = ? AND format = ?",
+            "SELECT COUNT(*) FROM annotations WHERE book = ? AND UPPER(format) = ?",
             (book_id, fmt_u),
         ),
         _cover(
             db,
             "last_read_positions",
-            "SELECT COUNT(*) FROM last_read_positions WHERE book = ? AND format = ?",
+            "SELECT COUNT(*) FROM last_read_positions"
+            " WHERE book = ? AND UPPER(format) = ?",
             (book_id, fmt_u),
         ),
         _cover(
             db,
             "book_storage",
-            "SELECT COUNT(*) FROM book_storage WHERE book = ? AND format = ?",
+            "SELECT COUNT(*) FROM book_storage WHERE book = ? AND UPPER(format) = ?",
             (book_id, fmt_u),
         ),
         _cover(
@@ -376,6 +392,23 @@ def snapshot_reading_state(
     )
 
     anchors, split, kinds, payload, last_read = _read_state(db, book_id, fmt_u)
+    # Coherence: a source the count probe can read but the row reader
+    # cannot (a partial schema, a degraded reader) is effectively
+    # unreadable -- "available with zero rows read" would report presence
+    # the snapshot never observed (#360).
+    for index, read_count in ((0, len(payload)), (1, len(last_read))):
+        source = sources[index]
+        if source.status == "available" and source.count > 0 and read_count == 0:
+            sources = (
+                *sources[:index],
+                SourceCoverage(
+                    source.source,
+                    "unreadable",
+                    0,
+                    "schema mismatch: the count probe saw rows the reader cannot",
+                ),
+                *sources[index + 1 :],
+            )
     if not include_payload:
         anchors = payload = last_read = None
     return ReadingStateSnapshot(
@@ -428,14 +461,50 @@ def diff_reading_state(
         raise ValueError("both snapshots must carry payloads (include_payload=True)")
     if old.format != new.format or old.book_uuid != new.book_uuid:
         raise ValueError("snapshots must cover the same book UUID and format")
+    # Identity must be provable: two snapshots with empty UUIDs could be
+    # two different books, and a diff across them would grade anchors
+    # that were never the same reading state (#360).
+    if not old.book_uuid or not new.book_uuid:
+        raise ValueError("both snapshots must carry a non-empty book UUID")
+    # A malformed map entry is a caller bug: refuse before any
+    # classification, the fast paths included (#360).
+    for key, value in mapping.items():
+        if value is not None and (not isinstance(value, str) or not value.strip()):
+            raise ValueError(
+                f"mapping values must be new CFIs or None, got {value!r} for {key!r}"
+            )
+    # A source either side could not read means an anchor set is not
+    # trustworthy; and coverage that regressed (rows the old side saw
+    # that the new side can no longer read at all) means the diff would
+    # grade against an incomplete picture (#360).
+    old_sources = {source.source: source for source in old.sources or ()}
+    new_sources = {source.source: source for source in new.sources or ()}
+    holds_early: list[str] = []
+    for name, source in old_sources.items():
+        if source.status == "unreadable":
+            holds_early.append(f"unreadable source: {name}")
+        elif (
+            source.status == "available"
+            and source.count > 0
+            and name in new_sources
+            and new_sources[name].status != "available"
+        ):
+            holds_early.append(
+                f"source coverage regressed: {name} was readable, now "
+                f"{new_sources[name].status}"
+            )
+    for name, source in new_sources.items():
+        if source.status == "unreadable":
+            holds_early.append(f"unreadable source: {name}")
     if (
-        old.format_digest
+        not holds_early
+        and old.format_digest
         and new.format_digest
         and old.format_digest == new.format_digest
     ):
         return ReadingStateDiff("unchanged", 0, 0, 0, 0, ())
     mapped = unmappable = unassessed = 0
-    holds: list[str] = []
+    holds: list[str] = list(holds_early)
     targets: set[str] = set()
     for anchor in old.anchors:
         if not anchor.live:
