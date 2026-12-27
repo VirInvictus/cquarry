@@ -1089,5 +1089,32 @@ class TestIntegrityRunner(unittest.TestCase):
         self.assertEqual({c.name for c in INTEGRITY_CHECKS}, predicates)
 
 
+class TestIntegrity363Regressions(unittest.TestCase):
+    """Issue #363: validation and the empty-scope short circuit."""
+
+    def test_arguments_are_validated(self):
+        import tempfile
+
+        from cquarry.db import CalibreDB
+        from cquarry.integrity import run_integrity_checks
+        from cquarry.write import create_library
+
+        root = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, root, True)
+        path = create_library(root + "/lib")
+        with CalibreDB(path) as db:
+            for bad in (True, 0, -5):
+                with self.assertRaises(ValueError):
+                    run_integrity_checks(db, min_cover_dimension=bad)
+            with self.assertRaises(ValueError):
+                run_integrity_checks(
+                    db, checks="deprecated_formats", deprecated_formats=["   "]
+                )
+            # An empty selection names no books: nothing runs, nothing finds.
+            report = run_integrity_checks(db, book_ids=[])
+            self.assertEqual(report.scope, ())
+            self.assertTrue(all(r.findings == () for r in report.results))
+
+
 if __name__ == "__main__":
     unittest.main()

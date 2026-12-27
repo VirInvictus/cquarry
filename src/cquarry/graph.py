@@ -11,6 +11,7 @@ one library, so every result names its library UUID.
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 import time
 from collections.abc import Collection, Iterable
@@ -47,6 +48,13 @@ class NodeRef:
 
     kind: str
     id: int
+
+    def __post_init__(self) -> None:
+        # True is an int in Python; a bool seed resolved to row 1 (#363).
+        # ValueError by design: NodeRef is the public surface, and the
+        # traversal contract refuses bad seeds uniformly.
+        if isinstance(self.id, bool) or not isinstance(self.id, int):
+            raise ValueError("NodeRef id must be an integer")  # noqa: TRY004
 
 
 @dataclass(frozen=True)
@@ -173,8 +181,20 @@ def _fields(db: CalibreDB, wanted: Collection[str] | None) -> list[_Field]:
     ]
     columns = sorted(db.get_custom_columns().values(), key=lambda c: c["id"])
     for column in columns:
-        # Only a normalized column stores its values as shared rows.
-        if column.get("normalized") and column.get("datatype") != "composite":
+        # Only a normalized column stores its values as shared rows, and
+        # only a column whose link table actually exists can be walked:
+        # a lingering metadata row without its tables reports as absent
+        # coverage instead of erroring per query (#363).
+        link_table = f"books_custom_column_{column['id']}_link"
+        tables = db.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (link_table,),
+        ).fetchone()
+        if (
+            column.get("normalized")
+            and column.get("datatype") != "composite"
+            and tables is not None
+        ):
             fields.append(
                 _Field(
                     f"#{column['label']}",
@@ -218,7 +238,17 @@ def _links(
     per-node window, so a language with every book costs one short read.
     """
     source = "l.book" if side == "book" else f"l.{field.fk}"
-    order = "l.id" if side == "book" else "l.book, l.id"
+    # Languages follow item_order with the link-id tiebreaker
+    # (programmer-contracts.md); pre-item_order schemas degrade to the
+    # link id (#363). Every other field keeps the link id.
+    key = "l.id"
+    if field.name == "languages":
+        columns = {
+            r[1] for r in db.conn.execute("PRAGMA table_info(books_languages_link)")
+        }
+        if "item_order" in columns:
+            key = "l.item_order, l.id"
+    order = key if side == "book" else f"l.book, {key}"
     params: list[Any] = [json.dumps(sorted(ids))]
     scoped = ""
     if scope is not None:
@@ -228,13 +258,33 @@ def _links(
         "WITH picked AS ("
         f" SELECT l.id AS link_id, l.book AS book, l.{field.fk} AS entity,"
         f" {source} AS source, e.{field.label} AS label, {field.index} AS idx,"
-        f" ROW_NUMBER() OVER (PARTITION BY {source} ORDER BY {order}) AS n,"
+        + (
+            # The position rank below compares item orders, so the
+            # column must ride the inner select (#363).
+            " l.item_order AS item_order,"
+            if field.name == "languages" and "item_order" in columns
+            else ""
+        )
+        + f" ROW_NUMBER() OVER (PARTITION BY {source} ORDER BY {order}) AS n,"
         f" COUNT(*) OVER (PARTITION BY {source}) AS total"
         f" FROM {field.links} l JOIN {field.table} e ON e.id = l.{field.fk}"
         " JOIN books b ON b.id = l.book"
         f" WHERE {source} IN (SELECT value FROM json_each(?)){scoped})"
-        " SELECT *, (SELECT COUNT(*) FROM"
-        f" {field.links} x WHERE x.book = picked.book AND x.id <= link_id) AS position"
+        " SELECT *, ("
+        + (
+            # Positions count the book's stored order: item_order first
+            # for languages (the contract), the link id everywhere else
+            # (#363).
+            "(SELECT COUNT(*) FROM books_languages_link x"
+            " WHERE x.book = picked.book"
+            " AND (x.item_order, x.id) <= (picked.item_order, picked.link_id))"
+            if field.name == "languages" and "item_order" in columns
+            else (
+                "(SELECT COUNT(*) FROM"
+                f" {field.links} x WHERE x.book = picked.book AND x.id <= link_id)"
+            )
+        )
+        + " ) AS position"
         " FROM picked WHERE n = 1 OR (n > ? AND n <= ?) ORDER BY source, n"
     )
     try:
@@ -403,6 +453,21 @@ def metadata_graph(
     ):
         if type(value) is not int or value < least:
             raise ValueError(f"{name} must be an integer of at least {least}")
+    if max_seconds is not None:
+        # A NaN deadline compares False against every monotonic reading,
+        # silently disabling the budget; inf/-1/0/True were accepted too
+        # (#363).
+        if isinstance(max_seconds, bool) or not isinstance(max_seconds, (int, float)):
+            raise TypeError("max_seconds must be a number or None")
+        # A NaN deadline compares False against every monotonic reading,
+        # silently disabling the budget (#363); a negative is nonsense.
+        # Zero stays legal (the pinned cut-immediately value) and inf is
+        # an explicit unbounded pass.
+        if math.isnan(max_seconds) or max_seconds < 0:
+            raise ValueError(
+                "max_seconds must be a non-negative number (NaN would "
+                "silently disable the budget)"
+            )
     specs = _fields(db, fields)
     scope = None if book_ids is None else _known_book_ids(db, book_ids)
     if scope == ():

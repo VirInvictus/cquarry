@@ -961,7 +961,11 @@ def _num_predicate(query: str, datatype: str):
         query = query[:-1]
         scaled = True
 
-    cast = float if datatype in (DT_FLOAT, DT_RATING) else int
+    # Upstream parses a rating operand through int(), which refuses
+    # nan/inf spellings with ParseException; the float cast accepted
+    # them and mis-answered (#358, upstream parity). Only the float
+    # datatypes scale through float.
+    cast = float if datatype == DT_FLOAT else int
     try:
         q = cast(query)
     except (ValueError, TypeError) as e:
@@ -992,7 +996,17 @@ def _count_predicate(query: str):
         raise ParseException(
             f"Invalid count operator in query: {query!r} (expected #<relop><n>)"
         )
-    opname, count = m.group(1) or "=", int(m.group(2))
+    opname = m.group(1) or "="
+    try:
+        count = int(m.group(2))
+    except ValueError as e:
+        # Python's int-string conversion limit: a digit run past 4300
+        # raises ValueError, and upstream converts every conversion
+        # failure to ParseException (#358), so a huge count is a parse
+        # error, never a raw leak.
+        raise ParseException(
+            f"Invalid count operator in query: {query!r} (count out of range)"
+        ) from e
     op = dict(_NUM_RELOPS)[opname]
     return lambda n: op(n, count)
 

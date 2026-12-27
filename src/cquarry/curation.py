@@ -11,6 +11,7 @@ author IDs, whatever the batch size.
 
 from __future__ import annotations
 
+import unicodedata
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, Literal
@@ -228,8 +229,15 @@ class _Library:
             key = _fold(query)
             if not query or key == "unknown":
                 continue
+
+            def _canonical(text: str) -> str:
+                # Exactness compares NFC-canonical casefolded forms: an
+                # NFC query against an NFD-stored spelling of the same
+                # name is the same name, not a folded match (#363).
+                return unicodedata.normalize("NFC", text).casefold()
+
             matches = [
-                (unpipe_author(name).lower() != query.lower(), author_id, name)
+                (_canonical(unpipe_author(name)) != _canonical(query), author_id, name)
                 for author_id, name in self.authors.get(key, ())
             ]
             for folded, author_id, name in sorted(matches):
@@ -361,6 +369,13 @@ def author_precedents(
     """
     if isinstance(authors, str):
         raise TypeError("authors must be an iterable of names, not a string")
+    if isinstance(exclude_ids, (str, bytes)):
+        # A bare string frozensets into characters, excluding nothing
+        # meaningful (#363).
+        raise TypeError("exclude_ids must be an iterable of ids, not a string")
+    for book_id in exclude_ids:
+        if isinstance(book_id, bool) or not isinstance(book_id, int):
+            raise TypeError("exclude_ids must be integers")
     return _Library(db).precedents(
         authors,
         frozenset(exclude_ids),

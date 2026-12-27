@@ -1631,10 +1631,18 @@ class _HydrationMixin:
             extra = None
             if col["datatype"] == "series":
                 link_table = f"books_custom_column_{int(col['id'])}_link"
-                row = self.conn.execute(
-                    f"SELECT extra FROM {link_table} WHERE book = ?", (book_id,)
-                ).fetchone()
-                extra = row["extra"] if row else None
+                # The link table's `extra` column is optional on old
+                # schemas: PRAGMA-probe like the search provider does so
+                # a pre-extra layout degrades to NULL instead of an
+                # OperationalError (#358).
+                link_cols = {
+                    r[1] for r in self.conn.execute(f"PRAGMA table_info({link_table})")
+                }
+                if "extra" in link_cols:
+                    row = self.conn.execute(
+                        f"SELECT extra FROM {link_table} WHERE book = ?", (book_id,)
+                    ).fetchone()
+                    extra = row["extra"] if row else None
             custom[label] = {"value": value, "extra": extra}
         bundled_annotations = None
         if include_annotations:

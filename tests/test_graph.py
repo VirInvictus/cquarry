@@ -2,8 +2,10 @@
 
 import json
 import os
+import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 
 from cquarry.db import CalibreDB
 from cquarry.graph import NodeRef, find_entities, linked_nodes, metadata_graph
@@ -154,6 +156,60 @@ class TestGraph(unittest.TestCase):
                 db.conn.set_trace_callback(None)
                 counts.append(len(statements))
         self.assertEqual(counts[0], counts[1])
+
+    def test_bool_seeds_and_broken_budgets_are_refused(self):
+        with self.assertRaises(ValueError):
+            NodeRef("book", True)
+        with self.assertRaises(TypeError):
+            metadata_graph(self.db, [NodeRef("book", self.a)], max_seconds=True)
+        with self.assertRaises(ValueError):
+            metadata_graph(self.db, [NodeRef("book", self.a)], max_seconds=float("nan"))
+        # Zero stays legal: the pinned cut-immediately value.
+        graph = metadata_graph(self.db, [NodeRef("book", self.a)], max_seconds=0)
+        self.assertEqual(graph.limits, ("max_seconds",))
+
+    def test_languages_follow_item_order(self):
+        # The contract (programmer-contracts.md): languages order by
+        # item_order, not the link id. Reversed link ids must not flip
+        # the positions (#363).
+        with WritableCalibreDB(self.path) as wdb:
+            book = wdb.add_book("Langs", ["Poly"])
+            wdb.conn.execute("INSERT INTO languages (lang_code) VALUES ('eng')")
+            eng = wdb.conn.execute(
+                "SELECT id FROM languages WHERE lang_code = 'eng'"
+            ).fetchone()["id"]
+            wdb.conn.execute("INSERT INTO languages (lang_code) VALUES ('deu')")
+            deu = wdb.conn.execute(
+                "SELECT id FROM languages WHERE lang_code = 'deu'"
+            ).fetchone()["id"]
+            # Insert deu (position 1) AFTER eng (position 2): the link
+            # ids run opposite to the item order.
+            wdb.conn.execute(
+                "INSERT INTO books_languages_link (book, lang_code,"
+                " item_order) VALUES (?, ?, 2)",
+                (book, eng),
+            )
+            wdb.conn.execute(
+                "INSERT INTO books_languages_link (book, lang_code,"
+                " item_order) VALUES (?, ?, 1)",
+                (book, deu),
+            )
+            wdb.conn.commit()
+        with CalibreDB(self.path) as db:
+            graph = metadata_graph(db, [NodeRef("book", book)], fields=["languages"])
+            langs = [e.target.id for e in graph.edges if e.target.kind == "languages"]
+            positions = db.get_book(book)["languages"]
+        self.assertEqual([langs.index(eng), langs.index(deu)], [1, 0])
+        self.assertEqual(positions[0], "deu")
+
+    def test_a_custom_column_without_its_tables_is_absent_not_an_error(self):
+        with closing(sqlite3.connect(self.path)) as conn, conn:
+            for table in ("books_custom_column_1_link", "custom_column_1"):
+                conn.execute(f"DROP TABLE {table}")
+        graph = metadata_graph(self.db, [NodeRef("book", self.b)])
+        # The gated field simply never enters the traversal: no error,
+        # no coverage claim about a surface that does not exist (#363).
+        self.assertNotIn("#saga", dict(graph.coverage))
 
 
 if __name__ == "__main__":

@@ -271,6 +271,9 @@ def _scan(
     scope = _known_book_ids(db, book_ids)
     if not scope:
         raise ValueError("book_ids must name at least one book")
+    if isinstance(max_books, bool) or not isinstance(max_books, int) or max_books < 1:
+        # True is an int: it capped every scan at one book (#363).
+        raise ValueError("max_books must be a positive integer")
     if len(scope) > max_books:
         raise ValueError(
             f"{len(scope)} books selected, more than max_books={max_books}"
@@ -389,7 +392,11 @@ def search_text_evidence(
     extraction can itself lose or garble text, and a match does not locate the
     passage in the book.
     """
-    phrase = " ".join((query or "").split())
+    if not isinstance(query, str):
+        # A non-string joined its repr into the search and crashed on
+        # .split() (#363).
+        raise TypeError("query must be a string")
+    phrase = " ".join(query.split())
     needle = _fold(phrase)
     if not needle:
         raise ValueError("query must not be empty")

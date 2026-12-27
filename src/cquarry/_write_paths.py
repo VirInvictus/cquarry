@@ -1253,11 +1253,12 @@ class _PathsMixin:
             elif kind == "cover":
                 book_dir, queued = op
                 # The queued wrapper carries the real preview (write vs
-                # delete and the book id); only the destination is
-                # re-anchored to the directory this tail entry targets
-                # (issue #254 review).
-                preview = replace(queued.preview_file_operation, destination=book_dir)
-                out.append(preview)
+                # delete and the book id); the destination is re-anchored
+                # to this tail entry's directory and spelled the same way
+                # the dry-run plan spells it: the cover file, not the
+                # bare directory (#358).
+                target = os.path.join(book_dir, "cover.jpg")
+                out.append(replace(queued.preview_file_operation, destination=target))
             elif kind == "book_fs_op":
                 book_id, fmt, callable_ = op
                 preview = getattr(callable_, "preview_file_operation", None)

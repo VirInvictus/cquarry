@@ -3786,3 +3786,27 @@ class TestListBooksIterableIds(unittest.TestCase):
             rows = db.list_books(sort="ids", ids=iter([ids[2], ids[0]]))
             self.assertEqual([row["id"] for row in rows], [ids[2], ids[0]])
             self.assertEqual(len(db.list_books(ids={ids[1]})), 1)
+
+
+class TestBookToOpfPreExtraSeriesLink(unittest.TestCase):
+    """Issue #358: a series custom column whose link table predates the
+    `extra` column degrades to NULL in book_to_opf, like the search
+    provider's PRAGMA probe, instead of raising OperationalError."""
+
+    def test_opf_renders_with_a_pre_extra_link_table(self):
+        from cquarry.write import WritableCalibreDB, create_library
+
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        path = create_library(os.path.join(root, "lib"))
+        with WritableCalibreDB(path) as wdb:
+            book = wdb.add_book("Titled", ["Authored"])
+            wdb.create_custom_column("cycle", "Cycle", "series")
+            wdb.set_custom_column(book, "cycle", "The Cycle", series_index=3.0)
+        with contextlib.closing(sqlite3.connect(path)) as conn, conn:
+            # Surgery to the ancient layout: no `extra` column at all.
+            conn.execute("ALTER TABLE books_custom_column_1_link DROP COLUMN extra")
+        with CalibreDB(path) as db:
+            opf = db.book_to_opf(book)
+        self.assertIn("<dc:title>Titled</dc:title>", opf)
+        self.assertIn("The Cycle", opf)
+        self.assertIn("#extra#&quot;: null", opf)  # degraded, not crashed

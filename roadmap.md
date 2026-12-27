@@ -114,6 +114,7 @@ Standing rules for any lane, unchanged by the reopen:
 | Preservation-event receipts | The append-only evidence-interchange contract: canonical receipts, chain verification, import/export, and synthetic vectors, with write-path recording left to consumers (#304) | 2026-12-27 | v3.4.0 |
 | Recovery for every deferred write | Phase 2 of the crash-durable journal: OPF writes, untracked creation, add-book staging, and the whole typed post-commit queue with replay and resume (#303) | 2026-12-27 | v3.5.0 |
 | Recovery containment and export hardening | The audit wave: forged-journal containment (#355), strictest-verdict classification with same-size and preserve_original witnesses (#356), the missed write-verb and recovery-verb guards with public recovery types (#354), safe-export structure and amplification defense (#353), atomic preservation imports and crash-proof reads (#357), and the disk-walk journal ignore (#352) | 2026-12-27 | v3.6.0 |
+| Correctness audit closure | The second wave: add_book/search/OPF parity and edges (#358), reading-state snapshot and diff hardening (#360), whole-string locators with honest witness states (#361), identity-plus-kind observation comparison (#362), the input-validation family across graph/curation/expected_series/fulltext/integrity (#363), and the docs truth pass (#369, #370) | 2026-12-27 | v3.7.0 |
 
 ## The parity program (defined 2026-09-29)
 

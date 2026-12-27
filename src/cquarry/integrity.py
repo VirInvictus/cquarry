@@ -1181,6 +1181,21 @@ def run_integrity_checks(
     """
     if isinstance(deprecated_formats, str):
         raise TypeError("deprecated_formats must be a collection of names")
+    if deprecated_formats is not None:
+        for name in deprecated_formats:
+            if not isinstance(name, str) or not name.strip():
+                # A blank format name can never match a real extension;
+                # whitespace entries meant a caller bug (#363).
+                raise ValueError(
+                    f"deprecated_formats entries must be non-empty names: {name!r}"
+                )
+    if (
+        isinstance(min_cover_dimension, bool)
+        or not isinstance(min_cover_dimension, int)
+        or min_cover_dimension <= 0
+    ):
+        # True, 0, and negatives would flag every cover or none (#363).
+        raise ValueError("min_cover_dimension must be a positive integer")
     if checks is None:
         selected = {c.name for c in INTEGRITY_CHECKS if c.default}
         if deprecated_formats:
@@ -1198,6 +1213,10 @@ def run_integrity_checks(
                 "The deprecated_formats check needs the deprecated_formats argument"
             )
     scope = None if book_ids is None else _known_book_ids(db, book_ids)
+    if scope == ():
+        # An empty selection names no books: no finding can involve one,
+        # so the predicates do not run at all (#363).
+        return IntegrityReport((), ())
     rows: Any = db if scope is None else _ScopedRows(db, frozenset(scope))
     results = []
     for check in INTEGRITY_CHECKS:

@@ -543,3 +543,39 @@ for release history.
   coverage and makes the graph incomplete.
 - **Expected series (2.25.0, issue #309).** Matching goes through `_Library.compare()`, the
   same rules as curation dossiers. A book that matches two entries settles neither.
+- **Reading-state snapshots (3.1.0, issue #301).** A snapshot is format-scoped and bound to
+  the book UUID plus the file SHA-256. Coverage states answer "what could be read"; a count
+  the row reader cannot see is `unreadable`, never an available count with no rows behind
+  it. A diff holds on unreadable sources, coverage regressions, and empty-UUID snapshots;
+  `hold_required` is a verdict, never a gate.
+- **Passage locators (3.1.0, issue #306).** A locator pins one whole-string-parseable CFI
+  against one representation digest; wrong types raise `TypeError`, malformed values raise
+  `ValueError`. `verify_locator()` grades every dead end as a status with a reason: a
+  resolver returning a non-answer or an unknown outcome is `unknown`, never verified, and
+  the text-index state honors dirty and failed queues and size drift, not just the hash.
+  Snapshot locators pair payload rows with anchors by position, so a shared native id
+  across users or kinds cannot swap quotes.
+- **Annotation observations (3.2.0, issue #310).** Records key on identity PLUS annotation
+  kind; text rides only with `include_text=True` and is bounded at 20,000 characters with
+  the truncation counted in the set's coverage. `compare_observations()` never deletes
+  across scopes or incomplete captures, and a set that captured no text against one that
+  did reports `capture_scope`, not note edits. The representation digest is recorded
+  evidence, never identity.
+- **Safe export (3.2.0, issue #311).** Two explicit projections beside the unchanged parity
+  exports: escaped Markdown (GFM structure and invisible characters lose their powers) and
+  allowlisted note HTML. Only bitmap images inline, charged per emission against the total
+  budget; dropped-content tracking is a tag stack; recorded paths resolve through
+  symlink-refusing containment.
+- **Write recovery (3.3.0/3.5.0, issue #303; containment 3.6.0, issue #355).** Journals
+  fail closed on forged records and symlinked paths; classification takes the strictest
+  per-op verdict; ambiguous crash windows (same-size swaps, marker-absent cover journals)
+  hold for a person. Nothing runs automatically, and `acknowledge_held()` is the one
+  sanctioned escape.
+- **Preservation receipts (3.4.0, issue #304; atomicity 3.6.0, issue #357).** Append-only
+  JSONL ledgers of canonical, digest-stable receipts. Import checks predecessor and
+  supersede order before the first append, so a refusal anywhere leaves the ledger
+  untouched; reads survive torn UTF-8, NaN constants, and unhashable ids as reported torn
+  lines.
+- **Notes sidecar writes (2.15.0, issue #157).** `cquarry.writenotes` plans and verifies in
+  stdlib and delegates every write through Calibre's own interpreter; the runner module is
+  never imported by cquarry itself.

@@ -25,7 +25,10 @@ from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 from urllib.parse import unquote
 
-from cquarry.annotations import _EMPTY_SORT_KEY, cfi_sort_key
+from cquarry.annotations import (
+    _parse_epubcfi,
+    _parse_path,
+)
 from cquarry.fulltext import _digests, _sidecar
 
 if TYPE_CHECKING:
@@ -62,7 +65,15 @@ LocatorStatus = Literal[
 RepresentationState = Literal[
     "verified", "stale", "absent", "unreadable", "not_checked"
 ]
-TextIndexState = Literal["aligned", "stale", "absent", "unreadable", "not_checked"]
+TextIndexState = Literal[
+    "aligned",
+    "stale",
+    "dirty",
+    "failed",
+    "absent",
+    "unreadable",
+    "not_checked",
+]
 
 _DEFAULT_QUOTE_CHARS = 1000
 
@@ -224,14 +235,23 @@ class LocatorVerification:
 
 
 def _cfi_parses(cfi: str) -> bool:
-    return cfi_sort_key(cfi, only_path=False) is not _EMPTY_SORT_KEY or (
-        cfi_sort_key(cfi, only_path=True) is not _EMPTY_SORT_KEY
-    )
+    # A locator pins one exact position: the WHOLE string must parse,
+    # not just a prefix -- "/4/2<script>" and "epubcfi(/4/2)extra" used
+    # to pass on their valid prefixes (#361).
+    if not isinstance(cfi, str) or not cfi:
+        return False
+    if cfi.startswith("epubcfi("):
+        parent, _start, _end, leftover = _parse_epubcfi(cfi)
+        return bool(parent) and not leftover
+    path, leftover = _parse_path(cfi)
+    return bool(path) and not leftover
 
 
 def _validated_anchor(anchor: Anchor) -> Anchor:
     if isinstance(anchor, EpubCfi):
-        if not isinstance(anchor.cfi, str) or not _cfi_parses(anchor.cfi):
+        if not isinstance(anchor.cfi, str):
+            raise TypeError("the EpubCfi cfi must be a string")
+        if not _cfi_parses(anchor.cfi):
             raise ValueError(f"anchor is not a parseable EPUB CFI: {anchor.cfi!r}")
         return anchor
     if isinstance(anchor, EpubTextOffset):
@@ -244,7 +264,7 @@ def _validated_anchor(anchor: Anchor) -> Anchor:
                 f"offset_convention must be one of {', '.join(_OFFSET_CONVENTIONS)}"
             )
         if anchor.href is not None and not isinstance(anchor.href, str):
-            raise ValueError("href must be a string or None")
+            raise TypeError("href must be a string or None")
         return anchor
     if isinstance(anchor, PdfPage):
         if type(anchor.page) is not int or anchor.page < 1:
@@ -252,7 +272,9 @@ def _validated_anchor(anchor: Anchor) -> Anchor:
         if anchor.printed_label is not None and not isinstance(
             anchor.printed_label, str
         ):
-            raise ValueError("printed_label must be a string or None")
+            raise TypeError("printed_label must be a string or None")
+        if anchor.printed_label is not None and not anchor.printed_label.strip():
+            raise ValueError("printed_label must be non-empty when present")
         coords = anchor.coordinates
         if coords is not None and (
             not isinstance(coords, tuple)
@@ -340,7 +362,9 @@ def make_locator(
     exists half-made (#306: return a status, never a guess -- construction
     is stricter still).
     """
-    if not isinstance(book_uuid, str) or not book_uuid.strip():
+    if not isinstance(book_uuid, str):
+        raise TypeError("book_uuid must be a string")
+    if not book_uuid.strip():
         raise ValueError("book_uuid must be a non-empty string")
     if not isinstance(format, str):
         raise TypeError("format must be a string")
@@ -352,12 +376,28 @@ def make_locator(
     digest = representation_digest.strip().lower()
     if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
         raise ValueError("representation_digest must be a SHA-256 hex string")
+    if library_uuid is not None and not isinstance(library_uuid, str):
+        raise TypeError("library_uuid must be a string or None")
+    if extraction_version is not None and not isinstance(extraction_version, str):
+        raise TypeError("extraction_version must be a string or None")
+    if isinstance(max_quote_chars, bool) or type(max_quote_chars) is not int:
+        raise TypeError("max_quote_chars must be an integer")
+    if max_quote_chars <= 0:
+        raise ValueError("max_quote_chars must be a positive integer")
     anchor = _validated_anchor(anchor)
     if quote is not None:
         if not isinstance(quote, BoundedQuote):
             raise TypeError("quote must be a BoundedQuote or None")
         if not isinstance(quote.text, str):
             raise TypeError("quote text must be a string")
+        try:
+            quote.text.encode("utf-8")
+        except UnicodeEncodeError as error:
+            # A lone surrogate cannot be witnessed as bytes; refusing at
+            # construction beats a UnicodeEncodeError from _witness (#361).
+            raise ValueError(
+                "quote text must be encodable UTF-8 (no lone surrogates)"
+            ) from error
         if quote.offset_convention not in _OFFSET_CONVENTIONS:
             raise ValueError(
                 "quote offset_convention must be one of "
@@ -370,10 +410,6 @@ def make_locator(
             )
         if quote.witness_digest != _witness(quote.text):
             raise ValueError("quote witness_digest does not match its text")
-    if library_uuid is not None and not isinstance(library_uuid, str):
-        raise ValueError("library_uuid must be a string or None")
-    if extraction_version is not None and not isinstance(extraction_version, str):
-        raise ValueError("extraction_version must be a string or None")
     return PassageLocator(
         book_uuid=book_uuid.strip(),
         format=fmt,
@@ -419,27 +455,58 @@ def _book_id_for_uuid(db: CalibreDB, uuid: str) -> int | None:
 
 
 def _text_index_state(
-    db: CalibreDB, book_id: int, fmt: str, source_sha1: str
+    db: CalibreDB,
+    book_id: int,
+    fmt: str,
+    source_sha1: str,
+    source_size: int | None = None,
 ) -> TextIndexState:
-    """Compare the extraction index with the bytes just read from disk."""
+    """Compare the extraction index with the bytes just read from disk.
+
+    A matching hash alone is not "aligned": a queued re-extraction
+    (``dirtied_formats``) or a recorded error means the index does not
+    describe the current extraction, and a size drift means the row is
+    stale even before the hash says so (#361)."""
     try:
         with _sidecar(db) as (conn, state):
             if conn is None:
                 return "not_checked" if state == "missing" else "unreadable"
             try:
                 row = conn.execute(
-                    "SELECT format_hash FROM books_text "
+                    "SELECT format_hash, err_msg, format_size FROM books_text "
                     "WHERE book = ? AND upper(format) = ?",
                     (book_id, fmt),
                 ).fetchone()
+                if row is not None:
+                    try:
+                        queued = conn.execute(
+                            "SELECT 1 FROM dirtied_formats WHERE book = ? AND format = ?",
+                            (book_id, fmt),
+                        ).fetchone()
+                    except sqlite3.OperationalError:
+                        # A sidecar without the dirtied_formats table
+                        # degrades to the hash comparison only.
+                        queued = None
+                    if queued:
+                        return "dirty"
             except sqlite3.DatabaseError:
                 return "unreadable"
     except sqlite3.DatabaseError:
         return "unreadable"
     if row is None:
         return "absent"
+    if (row["err_msg"] or "").strip():
+        return "failed"
     recorded = (row["format_hash"] or "").lower()
-    return "aligned" if recorded == source_sha1.lower() else "stale"
+    if recorded != source_sha1.lower():
+        return "stale"
+    if (
+        source_size is not None
+        and row["format_size"] is not None
+        and row["format_size"] != source_size
+    ):
+        return "stale"
+    return "aligned"
 
 
 def verify_locator(
@@ -466,7 +533,7 @@ def verify_locator(
         )
     try:
         path = db.get_format_path(book_id, locator.format)
-        source_sha1, source_sha256, _size = _digests(path)
+        source_sha1, source_sha256, size = _digests(path)
     except FileNotFoundError:
         return LocatorVerification(
             locator, "unknown", "the format file is absent", "absent", "not_checked"
@@ -493,7 +560,7 @@ def verify_locator(
         )
     text_index: TextIndexState = "not_checked"
     if check_text_index:
-        text_index = _text_index_state(db, book_id, locator.format, source_sha1)
+        text_index = _text_index_state(db, book_id, locator.format, source_sha1, size)
     representation = Representation(book_id, locator.format, source_sha256, path)
     if resolvers is None:
         resolver = None
@@ -516,6 +583,23 @@ def verify_locator(
             locator,
             "unknown",
             f"the resolver raised {type(error).__name__}",
+            "verified",
+            text_index,
+        )
+    if not isinstance(answer, ResolverAnswer):
+        return LocatorVerification(
+            locator,
+            "unknown",
+            "the resolver returned a non-answer",
+            "verified",
+            text_index,
+        )
+    if answer.outcome not in ("resolved", "unresolved", "ambiguous", "unsupported"):
+        # An unknown outcome must never fall through to "verified" (#361).
+        return LocatorVerification(
+            locator,
+            "unknown",
+            f"the resolver returned an unknown outcome {answer.outcome!r}",
             "verified",
             text_index,
         )
@@ -588,15 +672,19 @@ def locators_from_snapshot(
             f"{snapshot.format_state})"
         )
     library_uuid = db.get_library_uuid()
-    rows_by_identity: dict[str, dict[str, Any]] = {
-        row.get("annot_id") or "": row for row in snapshot.annotations_payload
-    }
+    payload = snapshot.annotations_payload
     out: list[PassageLocator] = []
-    for anchor in snapshot.anchors:
+    # Payload rows and annotation anchors are appended by the same loop
+    # in reading_state._read_state, so they pair by position; the
+    # last-read anchors appended afterwards are skipped by kind below.
+    # Keying by annot_id alone collided across users and types: two
+    # annotations sharing an id swapped or dropped each other's quotes
+    # (#361).
+    for index, anchor in enumerate(snapshot.anchors):
         if not anchor.live or anchor.kind == "last_read" or not anchor.cfis:
             continue
         quote = None
-        row = rows_by_identity.get(anchor.identity, {})
+        row = payload[index] if index < len(payload) else {}
         data = row.get("annot_data")
         text = data.get("highlighted_text") if isinstance(data, dict) else None
         if isinstance(text, str) and text and len(text) <= max_quote_chars:

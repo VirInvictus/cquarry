@@ -179,5 +179,43 @@ class TestCuration(unittest.TestCase):
         self.assertEqual(counts[0], counts[1])
 
 
+class TestCuration363Regressions(unittest.TestCase):
+    """Issue #363: input validation and Unicode-exact matching."""
+
+    def test_exclude_ids_are_validated(self):
+        import tempfile
+
+        from cquarry.db import CalibreDB
+        from cquarry.write import create_library
+
+        root = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, root, True)
+        path = create_library(root + "/lib")
+        with CalibreDB(path) as db:
+            for bad in ([True], "abc"):
+                with self.assertRaises(TypeError):
+                    author_precedents(db, ["Someone"], exclude_ids=bad)
+
+    def test_nfc_query_matches_an_nfd_stored_name_exactly(self):
+        import tempfile
+        import unicodedata
+
+        from cquarry.db import CalibreDB
+        from cquarry.write import WritableCalibreDB, create_library
+
+        root = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, root, True)
+        path = create_library(root + "/lib")
+        nfd = unicodedata.normalize("NFD", "Caf\u00e9 Author")
+        with WritableCalibreDB(path) as wdb:
+            wdb.add_book("T", [nfd], tags=["Tagged"])
+        with CalibreDB(path) as db:
+            precedents = author_precedents(
+                db, [unicodedata.normalize("NFC", "Caf\u00e9 Author")]
+            )
+        self.assertEqual(len(precedents), 1)
+        self.assertEqual(precedents[0].match, "exact")
+
+
 if __name__ == "__main__":
     unittest.main()

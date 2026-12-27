@@ -202,6 +202,19 @@ class TestDataFiles(_WriteSideFixture, unittest.TestCase):
             self.assertEqual(db.get_data_file(1, "file.txt"), b"v2")
             self.assertEqual(db.get_data_file(1, "merge conflict/file.txt"), b"v3")
 
+    def test_auto_rename_skips_a_file_shaped_conflict_name(self):
+        # A regular file occupying upstream's conflict-directory name
+        # must not raise FileExistsError from makedirs (#358); the next
+        # number's directory is the writable shape.
+        self._book_dir()
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.add_data_file(1, "file.txt", b"v1")
+            wdb.add_data_file(1, "merge conflict", b"a file, not a directory")
+            renamed = wdb.add_data_file(1, "file.txt", b"v2", auto_rename=True)
+            self.assertEqual(renamed, "merge conflict 1/file.txt")
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(db.get_data_file(1, "merge conflict 1/file.txt"), b"v2")
+
     def test_rename_and_remove(self):
         self._book_dir()
         with WritableCalibreDB(self.db_path) as wdb:

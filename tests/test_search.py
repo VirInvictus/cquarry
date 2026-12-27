@@ -629,6 +629,17 @@ class TestIntegration(unittest.TestCase):
         self.assertEqual(self.db.search("isbn:9781841499789"), {1})
         self.assertEqual(self.db.search("opera"), {1})  # comments via 'all'
 
+    def test_rating_nan_inf_operands_are_parse_errors(self):
+        # Upstream casts a rating operand through int(), which refuses
+        # the nan/inf spellings with ParseException; the float cast
+        # answered them instead (#358, upstream parity).
+        for query in ("rating:!=nan", "rating:<inf", "rating:!=inf"):
+            with self.assertRaises(ParseException):
+                self.db.search(query)
+        # The float datatype keeps its float cast, so the inf/nan
+        # spellings stay grammar-valid there (upstream parity too).
+        self.assertIsInstance(self.db.search("size:<inf"), set)
+
     def test_resolve_vl(self):
         self.assertEqual(self.db.resolve_vl("SciFi"), {1, 2, 3})
         self.assertEqual(self.db.resolve_vl("Hugo"), {1})
@@ -775,6 +786,13 @@ class TestCountOperator(unittest.TestCase):
         # this used to raise ParseException).
         self.assertEqual(self.s("formats:#abc"), set())
         self.assertEqual(self.s("formats:#>1"), {2})  # real counts still work
+
+    def test_huge_count_is_a_parse_error_not_a_leak(self):
+        # Python's int-string conversion limit raises ValueError on a
+        # digit run past 4300; upstream converts every conversion failure
+        # to ParseException (#358).
+        with self.assertRaises(ParseException):
+            self.s("tags:#>" + "9" * 5000)
 
 
 class TestRecursionGuard(unittest.TestCase):

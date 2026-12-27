@@ -350,5 +350,106 @@ class TestReadingState(unittest.TestCase):
         self.assertEqual(diff.verdict, "applicable")
 
 
+class TestReadingState360Regressions(TestReadingState):
+    """Issue #360: the snapshot and diff hardening."""
+
+    def test_a_linked_format_reports_unreadable_not_a_crash(self):
+        stored = None
+        with CalibreDB(self.path) as db:
+            stored = db.get_format_path(self.book, "EPUB")
+        real = os.path.join(self.root, "real.epub")
+        with open(real, "wb") as f:
+            f.write(b"epub-bytes-alpha")
+        os.unlink(stored)
+        os.symlink(real, stored)
+        snap = self._snapshot()
+        self.assertEqual(snap.format_state, "unreadable")
+        self.assertIsNone(snap.format_digest)
+        self.assertIsNone(self._impact(self.book).format_digest)
+
+    def test_a_bool_book_id_is_refused(self):
+        with self.assertRaises(TypeError):
+            self._snapshot(book=True)
+
+    def test_lowercase_format_rows_are_counted(self):
+        # On a NOCASE-less custom table, a lowercase row must count in
+        # the SQL probes the way the row reader counts it (#360).
+        self._insert(
+            "INSERT INTO annotations (id, book, format, user_type, user,"
+            " timestamp, annot_id, annot_type, annot_data)"
+            " VALUES (?, ?, ?, 'local', 'viewer', 1.0, ?, 'bookmark', ?)",
+            [(1, self.book, "epub", "a1", '{"pos": "epubcfi(/4/2)"}')],
+        )
+        snap = self._snapshot()
+        self.assertEqual(snap.sources[0].status, "available")
+        self.assertEqual(snap.sources[0].count, 1)
+        self.assertEqual(snap.counts["annotations"], 1)
+
+    def test_a_count_the_reader_cannot_see_reports_unreadable(self):
+        # A partial schema: the count probe answers but the row reader
+        # degrades to nothing, so "available" would report presence the
+        # snapshot never observed (#360).
+        self._annotations("a1")
+        self._run("DROP TABLE annotations")
+        self._run(
+            "CREATE TABLE annotations (id INTEGER PRIMARY KEY, book INTEGER,"
+            " format TEXT)"  # no annot_id / annot_data columns
+        )
+        self._run(
+            "INSERT INTO annotations (id, book, format) VALUES (1, ?, 'EPUB')",
+            (self.book,),
+        )
+        snap = self._snapshot()
+        self.assertEqual(snap.sources[0].status, "unreadable")
+        self.assertEqual(self._impact(self.book).impact, "unknown")
+
+    def test_diff_holds_on_unreadable_sources_even_with_equal_digests(self):
+        import dataclasses
+        from dataclasses import replace
+
+        self._annotations("a1")
+        old = self._snapshot(include_payload=True)
+        # The new side can no longer read the annotations table at all:
+        # coverage regressed, so the diff holds instead of grading
+        # against a partial picture (#360).
+        self._run("DROP TABLE annotations")
+        new = self._snapshot(include_payload=True)
+        self.assertEqual(new.sources[0].status, "table_missing")
+        mapping = {cfi: cfi for anchor in old.anchors for cfi in anchor.cfis}
+        diff = diff_reading_state(old, new, mapping)
+        self.assertEqual(diff.verdict, "hold_required")
+        self.assertTrue(any("coverage regressed" in h for h in diff.holds), diff.holds)
+        # A directly unreadable source holds the same way.
+        blanked = replace(
+            new,
+            sources=(
+                dataclasses.replace(new.sources[0], status="unreadable", count=0),
+                *new.sources[1:],
+            ),
+        )
+        diff = diff_reading_state(old, blanked, mapping)
+        self.assertEqual(diff.verdict, "hold_required")
+        self.assertTrue(any("unreadable source" in h for h in diff.holds))
+
+    def test_diff_refuses_empty_uuid_snapshots(self):
+        from dataclasses import replace
+
+        self._annotations("a1")
+        old = self._snapshot(include_payload=True)
+        blank = replace(old, book_uuid="")
+        with self.assertRaises(ValueError):
+            diff_reading_state(blank, old, {})
+
+    def test_diff_refuses_malformed_mapping_values(self):
+        from dataclasses import replace
+
+        self._annotations("a1")
+        old = self._snapshot(include_payload=True)
+        new = replace(old)  # same digests: the fast path must validate too
+        for bad in (123, "", True):
+            with self.assertRaises(ValueError):
+                diff_reading_state(old, new, {"epubcfi(/4/2)": bad})
+
+
 if __name__ == "__main__":
     unittest.main()
