@@ -3,7 +3,7 @@
 The full per-method reference. The [README](README.md) keeps the hero, the
 quick-starts, and the search grammar; everything callable lives here.
 
-**Version:** 3.3.0
+**Version:** 3.4.0
 
 ## Public API
 
@@ -787,6 +787,18 @@ The separate, explicitly safe profile; the Calibre-parity exports stay verbatim.
 | Member | Returns | Description |
 |--------|---------|-------------|
 | `interrupted_transactions(db)` | `tuple[dict, ...]` | The read-side recovery plan: one JSON-ready record per unresolved journal with its verdict and reasons, classified exactly as the writer would. Never blocks a read, never writes. |
+
+### Preservation receipts (from `cquarry.preservation`, since 3.4.0)
+
+| Member | Returns | Description |
+|--------|---------|-------------|
+| `make_receipt(**fields)` | `EventReceipt` | Total construction: unknown actions/outcomes/algorithms, bad digests, escaping or credential-shaped fields, and unserializable payloads raise; an idempotency key and event id are minted when absent. |
+| `supersedes(original, *, correction, **overrides)` | `EventReceipt` | A correction receipt naming the event it supersedes; identity and action inherit, overrides win. History is append-only. |
+| `PreservationStore(path)` | store | The append-only JSONL ledger at the caller-configured path. `append()` refuses duplicates, missing predecessors, foreign events, and unknown schema versions; `read()` reports torn lines, foreign lines, and duplicates as coverage; `chain_digest()` gives tamper evidence; `export_events()`/`import_events()` move canonical JSONL without executing anything. |
+| `check_plan(receipt, plan_digest)` | `str` or None | None when the receipt carries this plan's approval; otherwise the stale-plan or missing-approval reason. |
+| `synthetic_vectors()` | `list[dict]` | The six-receipt acceptance chain (import, stamp, repair, replace, rejected repair, restoration) with pinned digests for consumer schema-drift detection. |
+| `to_premis_summary(payload)` | `dict` | A PREMIS-aligned structural view; advisory, no conformance claim. |
+| `receipt_digest(payload)` | `str` | SHA-256 over the canonical serialization; tamper evidence only. |
 
 ### Analytics (from `cquarry.analytics`)
 

@@ -362,7 +362,7 @@ class TestJournalLifecycle(TestRecoveryBase):
         self.assertEqual(self._digest(self.target), self._digest(self.replacement))
 
 
-class TestReviewRegressions(TestRecoveryBase):
+class TestRecoveryReviewRegressions(TestRecoveryBase):
     """The 2026-12-27 write-path review's fixes, pinned."""
 
     def test_journal_failure_after_install_still_restores(self):
