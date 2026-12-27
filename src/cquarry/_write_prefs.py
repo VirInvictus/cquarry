@@ -222,7 +222,7 @@ class _PrefsMixin:
         snapshot, not an authority.
         """
         self._require_live_writer()
-        prefs = self._write_preferences_dump()
+        prefs = read_preferences_map(self.conn)
         path = os.path.join(
             os.path.dirname(self.db_path), "metadata_db_prefs_backup.json"
         )
@@ -233,9 +233,6 @@ class _PrefsMixin:
         ):
             json.dump(prefs, f, indent=2)
         return path
-
-    def _write_preferences_dump(self) -> dict[str, Any]:
-        return read_preferences_map(self.conn)
 
     def set_plugin_data(self, book_id: int, name: str, val: Any | None) -> bool:
         """Upsert one ``books_plugin_data`` row (upstream

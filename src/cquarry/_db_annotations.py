@@ -264,9 +264,9 @@ class _AnnotationsMixin:
                 (int(item), str(colname)),
             ).fetchall()
         except sqlite3.OperationalError as exc:
-            if "no such table" in str(exc).lower():
-                return []
-            raise
+            if not _is_schema_error(exc):
+                raise
+            return []  # schema predates the notes tables
         return [
             {
                 "hash": row["hash"],
@@ -750,12 +750,16 @@ class _AnnotationsMixin:
         grouped = {}
         for row in rows:
             grouped.setdefault(row["book"], []).append(row)
-        titles = dict(
-            self.conn.execute(
-                "SELECT id, title FROM books WHERE id IN (SELECT value FROM json_each(?))",
-                (json.dumps(list(grouped)),),
+        if self._books_cache is not None:
+            # Warm-cache fast path (#365): the titles are already hydrated.
+            titles = {b["id"]: b["title"] for b in self._books_cache}
+        else:
+            titles = dict(
+                self.conn.execute(
+                    "SELECT id, title FROM books WHERE id IN (SELECT value FROM json_each(?))",
+                    (json.dumps(list(grouped)),),
+                )
             )
-        )
         sections = []
         for group, book_rows in grouped.items():
             title = titles.get(group) or f"Book {group}"
@@ -1089,7 +1093,7 @@ class _AnnotationsMixin:
             ]
             total = self.conn.execute("SELECT COUNT(*) FROM data").fetchone()[0]
         except sqlite3.OperationalError as error:
-            if "no such table" not in str(error).lower():
+            if not _is_schema_error(error):
                 raise
             return (0, 0)
         return remaining, total
@@ -1260,7 +1264,7 @@ class _AnnotationsMixin:
         try:
             rows = self.conn.execute(sql, params).fetchall()
         except sqlite3.OperationalError as e:
-            if "no such table" in str(e).lower():
+            if not _is_schema_error(e):
                 return []  # schema predates the FTS tables
             raise
         results = [dict(row) for row in rows]
@@ -1309,7 +1313,7 @@ class _AnnotationsMixin:
         try:
             return self.conn.execute(sql, params).fetchone()[0]
         except sqlite3.OperationalError as e:
-            if "no such table" in str(e).lower():
+            if not _is_schema_error(e):
                 return 0
             raise
 

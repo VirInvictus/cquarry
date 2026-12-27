@@ -46,7 +46,6 @@ from cquarry._write_extras import _ExtrasMixin
 from cquarry._write_library import clone_library, create_library, restore_database
 from cquarry._write_opf import _OpfWrite, _OpfWritesMixin
 from cquarry._write_paths import (
-    _ascii_filename,  # noqa: F401 -- explicit-import surface (issue #165)
     _PathRepair,
     _PathsMixin,
 )

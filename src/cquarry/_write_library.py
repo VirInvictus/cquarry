@@ -21,6 +21,7 @@ from cquarry.db import CalibreDB
 from cquarry.helpers import (
     _contained_path,
     _publish_no_clobber,
+    db_uri_ro,
     read_preferences_map,
 )
 from cquarry.integrity import _looks_like_ebook_file
@@ -559,7 +560,7 @@ def restore_database(
             # Retain the previous identity when the old catalogue can still report it.
             with contextlib.suppress(sqlite3.Error):
                 with contextlib.closing(
-                    sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)
+                    sqlite3.connect(db_uri_ro(str(source)), uri=True)
                 ) as conn:
                     row = conn.execute("SELECT uuid FROM library_id LIMIT 1").fetchone()
                 if row is not None:

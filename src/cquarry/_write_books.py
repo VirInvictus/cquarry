@@ -16,6 +16,7 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from cquarry._internal import file_sha256
 from cquarry._write_entities import _clean_identifier
 from cquarry._write_paths import (
     _construct_file_name,
@@ -66,8 +67,7 @@ class FormatInstallReceipt:
 
 
 def _sha256(path: Path) -> str:
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+    return file_sha256(str(path))
 
 
 def _planned_source_sha256(source: Path, expected: str | None) -> str:

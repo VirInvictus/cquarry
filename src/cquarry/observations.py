@@ -23,6 +23,7 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+from cquarry._internal import canonical_json
 from cquarry.reading_state import SourceCoverage, _cover
 
 if TYPE_CHECKING:
@@ -158,7 +159,7 @@ class ObservationSet:
 
     def digest(self) -> str:
         """A deterministic SHA-256 over exactly what was observed."""
-        body = json.dumps(
+        body = canonical_json(
             {
                 "observed_at": self.observed_at,
                 "coverage": [s.to_dict() for s in self.coverage],
@@ -166,10 +167,6 @@ class ObservationSet:
                 "scope": list(self.scope),
                 "observations": [o.to_dict() for o in self.observations],
             },
-            sort_keys=True,
-            separators=(",", ":"),
-            ensure_ascii=False,
-            allow_nan=False,
         )
         return hashlib.sha256(body.encode("utf-8")).hexdigest()
 

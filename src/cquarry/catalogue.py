@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from cquarry._db_hydration import _is_schema_error
 from cquarry._db_snapshot import _close_ro_handle, _open_ro_with_snapshot
+from cquarry._internal import canonical_json
 from cquarry.helpers import _contained_path
 
 if TYPE_CHECKING:
@@ -260,9 +261,7 @@ def _require_sorted_unique(values):
 
 
 def _encode(value):
-    return json.dumps(
-        value, sort_keys=True, ensure_ascii=True, allow_nan=False, separators=(",", ":")
-    )
+    return canonical_json(value, ensure_ascii=True)
 
 
 def _value(value):
