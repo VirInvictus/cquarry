@@ -448,6 +448,30 @@ class TestLibraryLifecycleGuards(unittest.TestCase):
         applied = restore_database(self.lib)
         self.assertEqual((applied["restored"], applied["failed"]), (1, 0))
 
+    def test_linked_opf_is_reported_and_the_rest_recovers(self):
+        # Issue #328: one linked sidecar used to abort the whole scan.
+        from cquarry.write import WritableCalibreDB, restore_database
+
+        with WritableCalibreDB(self.db_path) as wdb:
+            good = wdb.add_book("Good", ["A"])
+            bad = wdb.add_book("Linked", ["B"])
+            wdb.backup_metadata(all_books=True)
+            opf = Path(wdb.book_dir_path(bad)) / "metadata.opf"
+        outside = Path(self.temp_dir) / "outside.opf"
+        opf.replace(outside)
+        opf.symlink_to(outside)
+        os.unlink(self.db_path)
+        for dry_run in (True, False):
+            with self.subTest(dry_run=dry_run):
+                report = restore_database(self.lib, dry_run=dry_run)
+                self.assertEqual(
+                    [(e["book_id"], e["path"]) for e in report["errors"]],
+                    [(bad, f"B/Linked ({bad})")],
+                )
+                self.assertIn("Linked path", report["errors"][0]["error"])
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual([b["id"] for b in db.get_all_books()], [good])
+
     def test_create_library_backup_records_is_editable(self):
         import json
 

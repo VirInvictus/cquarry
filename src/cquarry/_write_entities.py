@@ -562,6 +562,8 @@ class _EntitiesMixin:
         stored sorts modulo case (upstream's strcmp rule), and the call
         reports True even when this book's own list did not change.
         """
+        if isinstance(names, (str, bytes)):
+            raise TypeError("names must be an iterable of author names, not a string")
         cleaned = [n.strip().replace("|", ",") for n in names if n and n.strip()]
         if not cleaned:
             raise ValueError("Author list must not be empty")
@@ -1050,8 +1052,8 @@ class _EntitiesMixin:
         The author resolves exact-spelling-first with a lowest-id NOCASE
         fallback and, since 1.27, the piped display form as a final stage
         (upstream keys author lookups by the display form, so a comma name
-        reaches a piped row), ``authors.sort`` stores ``sort`` verbatim,
-        and every book
+        reaches a piped row), ``authors.sort`` stores ``sort`` with its
+        ends stripped, and every book
         of the author recomputes ``books.author_sort`` as its authors' sort
         keys joined " & " in link order -- the same computation
         :meth:`set_authors` performs -- touched and queued for OPF resync.
@@ -1065,6 +1067,7 @@ class _EntitiesMixin:
         """
         if not isinstance(sort, str) or not sort.strip():
             raise ValueError("Author sort must not be empty")
+        sort = sort.strip()
         name = name.strip() if isinstance(name, str) else ""
         if not name:
             raise ValueError("Author name must not be empty")

@@ -26,6 +26,7 @@ from pathlib import Path
 from cquarry.db import CalibreDB
 from cquarry.write import (
     WritableCalibreDB,
+    create_library,
     register_udfs,
 )
 
@@ -802,3 +803,34 @@ class TestIdentifierValueNormalization(unittest.TestCase):
                 wdb.set_identifier(bid, "flag", True)
         with CalibreDB(self.db_path) as db:
             self.assertEqual(db.get_identifiers(bid), {"goodreads": "0", "num": "123"})
+
+
+class TestAuthorInputGuards(unittest.TestCase):
+    """Issue #329: a bare string is not an author list, and per-author
+    sort keys store without padding."""
+
+    def setUp(self):
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        self.db_path = create_library(os.path.join(root, "lib"))
+        self.wdb = self.enterContext(WritableCalibreDB(self.db_path))
+        self.book = self.wdb.add_book("Book", ["Alice"])
+
+    def test_bare_author_strings_are_refused(self):
+        before = self.wdb.book_dir_path(self.book)
+        for names in ("Alice", b"Alice"):
+            with self.assertRaisesRegex(TypeError, "not a string"):
+                self.wdb.set_authors(self.book, names)
+            with self.assertRaisesRegex(TypeError, "not a string"):
+                self.wdb.add_book("Other", names)
+        self.assertEqual(self.wdb.book_dir_path(self.book), before)
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(db.get_book(self.book)["authors"], ["Alice"])
+            self.assertEqual(len(db.get_all_books()), 1)
+
+    def test_author_sort_name_is_stripped(self):
+        self.assertEqual(self.wdb.set_author_sort_name("Alice", "  Alice Sort  "), 1)
+        self.assertEqual(self.wdb.set_author_sort_name("Alice", "Alice Sort "), 0)
+        self.assertEqual(
+            self.wdb.conn.execute("SELECT sort FROM authors").fetchone()[0],
+            "Alice Sort",
+        )

@@ -1,3 +1,10 @@
+## v2.23.1 (2026-12-26): Refuse occupied restores and validate write input
+
+- Restoring a trashed book refuses a destination that is already occupied, on disk or by another book's stored path, before anything commits. It used to delete whatever was there. A path that appears after the commit is kept, and the restore stays queued for retry (#326).
+- Library recovery reports a linked `metadata.opf` and carries on with the remaining books instead of stopping the whole scan. The linked file is never read (#328).
+- Splitting a custom-column value that keeps the original item no longer raises `IndexError`. It applies the new case only when every linked book is selected, and counts books whose value changed only in case. A one-item list on a custom series gets the same automatic index as the plain name. New column numbers skip an orphaned link table (#327).
+- `set_authors()` and `add_book()` refuse a bare string, which used to become one author per letter. Annotation deletion and reindexing refuse boolean IDs, user-category members need text values and locations, and per-author sort keys are stored without padding (#329).
+
 ## v2.23.0 (2026-12-26): Add catalogue snapshot diffs and OPF contributor evidence
 
 - Capture and compare logical catalogue evidence with library identity, explicit coverage, and per-field digests. Verify expected additions, removals, and allowed updates, and report bookkeeping or unexpected cascade changes (#298).

@@ -128,15 +128,19 @@ class _CustomColumnsMixin:
             if split_multi and meta["is_multiple"] and datatype == "text":
                 separator = "&" if (meta.get("display") or {}).get("is_names") else ","
                 parts = new.split(separator)
-            values = list(
-                dict.fromkeys(value for part in parts if (value := _normalize_ws(part)))
-            )
+            spellings: dict[str, str] = {}
+            for part in parts:
+                if value := _normalize_ws(part):
+                    spellings.setdefault(value.lower(), value)
+            values = list(spellings.values())
             if not values:
                 raise ValueError("Entity names must not be empty")
             if datatype == "enumeration":
                 self._validate_enum(meta, values[0])
             resolved = {
-                value: self._resolve_entity_row(table, "value", value)
+                value: self._resolve_entity_row(
+                    table, "value", value, columns="id, value"
+                )
                 for value in values
             }
             if len(values) == 1:
@@ -157,15 +161,26 @@ class _CustomColumnsMixin:
                         "A case-only rename of a shared item requires all linked books"
                     )
             targets: set[int] = set()
+            recased = False
             for value, row in resolved.items():
                 if row is None:
                     # Another spelling in the same split may have just inserted this item.
-                    row = self._resolve_entity_row(table, "value", value)
-                if row is not None and row["id"] == source_id and row["value"] != value:
+                    row = self._resolve_entity_row(
+                        table, "value", value, columns="id, value"
+                    )
+                if (
+                    row is not None
+                    and row["id"] == source_id
+                    and row["value"] != value
+                    and len(books) == len(linked)
+                ):
                     # A split spelling that nocase-resolves to the source
                     # row re-cases it, exactly like the single-value
                     # branch (issue #250): "sci-fi" -> "Sci-Fi, Fantasy"
-                    # must not leave the row storing the old spelling.
+                    # must not leave the row storing the old spelling. A
+                    # partial scope keeps the shared spelling, as
+                    # _split_tag_item does (issue #327).
+                    recased = True
                     self.conn.execute(
                         f"UPDATE {table} SET value = ? WHERE id = ?",
                         (value, source_id),
@@ -212,6 +227,8 @@ class _CustomColumnsMixin:
                     )
                 if self.conn.total_changes != before:
                     self._touch_book(book_id)
+                    changed += 1
+                elif recased:
                     changed += 1
             if datatype == "series" and any(
                 row is not None for row in resolved.values()
@@ -273,6 +290,14 @@ class _CustomColumnsMixin:
         cid = int(meta["id"])
         datatype = str(meta["datatype"]).lower()
         _reject_boolean_numbers(series_index=series_index)
+        if (
+            datatype == "series"
+            and isinstance(value, (list, tuple))
+            and len(value) == 1
+        ):
+            # One value in a sequence is that value (issue #327), so the
+            # emptiness guard and the "auto" index see the series name.
+            value = value[0]
         if series_index is not None and (
             datatype != "series"
             or not value
@@ -881,7 +906,7 @@ class _CustomColumnsMixin:
                 "SELECT name FROM sqlite_master WHERE type='table' AND "
                 "(name LIKE 'custom_column_%' OR name LIKE 'books_custom_column_%')"
             ):
-                m = re.search(r"(\d+)$", tbl)
+                m = re.search(r"(\d+)(?:_link)?$", tbl)
                 if m:
                     num = max(num, int(m.group(1)))
             num += 1

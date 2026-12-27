@@ -8,6 +8,7 @@ from collections.abc import Iterable
 from datetime import UTC, datetime
 from typing import Any
 
+from cquarry._write_tx import _reject_boolean_numbers
 from cquarry.annotations import (
     _ANNOTATION_ID_FIELDS,
     _annotation_datetime,
@@ -136,7 +137,10 @@ class _AnnotationWritesMixin:
 
     def delete_annotations(self, annot_ids: Iterable[int]) -> int:
         """Tombstone existing active annotations and clear their indexed text."""
-        ids = sorted(set(annot_ids))
+        requested = list(annot_ids)
+        for annot_id in requested:
+            _reject_boolean_numbers(annot_id=annot_id)
+        ids = sorted(set(requested))
         if not ids:
             return 0
         with self._write_tx():

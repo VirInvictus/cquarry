@@ -804,6 +804,85 @@ class TestDeferredTrashConflicts(unittest.TestCase):
         self.assertEqual(wdb.flush_pending_file_operations(), 1)
         self.assertTrue((target / "metadata.opf").is_file())
 
+    def test_book_restore_refuses_an_occupied_destination(self):
+        # Issue #326: the restore used to rmtree whatever held the path.
+        wdb = self.writer
+        target = Path(wdb.book_dir_path(self.book))
+        trash = Path(self.db_path).parent / ".caltrash" / "b" / str(self.book)
+        outside = self.root / "outside"
+        outside.mkdir()
+
+        def marker_directory():
+            target.mkdir()
+            (target / "precious.txt").write_text("keep")
+
+        cases = {
+            "directory with files": marker_directory,
+            "empty directory": target.mkdir,
+            "regular file": lambda: target.write_text("keep"),
+            "symlink": lambda: target.symlink_to(outside),
+            "dangling symlink": lambda: target.symlink_to(self.root / "gone"),
+        }
+        wdb.remove_book(self.book, delete_files="trash")
+        trashed = sorted(p.name for p in trash.iterdir())
+        for name, occupy in cases.items():
+            with self.subTest(name):
+                target.parent.mkdir(exist_ok=True)
+                occupy()
+                before = target.lstat()
+                with self.assertRaises(ValueError):
+                    wdb.move_book_from_trash(self.book)
+                self.assertTrue(os.path.samestat(before, target.lstat()))
+                self.assertEqual(wdb.pending_file_operations(), ())
+                self.assertIsNone(
+                    wdb.conn.execute(
+                        "SELECT 1 FROM books WHERE id = ?", (self.book,)
+                    ).fetchone()
+                )
+                self.assertEqual(sorted(p.name for p in trash.iterdir()), trashed)
+                if target.is_symlink() or target.is_file():
+                    target.unlink()
+                else:
+                    if name == "directory with files":
+                        self.assertEqual((target / "precious.txt").read_text(), "keep")
+                    shutil.rmtree(target)
+        wdb.move_book_from_trash(self.book)
+        self.assertTrue((target / "metadata.opf").is_file())
+
+    def test_book_restore_refuses_a_path_another_book_claims(self):
+        wdb = self.writer
+        rel = wdb.conn.execute(
+            "SELECT path FROM books WHERE id = ?", (self.book,)
+        ).fetchone()[0]
+        wdb.remove_book(self.book, delete_files="trash")
+        other = wdb.add_book("Other", ["Author"])
+        wdb.conn.execute("UPDATE books SET path = ? WHERE id = ?", (rel, other))
+        wdb.conn.commit()
+        with self.assertRaisesRegex(ValueError, "already occupied"):
+            wdb.move_book_from_trash(self.book)
+        self.assertEqual(
+            [r[0] for r in wdb.conn.execute("SELECT id FROM books")], [other]
+        )
+
+    def test_late_restore_collision_keeps_both_and_stays_queued(self):
+        wdb = self.writer
+        target = Path(wdb.book_dir_path(self.book))
+        trash = Path(self.db_path).parent / ".caltrash" / "b" / str(self.book)
+        wdb.remove_book(self.book, delete_files="trash")
+        with self.assertRaisesRegex(ValueError, "already occupied"), wdb.batch():
+            wdb.move_book_from_trash(self.book)
+            target.mkdir(parents=True)
+            (target / "precious.txt").write_text("keep")
+        self.assertEqual((target / "precious.txt").read_text(), "keep")
+        self.assertTrue((trash / "metadata.opf").is_file())
+        self.assertEqual(
+            [op.action for op in wdb.pending_file_operations()], ["restore_book"]
+        )
+        shutil.rmtree(target)
+        self.assertEqual(wdb.flush_pending_file_operations(), 1)
+        self.assertTrue((target / "metadata.opf").is_file())
+        self.assertFalse(trash.exists())
+
     def test_retry_reports_format_and_book_restore_paths(self):
         wdb = self.writer
         target = Path(wdb.catalogued_format_path(self.book, "EPUB"))
@@ -834,7 +913,10 @@ class TestDeferredTrashConflicts(unittest.TestCase):
         self.assertEqual(target.read_bytes(), b"fixture")
         wdb.remove_book(self.book, delete_files="trash")
         with (
-            patch("cquarry._write_trash.shutil.move", side_effect=OSError("busy")),
+            patch(
+                "cquarry._write_trash._move_book_directory",
+                side_effect=OSError("busy"),
+            ),
             self.assertRaisesRegex(OSError, "busy"),
         ):
             wdb.move_book_from_trash(self.book)

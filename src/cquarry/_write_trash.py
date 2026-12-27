@@ -8,11 +8,14 @@ import os
 import re
 import shutil
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from cquarry._db_hydration import _list_trash_entries
 from cquarry._write_paths import (
+    _check_relayout_destination,
     _construct_file_name,
+    _move_book_directory,
     _PathRepair,
     _place_stream,
     _reject_unsafe_format_parts,
@@ -548,24 +551,26 @@ class _TrashMixin:
                 or rel_path
             )
             book_dir = _book_directory(os.path.dirname(self.db_path), final_rel)
+            # Refuse before the rows commit (issue #326, the restore twin of
+            # #302): whatever holds the destination is not ours to delete.
+            if self.conn.execute(
+                "SELECT 1 FROM books WHERE path = ? COLLATE NOCASE AND id != ?",
+                (final_rel, book_id),
+            ).fetchone():
+                raise ValueError(f"Book directory is already occupied: {book_dir}")
+            _check_relayout_destination(None, Path(book_dir))
 
             def _move_back(trash_dir=trash_dir, book_dir=book_dir):
                 # Idempotent on a retried flush like every queued verb: a
                 # source that is already gone means this move ran in the
-                # failed pass, and re-running it here would rmtree the
-                # restored, committed book's directory (a retried flush
-                # reaches this closure from a bare setter's whole-queue
-                # flush too). The stale-orphan sweep below only runs when
-                # there is something real to move.
+                # failed pass.
                 if not os.path.isdir(trash_dir):
                     return
                 os.makedirs(os.path.dirname(book_dir), exist_ok=True)
-                if os.path.exists(book_dir):
-                    # ids are unique in paths, so a live book cannot own
-                    # this directory; it is a stale orphan, same rule as
-                    # _apply_relayout.
-                    shutil.rmtree(book_dir)
-                shutil.move(trash_dir, book_dir)
+                # A path that appeared after the commit keeps both
+                # directories and leaves the restore queued for retry.
+                _check_relayout_destination(None, Path(book_dir))
+                _move_book_directory(Path(trash_dir), Path(book_dir))
 
             operation = _QueuedFileOperation(
                 _move_back, FileOperation("restore_book", book_id, trash_dir, book_dir)

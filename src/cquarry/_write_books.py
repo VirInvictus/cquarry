@@ -1247,6 +1247,8 @@ class _BooksMixin:
         """
         _reject_boolean_numbers(rating=rating, series_index=series_index)
         title = (title or "").strip() or "Unknown"
+        if isinstance(authors, (str, bytes)):
+            raise TypeError("authors must be an iterable of author names, not a string")
         cleaned_authors: list[str] = []
         for name in authors or []:
             # Display-normalized like set_authors (1.27, upstream's

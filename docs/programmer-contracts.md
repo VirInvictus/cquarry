@@ -182,8 +182,8 @@ for release history.
   emptied-parent removal) only after the commit -- inside a batch deferred via the
   `_pending_post_commit` FIFO to the outermost commit, for a bare setter flushed right after
   its own commit (1.20.1: a failed commit leaves rows and files in agreement, and never leaves
-  its fs op queued), dropped on rollback. Stale target dirs are removed (ids are unique in
-  paths); case-only spellings use the per-segment fix; path-less rows get the db-only
+  its fs op queued), dropped on rollback. Occupied target dirs are refused, never removed (see
+  the collision rule below); case-only spellings use the per-segment fix; path-less rows get the db-only
   correction. Batch rollback also clears `_pending_post_commit` (never flush a failed pass's
   queue later).
 - **OPF metadata and link maps (2.21.2).** Report Calibre meta tags
@@ -195,8 +195,9 @@ for release history.
   publishes its receipts on the writer. A preview exposes the planned
   digests and the full native row for a page-count change. Neither report
   updates the live catalogue.
-- **Book directory collisions (2.20.2, issues #279 and #302).** Title and
-  author changes and whole-book trash moves check for an occupied directory
+- **Book directory collisions (2.20.2, issues #279 and #302; restores
+  since 2.23.1, issue #326).** Title and author changes, whole-book trash
+  moves, and whole-book restores check for an occupied directory
   before SQL commits and again during the deferred move. If the destination
   appears after commit, fix the collision and retry the pending operation.
   Directory moves require a filesystem rename. A move across filesystem

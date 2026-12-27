@@ -271,3 +271,45 @@ class TestSavedSearchCaseCollisions(unittest.TestCase):
                 wdb.saved_search_rename("Alpha", "beta")
             # A case-only re-case of the SAME entry stays allowed.
             self.assertTrue(wdb.saved_search_rename("Alpha", "ALPHA"))
+
+
+class TestAnnotationIdAndUserCategoryGuards(unittest.TestCase):
+    """Issue #329: booleans are not IDs, and user-category members need
+    text values and locations."""
+
+    def setUp(self):
+        from cquarry.write import create_library
+
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        self.wdb = self.enterContext(
+            WritableCalibreDB(create_library(os.path.join(root, "lib")))
+        )
+        book = self.wdb.add_book("Book", ["Alice"])
+        self.wdb.conn.execute(
+            "INSERT INTO annotations (id, book, format, user_type, user, timestamp, "
+            "annot_id, annot_type, annot_data, searchable_text) VALUES "
+            "(1, ?, 'EPUB', 'local', 'viewer', 100.0, 'u1', 'highlight', '{}', 'hi')",
+            (book,),
+        )
+        self.wdb.conn.commit()
+
+    def test_boolean_annotation_ids_are_refused(self):
+        with self.assertRaises(TypeError):
+            self.wdb.delete_annotations([True])
+        with self.assertRaises(TypeError):
+            self.wdb.reindex_annotations(book_ids=[True])
+        self.assertEqual(
+            self.wdb.conn.execute("SELECT annot_data FROM annotations").fetchone()[0],
+            "{}",
+        )
+        self.assertEqual(self.wdb.delete_annotations(iter([1])), 1)
+
+    def test_user_category_members_need_text(self):
+        for member in ([123, "tags"], ["x", None], ["x", " "], [None, "tags"], ["x"]):
+            with self.subTest(member=member), self.assertRaises(ValueError):
+                self.wdb.set_preference("user_categories", {"Bad": [member]})
+        self.assertTrue(
+            self.wdb.set_preference(
+                "user_categories", {"Good": [["x", "tags"], ["y", "authors", 0]]}
+            )
+        )
