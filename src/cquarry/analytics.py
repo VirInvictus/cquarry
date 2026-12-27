@@ -108,22 +108,11 @@ class GenreDistribution(dict):
     """The genre report mapping with the synthetic no-tags bucket kept
     separate (issue #214).
 
-    The mapping itself carries the real tag-path nodes in tree order,
-    exactly like the pre-2.17.2 plain dict, so existing mapping consumers
-    keep working. ``.untagged`` carries the share of books with no tags
-    at all (``None`` when every book has tags), and ``.total`` the book
-    denominator. The legacy ``"untagged"`` string KEY stays available
-    through the migration window: when no real tag holds that path it is
-    written with the synthetic share as before, and when a literal
-    ``untagged`` tag exists the mapping's ``"untagged"`` value is that
-    REAL node's share -- the old behavior overwrote it with the synthetic
-    bucket and lost the tag's share, which is exactly what ``.untagged``
-    now carries instead.
-
-    Deprecation (issue #228, 2.19.0): the synthetic ``"untagged"`` mapping
-    key is scheduled for removal in 3.0.0. Read the synthetic share from
-    ``.untagged``; after the removal the mapping carries only real tag
-    paths (a literal ``untagged`` tag keeps its own node entry).
+    The mapping carries only the real tag-path nodes, in tree order.
+    ``.untagged`` carries the share of books with no tags at all (``None``
+    when every book has tags), and ``.total`` the book denominator. A literal
+    ``untagged`` tag is an ordinary node. Until 3.0.0 the mapping also held
+    the no-tags share under an ``"untagged"`` key (issue #228).
     """
 
     def __init__(
@@ -138,7 +127,7 @@ class GenreDistribution(dict):
 
 
 def genre_distribution(db: CalibreDB, sep: str | None = None) -> GenreDistribution:
-    """Share of the library per genre node, tree order, ``"untagged"`` last.
+    """Share of the library per genre node, in tree order.
 
     Genre means the tag-path hierarchy: every node of every tag path
     carries its subtree total (``Fic.Fantasy.Epic`` contributes to
@@ -149,9 +138,8 @@ def genre_distribution(db: CalibreDB, sep: str | None = None) -> GenreDistributi
     share an ancestor — so a multi-genre book lands in several roots and
     the shares can sum over 1.0; renderers should say so. Nodes come back
     depth-first, parents before children, siblings share-descending then
-    name; books with no tags count under the synthetic no-tags bucket
-    (``GenreDistribution.untagged``, and the legacy ``"untagged"`` string
-    key when no real tag holds that path), last. Unlike
+    name; the share of books with no tags is
+    ``GenreDistribution.untagged``, not a node. Unlike
     :meth:`CalibreDB.get_tag_counts` (flat per-tag link counts), this
     owns the rollup, the denominator, and the untagged bucket.
 
@@ -211,8 +199,6 @@ def genre_distribution(db: CalibreDB, sep: str | None = None) -> GenreDistributi
         if parent:
             ordered[parent] = share[parent]
     untagged_share: float | None = untagged / total if untagged else None
-    if untagged_share is not None and "untagged" not in ordered:
-        ordered["untagged"] = untagged_share
     return GenreDistribution(ordered, untagged_share, total)
 
 

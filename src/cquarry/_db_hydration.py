@@ -1096,9 +1096,7 @@ class _HydrationMixin:
         a value whose row carries no link is omitted. Empty fields are
         omitted, so an unlinked book answers ``{}``; unknown books answer
         ``{}`` too (upstream's ``_has_id`` rule). Schemas whose entity
-        tables predate the ``link`` column degrade field by field. The
-        collapsed ``{book_id: url}`` view stays on
-        :meth:`custom_column_links`, whose shape is contract-frozen.
+        tables predate the ``link`` column degrade field by field.
         """
         out: dict[str, dict[str, str]] = {}
         for field, etable, ltable, fk in (

@@ -11,7 +11,6 @@ import uuid as _uuid
 from collections.abc import Generator, Iterator, Mapping, Sequence
 from datetime import UTC, date, datetime
 from typing import Any, Self
-from warnings import deprecated
 
 from cquarry.helpers import title_sort
 
@@ -306,17 +305,6 @@ class _TxMixin:
                     if receipts:
                         self._last_format_install_receipts = tuple(receipts)
                     self._retarget_repaired_covers()
-
-    @deprecated("WritableCalibreDB.transaction() is deprecated. Use batch().")
-    def transaction(self) -> contextlib.AbstractContextManager[Self]:
-        """Pre-1.7.0 name for :meth:`batch`, kept as an exact alias.
-
-        A phase-3 import on 2026-08-29 called ``with wdb.transaction():`` and
-        hit an AttributeError: 1.7.0 shipped the deferred-commit context as
-        ``batch()`` with no ``transaction()``. The alias keeps the old call
-        shape working; new code should use ``batch()``.
-        """
-        return self.batch()
 
     def maintain(
         self,

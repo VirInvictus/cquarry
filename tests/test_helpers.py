@@ -3,15 +3,12 @@
 import os
 import sqlite3
 import struct
-import sys
 import tempfile
 import unittest
 from unittest import mock
 
 from cquarry.helpers import (
     author_to_author_sort,
-    calibre_rating_to_stars,
-    color,
     db_uri_ro,
     detect_series_gap_runs,
     detect_series_gaps,
@@ -337,12 +334,10 @@ class TestTagTree(unittest.TestCase):
         self.assertEqual(tags_to_tree(["NonFic"]), {"NonFic": {}})
 
 
-class TestNormalizeRatingAlias(unittest.TestCase):
-    def test_deprecated_alias_matches_canonical(self):
-        self.assertEqual(normalize_rating(8), 4.0)
-        for raw, expected in ((None, None), (0, None), (10, 5.0), (5, 2.5)):
-            with self.assertWarnsRegex(DeprecationWarning, "normalize_rating"):
-                self.assertEqual(calibre_rating_to_stars(raw), expected)
+class TestNormalizeRating(unittest.TestCase):
+    def test_scale_and_unrated_values(self):
+        for raw, expected in ((None, None), (0, None), (10, 5.0), (8, 4.0), (5, 2.5)):
+            self.assertEqual(normalize_rating(raw), expected)
 
 
 class TestUnpipeAuthor(unittest.TestCase):
@@ -454,35 +449,6 @@ class TestAuthorToAuthorSort(unittest.TestCase):
 
     def test_whitespace_runs_collapse_in_the_flip(self):
         self.assertEqual(author_to_author_sort("  Paul   S.  Kemp  "), "Kemp, Paul S.")
-
-
-class TestColorNoColor(unittest.TestCase):
-    """Issue #31: color() honors the no-color.org convention -- NO_COLOR
-    set to any non-empty value suppresses ANSI even on a TTY; an empty
-    value counts as unset."""
-
-    class _FakeTTY:
-        def isatty(self):
-            return True
-
-    def setUp(self):
-        self.enterContext(mock.patch.dict(os.environ))
-        self.enterContext(mock.patch.object(sys, "stdout", self._FakeTTY()))
-
-    def test_no_color_set_suppresses(self):
-        os.environ["NO_COLOR"] = "1"
-        with self.assertWarns(DeprecationWarning):
-            self.assertEqual(color("x", "31"), "x")
-
-    def test_no_color_empty_counts_as_unset(self):
-        os.environ["NO_COLOR"] = ""
-        with self.assertWarns(DeprecationWarning):
-            self.assertEqual(color("x", "31"), "\033[31mx\033[0m")
-
-    def test_no_color_unset_colors(self):
-        os.environ.pop("NO_COLOR", None)
-        with self.assertWarns(DeprecationWarning):
-            self.assertEqual(color("x", "31"), "\033[31mx\033[0m")
 
 
 class TestDetectSeriesGapsBounds(unittest.TestCase):

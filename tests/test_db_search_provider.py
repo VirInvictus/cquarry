@@ -542,20 +542,6 @@ class TestCustomSeriesIndex(unittest.TestCase):
         self.assertEqual(self.db.field(1, "#foo_index"), "X")
         self.assertEqual(self.db.search("#foo_index:X"), {1})
 
-    def test_custom_column_links(self):
-        with self.assertWarnsRegex(DeprecationWarning, "get_all_link_maps_for_book"):
-            self.assertEqual(
-                self.db.custom_column_links("#mys"), {1: "https://example.com/1"}
-            )
-        # Empty-string and NULL links are both absent; direct-storage
-        # columns have no links at all.
-        with self.assertWarns(DeprecationWarning):
-            self.assertEqual(self.db.custom_column_links("#foo_index"), {})
-        # Unknown column: empty, never an error.
-        with self.assertWarns(DeprecationWarning):
-            self.assertEqual(self.db.custom_column_links("#nope"), {})
-        self.assertFalse(hasattr(self.db, "_custom_link_cache"))
-
     def test_ancient_link_table_without_extra_degrades(self):
         conn = sqlite3.connect(self.db_path)
         conn.executescript(

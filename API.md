@@ -3,7 +3,7 @@
 The full per-method reference. The [README](README.md) keeps the hero, the
 quick-starts, and the search grammar; everything callable lives here.
 
-**Version:** 2.25.0
+**Version:** 3.0.0
 
 ## Public API
 
@@ -95,7 +95,6 @@ with CalibreDB("/path/to/metadata.db") as db:
 | `find_custom_column(key)` | `dict[str, Any] \| None` | One custom-columns record by `#label`, bare label, or display name. A leading `#` matches the label only (never ambiguous); otherwise an exact display-name match wins (the historical key) and a bare label is the graceful fallback; label matching is case-insensitive, mirroring the write module. Returns `None` when nothing matches. |
 | `list_books(*, ids=None, sort="sort", descending=False, offset=0, limit=None)` | `list[dict[str, Any]]` | List cached rows with optional pagination and an ID filter. Sort keys cover all builtin fields (`sort`/`title_sort`, `title`, `authors`/`author_sort`, `publisher`, `tags`, `timestamp`, `pubdate`, `last_modified`, `rating`, `series`, `series_index`, `size`, `pages`, `formats`, `languages`, `uuid`, `cover`, `comments`, `identifiers`, `id`) plus custom `#label` and `#<series>_index` columns (since 2.3.0). Sorting by `series` or a custom series column automatically inserts `series_index` or `#<series>_index` in the same direction unless already specified. Prefix a key with `-` for descending or `+` for ascending; unprefixed keys inherit `descending`. Missing values and undefined publication dates sort last. `sort="ids"` requires `ids` and stands alone without a direction prefix. Pagination applies after sorting. Unknown keys and negative offsets or limits raise `ValueError`. |
 | `load_custom_column(col_name)` | `dict[int, Any]` | Values for one custom column, addressed by `#label`, bare label, or display name (since 1.9.0; resolution via `find_custom_column()`), returned as `{book_id: value}`. Normalized columns (text, enumeration, series, rating) are read via their link table; direct columns (int, float, bool, datetime, comments) are read from the value table. Multi-valued columns return a native `list[str]` (since 1.16.0; the old comma-joined string made stored values like `Doe, John` round-trip as phantom values; do not `.split(",")` these, same rule as book rows); rating-typed columns surface the same 0-5 star scale as the builtin rating (Calibre's stored 0-10 converted), so `field(book, "#myrat")` and `field(book, "rating")` compare alike. Raises `ValueError` if the column does not exist. |
-| `custom_column_links(col_name)` | `dict[int, str]` | Deprecated as of 2.2.0 (use `get_all_link_maps_for_book()`). Lossy `{book_id: url}` view of the normalized value table's `link` column; queries the column on demand so `load_custom_column()` no longer probes it. |
 | `get_virtual_libraries()` | `dict[str, str]` | Virtual library names mapped to their Calibre search expressions, read from the `preferences` table. Cached after the first call. A corrupt or non-dict stored payload degrades to `{}` (since 1.16.0; it used to crash every read touching virtual libraries). |
 | `get_saved_searches()` | `dict[str, str]` | Saved-search names mapped to their expressions (the source for `search:"Name"` interpolation). |
 | `get_vl_ui_state()` | `dict[str, Any]` | Calibre's sidebar layout state: `{"hidden": [names], "order": {...}}` decoded from `virt_libs_hidden` / `virt_libs_order`. |
@@ -276,23 +275,11 @@ Utility functions used across the ecosystem. All are importable from `cquarry.he
 | `title_sort(title, order=None, lang=None, *, articles=None)` | `str` | Generate Calibre's title sort key by moving leading articles to the end (language-aware since 1.32.0, issue #35, using `PER_LANGUAGE_TITLE_SORT_ARTICLES` or an explicit `per_language_title_sort_articles` mapping; `order="strictly_alphabetic"` skips article movement). Quote-opening titles keep both quotes or the lone quote in place (spec section 5 item 24 records the deliberate corner where upstream's own output is malformed). Companion exports: `PER_LANGUAGE_TITLE_SORT_ARTICLES`, `get_title_sort_pat(lang=None, articles=None)`. |
 | `db_uri_ro(path)` | `str` | Build a percent-encoded read-only SQLite `file:` URI. Handles paths containing `?` or `#` that would otherwise be parsed as URI syntax. |
 
-#### Constants
-
-The ANSI constants are deprecated as of 2.1.0. Use the consumer's terminal styling.
-
-| Name | Returns | Description |
-|------|---------|-------------|
-| `C_HEADER` | `str` | ANSI bold yellow. |
-| `C_TITLE` | `str` | ANSI bold cyan. |
-| `C_ERR` | `str` | ANSI bold red. |
-| `C_WARN` | `str` | ANSI bold magenta. |
-| `C_DIM` | `str` | ANSI dim. |
-
 #### Rating and display
 
 | Function | Returns | Description |
 |----------|-----------|-------------|
-| `normalize_rating(rating)` | `float \| None` | Canonical name for converting Calibre's internal 0-10 scale to 0.0-5.0 stars; returns `None` for unrated (0 or `None`). The old `calibre_rating_to_stars()` alias is deprecated as of 2.2.0. |
+| `normalize_rating(rating)` | `float \| None` | Canonical name for converting Calibre's internal 0-10 scale to 0.0-5.0 stars; returns `None` for unrated (0 or `None`). |
 | `format_stars(rating)` | `str` | Render a 0.0-5.0 rating as Unicode star glyphs (★★★½☆☆) with a numeric suffix. Half-stars use U+00BD. Returns an empty string for `None`. |
 | `strip_html(html)` | `str` | Reduce comments HTML payloads to safe plain text (tags stripped, entities unescaped, whitespace collapsed). Run any raw HTML through this before terminal or GTK rendering. |
 | `tags_to_tree(tags, sep=".")` | `dict[str, Any]` | Build a nested tree from hierarchical tags (`["Fic.Scifi"]` → `{"Fic": {"Scifi": {}}}`). `sep` (since 2.12.0, issue #147) is the category's hierarchy separator; the default keeps the dot shape. |
@@ -322,13 +309,6 @@ The ANSI constants are deprecated as of 2.1.0. Use the consumer's terminal styli
 | `get_jpeg_size(filepath)` | `tuple[int, int] \| None` | Seek through JPEG segment markers to find the SOF frame dimensions. Handles large EXIF/ICC blocks that a fixed header read would miss. Stops at the first scan or image boundary and returns `None` if the declared frame segment cannot contain the dimensions. |
 | `get_png_size(filepath)` | `tuple[int, int] \| None` | Read the IHDR chunk of a PNG for its dimensions. |
 
-#### Terminal output
-
-`color()` is deprecated as of 2.1.0. Use the consumer's terminal styling.
-
-| Function | Returns | Description |
-|----------|-----------|-------------|
-| `color(text, code)` | `str` | Wrap text in ANSI escape codes if stdout is a TTY and `NO_COLOR` is unset (no-color.org: any non-empty value suppresses, empty counts as unset; since 1.30.0, issue #31); return the text unchanged otherwise. Predefined codes: `C_HEADER` (bold yellow), `C_TITLE` (bold cyan), `C_ERR` (bold red), `C_WARN` (bold magenta), `C_DIM` (dim). |
 
 #### Path and hierarchy constants
 
@@ -406,7 +386,6 @@ assert cquarry.__version__ == cquarry.VERSION
 | `title_sort(title, order=None, lang=None, *, articles=None)` | `str` | Re-exported from `cquarry.helpers`. |
 | `dry_run()` | `ContextManager` | Yield `(preview, plan)`. Use the restricted writer for metadata, entity, custom-column, preference, and deferred cover, path and format operations. A successful exit fills the plan and rolls back the snapshot. |
 | `batch()` | `ContextManager` | Defer commits across a multi-book, multi-field pass. The outermost entry opens `BEGIN IMMEDIATE`, nested batches join it, and every setter keeps its signature and semantics. A state setter runs in its own savepoint: a caught failure discards that call's rows and queued file work, and the pass continues. Composite verbs (renames, covers, formats, trash moves, `add_book`, `copy_book_from_library`, `create_custom_column`) are atomic as a whole, so a caught failure in one poisons the pass. A rejected outermost commit rolls back the rows, drops the queue, removes directories `add_book` created, and raises again. Deferred file work runs in call order after the outermost commit, and a retried flush is idempotent. When SQLite itself rolls back the transaction (`SQLITE_FULL`, `IOERR`), the original `sqlite3.Error` surfaces and the pass is poisoned, so its file work never runs. |
-| `transaction()` | `ContextManager` | Deprecated alias for `batch()` as of 2.1.0. Use `batch()`. |
 
 #### Metadata and entities
 
@@ -713,7 +692,7 @@ appear here.
 |----------|---------|-------------|
 | `addition_timeline(db, granularity="month")` | `dict[str, int]` | Books added per calendar bucket, chronological: `"YYYY-MM"` (or `"YYYY"` with `granularity="year"`). Books without a timestamp are skipped; anything but `month`/`year` raises `ValueError`. |
 | `author_stats(db)` | `list[dict[str, Any]]` | Per primary author: `{author, book_count, avg_rating, rated_count, formats}`; star-scale average over rated books only (`0.0` when none), sorted count-descending then name; authorless books skipped. |
-| `genre_distribution(db, sep=None)` | `GenreDistribution` (a `dict` subclass) | Share of the whole library per hierarchical-tag node: subtree rollup (a book counted once per node even when its tags share an ancestor, so multi-genre books can push the sum over 1.0), depth-first with parents before children, siblings share-descending then name, `"untagged"` last. Parents derive from `hierarchy_components()` since 2.19.2 (issue #245, the last #196 survivor), so a non-clean tag like `A..B` is its own root node instead of silently dropping out of the DFS. Since 2.17.2: `sep` (issue #183) reads the library's tags separator when omitted, and the return is a dict subclass carrying `.untagged` (the synthetic no-tags share, separate from a literal `untagged` tag's node share, issue #214) and `.total`; the mapping keys keep the pre-2.17.2 shape for existing consumers. The synthetic `"untagged"` mapping KEY is deprecated in 2.19.0 (issue #228) and will be removed in 3.0.0: read the synthetic share from `.untagged`; after the removal the mapping carries only real tag paths. |
+| `genre_distribution(db, sep=None)` | `GenreDistribution` (a `dict` subclass) | Share of the whole library per hierarchical-tag node: subtree rollup (a book counted once per node even when its tags share an ancestor, so multi-genre books can push the sum over 1.0), depth-first with parents before children, siblings share-descending then name. Parents derive from `hierarchy_components()` since 2.19.2 (issue #245, the last #196 survivor), so a non-clean tag like `A..B` is its own root node instead of silently dropping out of the DFS. Since 2.17.2: `sep` (issue #183) reads the library's tags separator when omitted, and the return is a dict subclass carrying `.untagged` (the synthetic no-tags share, separate from a literal `untagged` tag's node share, issue #214) and `.total`. The mapping holds only real tag paths since 3.0.0 (issue #228). |
 | `rating_distribution(db)` | `dict[float \| str, int]` | Books per star rating, ascending on the half-step scale, `"unrated"` last. |
 | `vl_overlap(db, names=None, *, max_arity=None)` | `dict[tuple[str, ...], list[int]]` | Books shared by two or more virtual libraries, wing names sorted in each key. `names` restricts the wings (unknown names raise through `resolve_vl`); single-wing books appear nowhere. `max_arity` (since 1.30.0, issue #31) caps the combination size: a book in W wings contributes 2^W-W-1 keys; None (the default) stays unbounded. |
 

@@ -52,8 +52,7 @@ for release history.
 - **Custom-series lookup.** Check for an actual matching column before resolving a derived
   `_index` suffix. Cache the derived result under the base series label and read the index
   from the link table's `extra` value. Schemas without `extra` return `None`. The link-map
-  reader fetches per-value URLs from storage. Preserve the deprecated book-keyed helper's
-  shape.
+  reader fetches per-value URLs from storage.
 - **Read-side O(1) paths (1.29.3, issue #21).** `get_categories` reads identifiers off the
   hydrated rows (no per-book `get_identifiers` probes); `export_rows` resolves its column list
   once; `field(book_id, "comments")` and comments-typed `_custom_value` bulk-load their whole
@@ -79,8 +78,7 @@ for release history.
     rollback; an inner batch's exception caught by the caller still rolls back at the
     outermost exit, never commits. `_begin()`/`_commit()`/`_rollback()` guard on
     `_batch_depth`; new setters get this for free by using the helpers. Never call
-    `self.conn.commit()` directly in a setter. `transaction()` is a deprecated compatibility
-    alias since 2.1.0; use `batch()` for writes. Rollback paths catch `BaseException` (a
+    `self.conn.commit()` directly in a setter. Rollback paths catch `BaseException` (a
     Ctrl-C mid-set unwinds instead of committing a torn edit); outside a batch the
     context-manager exit rolls back whenever an exception is in flight, and its commit
     failures propagate like `batch()`'s do.

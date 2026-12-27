@@ -3107,7 +3107,7 @@ class TestReadQueryCounts(_ReadSide1293):
 class TestPerValueLinkMaps(_ReadSide1293):
     """Per-value link maps (issue #22): a multi-valued normalized
     column's links must land on their own values, never collapse onto
-    the last-seen URL; the {book_id: url} seam keeps its shape."""
+    the last-seen URL."""
 
     def test_multi_valued_links_stay_per_value(self):
         with CalibreDB(self.db_path) as db:
@@ -3123,11 +3123,8 @@ class TestPerValueLinkMaps(_ReadSide1293):
             # its other fields are unlinked too.
             self.assertEqual(db.get_all_link_maps_for_book(3), {})
 
-    def test_custom_column_links_contract_untouched(self):
+    def test_loading_a_column_does_not_probe_links(self):
         with CalibreDB(self.db_path) as db:
-            # The frozen {book_id: url} seam keeps its collapsed shape while
-            # warning about deprecation; load_custom_column no longer probes
-            # custom_column_N's schema for links.
             seen_sql: list[str] = []
             db.conn.set_trace_callback(seen_sql.append)
             try:
@@ -3138,12 +3135,6 @@ class TestPerValueLinkMaps(_ReadSide1293):
                 any("PRAGMA table_info(custom_column_" in q for q in seen_sql),
                 seen_sql,
             )
-            with self.assertWarnsRegex(
-                DeprecationWarning, "get_all_link_maps_for_book"
-            ):
-                self.assertEqual(
-                    db.custom_column_links("Topics"), {1: "https://physics.example"}
-                )
 
     def test_builtin_link_fields_still_mapped(self):
         with CalibreDB(self.db_path) as db:

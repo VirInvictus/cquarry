@@ -107,6 +107,7 @@ Standing rules for any lane, unchanged by the reopen:
 | Preference and entity helpers, and reference docs | One cached preferences read, one merge-numbering helper, one pruning helper, v28-shaped fixtures, and complete reference tables for the 2.21 to 2.23 types (#324, #325, #337, #338) | 2026-12-26 | v2.23.4 |
 | Integrity reports and curation dossiers | A registry-driven integrity runner with one finding shape and book scoping, and bounded read-only batch evidence for tags, series position, and editions (#299, #339) | 2026-12-26 | v2.24.0 |
 | Full-text coverage, metadata graph, and expected series | Source-checked text search outcomes, exact link traversal with reported limits, and comparison with supplied series lists (#305, #307, #309) | 2026-12-26 | v2.25.0 |
+| Deprecated surfaces retired | Removed the synthetic untagged key, terminal styling, transaction(), custom_column_links(), and calibre_rating_to_stars() (#228, #340) | 2026-12-26 | v3.0.0 |
 
 ## The parity program (defined 2026-09-29)
 
@@ -202,14 +203,7 @@ the known deviations.
 
 ## Deprecated APIs
 
-- `cquarry.helpers.color()` and its ANSI constants, and the
-  `WritableCalibreDB.transaction()` alias, were deprecated in v2.1.0
-  on 2026-12-12. Removal is reserved for a future major release (#73).
-- `CalibreDB.custom_column_links()` and `cquarry.helpers.calibre_rating_to_stars()`
-  were deprecated in v2.2.0 on 2026-12-15 (use `get_all_link_maps_for_book()`
-  and `normalize_rating()`). Removal is reserved for v3.0 (#112).
-- The synthetic `GenreDistribution["untagged"]` key was deprecated in v2.19.0
-  for removal in v3.0.0 (#228). Use `GenreDistribution.untagged`.
+None. Version 3.0.0 removed every surface deprecated in the 2.x line (#73, #112, #228, #340).
 
 ## Deferred on consumer demand (unchanged)
 
