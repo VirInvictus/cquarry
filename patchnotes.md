@@ -1,3 +1,9 @@
+## v2.24.0 (2026-12-26): Add scoped integrity reports and batch curation dossiers
+
+- `run_integrity_checks()` runs any named set of integrity checks, over the whole library or selected books, and returns one JSON-ready report. `INTEGRITY_CHECKS` lists the available checks. Checks that read files run only when named, and the existing `find_*` functions are unchanged (#339).
+- `curation_dossiers()` in the new `cquarry.curation` module gathers evidence for a batch of books: how each author's other books are tagged, the neighbours and conflicts at a series position, and held books that may be the same edition or work. Every record cites its books (#299).
+- `author_precedents()` gives tag counts and example books for each author. `precedent_tags()` keeps its plain list (#299).
+
 ## v2.23.4 (2026-12-26): Consolidate preference and entity helpers and repair the reference docs
 
 - `get_virtual_libraries()`, `get_saved_searches()`, and `get_vl_ui_state()` share the cached preferences read. Call `refresh()` to see a saved search or layout change made by another program (#338).

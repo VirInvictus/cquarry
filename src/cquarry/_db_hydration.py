@@ -256,6 +256,18 @@ def _duplicate_title_key(title: str) -> str:
     return re.sub(r"\s+", " ", text)
 
 
+def _known_book_ids(db: Any, book_ids: Iterable[int]) -> tuple[int, ...]:
+    """Sorted distinct IDs, refusing any that this library does not hold."""
+    selected = set(book_ids)
+    if any(type(book_id) is not int for book_id in selected):
+        raise TypeError("Book IDs must be integers")
+    missing = selected - {book["id"] for book in db.get_all_books()}
+    if missing:
+        shown = ", ".join(map(str, sorted(missing)[:10]))
+        raise ValueError(f"No such book IDs ({len(missing)}): {shown}")
+    return tuple(sorted(selected))
+
+
 # The hydrated book-row contract (spec §3.1): get_all_books() and get_book()
 # MUST select the identical column set so row shapes stay identical. They
 # drifted once — get_book() silently lacked `size` — hence the shared

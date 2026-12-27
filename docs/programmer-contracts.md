@@ -529,3 +529,10 @@ for release history.
 - **Preference reads (2.23.4, issue #338).** Every `CalibreDB` preference reader goes through
   `_preferences()`, so one query fills one cache and `refresh()` clears it. Validate the shape
   at the reader: a corrupt payload degrades to that reader's empty value.
+- **Integrity runner (2.24.0, issue #339).** The runner calls the public predicates and adds
+  no second definition. `_ScopedRows` narrows the rows, format index, and extraction rows
+  for single-book checks, so a scoped disk check opens no other book's files. A new
+  predicate that reads the database another way must be added to that view.
+- **Curation evidence (2.24.0, issue #299).** `_Library` indexes the cached rows once per
+  call. Add new evidence to that index instead of querying per book. Keep the match levels
+  conservative: a shared identifier alone, or a title alone, stays `"ambiguous"`.
