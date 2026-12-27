@@ -3,7 +3,7 @@
 The full per-method reference. The [README](README.md) keeps the hero, the
 quick-starts, and the search grammar; everything callable lives here.
 
-**Version:** 2.23.2
+**Version:** 2.23.3
 
 ## Public API
 
@@ -487,7 +487,7 @@ assert cquarry.__version__ == cquarry.VERSION
 | `delete_trash_entry(book_id, category)` | `bool` | Remove one trash entry outright (since 1.24.0; `category` is `'b'` or `'f'`). Irreversible; honest `False` when absent. |
 | `add_data_file(book_id, relpath, data, *, replace=False, auto_rename=False)` | `str \| None` | Write one extra file into the book's `data/` directory (since 1.25.0, upstream `add_extra_files`): `data` is bytes or a source path, parents created, the relpath actually written returned. Existing target: `replace` overwrites, `auto_rename` writes beside it under `merge conflict[N]/` (upstream's layout), neither answers None. Pure filesystem. extra files have no database rows. Unsafe relpaths and pathless books raise. Since 1.28.1 the write goes through a temp file + atomic replace, so a failure part way cannot truncate an existing target (upstream 9.17's fix). |
 | `rename_data_file(book_id, relpath, new_relpath, *, replace=False)` | `bool` | Move one extra file within `data/` (since 1.25.0): False when the source is absent or the target exists without `replace`. Unsafe paths and directory replacement targets raise `ValueError`. |
-| `remove_data_files(book_id, relpaths)` | `dict[str, Exception \| None]` | Delete extra files from `data/` permanently (since 1.25.0; the recycle-bin mode is a GUI concept with no library-side form): `{relpath: None}` on success, the `OSError` per failure. |
+| `remove_data_files(book_id, relpaths)` | `dict[str, Exception \| None]` | Delete extra files from `data/` permanently (since 1.25.0; the recycle-bin mode is a GUI concept with no library-side form): `{relpath: None}` on success, the `OSError` per failure. Accepts the same names as `list_data_files()`, including ones Windows cannot store. |
 
 #### OPF and annotation writes
 
@@ -630,9 +630,9 @@ Scoped read-only evaluator for `{field}`, `{field:format}`, and core non-Python 
 | --- | --- | --- |
 | `inspect_definitions(db, *, safe_regex=True)` | `tuple[DefinitionStatus, ...]` | One row per virtual library and saved search. Reports direct and transitive references, transitive dependents, missing targets, members of reachable cycles, and expression errors. |
 | `export_definitions(db, *, include_layout=False)` | `VirtualLibraryDefinitions` | Version 1 ordered `(name, expression)` entries and optional sidebar state. Use `to_dict()` and `from_dict()` for JSON exchange. The destination needs any referenced saved searches and custom columns. |
-| `analyze_membership(db, names, *, candidates=None, max_wings=64, max_pairs=0, include_rollups=False, safe_regex=True)` | `VirtualLibraryAnalysis` | One catalogue view over the selected names and candidate IDs. Reports per-library IDs, counts, exclusive membership, fractions, exact groups, histogram, covered and unassigned IDs. Pairwise reports are optional and bounded. |
+| `analyze_membership(db, names, *, candidates=None, max_wings=64, max_pairs=0, include_rollups=False, safe_regex=True)` | `VirtualLibraryAnalysis` | One catalogue view over the selected names and candidate IDs. Reports per-library IDs, counts, exclusive membership, fractions, exact groups, histogram, covered and unassigned IDs. Pairwise reports are optional and bounded. Candidate IDs must be integers. |
 | `VirtualLibraryLayout(order=None, hidden=None, startup=None)` | Frozen layout | Use tuples of names. An omitted setting keeps its existing value. An empty hidden tuple unhides all known names. An empty startup string clears the startup library. Explicit ordering puts listed names first and preserves other entries. |
-| `WritableCalibreDB.plan_virtual_library_changes(definitions=None, *, rename=None, delete=(), layout=None, mode="merge", conflict="error")` | `VirtualLibraryPlan` | Preview preference changes, definition diagnostics, and membership deltas. Merge preserves destination entries. Replace removes entries absent from the imported set. Conflicts can raise, keep the destination expression, or overwrite it. Remaining references to a deleted name cause a refusal. |
+| `WritableCalibreDB.plan_virtual_library_changes(definitions=None, *, rename=None, delete=(), layout=None, mode="merge", conflict="error")` | `VirtualLibraryPlan` | Preview preference changes, definition diagnostics, and membership deltas. Merge preserves destination entries. Replace removes entries absent from the imported set. Conflicts can raise, keep the destination expression, or overwrite it. Remaining references to a deleted name cause a refusal. An imported definition that reuses the name of a renamed or deleted one is reported as new: `previous_name=None` with no prior members. |
 | `WritableCalibreDB.apply_virtual_library_plan(plan)` | `bool` | Rebuild and compare the plan under the write lock, then update the native preference rows atomically. Stale previews raise `StaleVirtualLibraryPlan`. Supported in `dry_run()` and in a write batch. |
 
 Names follow the search engine's case and quoting rules. Reference migration
@@ -687,6 +687,8 @@ projection keeps its existing behavior.
 
 Pass evidence as `contributors` to render the supported OPF 2.0 elements in
 that order. Invalid or unsupported evidence raises `ValueError` during export.
+A record built in code with empty `attributes` renders its `role`, `file_as`,
+and `element_id`. When both are given they must agree.
 `contributor_authors(evidence, select=indices)` projects explicitly selected
 zero-based evidence rows to author names. `WritableCalibreDB.apply_opf_contributors(book_id, evidence, *, author_indices)` passes that projection through the ordinary author setter and supports `dry_run()`. Calibre sidecar evidence does
 not interpret EPUB 3 refinements.

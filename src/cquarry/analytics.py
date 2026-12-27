@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from cquarry.db import CalibreDB
 
 __all__ = [
+    "GenreDistribution",
     "addition_timeline",
     "author_stats",
     "genre_distribution",

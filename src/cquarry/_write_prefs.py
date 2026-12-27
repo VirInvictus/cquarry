@@ -15,6 +15,8 @@ from cquarry._atomic_files import _atomic_output
 from cquarry._db_search_provider import (
     _canonical_pref_name,
     _custom_locations_from_columns,
+    _decode_calibre_json,
+    _hierarchy_separators,
 )
 from cquarry._write_tx import _reject_boolean_numbers
 from cquarry.helpers import read_preferences_map
@@ -49,20 +51,29 @@ class _WriteValidationProvider:
         self._vls_override = vls_override
         self._ss_override = ss_override
 
-    def _pref_dict(self, key: str) -> dict[str, Any]:
+    def _pref(self, key: str) -> Any:
         try:
             row = self._conn.execute(
                 "SELECT val FROM preferences WHERE key = ?", (key,)
             ).fetchone()
         except sqlite3.OperationalError:
-            return {}
+            return None
         if row is None or not isinstance(row[0], str) or not row[0].strip():
-            return {}
+            return None
         try:
-            decoded = json.loads(row[0])
+            return json.loads(row[0], object_hook=_decode_calibre_json)
         except json.JSONDecodeError:
-            return {}
+            return None
+
+    def _pref_dict(self, key: str) -> dict[str, Any]:
+        decoded = self._pref(key)
         return decoded if isinstance(decoded, dict) else {}
+
+    def hierarchy_separators(self) -> dict[str, str]:
+        return _hierarchy_separators(
+            self._pref("categories_using_hierarchy"),
+            self._pref("categories_hierarchy_separators"),
+        )
 
     def all_ids(self) -> set[int]:
         return set()

@@ -21,6 +21,21 @@ if TYPE_CHECKING:
     from cquarry.db import CalibreDB
 
 
+__all__ = [
+    "BookChange",
+    "BookEvidence",
+    "CatalogueDiff",
+    "CatalogueDiffPolicy",
+    "CatalogueEvidenceError",
+    "CatalogueSnapshot",
+    "FieldChange",
+    "FieldEvidence",
+    "capture_catalogue",
+    "catalogue_field",
+    "diff_catalogues",
+]
+
+
 class CatalogueEvidenceError(ValueError):
     """The evidence cannot be captured or compared under the requested contract."""
 
@@ -463,12 +478,9 @@ def _custom_fields(conn, rows, fields, coverage):
         available = _columns(conn, table)
         link = f"books_custom_column_{number}_link"
         linked = _columns(conn, link)
-        if record["normalized"]:
-            if not {"id", "value"}.issubset(available) or not {
-                "book",
-                "value",
-            }.issubset(linked):
-                continue
+        # The link table decides the layout, not the normalized flag, exactly
+        # like load_custom_column() (spec section 3.1).
+        if {"id", "value"}.issubset(available) and {"book", "value"}.issubset(linked):
             select = "v.value"
             if "link" in available:
                 select += ", v.link"
@@ -482,13 +494,15 @@ def _custom_fields(conn, rows, fields, coverage):
                 f"JOIN {table} AS v ON v.id = l.value",
                 collection=True,
             )
-        else:
-            if not {"book", "value"}.issubset(available):
-                continue
+        elif {"book", "value"}.issubset(available):
             _collect_rows(conn, rows, field, f"SELECT book, value FROM {table}")
+        else:
+            if "datatype" not in column_names or record["datatype"] != "composite":
+                # A composite stores nothing per book: its definition above is
+                # complete evidence (issue #321).
+                coverage.add("unavailable." + field)
+            continue
         fields.add(field)
-    for unavailable in specs.keys() - fields:
-        coverage.add("unavailable." + unavailable)
     return specs
 
 

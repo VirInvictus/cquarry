@@ -235,3 +235,92 @@ class TestVirtualLibraries(unittest.TestCase):
             many = [f"Definition {i}" for i in range(70)]
             with self.assertRaisesRegex(VirtualLibraryError, "64"):
                 analyze_membership(db, many)
+
+
+class TestCombinedPlansAndScopes(unittest.TestCase):
+    """Issue #319."""
+
+    def setUp(self):
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        self.path = create_library(root)
+        with WritableCalibreDB(self.path) as writer:
+            self.book = writer.add_book("Test Book", ["Alice"])
+            writer.virtual_library_add("Empty1", "tags:nope1")
+            writer.virtual_library_add("Empty2", "tags:nope2")
+            writer.virtual_library_add("Alpha", "title:Test")
+            writer.apply_virtual_library_plan(
+                writer.plan_virtual_library_changes(
+                    layout=VirtualLibraryLayout(
+                        order=("Alpha", "Empty1"), hidden=("Alpha",), startup="Alpha"
+                    )
+                )
+            )
+
+    def _changes(self, plan):
+        return {c.key: json.loads(c.after_json) for c in plan.preferences}
+
+    def test_rename_and_import_of_the_old_name_stay_separate(self):
+        with WritableCalibreDB(self.path) as writer:
+            plan = writer.plan_virtual_library_changes(
+                VirtualLibraryDefinitions((("Alpha", "tags:nope"),)),
+                rename={"Alpha": "Beta"},
+            )
+            rows = {m.name: m for m in plan.membership}
+            self.assertEqual(rows["Beta"].previous_name, "Alpha")
+            self.assertEqual(rows["Beta"].before, {self.book})
+            self.assertIsNone(rows["Alpha"].previous_name)
+            self.assertEqual(rows["Alpha"].before, frozenset())
+            changes = self._changes(plan)
+            self.assertEqual(changes["virt_libs_hidden"], ["Beta"])
+            self.assertEqual(changes["virtual_lib_on_startup"], "Beta")
+            self.assertTrue(writer.apply_virtual_library_plan(plan))
+        with CalibreDB(self.path) as db:
+            self.assertEqual(db.get_virtual_libraries()["Alpha"], "tags:nope")
+            self.assertEqual(db.get_virtual_libraries()["Beta"], "title:Test")
+
+    def test_delete_and_import_of_one_name_keeps_its_layout(self):
+        for name in ("Alpha", "ALPHA"):
+            with self.subTest(name=name), WritableCalibreDB(self.path) as writer:
+                plan = writer.plan_virtual_library_changes(
+                    VirtualLibraryDefinitions(((name, "tags:nope1"),)),
+                    delete=["Alpha"],
+                )
+                rows = {m.name: m for m in plan.membership}
+                self.assertIsNone(rows[name].previous_name)
+                self.assertEqual(rows[name].before, frozenset())
+                changes = self._changes(plan)
+                if name == "Alpha":
+                    self.assertEqual(changes.keys(), {"virtual_libraries"})
+                else:
+                    self.assertEqual(changes["virt_libs_hidden"], ["ALPHA"])
+                    self.assertEqual(changes["virtual_lib_on_startup"], "ALPHA")
+
+    def test_replace_mode_drops_a_renamed_library_without_dangling_layout(self):
+        with WritableCalibreDB(self.path) as writer:
+            plan = writer.plan_virtual_library_changes(
+                VirtualLibraryDefinitions((("Alpha", "tags:nope1"),)),
+                rename={"Alpha": "Beta"},
+                mode="replace",
+            )
+            changes = self._changes(plan)
+            self.assertEqual(changes["virtual_libraries"], {"Alpha": "tags:nope1"})
+            self.assertNotIn("virtual_lib_on_startup", changes)
+            self.assertNotIn("virt_libs_hidden", changes)
+
+    def test_empty_wing_rollups_keep_one_shape(self):
+        with CalibreDB(self.path) as db:
+            alone = analyze_membership(db, ["Empty1", "Empty2"], include_rollups=True)
+            mixed = analyze_membership(db, ["Empty1", "Alpha"], include_rollups=True)
+        self.assertEqual(alone.wings[0].rollup, mixed.wings[0].rollup)
+        self.assertEqual(dict(alone.wings[0].rollup.integrity)["untagged"], ())
+
+    def test_candidates_must_be_integers(self):
+        with CalibreDB(self.path) as db:
+            for bad in (True, 1.0, "1"):
+                with self.subTest(bad=bad), self.assertRaises(VirtualLibraryError):
+                    analyze_membership(db, ["Alpha"], candidates=[bad])
+            result = analyze_membership(db, ["Alpha"], candidates=iter([self.book, 99]))
+            self.assertEqual(result.universe, (self.book,))
+            self.assertEqual(
+                analyze_membership(db, ["Alpha"], candidates=[]).universe, ()
+            )

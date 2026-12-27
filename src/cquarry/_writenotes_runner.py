@@ -26,7 +26,9 @@ import sys
 def _load_plan(path):
     with open(path, encoding="utf-8") as handle:
         plan = json.load(handle)
-    if not isinstance(plan, dict) or plan.get("version") != 1:
+    if not isinstance(plan, dict):
+        raise TypeError("Plan is not a JSON object")
+    if plan.get("version") != 1:
         raise ValueError(f"Unsupported plan schema: {plan.get('version')!r}")
     if not isinstance(plan.get("ops"), list):
         raise TypeError("Plan carries no ops list")
@@ -166,7 +168,7 @@ def main():
         sys.exit(2)
     try:
         plan = _load_plan(plan_path)
-    except (OSError, ValueError) as exc:
+    except (OSError, TypeError, ValueError) as exc:
         print(f"Bad plan: {exc}", file=sys.stderr)
         sys.exit(2)
 

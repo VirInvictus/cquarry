@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 __all__ = [
+    "DC",
     "OPF",
     "OPFContributor",
     "contributor_authors",
@@ -62,6 +63,47 @@ class OPFContributor:
     issues: tuple[str, ...]
 
 
+def _valid_role(role: str) -> bool:
+    """One nonblank token, optionally padded."""
+    return len(role.split()) == 1
+
+
+def _contributor_attributes(row: OPFContributor) -> dict[str, str]:
+    """Validated output attributes for one contributor row (issue #320).
+
+    Parsed rows keep their exact spellings. A row built without attributes
+    gets the standard ones from its structured fields; when both are given
+    they must agree, so no field is dropped silently.
+    """
+    attrs: dict[str, str] = {}
+    for key, value in row.attributes:
+        if key.startswith(f"{{{OPF}}}"):
+            key = "opf:" + _opf_localname(key)
+        elif key == "{http://www.w3.org/XML/1998/namespace}id":
+            key = "xml:id"
+        if key not in {"role", "opf:role", "file-as", "opf:file-as", "id", "xml:id"}:
+            raise ValueError(f"Unsupported contributor attribute: {key!r}")
+        if key in attrs:
+            raise ValueError(f"Duplicate contributor attribute: {key!r}")
+        attrs[key] = _sanitize_xml_text(value)
+    for value, first, second, default in (
+        (row.role, "role", "opf:role", "opf:role"),
+        (row.file_as, "opf:file-as", "file-as", "opf:file-as"),
+        (row.element_id, "id", "xml:id", "id"),
+    ):
+        if value is None:
+            continue
+        value = _sanitize_xml_text(value)
+        if not row.attributes:
+            attrs[default] = value
+        elif attrs.get(first, attrs.get(second)) != value:
+            raise ValueError(f"Contributor {first} disagrees with its attributes")
+    roles = {attrs[key] for key in ("role", "opf:role") if key in attrs}
+    if len(roles) > 1 or not all(map(_valid_role, roles)):
+        raise ValueError(f"Invalid contributor role: {sorted(roles)!r}")
+    return attrs
+
+
 def _contributor_evidence(metadata: ElementTree.Element) -> tuple[OPFContributor, ...]:
     out = []
     for index, element in enumerate(metadata, 1):
@@ -83,9 +125,7 @@ def _contributor_evidence(metadata: ElementTree.Element) -> tuple[OPFContributor
             issues.append("nested-markup")
         if bare_role is not None and opf_role is not None and bare_role != opf_role:
             issues.append("conflicting-role-attributes")
-        if role is not None and (
-            not role.strip() or any(ch.isspace() for ch in role.strip())
-        ):
+        if role is not None and not _valid_role(role):
             issues.append("invalid-role")
         defaulted = role is None and tag == "creator" and namespace in (None, DC)
         out.append(
@@ -119,7 +159,11 @@ def contributor_authors(
         if type(index) is not int or not 0 <= index < len(rows):
             raise ValueError(f"Invalid contributor selection: {index!r}")
         row = rows[index]
-        if not isinstance(row, OPFContributor) or not row.name.strip() or row.issues:
+        if (
+            not isinstance(row, OPFContributor)
+            or not _sanitize_xml_text(row.name).strip()
+            or row.issues
+        ):
             raise ValueError(f"Invalid contributor evidence at index {index}")
         key = row.name.lower()
         if key not in seen:
@@ -407,28 +451,13 @@ def metadata_to_opf(
         for row in contributors:
             if (
                 not isinstance(row, OPFContributor)
-                or not row.name
+                or not _sanitize_xml_text(row.name).strip()
                 or row.issues
                 or row.element not in {"creator", "contributor"}
                 or row.namespace not in (DC, None)
             ):
                 raise ValueError("Cannot render invalid contributor evidence")
-            attrs = {}
-            for key, value in row.attributes:
-                if key.startswith(f"{{{OPF}}}"):
-                    key = "opf:" + _opf_localname(key)
-                elif key == "{http://www.w3.org/XML/1998/namespace}id":
-                    key = "xml:id"
-                if key not in {
-                    "role",
-                    "opf:role",
-                    "file-as",
-                    "opf:file-as",
-                    "id",
-                    "xml:id",
-                }:
-                    raise ValueError(f"Unsupported contributor attribute: {key!r}")
-                attrs[key] = _sanitize_xml_text(value)
+            attrs = _contributor_attributes(row)
             for element_id in {attrs.get(key) for key in ("id", "xml:id")} - {None}:
                 if element_id in ids:
                     raise ValueError(f"Duplicate OPF id: {element_id!r}")

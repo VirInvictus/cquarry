@@ -18,6 +18,27 @@ if TYPE_CHECKING:
     from cquarry.db import CalibreDB
 
 
+__all__ = [
+    "DefinitionReference",
+    "DefinitionStatus",
+    "MembershipChange",
+    "MembershipGroup",
+    "PreferenceChange",
+    "StaleVirtualLibraryPlan",
+    "VirtualLibraryAnalysis",
+    "VirtualLibraryDefinitions",
+    "VirtualLibraryError",
+    "VirtualLibraryLayout",
+    "VirtualLibraryMembership",
+    "VirtualLibraryPair",
+    "VirtualLibraryPlan",
+    "VirtualLibraryRollup",
+    "analyze_membership",
+    "export_definitions",
+    "inspect_definitions",
+]
+
+
 def _key(name: str) -> str:
     return name.strip().strip('"').strip().lower()
 
@@ -618,12 +639,16 @@ def _make_plan(view, request: _ChangeRequest) -> VirtualLibraryPlan:
                 if _key(name) not in incoming:
                     del vls[name]
 
-    all_removed = removed | {
-        name for name in old_vls if renames.get(name, name) not in vls
+    # Final name -> the old definition it continues. An import that reuses the
+    # name of a renamed or deleted definition is a new library (issue #319).
+    origins = {
+        renames.get(name, name): name
+        for name in old_vls
+        if name not in removed and renames.get(name, name) in vls
     }
+    all_removed = old_vls.keys() - origins.values()
     after = _DefinitionGraph(view, vls, searches)
     affected = set()
-    original_names = {new: old for old, new in renames.items()}
     for old in (*renames, *all_removed):
         ref = DefinitionReference("vl", old)
         affected.update(
@@ -633,7 +658,7 @@ def _make_plan(view, request: _ChangeRequest) -> VirtualLibraryPlan:
             for item in _closure(ref, before.incoming)
         )
     for ref, expr in after.expressions.items():
-        old = original_names.get(ref.name, ref.name) if ref.kind == "vl" else ref.name
+        old = origins.get(ref.name) if ref.kind == "vl" else ref.name
         if (
             old != ref.name
             or before.expressions.get(DefinitionReference(ref.kind, old)) != expr
@@ -654,10 +679,16 @@ def _make_plan(view, request: _ChangeRequest) -> VirtualLibraryPlan:
     layout = request.layout or (
         request.definitions.layout if request.definitions is not None else None
     )
+    # Layout entries follow a rename, or stay with a name that survives.
+    final = {_key(name): name for name in vls}
+    layout_names = {old: new for new, old in origins.items() if new != old} | {
+        name: final[_key(name)] for name in all_removed if _key(name) in final
+    }
+    dropped = {name for name in all_removed if _key(name) not in final}
     updated = (
         vls,
         searches,
-        *_update_layout(previous[2:], vls, renames, all_removed, layout),
+        *_update_layout(previous[2:], vls, layout_names, dropped, layout),
     )
     changes = tuple(
         PreferenceChange(key, old_raw, _json(new))
@@ -672,13 +703,13 @@ def _make_plan(view, request: _ChangeRequest) -> VirtualLibraryPlan:
         {ref.name for ref in affected if ref.kind == "vl" and ref.name in vls}
         | all_removed
     ):
-        old = original_names.get(name, name)
-        old_ref = DefinitionReference("vl", old) if old in old_vls else None
+        old = origins.get(name) if name in vls else name
+        old_ref = DefinitionReference("vl", old) if old is not None else None
         new_ref = DefinitionReference("vl", name) if name in vls else None
         memberships.append(
             MembershipChange(
                 name,
-                old if old_ref is not None else None,
+                old,
                 before.membership(old_ref, candidates),
                 after.membership(new_ref, candidates),
             )
@@ -845,9 +876,11 @@ def _rollups(view, memberships):
     from cquarry.helpers import SENTINEL_DATE_PREFIXES, normalize_author_display
 
     selected = set().union(*memberships)
-    if not selected:
-        return [VirtualLibraryRollup((), 0, (), (), (), (), ()) for _ in memberships]
-    rows = {row["id"]: row for row in view.get_all_books() if row["id"] in selected}
+    rows = (
+        {row["id"]: row for row in view.get_all_books() if row["id"] in selected}
+        if selected
+        else {}
+    )
 
     class ScopedRows:
         def get_all_books(self):
@@ -947,6 +980,11 @@ def analyze_membership(
         raise VirtualLibraryError(
             f"Selected virtual libraries exceed {max_pairs} pairs"
         )
+    candidate_ids = set()
+    for value in candidates if candidates is not None else ():
+        if type(value) is not int:
+            raise VirtualLibraryError(f"Invalid candidate book ID: {value!r}")
+        candidate_ids.add(value)
 
     with _read_view(db) as view:
         graph = _DefinitionGraph(
@@ -957,7 +995,7 @@ def analyze_membership(
         )
         universe = view.all_ids()
         if candidates is not None:
-            universe &= set(candidates)
+            universe &= candidate_ids
         refs = [graph.resolve("vl", name) for name in requested.values()]
         statuses = [graph.status(ref) for ref in refs]
         membership = []

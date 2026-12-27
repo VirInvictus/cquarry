@@ -10,11 +10,14 @@ skips wherever calibre-debug is absent -- CI runs the stdlib tier only.
 
 No test in this file ever touches a real library."""
 
+import contextlib
+import io
 import json
 import os
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 from datetime import UTC, datetime
@@ -768,6 +771,29 @@ class TestApplyStdlib(_NotesFixture):
             ):
                 writer.apply(plan)
             dispatch.assert_not_called()
+            self.assertFalse(os.path.exists(writer._snapshot_dir))
+
+    def test_runner_reports_a_malformed_plan(self):
+        from cquarry import _writenotes_runner as runner
+
+        path = os.path.join(self.temp_dir, "plan.json")
+        for payload in (
+            {"version": 1, "ops": "none", "library_path": "x"},
+            [],
+            {"version": 2},
+        ):
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle)
+            stderr = io.StringIO()
+            with (
+                self.subTest(payload=payload),
+                patch.object(sys, "argv", ["runner", "--plan", path]),
+                contextlib.redirect_stderr(stderr),
+                self.assertRaises(SystemExit) as caught,
+            ):
+                runner.main()
+            self.assertEqual(caught.exception.code, 2)
+            self.assertIn("Bad plan: ", stderr.getvalue())
 
     def test_failed_restore_install_puts_the_previous_sidecar_back(self):
         original = self._note_rows()

@@ -103,6 +103,7 @@ Standing rules for any lane, unchanged by the reopen:
 | Catalogue snapshot diffs and OPF contributors | Versioned read-only catalogue evidence and opt-in Calibre sidecar role evidence (#298, #308) | 2026-12-26 | v2.23.0 |
 | Occupied restores and write input | Trash restores refuse occupied paths, recovery survives a linked OPF, custom-item splits keep their scope, and author, annotation, and category input is validated (#326, #327, #328, #329) | 2026-12-26 | v2.23.1 |
 | Read errors, category expressions, and regex screening | Lock and I/O errors surface from every read, node expressions reproduce their books or stay empty, composite sweeps hydrate once, and variable-width regex repeats are screened (#322, #330, #331, #332, #333, #334, #335) | 2026-12-26 | v2.23.2 |
+| Virtual-library plans, contributor export, and catalogue evidence | Imports that reuse a retired name count as new, hand-built contributors render whole, composite columns no longer block verification, and new modules declare their exports (#319, #320, #321, #323, #336) | 2026-12-26 | v2.23.3 |
 
 ## The parity program (defined 2026-09-29)
 

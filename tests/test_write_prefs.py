@@ -313,3 +313,27 @@ class TestAnnotationIdAndUserCategoryGuards(unittest.TestCase):
                 "user_categories", {"Good": [["x", "tags"], ["y", "authors", 0]]}
             )
         )
+
+
+class TestValidationHierarchySeparators(unittest.TestCase):
+    """Issue #336: write-time validation sees the library's separators."""
+
+    def test_provider_matches_the_reader(self):
+        from cquarry._write_prefs import _WriteValidationProvider
+        from cquarry.db import CalibreDB
+        from cquarry.write import WritableCalibreDB, create_library
+
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        path = create_library(root)
+        with WritableCalibreDB(path) as wdb:
+            provider = _WriteValidationProvider(wdb.conn)
+            self.assertEqual(provider.hierarchy_separators(), {})
+            wdb.set_preference("categories_using_hierarchy", ["tags", "series"])
+            wdb.set_preference("categories_hierarchy_separators", {"tags": "/"})
+            self.assertEqual(
+                provider.hierarchy_separators(), {"tags": "/", "series": "."}
+            )
+        with CalibreDB(path) as db:
+            self.assertEqual(
+                db.get_hierarchy_separators(), {"tags": "/", "series": "."}
+            )
