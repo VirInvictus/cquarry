@@ -174,3 +174,61 @@ class TestCatalogueEvidence(unittest.TestCase):
         missing = diff_catalogues(after, self.capture(include_sidecars=True))
         self.assertIn("reading_positions", missing.unknown_coverage)
         self.assertFalse(missing.verified)
+
+
+class TestCustomColumnStorage(unittest.TestCase):
+    """Issue #321: coverage follows the storage that should exist."""
+
+    def setUp(self):
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        self.path = create_library(root)
+        with WritableCalibreDB(self.path) as writer:
+            self.book = writer.add_book("Test Book", ["Alice"])
+            writer.create_custom_column(
+                "comp", "Comp", "composite", display={"composite_template": "{title}"}
+            )
+            writer.create_custom_column("mood", "Mood", "text")
+            writer.create_custom_column("count", "Count", "int")
+            writer.set_custom_column(self.book, "mood", "Calm")
+            writer.set_custom_column(self.book, "count", 3)
+
+    def _sql(self, *statements):
+        with closing(sqlite3.connect(self.path)) as conn:
+            for statement in statements:
+                conn.execute(statement)
+            conn.commit()
+
+    def _capture(self):
+        with CalibreDB(self.path) as db:
+            return capture_catalogue(db)
+
+    def test_composite_without_a_table_is_complete_evidence(self):
+        self._sql("DROP TABLE custom_column_1")
+        snapshot = self._capture()
+        self.assertFalse([c for c in snapshot.coverage if "unavailable" in c])
+        self.assertTrue(diff_catalogues(snapshot, snapshot).verified)
+        self._sql(
+            """UPDATE custom_columns SET display = '{"composite_template": "{id}"}'
+            WHERE label = 'comp'"""
+        )
+        changed = diff_catalogues(snapshot, self._capture())
+        self.assertFalse(changed.verified)
+
+    def test_missing_stored_column_is_still_unavailable(self):
+        for label, table in (
+            ("count", "custom_column_3"),
+            ("mood", "books_custom_column_2_link"),
+        ):
+            self._sql(f"DROP TABLE {table}")
+            snapshot = self._capture()
+            self.assertIn(
+                "unavailable." + catalogue_field("custom", label), snapshot.coverage
+            )
+            self.assertFalse(diff_catalogues(snapshot, snapshot).verified)
+
+    def test_link_table_decides_the_layout(self):
+        before = self._capture()
+        self._sql("UPDATE custom_columns SET normalized = 1 - normalized")
+        after = self._capture()
+        self.assertEqual(before.coverage, after.coverage)
+        self.assertEqual(before.books, after.books)

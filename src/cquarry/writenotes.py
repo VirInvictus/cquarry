@@ -839,7 +839,6 @@ class NotesWriter:
                 "must run inside Calibre's own interpreter. Install Calibre "
                 "or pass calibre_debug= explicitly."
             )
-        snapshot = self._make_snapshot()
         gc_ops = [op for op in plan.ops if isinstance(op, GcResources)]
         if gc_ops:
             # Calibre finds orphans at dispatch time. Earlier ops in the
@@ -852,6 +851,7 @@ class NotesWriter:
                         self._resource_file_path(resource_hash)
             except (ValueError, OSError, sqlite3.Error) as exc:
                 raise NotesPlanError(f"Cannot resolve a GC resource: {exc}") from exc
+        snapshot = self._make_snapshot()
         try:
             results = self._dispatch(plan)
         except NotesWriteError as dispatch_error:

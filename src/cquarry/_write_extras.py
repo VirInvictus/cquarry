@@ -146,7 +146,9 @@ class _ExtrasMixin:
         paths: dict[str, str] = {}
         data_dir = self._book_data_dir(book_id)
         for relpath in relpaths:
-            parts = safe_data_relpath(relpath, strict=True)
+            # Not strict: names that are only unsafe on Windows can already
+            # be listed and renamed, so they must be removable (issue #336).
+            parts = safe_data_relpath(relpath, strict=False)
             if parts is None:
                 raise ValueError(f"Unsafe data-file path: {relpath!r}")
             if data_dir is None:

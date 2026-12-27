@@ -5,7 +5,14 @@ import unittest
 from pathlib import Path
 
 from cquarry.db import CalibreDB
-from cquarry.opf import contributor_authors, metadata_to_opf, parse_opf
+from cquarry.opf import (
+    DC,
+    OPF,
+    OPFContributor,
+    contributor_authors,
+    metadata_to_opf,
+    parse_opf,
+)
 from cquarry.write import WritableCalibreDB, create_library
 
 SOURCE = """<package xmlns="http://www.idpf.org/2007/opf">
@@ -94,3 +101,69 @@ class TestOPFContributors(unittest.TestCase):
             contributor_authors(evidence, select=(7,))
         with self.assertRaisesRegex(ValueError, "Cannot render invalid"):
             metadata_to_opf({"title": "Sample"}, contributors=evidence)
+
+
+class TestConstructedContributors(unittest.TestCase):
+    """Issue #320: a hand-built row renders whole or is refused."""
+
+    def _row(self, name="Jane", element="contributor", attributes=(), **fields):
+        values = {"role": None, "file_as": None, "element_id": None} | fields
+        return OPFContributor(
+            name,
+            element,
+            DC,
+            "metadata/*[1]",
+            values["role"],
+            values["role"],
+            False,
+            values["file_as"],
+            values["element_id"],
+            tuple(attributes),
+            (),
+        )
+
+    def _render(self, row):
+        xml = metadata_to_opf({"title": "T"}, contributors=[row])
+        (parsed,) = parse_opf(xml, include_contributors=True)["contributors"]
+        return parsed
+
+    def test_structured_fields_render_when_attributes_are_empty(self):
+        parsed = self._render(
+            self._row(role="edt", file_as="Editor, Jane", element_id="c1")
+        )
+        self.assertEqual(
+            (parsed.role, parsed.file_as, parsed.element_id, parsed.issues),
+            ("edt", "Editor, Jane", "c1", ()),
+        )
+
+    def test_invalid_rows_are_refused(self):
+        cases = {
+            "blank name": self._row("   "),
+            "control name": self._row("\x00\x01"),
+            "spaced role": self._row(attributes=[("role", "bad role")]),
+            "blank role": self._row(attributes=[("opf:role", " ")]),
+            "blank structured role": self._row(role=""),
+            "conflicting roles": self._row(
+                attributes=[("role", "aut"), ("opf:role", "edt")]
+            ),
+            "repeated key": self._row(
+                attributes=[("opf:role", "aut"), (f"{{{OPF}}}role", "edt")]
+            ),
+            "role disagrees": self._row(role="edt", attributes=[("opf:role", "aut")]),
+            "role not in attributes": self._row(role="edt", attributes=[("id", "a")]),
+            "file-as disagrees": self._row(file_as="A", attributes=[("file-as", "B")]),
+            "id disagrees": self._row(element_id="a", attributes=[("xml:id", "b")]),
+        }
+        for label, row in cases.items():
+            with self.subTest(label), self.assertRaises(ValueError):
+                metadata_to_opf({"title": "T"}, contributors=[row])
+        with self.assertRaises(ValueError):
+            contributor_authors([self._row("\x00")], select=[0])
+
+    def test_agreeing_fields_keep_the_given_spelling(self):
+        parsed = self._render(
+            self._row(
+                role="edt", element_id="a", attributes=[("role", "edt"), ("id", "a")]
+            )
+        )
+        self.assertEqual(parsed.attributes, (("id", "a"), ("role", "edt")))

@@ -43,6 +43,18 @@ _COMPOSITE_SINGLE_LIMIT = 2
 _COMPOSITE_CUSTOM_REF_RE = re.compile(r"#[A-Za-z0-9_]+")
 
 
+def _hierarchy_separators(categories: Any, separators: Any) -> dict[str, str]:
+    """Join the two hierarchy preferences into ``{category: separator}``."""
+    if not isinstance(categories, (list, tuple, set, frozenset)):
+        return {}
+    seps = hierarchy_separators_from_pref(separators)
+    return {
+        name: seps.get(name, DEFAULT_HIERARCHY_SEPARATOR)
+        for name in categories
+        if isinstance(name, str)
+    }
+
+
 def _is_names_column(col: dict[str, Any]) -> bool:
     """True for Calibre's author-like multi-valued text custom columns
     (``datatype == 'text' and is_multiple and display.get('is_names')``)."""
@@ -674,18 +686,10 @@ class _SearchProviderMixin:
         matching (the ``=.x``/``=..x`` forms and the anchored child
         boundary) and :meth:`get_categories`' hierarchy ordering.
         """
-        seps = hierarchy_separators_from_pref(
-            self.get_preference("categories_hierarchy_separators")
+        return _hierarchy_separators(
+            self.get_preference("categories_using_hierarchy"),
+            self.get_preference("categories_hierarchy_separators"),
         )
-        raw_hier = self.get_preference("categories_using_hierarchy")
-        hierarchical = (
-            raw_hier if isinstance(raw_hier, (list, tuple, set, frozenset)) else ()
-        )
-        return {
-            str(k): seps.get(str(k), DEFAULT_HIERARCHY_SEPARATOR)
-            for k in hierarchical
-            if isinstance(k, str)
-        }
 
     def hierarchy_separators(self) -> dict[str, str]:
         """MetadataProvider hook: hierarchy separators for the engine."""

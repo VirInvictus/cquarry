@@ -1,3 +1,12 @@
+## v2.23.3 (2026-12-26): Correct virtual-library plans, contributor export, and catalogue evidence
+
+- A virtual-library plan that renames or deletes a library and imports another under the old name now reports the import as new. Layout entries follow the renamed library, or stay with a name that survives, instead of being dropped (#319).
+- `analyze_membership()` refuses candidate IDs that are not integers, and gives an empty virtual library the same integrity keys whatever else is selected (#319).
+- `metadata_to_opf(contributors=...)` writes the role, sort name, and ID of contributors built in code. It refuses blank names, malformed or conflicting roles, and fields that disagree with the attributes (#320).
+- A composite column without a storage table no longer stops `diff_catalogues()` from verifying. Column layout follows the link table instead of the `normalized` flag (#321).
+- `remove_data_files()` deletes extra files whose names Windows cannot store. A notes plan with an invalid garbage-collection entry fails before a snapshot is made, and the notes runner reports every malformed plan cleanly. Preference validation uses the library's own hierarchy separators (#336).
+- `cquarry.catalogue` and `cquarry.virtual_libraries` declare `__all__`, so a star import brings in only their public names. `GenreDistribution` and `opf.DC` are exported (#323).
+
 ## v2.23.2 (2026-12-26): Correct read errors, category expressions, and regex screening
 
 - Lock and I/O errors now reach the caller from every catalogue read. Some reads returned empty or partial results and cached them. Missing tables and columns in old libraries still produce empty reads (#334).

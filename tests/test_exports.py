@@ -3,22 +3,21 @@ declares __all__, star-importing it yields exactly that set, and no
 declared name starts with an underscore."""
 
 import importlib
+import pkgutil
 import unittest
 
+import cquarry
+import cquarry.analytics
+import cquarry.opf
+
+# Discovered, so a new public module cannot land without __all__.
 _MODULES = [
     "cquarry",
-    "cquarry.search",
-    "cquarry.helpers",
-    "cquarry.config",
-    "cquarry.opf",
-    "cquarry.export",
-    "cquarry.db",
-    "cquarry.write",
-    "cquarry.integrity",
-    "cquarry.analytics",
-    "cquarry.template",
-    "cquarry.annotations",
-    "cquarry.writenotes",
+    *(
+        f"cquarry.{info.name}"
+        for info in pkgutil.iter_modules(cquarry.__path__)
+        if not info.name.startswith("_")
+    ),
 ]
 
 
@@ -34,6 +33,12 @@ class TestModuleExports(unittest.TestCase):
                         entry.startswith("_"),
                         f"{name} declares private {entry!r} in __all__",
                     )
+
+    def test_documented_types_are_exported(self):
+        self.assertIn("cquarry.catalogue", _MODULES)
+        self.assertIn("cquarry.virtual_libraries", _MODULES)
+        self.assertIn("GenreDistribution", cquarry.analytics.__all__)
+        self.assertIn("DC", cquarry.opf.__all__)
 
     def test_star_import_matches_all(self):
         for name in _MODULES:

@@ -549,3 +549,27 @@ class TestDataFilesValidationAndPruning(unittest.TestCase):
             self.assertIsNone(res["top/file.txt"])
             self.assertFalse(os.path.exists(os.path.join(data_dir, "top")))
             self.assertTrue(os.path.isdir(data_dir))
+
+
+class TestLegacyExtraFileRemoval(unittest.TestCase):
+    """Issue #336: a listed legacy name is removable; escapes are not."""
+
+    @unittest.skipUnless(os.name == "posix", "names only POSIX can store")
+    def test_windows_unsafe_names_are_removable(self):
+        from cquarry.write import create_library
+
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        with WritableCalibreDB(create_library(root)) as wdb:
+            book = wdb.add_book("Book", ["Author"])
+            wdb.add_data_file(book, "keep.txt", b"keep")
+            data = os.path.join(wdb._book_data_dir(book))
+            for name in ("a:b.txt", "CON.txt"):
+                with open(os.path.join(data, name), "wb") as handle:
+                    handle.write(b"x")
+            os.symlink(os.path.join(root, "metadata.db"), os.path.join(data, "link"))
+            result = wdb.remove_data_files(book, ["a:b.txt", "CON.txt"])
+            self.assertEqual(result, {"a:b.txt": None, "CON.txt": None})
+            for bad in ("../metadata.opf", "/etc/hostname", "link"):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    wdb.remove_data_files(book, [bad])
+            self.assertEqual(sorted(os.listdir(data)), ["keep.txt", "link"])
