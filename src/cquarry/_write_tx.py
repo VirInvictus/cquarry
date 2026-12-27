@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -14,7 +15,7 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any, Self
 
-from cquarry.helpers import title_sort
+from cquarry.helpers import _book_directory, _contained_path, title_sort
 
 
 def uuid4(_arg: Any = None) -> str:
@@ -211,7 +212,7 @@ class _TxMixin:
                             if self._pending_file_changes:
                                 self._commit_file_changes()
                             else:
-                                self.conn.commit()
+                                self._commit_with_queue_intents()
                         except BaseException as exc:
                             # A SQLite commit error can leave the transaction
                             # open or roll it back automatically. An interrupt
@@ -232,6 +233,13 @@ class _TxMixin:
                                 self._dup_map = None
                                 for orphan in self._batch_dirs:
                                     shutil.rmtree(orphan, ignore_errors=True)
+                                # The rows rolled back, so the intents this
+                                # batch opened are uncommitted work: abort
+                                # them. abort_journals keeps committed
+                                # records, so an interrupt that landed AFTER
+                                # the commit still leaves them for recovery
+                                # (#303).
+                                self._abort_recovery_journals()
                             raise
                         # CAUSAL order (issue #16): the queue is one FIFO
                         # list now, so a cover queued before a rename rides
@@ -263,6 +271,13 @@ class _TxMixin:
                         # the snapshot).
                         del self._pending_post_commit[self._batch_queue_mark :]
                         self._dup_map = None
+                        # The commit never happened: every journal this
+                        # pass opened (file changes, queue intents, staged
+                        # books) is uncommitted work whose rows rolled
+                        # back -- the records die with the transaction,
+                        # and the rollback/compensation above restored
+                        # whatever files existed (#303).
+                        self._abort_recovery_journals()
                 finally:
                     # Reset BEFORE propagating: a flush failure after the
                     # COMMIT must not leave this batch's directories queued
@@ -293,6 +308,7 @@ class _TxMixin:
         from cquarry._write_recovery import _maybe_crash
 
         journals = self._open_recovery_journals()
+        self._open_queue_journals()
         landed = False
         unlanded_failure = False
         try:
@@ -321,7 +337,11 @@ class _TxMixin:
                     # the files or abort the journals (#24's interrupt
                     # guarantee, now journal-aware for #303).
                     landed = True
-                    for journal in journals.values():
+                    # Every journal this writer opened -- the pre-commit
+                    # file changes and the queue intents -- is committed
+                    # work now (the list also carries journals opened
+                    # mid-batch, like add_book's staging intent).
+                    for journal in getattr(self, "_recovery_journals", []) or []:
                         journal.note_committed()
                 except BaseException as exc:
                     # `landed` is set one statement after commit() returns;
@@ -355,8 +375,9 @@ class _TxMixin:
                 self._abort_recovery_journals()
 
     def _open_recovery_journals(self) -> dict[int, Any]:
-        """One durable intent per phase-1 file change (issue #303)."""
+        """One durable intent per pre-commit file change (issue #303)."""
         from cquarry._write_books import _FormatSwap
+        from cquarry._write_opf import _OpfWrite
         from cquarry._write_paths import _PathRepair
         from cquarry._write_recovery import (
             RecoveryJournal,
@@ -393,6 +414,45 @@ class _TxMixin:
                     new_sha256=change.source_sha256,
                     new_size=change.size,
                 )
+            elif isinstance(change, _FormatSwap) and change.create:
+                # An untracked-format publication (issue #303 phase 2):
+                # the file lands before the commit, so its intent goes
+                # first and a rolled-back batch's file is ours to remove.
+                target_rel = os.path.relpath(os.fspath(change.target), os.fspath(root))
+                created_dirs = []
+                for parent in change.target.parents:
+                    if not parent.is_relative_to(root):
+                        break
+                    if not os.path.exists(parent):
+                        created_dirs.append(
+                            os.path.relpath(os.fspath(parent), os.fspath(root))
+                        )
+                op = RecoveryOp(
+                    kind="format_create",
+                    book_id=change.book_id,
+                    fmt=change.fmt,
+                    target_rel=target_rel,
+                    new_sha256=change.source_sha256,
+                    new_size=change.size,
+                    created_dirs=created_dirs,
+                )
+            elif isinstance(change, _OpfWrite):
+                # An OPF sidecar write installs before the commit; the
+                # old sidecar is backed up into the journal directory so
+                # a rolled-back batch's write can be undone (#303 phase 2).
+                target = Path(
+                    _contained_path(
+                        _book_directory(os.fspath(root), change.relpath),
+                        "metadata.opf",
+                    )
+                )
+                op = RecoveryOp(
+                    kind="opf_write",
+                    book_id=change.book_id,
+                    target_rel=os.path.relpath(os.fspath(target), os.fspath(root)),
+                    old_sha256=_sha256_file(os.fspath(target)),
+                    new_sha256=hashlib.sha256(change.data).hexdigest(),
+                )
             elif isinstance(change, _PathRepair) and change.old_rel != change.new_rel:
                 op = RecoveryOp(
                     kind="path_repair",
@@ -406,15 +466,91 @@ class _TxMixin:
                 continue
             try:
                 journal = RecoveryJournal.create(self.db_path, library_uuid, [op])
+                # Registered BEFORE any staging work (issue #303 review):
+                # a failure in the backup copy below must abort a record
+                # the abort pass knows about, or its in-flight bytes block
+                # the book until a manual recovery pass.
+                self._recovery_journals.append(journal)
+                journals[index] = journal
+                if isinstance(change, _OpfWrite) and op.old_sha256 is not None:
+                    backup_rel = os.path.join(
+                        ".cquarry-journal", f"{journal.tx_id}.0.backup"
+                    )
+                    shutil.copy2(
+                        os.fspath(target),
+                        os.path.join(os.fspath(root), backup_rel),
+                    )
+                    journal.note_backup(0, backup_rel)
             except BaseException:
                 # The batch cannot proceed with half its intents recorded;
                 # journals already written name untouched files and would
                 # block those books forever if left behind.
                 abort_journals(self)
                 raise
-            self._recovery_journals.append(journal)
-            journals[index] = journal
         return journals
+
+    def _open_queue_journals(self) -> None:
+        """One durable intent per queued post-commit operation (#303, phase 2).
+
+        Runs on every commit path BEFORE the commit: the queue is
+        committed work's to-do list, so a crash between the commit and
+        the flush must leave the records recovery replays from. Typed
+        queue entries serialize here; the flush notes each install; the
+        batch exit completes the records. Cover writes stage their new
+        bytes into the journal so a replay never needs the caller's
+        originals."""
+        from cquarry._write_paths import queue_recovery_op
+        from cquarry._write_recovery import (
+            RecoveryJournal,
+            abort_journals,
+        )
+
+        journals: dict[int, Any] = {}
+        self._queue_recovery_journals = journals
+        if not self._pending_post_commit:
+            return
+        if not hasattr(self, "_recovery_journals"):
+            self._recovery_journals = []
+        library_uuid = None
+        try:
+            row = self.conn.execute("SELECT uuid FROM library_id").fetchone()
+            library_uuid = row[0] if row else None
+        except sqlite3.Error:
+            library_uuid = None
+        root = os.fspath(Path(self.db_path).parent)
+        try:
+            for index, (kind, entry) in enumerate(self._pending_post_commit):
+                op = queue_recovery_op(kind, entry, root)
+                if op is None:
+                    continue
+                journal = RecoveryJournal.create(self.db_path, library_uuid, [op])
+                self._recovery_journals.append(journal)
+                journals[index] = journal
+                if op.kind == "cover_write":
+                    journal.stage_payload(0, entry[1].data)
+        except BaseException:
+            # Same rule as the file-change intents: no half-recorded
+            # queues -- the records would block their books forever.
+            abort_journals(self)
+            self._queue_recovery_journals = {}
+            raise
+
+    def _commit_with_queue_intents(self) -> None:
+        """The plain-commit path with queue intents (#303, phase 2).
+
+        Every commit that a flush follows opens the queue's durable
+        intents first and marks them committed after SQLite confirms:
+        batch exits without file changes, and the non-batch ``_commit``
+        of flush-carrying verbs."""
+        from cquarry._write_recovery import _maybe_crash
+
+        self._open_queue_journals()
+        self.conn.commit()
+        for journal in getattr(self, "_recovery_journals", []) or []:
+            journal.note_committed()
+        # The same post-commit checkpoint the file-change path fires, so
+        # the fault matrix can kill a queue-only batch at the same spot.
+        _maybe_crash("post_commit")
 
     def _abort_recovery_journals(self) -> None:
         from cquarry._write_recovery import abort_journals
@@ -518,7 +654,7 @@ class _TxMixin:
                     del self._pending_file_changes[self._batch_swap_mark :]
                     self._batch_poisoned = True
             return
-        self.conn.commit()
+        self._commit_with_queue_intents()
 
     def _rollback(self) -> None:
         """Roll back unless inside a batch() — the batch owns that rollback.
@@ -583,6 +719,9 @@ class _TxMixin:
             self._rollback()
             if not self._batch_depth:
                 del self._pending_post_commit[queue_mark:]
+                # The non-batch commit never happened: queue intents
+                # opened for it die with the transaction (#303).
+                self._abort_recovery_journals()
             raise
         if flush and not self._batch_depth:
             # A flush failure occurs after commit. Keep its retry tail.

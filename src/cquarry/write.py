@@ -145,13 +145,15 @@ class WritableCalibreDB(
         # The ONE post-commit filesystem queue (1.29.5, issue #16): every
         # deferred disk mutation lands here in CAUSAL order -- ("removal",
         # (book_id, path, mode)) from remove_book, ("relayout", op_tuple)
-        # from update_title/set_authors's path re-lays, ("cover", (dir, callable))
-        # from set_cover/remove_cover, and ("book_fs_op", (book_id, fmt, callable))
+        # from update_title/set_authors's path re-lays, ("cover", (dir, typed_op))
+        # from set_cover/remove_cover, and ("book_fs_op", (book_id, fmt, typed_op))
         # for path-sensitive file placement. Other work uses ("fs_op", callable).
-        # Flushed in list order after the outermost COMMIT (a rollback
-        # drops everything queued); the old three type-grouped queues
-        # flushed in a fixed removals->relayouts->fs_ops order that broke
-        # causal chains mixing renames with covers/removals.
+        # Since #303 phase 2 the typed entries are serializable records the
+        # recovery journal serializes and replays; raw closures stay
+        # unjournaled. Flushed in list order after the outermost COMMIT (a
+        # rollback drops everything queued); the old three type-grouped
+        # queues flushed in a fixed removals->relayouts->fs_ops order that
+        # broke causal chains mixing renames with covers/removals.
         self._pending_post_commit: list[tuple[str, Any]] = []
         self._pending_file_changes: list[_FormatSwap | _PathRepair | _OpfWrite] = []
         self._last_format_install_receipts: tuple[FormatInstallReceipt, ...] = ()

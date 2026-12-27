@@ -13,15 +13,16 @@ from typing import Any
 
 from cquarry._db_hydration import _list_trash_entries
 from cquarry._write_paths import (
+    _BookRestore,
     _check_relayout_destination,
     _construct_file_name,
-    _move_book_directory,
+    _FormatRestore,
     _PathRepair,
     _place_stream,
     _reject_unsafe_format_parts,
+    _TrashCleanup,
     construct_book_path,
 )
-from cquarry._write_preview import FileOperation, _QueuedFileOperation
 from cquarry._write_tx import _normalize_pubdate, _reject_boolean_numbers
 from cquarry.helpers import (
     _book_directory,
@@ -314,6 +315,7 @@ class _TrashMixin:
         # ATTACH must precede the transaction (see _ensure_fts_attached):
         # set_format's queue write joins it.
         self._ensure_fts_attached()
+        self._ensure_no_pending(book_id)
         with self.batch():
             self._require_book(book_id)
             if (
@@ -358,35 +360,21 @@ class _TrashMixin:
             if book_dir is None:
                 raise ValueError(f"Book {book_id} has no path to place a format in")
             dest = _format_file_path(book_dir, stem, fmt)
+            # The journal's row witness: a pre-existing row (the format
+            # was re-added after trashing) survives a rollback, so the
+            # renamed stem pair -- not existence -- decides the commit
+            # window (issue #303 review).
+            prev_row = self.conn.execute(
+                "SELECT name FROM data WHERE book = ? AND upper(format) = ?",
+                (book_id, fmt),
+            ).fetchone()
+            prev_name = prev_row["name"] if prev_row is not None else None
             self.set_format(book_id, fmt, stem, size)
 
-            def _place(dest=dest, src=src):
-                os.makedirs(os.path.dirname(dest), exist_ok=True)
-                _place_stream(src, dest)
-
-            operation = _QueuedFileOperation(
-                _place, FileOperation("restore_format", book_id, src, dest, fmt)
-            )
+            operation = _FormatRestore(book_id, fmt, src, dest, size, prev_name, stem)
             self._pending_post_commit.append(("book_fs_op", (book_id, fmt, operation)))
 
-            def _clean_entry(trash_dir=trash_dir, consumed=src):
-                # The trashed file was copied, not moved (the placement is
-                # commit-deferred), so the restore consumes it here; the
-                # entry goes once only metadata.json (or nothing) remains,
-                # upstream's remove_trash_formats_dir_if_empty rule.
-                with contextlib.suppress(OSError):
-                    os.unlink(consumed)
-                with contextlib.suppress(OSError):
-                    remaining = os.listdir(trash_dir)
-                    if remaining == ["metadata.json"]:
-                        os.unlink(os.path.join(trash_dir, "metadata.json"))
-                    if not remaining or remaining == ["metadata.json"]:
-                        os.rmdir(trash_dir)
-
-            cleanup = _QueuedFileOperation(
-                _clean_entry,
-                FileOperation("consume_format_trash", book_id, source=src, format=fmt),
-            )
+            cleanup = _TrashCleanup(book_id, fmt, trash_dir, src, prev_name, stem)
             self._pending_post_commit.append(("book_fs_op", (book_id, fmt, cleanup)))
         return True
 
@@ -418,6 +406,7 @@ class _TrashMixin:
         trash_dir = self._trash_entry_path("b", book_id)
         # ATTACH must precede the transaction (see _ensure_fts_attached).
         self._ensure_fts_attached()
+        self._ensure_no_pending(book_id)
         with self.batch():
             if (
                 self.conn.execute(
@@ -560,21 +549,7 @@ class _TrashMixin:
                 raise ValueError(f"Book directory is already occupied: {book_dir}")
             _check_relayout_destination(None, Path(book_dir))
 
-            def _move_back(trash_dir=trash_dir, book_dir=book_dir):
-                # Idempotent on a retried flush like every queued verb: a
-                # source that is already gone means this move ran in the
-                # failed pass.
-                if not os.path.isdir(trash_dir):
-                    return
-                os.makedirs(os.path.dirname(book_dir), exist_ok=True)
-                # A path that appeared after the commit keeps both
-                # directories and leaves the restore queued for retry.
-                _check_relayout_destination(None, Path(book_dir))
-                _move_book_directory(Path(trash_dir), Path(book_dir))
-
-            operation = _QueuedFileOperation(
-                _move_back, FileOperation("restore_book", book_id, trash_dir, book_dir)
-            )
+            operation = _BookRestore(book_id, trash_dir, book_dir)
             self._pending_post_commit.append(("book_fs_op", (book_id, None, operation)))
 
     # Upstream's library-local trash directory (constants.py TRASH_DIR_NAME);

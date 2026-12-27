@@ -19,6 +19,10 @@ from typing import TYPE_CHECKING, Any, Literal
 from cquarry._write_entities import _clean_identifier
 from cquarry._write_paths import (
     _construct_file_name,
+    _FormatRemove,
+    _OriginalRestore,
+    _OriginalSave,
+    _OriginalSweep,
     _PathRepair,
     _place_bytes,
     _place_stream,
@@ -27,8 +31,12 @@ from cquarry._write_paths import (
     _remove_empty_directory,
 )
 from cquarry._write_prefs import _unframe_conversion_blob
-from cquarry._write_preview import FileOperation, _QueuedFileOperation
-from cquarry._write_recovery import ensure_no_pending
+from cquarry._write_recovery import (
+    RecoveryJournal,
+    RecoveryOp,
+    RecoveryPendingError,
+    pending_book_ids,
+)
 from cquarry._write_trash import _trash_format_code
 from cquarry._write_tx import _normalize_pubdate, _normalize_ws, _reject_boolean_numbers
 from cquarry.helpers import (
@@ -154,6 +162,11 @@ class _FormatSwap:
             # hand-rolled fallback used to lack.
             _publish_no_clobber(os.fspath(staged), os.fspath(self.target))
             undo.callback(self.target.unlink)
+            if journal is not None:
+                # The intent recorded the target and the parent dirs the
+                # publish may have created; a rolled-back batch's file is
+                # recovery's to remove (issue #303 phase 2).
+                journal.note_installed(op_index)
             return receipt
 
         backup = directory / "original"
@@ -512,6 +525,7 @@ class _BooksMixin:
         fmt = fmt.strip().upper()
         if not fmt or not fmt.replace("_", "").isalnum() or fmt.startswith("ORIGINAL_"):
             raise ValueError(f"Invalid format: {fmt!r}")
+        self._ensure_no_pending(book_id)
         self._ensure_fts_attached()
         with (
             self.batch() if not self._batch_depth else contextlib.nullcontext(),
@@ -618,6 +632,10 @@ class _BooksMixin:
         or permanent deletion of the file after the database commits."""
         if delete_files not in (None, "trash", "permanent"):
             raise ValueError("delete_files must be None, 'trash', or 'permanent'")
+        if delete_files is not None:
+            # The queued trash move or deletion is file work a pending
+            # journal could collide with (#303).
+            self._ensure_no_pending(book_id)
         self._ensure_fts_attached()
         with self._write_tx(flush=delete_files is not None):
             self._require_book(book_id)
@@ -690,35 +708,7 @@ class _BooksMixin:
                     f"The trash already contains a {fmt} file for book {book_id}"
                 )
 
-        def remove():
-            current = _format_file_path(_book_directory(library, relpath), name, fmt)
-            if not os.path.isfile(current):
-                return
-            if trash:
-                directory = self._trash_entry_path("f", book_id)
-                target = _contained_path(directory, fmt.lower())
-                os.makedirs(directory, exist_ok=True)
-                if not os.path.exists(target) or not os.path.samefile(current, target):
-                    # The shared no-clobber publication (issue #259): the
-                    # old temp+os.replace fallback CLOBBERED a file that
-                    # appeared between the pre-check and this queued run,
-                    # the exact drift the family's #220 fallback kills;
-                    # the exclusive-create copy refuses instead. The data
-                    # row is already committed here; failing would strand
-                    # the format file untrashed.
-                    _publish_no_clobber(current, target)
-            os.unlink(current)
-
-        operation = _QueuedFileOperation(
-            remove,
-            FileOperation(
-                "trash_format" if trash else "delete_format",
-                book_id,
-                source,
-                destination if trash else None,
-                fmt,
-            ),
-        )
+        operation = _FormatRemove(book_id, fmt, library, relpath, name, trash)
         self._pending_post_commit.append(("book_fs_op", (book_id, fmt, operation)))
 
     def set_format(self, book_id: int, fmt: str, name: str, size: int) -> bool:
@@ -819,7 +809,7 @@ class _BooksMixin:
         fmt = fmt.strip().upper()
         if not fmt or not fmt.replace("_", "").isalnum() or fmt.startswith("ORIGINAL_"):
             raise ValueError(f"cannot replace format {fmt!r}")
-        ensure_no_pending(self.db_path, book_id)
+        self._ensure_no_pending(book_id)
         replacement = Path(source).resolve(strict=True)
         if not replacement.is_file() or not (size := replacement.stat().st_size):
             raise ValueError(f"replacement must be a nonempty regular file: {source}")
@@ -1084,6 +1074,11 @@ class _BooksMixin:
                 "SELECT id, name FROM data WHERE book = ? AND upper(format) = ?",
                 (book_id, nfmt),
             ).fetchone()
+            # The journal's row witness: on the overwrite path the
+            # ORIGINAL row pre-exists the batch and survives a rollback,
+            # so the renamed stem pair -- not existence -- decides the
+            # commit window (issue #303 review).
+            prev_name = orig["name"] if orig is not None else None
             if orig is None:
                 self.add_format(book_id, nfmt, src["name"], size)
             else:
@@ -1091,35 +1086,17 @@ class _BooksMixin:
                 old_path = _format_file_path(book_dir, orig["name"], nfmt)
                 old_name = src["name"]
 
-                def _sweep_old_stem(
-                    old_path=old_path, changed=orig["name"] != old_name
-                ):
-                    if changed:
-                        with contextlib.suppress(OSError):
-                            os.unlink(old_path)
-
                 if orig["name"] != old_name:
-                    operation = _QueuedFileOperation(
-                        _sweep_old_stem,
-                        FileOperation(
-                            "delete_format", book_id, source=old_path, format=nfmt
-                        ),
+                    operation = _OriginalSweep(
+                        book_id, nfmt, old_path, orig["name"], old_name
                     )
                     self._pending_post_commit.append(
                         ("book_fs_op", (book_id, fmt, operation))
                     )
             dest = _format_file_path(book_dir, src["name"], nfmt)
 
-            def _place_copy(dest=dest, src=src_path):
-                # Streaming placement (issue #254): the source file is
-                # this verb's own input and stays put until the flush,
-                # so the closure carries a path, never whole-file bytes.
-                _place_stream(src, dest)
-
-            operation = _QueuedFileOperation(
-                _place_copy,
-                FileOperation("save_original", book_id, src_path, dest, fmt),
-                related_format=nfmt,
+            operation = _OriginalSave(
+                book_id, fmt, nfmt, src_path, dest, size, prev_name, src["name"]
             )
             self._pending_post_commit.append(("book_fs_op", (book_id, fmt, operation)))
         return True
@@ -1137,6 +1114,7 @@ class _BooksMixin:
         nfmt = (original_fmt or "").strip().upper()
         if not nfmt.startswith("ORIGINAL_") or len(nfmt) <= len("ORIGINAL_"):
             raise ValueError(f"Expected an ORIGINAL_<FMT> format, got {original_fmt!r}")
+        self._ensure_no_pending(book_id)
         fmt = nfmt[len("ORIGINAL_") :]
         # Attach before the batch opens so the restored format can always
         # be queued (see _ensure_fts_attached).
@@ -1186,11 +1164,7 @@ class _BooksMixin:
             # Clear the original's row before queueing this operation, which
             # reserves both formats until the batch has flushed.
             self.remove_format(book_id, nfmt)
-            operation = _QueuedFileOperation(
-                _swap,
-                FileOperation("restore_original", book_id, orig_path, dest, fmt),
-                related_format=nfmt,
-            )
+            operation = _OriginalRestore(book_id, fmt, nfmt, orig_path, dest, size)
             self._pending_post_commit.append(("book_fs_op", (book_id, fmt, operation)))
         return True
 
@@ -1501,6 +1475,16 @@ class _BooksMixin:
             return plan
 
         book_dir: str | None = None
+        # A pending removal journal may free the predicted id for reuse
+        # (#303): refuse while an unresolved record names it, so a
+        # replayed removal and this fresh add can never share the id.
+        predicted = self._predict_book_id()
+        pending = pending_book_ids(self.db_path)
+        if pending is not None and predicted in pending:
+            raise RecoveryPendingError(
+                f"book id {predicted} is named by an unresolved recovery "
+                "journal; run recover_interrupted() before adding books"
+            )
         # Attach before the batch opens so the seeded formats can be queued
         # for extraction (see _ensure_fts_attached).
         self._ensure_fts_attached()
@@ -1544,6 +1528,52 @@ class _BooksMixin:
                     # collision rule, same message). The failure arm below
                     # only removes book_dir, so the refusal assigns nothing.
                     raise ValueError(f"Book directory is already occupied: {candidate}")
+                # Durable staging intent BEFORE any bytes land (issue #303):
+                # the batch's books-row insert is the commit witness, so a
+                # crash before it leaves a staged directory recovery can
+                # verify digest-by-digest and remove -- and only recorded
+                # bytes, anything else holds.
+                library_uuid = None
+                with contextlib.suppress(sqlite3.Error):
+                    uuid_row = self.conn.execute(
+                        "SELECT uuid FROM library_id"
+                    ).fetchone()
+                    library_uuid = uuid_row[0] if uuid_row else None
+                staged_files = []
+                for fmt, src, ext, _size in fmt_entries:
+                    stem = _construct_file_name(title, first_author, len(ext) + 1)
+                    staged_files.append(
+                        [
+                            fmt,
+                            os.path.basename(_format_file_path("", stem, ext)),
+                            _sha256(Path(src)),
+                            os.path.getsize(src),
+                        ]
+                    )
+                if cover_data is not None:
+                    staged_files.append(
+                        [
+                            "COVER",
+                            "cover.jpg",
+                            hashlib.sha256(cover_data).hexdigest(),
+                            len(cover_data),
+                        ]
+                    )
+                stage_journal = RecoveryJournal.create(
+                    self.db_path,
+                    library_uuid,
+                    [
+                        RecoveryOp(
+                            kind="book_stage",
+                            book_id=book_id,
+                            dir_rel=rel_path,
+                            files=staged_files,
+                        )
+                    ],
+                )
+                if not hasattr(self, "_recovery_journals"):
+                    self._recovery_journals = []
+                self._recovery_journals.append(stage_journal)
                 os.makedirs(candidate)
                 book_dir = candidate
                 # Batch-scoped compensation: the outermost batch's failed
@@ -1581,6 +1611,9 @@ class _BooksMixin:
                     self.conn.execute(
                         "UPDATE books SET has_cover = 1 WHERE id = ?", (book_id,)
                     )
+                # All staged bytes are on disk: the journal notes it so a
+                # committed crash classifies converged-after and keeps them.
+                stage_journal.note_installed(0)
                 # The setters reuse their tested link/sort/prune logic; inside
                 # this batch their per-call control is a savepoint release.
                 if cleaned_authors:
@@ -2059,7 +2092,7 @@ class _BooksMixin:
         # A pending journal's rollback data lives in the book's directory;
         # deleting that directory would orphan the recovery (review,
         # 2026-12-27).
-        ensure_no_pending(self.db_path, book_id)
+        self._ensure_no_pending(book_id)
         # ATTACH must precede the transaction (see _ensure_fts_attached):
         # the dirtied_formats clears below join it.
         self._ensure_fts_attached()

@@ -1,4 +1,4 @@
-"""Crash-durable write recovery for format swaps and relayouts (issue #303).
+"""Crash-durable write recovery for the whole deferred write surface (#303).
 
 The write path already keeps file work reversible inside one process:
 changes install before the SQLite commit with undo entries, and a failed
@@ -6,18 +6,30 @@ commit restores the prior files. What process death (SIGKILL, power loss)
 skips is exactly that undo, and SQLite's own journal never covered the
 renamed files. This module adds the durable half:
 
-- Before any destructive step of a phase-1 operation -- a format swap or a
-  path repair -- a JSON intent record is written and fsynced into
-  ``<library>/.cquarry-journal/``, carrying the transaction id, library
-  UUID, exact old/new paths, and old/new SHA-256 digests.
-- The swap notes its backup path and marks itself installed around the
-  ``os.replace``; the path repair's manifest is the intent.
+- Before any destructive step of a journaled operation, a JSON intent
+  record is written and fsynced into ``<library>/.cquarry-journal/``,
+  carrying the transaction id, library UUID, exact old/new paths, and
+  old/new SHA-256 digests. Phase 1 (v3.3.0) covered the two pre-commit
+  file changes: format swaps and path repairs. Phase 2 (v3.5.0) extends
+  the same journal schema to everything else the write path defers: the
+  pre-commit OPF sidecar writes, untracked-format creation, and the
+  add-book staging directory, plus the post-commit queue -- relayouts,
+  cover writes and removals, format trash moves and removals, trash
+  restores, original-format saves and restores, and whole-book removals.
+  Queue producers append typed records (not closures) so the journal can
+  serialize them and recovery can replay them.
+- Destructive steps are bracketed: the swap notes its backup path and
+  marks itself installed around the ``os.replace``; queue entries note
+  each install as the flush completes them; a committed marker is
+  fsynced after SQLite confirms.
 - After the post-commit flush succeeds the journals are completed and
-  removed. A crash anywhere leaves a journal on disk whose recorded state,
-  compared against the real files and rows, classifies the transaction as
-  converged-before (restore the recorded prior state), converged-after
-  (nothing to do but reap), or held (the disk shows neither recorded
-  state; never touched automatically).
+  removed. A crash anywhere leaves a journal on disk whose recorded
+  state, compared against the real files and rows, classifies the
+  transaction as converged-before (restore the recorded prior state),
+  converged-after (the committed after-state is the truth; uninstalled
+  queue work is replayed forward through the same typed records), or
+  held (the disk shows neither recorded state, or no row witness can
+  decide the commit window; never touched automatically).
 
 Guarantees, stated honestly: process-crash convergence is tested
 (``os._exit`` at every checkpoint); power-loss convergence additionally
@@ -40,6 +52,7 @@ import os
 import shutil
 import sqlite3
 import uuid
+from collections.abc import Collection
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -74,7 +87,11 @@ class RecoveryPendingError(RuntimeError):
 class RecoveryOp:
     """One serializable destructive operation (issue #303: data, not closures)."""
 
-    kind: str  # "format_swap" | "path_repair"
+    kind: str  # "format_swap" | "path_repair" (phase 1); phase 2 adds:
+    # "opf_write" | "format_create" | "book_stage" (pre-commit changes), and
+    # the post-commit queue: "relayout" | "cover_write" | "cover_remove" |
+    # "format_remove" | "format_restore" | "trash_cleanup" | "book_restore" |
+    # "original_save" | "original_restore" | "book_removal"
     book_id: int
     # format_swap
     fmt: str | None = None
@@ -83,11 +100,25 @@ class RecoveryOp:
     new_sha256: str | None = None
     new_size: int | None = None
     backup_rel: str | None = None  # set once the backup exists
-    # path_repair
+    # path_repair / relayout
     old_rel_dir: str | None = None
     new_rel_dir: str | None = None
     renames: list[tuple[str, str]] = field(default_factory=list)
     new_stem: str | None = None
+    # phase-2 deferred-queue records
+    mode: str | None = None  # "trash" | "permanent" removals
+    name: str | None = None  # format_remove's data.name stem
+    dir_rel: str | None = None  # format_remove's book dir; cover ops' dir;
+    # book_stage's staged directory
+    src_rel: str | None = None  # restore sources (trash files, originals)
+    dest_rel: str | None = None  # restore destinations
+    entry_rel: str | None = None  # trash entry directory
+    consumed_rel: str | None = None  # trash cleanup's consumed file
+    stage_rel: str | None = None  # journal payload file (bytes a replay needs)
+    original_fmt: str | None = None  # ORIGINAL_<FMT> of a save/restore
+    witness_value: str | None = None  # books.last_modified at intent (cover ops)
+    files: list = field(default_factory=list)  # book_stage [fmt, name, sha256, size]
+    created_dirs: list = field(default_factory=list)  # format_create parents
     stage: str = "intent"
 
     def to_dict(self) -> dict[str, Any]:
@@ -218,6 +249,23 @@ class RecoveryJournal:
         self._set_op_stage(index, "noted", backup_rel=backup_rel)
         _maybe_crash("journal_noted")
 
+    def stage_payload(self, index: int, data: bytes) -> None:
+        """Durably stage bytes a replay may need (a queued cover write's
+        new bytes). The payload file lives inside the journal directory
+        and is removed with the record; the op stage advances to
+        ``noted`` -- rollback/forward data exists, the destructive step
+        may run (#303 phase 2)."""
+        root = journal_root(self.db_path)
+        rel = os.path.join(JOURNAL_DIR, f"{self.tx_id}.{index}.payload")
+        path = os.path.join(os.path.dirname(self.db_path), rel)
+        with open(path, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        _fsync_dir(root)
+        self._set_op_stage(index, "noted", stage_rel=rel)
+        _maybe_crash("journal_noted")
+
     def note_installed(self, index: int) -> None:
         """The destructive step completed on disk."""
         self._set_op_stage(index, "installed")
@@ -244,15 +292,14 @@ class RecoveryJournal:
         self.payload["status"] = "completed"
         self._write()
         for op in self.payload["ops"]:
-            backup_rel = op.get("backup_rel")
-            if backup_rel:
+            for key in ("backup_rel", "stage_rel"):
+                rel = op.get(key)
+                if not rel:
+                    continue
+                target = os.path.join(os.path.dirname(self.db_path), rel)
                 with contextlib.suppress(OSError):
-                    os.unlink(os.path.join(os.path.dirname(self.db_path), backup_rel))
-                    _fsync_dir(
-                        os.path.dirname(
-                            os.path.join(os.path.dirname(self.db_path), backup_rel)
-                        )
-                    )
+                    os.unlink(target)
+                    _fsync_dir(os.path.dirname(target))
         with contextlib.suppress(FileNotFoundError):
             os.unlink(self.path)
         _fsync_dir(journal_root(self.db_path))
@@ -272,11 +319,28 @@ def _validated_op(raw: Any) -> RecoveryOp | str:
         op = RecoveryOp(**raw)
     except TypeError:
         return "op record has unknown or missing fields"
-    for recorded in (op.target_rel, op.old_rel_dir, op.new_rel_dir, op.backup_rel):
-        if recorded is None:
+    recorded = (
+        op.target_rel,
+        op.old_rel_dir,
+        op.new_rel_dir,
+        op.backup_rel,
+        op.dir_rel,
+        op.src_rel,
+        op.dest_rel,
+        op.entry_rel,
+        op.consumed_rel,
+        op.stage_rel,
+        *(op.created_dirs or ()),
+    )
+    for path in recorded:
+        if path is None:
             continue
-        if os.path.isabs(recorded) or ".." in os.path.normpath(recorded).split(os.sep):
+        if os.path.isabs(path) or ".." in os.path.normpath(path).split(os.sep):
             return "recorded path escapes the library"
+    if op.name is not None and (
+        os.path.sep in op.name or op.name in (".", "..") or "/" in op.name
+    ):
+        return "recorded name is not a single path component"
     return op
 
 
@@ -380,12 +444,7 @@ def classify_journal(journal: RecoveryJournal, db: Any) -> RecoveryReport:
             reasons.append(f"op {index}: journal belongs to another library")
             continue
         committed = bool(journal.payload.get("committed"))
-        if op.kind == "format_swap":
-            verdict, reason = _classify_swap(root, db, op, committed)
-        elif op.kind == "path_repair":
-            verdict, reason = _classify_repair(root, db, op, committed)
-        else:
-            verdict, reason = "held", f"op {index}: unknown kind {op.kind!r}"
+        verdict, reason = _classify_op(root, db, op, committed)
         if reason:
             reasons.append(f"op {index}: {reason}")
         if verdict == "held":
@@ -463,6 +522,280 @@ def _classify_repair(
     return "held", "rows point at neither recorded path"
 
 
+# Queue kinds ride the flush AFTER the commit: with the committed marker
+# present the after-state is the truth and uninstalled ops are replayed.
+_QUEUE_KINDS = frozenset(
+    {
+        "relayout",
+        "cover_write",
+        "cover_remove",
+        "format_remove",
+        "format_sweep",
+        "format_restore",
+        "trash_cleanup",
+        "book_restore",
+        "original_save",
+        "original_restore",
+        "book_removal",
+    }
+)
+
+
+def _books_row(db: Any, book_id: int) -> Any:
+    return db.conn.execute(
+        "SELECT path, last_modified FROM books WHERE id = ?", (book_id,)
+    ).fetchone()
+
+
+def _data_row(db: Any, book_id: int, fmt: str) -> Any:
+    return db.conn.execute(
+        "SELECT name FROM data WHERE book = ? AND upper(format) = upper(?)",
+        (book_id, fmt),
+    ).fetchone()
+
+
+def _classify_op(
+    root: str, db: Any, op: RecoveryOp, committed: bool
+) -> tuple[str, str]:
+    """One op's verdict against the real disk and rows."""
+    if op.kind == "format_swap":
+        return _classify_swap(root, db, op, committed)
+    if op.kind == "path_repair":
+        return _classify_repair(root, db, op, committed)
+    if op.kind == "opf_write":
+        return _classify_opf(root, op, committed)
+    if op.kind == "format_create":
+        return _classify_create(root, db, op)
+    if op.kind == "book_stage":
+        return _classify_stage(db, op)
+    if op.kind == "relayout":
+        return _classify_relayout(db, op, committed)
+    if op.kind in ("cover_write", "cover_remove"):
+        return _classify_cover(root, db, op, committed, op.kind == "cover_remove")
+    if op.kind in _QUEUE_KINDS:
+        return _classify_queue(db, op, committed)
+    return "held", f"unknown kind {op.kind!r}"
+
+
+def _classify_stem_row(db: Any, op: RecoveryOp, fmt: str) -> tuple[str, str]:
+    """Witness a set-format row by its renamed stem (issue #303 review).
+
+    A row that pre-existed the batch stays present through a rollback,
+    so existence alone would read rolled-back batches as committed and
+    replay file work the catalog never accepted; the stem pair the batch
+    wrote decides instead. ``op.name`` is the pre-batch stem (None: the
+    row was absent, so existence witnesses), ``op.new_stem`` the stem
+    the batch gave it. Identical stems cannot decide and hold."""
+    row = _data_row(db, op.book_id, fmt)
+    if op.name is None:
+        if row is None:
+            return "converged_before", ""
+        if row["name"] == op.new_stem:
+            return "converged_after", ""
+        return "held", f"the {fmt} row matches neither recorded stem"
+    if row is None or row["name"] is None:
+        return "held", f"the {fmt} row is missing"
+    if op.name == op.new_stem:
+        return "held", f"the {fmt} row matches both recorded stems"
+    if row["name"] == op.name:
+        return "converged_before", ""
+    if row["name"] == op.new_stem:
+        return "converged_after", ""
+    return "held", f"the {fmt} row matches neither recorded stem"
+
+
+def _classify_queue(db: Any, op: RecoveryOp, committed: bool) -> tuple[str, str]:
+    """Queue kinds: the marker decides the window, rows decide the rest.
+
+    The flush runs only after the committed marker is written, so a
+    marker-absent journal means the queue never ran; which side of the
+    commit the crash landed on is read from the rows the batch itself
+    wrote (each producer's row change is its own witness)."""
+    if committed:
+        return "converged_after", ""
+    if op.kind == "format_remove":
+        # The batch deleted the data row: present means rolled back.
+        return (
+            ("converged_before", "")
+            if _data_row(db, op.book_id, op.fmt or "")
+            else ("converged_after", "")
+        )
+    if op.kind in ("format_restore", "trash_cleanup"):
+        # The batch wrote the format's data row; a pre-existing row
+        # (format re-added after trashing) survives rollback, so the
+        # renamed stem witnesses instead of existence.
+        return _classify_stem_row(db, op, op.fmt or "")
+    if op.kind == "book_restore":
+        # The batch inserted the book row.
+        return (
+            ("converged_after", "")
+            if _books_row(db, op.book_id)
+            else ("converged_before", "")
+        )
+    if op.kind == "original_save":
+        # The batch wrote the ORIGINAL_<FMT> row (add or rename); the
+        # rename path needs the stem for the same reason.
+        return _classify_stem_row(db, op, op.original_fmt or "")
+    if op.kind == "format_sweep":
+        # The batch renamed the ORIGINAL row to its new stem; the swept
+        # file carries the pre-batch stem.
+        row = _data_row(db, op.book_id, op.original_fmt or "")
+        if row is None or row["name"] is None:
+            return "held", "the original row is missing"
+        if row["name"] == op.new_stem:
+            return "converged_after", ""
+        if row["name"] == op.name:
+            return "converged_before", ""
+        return "held", "the original row matches neither recorded stem"
+    if op.kind == "original_restore":
+        if _data_row(db, op.book_id, op.original_fmt or ""):
+            return "converged_before", ""
+        if _data_row(db, op.book_id, op.fmt or ""):
+            return "converged_after", ""
+        return "held", "neither the format nor its original row is present"
+    if op.kind == "book_removal":
+        return (
+            ("converged_before", "")
+            if _books_row(db, op.book_id)
+            else ("converged_after", "")
+        )
+    return "held", f"unknown queue kind {op.kind!r}"
+
+
+def _classify_relayout(db: Any, op: RecoveryOp, committed: bool) -> tuple[str, str]:
+    """Marker-absent relayouts: the batch's own row writes witness the
+    commit -- books.path for directory moves, data.name for rename-only
+    relayouts (the same witnesses the path repair rides). A committed
+    marker skips the witnesses outright: a second relayout of the same
+    book in one batch would otherwise hold spuriously against a moved
+    path it never recorded."""
+    if committed:
+        return "converged_after", ""
+    if op.old_rel_dir != op.new_rel_dir:
+        path = _row_state(db, op)
+        if path == op.new_rel_dir:
+            return "converged_after", ""
+        if path == (op.old_rel_dir or ""):
+            return "converged_before", ""
+        return "held", "rows point at neither recorded path"
+    committed = rolled = False
+    for fmt, old_name in op.renames or []:
+        row = _data_row(db, op.book_id, fmt)
+        if row is None or row["name"] is None:
+            return "held", f"the {fmt} rename row is missing"
+        if row["name"] == op.new_stem:
+            committed = True
+        elif row["name"] == old_name:
+            rolled = True
+        else:
+            return "held", "the rename rows match neither recorded stem"
+    if committed and rolled:
+        return "held", "the rename rows disagree"
+    return ("converged_after", "") if committed else ("converged_before", "")
+
+
+def _classify_cover(
+    root: str, db: Any, op: RecoveryOp, committed: bool, removing: bool
+) -> tuple[str, str]:
+    """Cover ops have no safe row witness for the commit window: the
+    pre-update stamp a lone-verb batch could use is unreadable at intent
+    time once any earlier setter in the same batch has moved it, so a
+    marker-absent record holds for a person instead of risking a replay
+    that deletes a cover the rolled-back catalog still owns or places
+    bytes it never accepted (issue #303 review). Digest mismatches still
+    name the external edit."""
+    row = _books_row(db, op.book_id)
+    if row is None:
+        return "held", "the book row is missing"
+    digest = None
+    if row["path"]:
+        try:
+            directory = _book_directory(root, row["path"])
+        except ValueError:
+            return "held", "the committed book path is malformed"
+        digest = _sha256(os.path.join(directory, "cover.jpg"))
+    if digest is not None:
+        known = (op.old_sha256, op.new_sha256) if not removing else (op.old_sha256,)
+        if all(state is not None for state in known) and digest not in known:
+            return "held", "the cover matches neither recorded digest"
+        if not removing and op.new_sha256 and digest == op.new_sha256 and not committed:
+            return "held", "the cover shows the new bytes without a commit marker"
+    if committed:
+        return "converged_after", ""
+    return (
+        "held",
+        (
+            "no row witness decides the cover commit window; acknowledge "
+            "the record and re-run the cover write"
+        ),
+    )
+
+
+def _classify_opf(root: str, op: RecoveryOp, committed: bool) -> tuple[str, str]:
+    """OPF sidecar writes install BEFORE the commit (a pre-commit file
+    change), so the digest decides like a swap's -- but the sidecar has
+    no row witness for the commit-to-marker window: an old-bytes target
+    under a committed marker holds instead of guessing."""
+    if not op.target_rel or not op.new_sha256:
+        return "held", "record is missing its opf fields"
+    digest = _sha256(os.path.join(root, op.target_rel))
+    if digest is None:
+        if op.old_sha256 is None:
+            return "converged_before", ""  # never existed, never installed
+        return "held", "the target file is gone"
+    if op.old_sha256 is None:
+        if digest == op.new_sha256:
+            return (
+                ("converged_after", "")
+                if committed
+                else ("held", "the sidecar shows the new bytes without a commit marker")
+            )
+        return "held", "the target matches neither recorded state"
+    if digest == op.old_sha256:
+        if committed:
+            return "held", "rows committed but the sidecar shows the old bytes"
+        return "converged_before", ""
+    if digest == op.new_sha256:
+        if committed:
+            return "converged_after", ""
+        # The commit-to-marker window: install ran, the marker never
+        # landed, and no row witness exists for a sidecar. Held -- the
+        # person decides (acknowledge or re-render).
+        return "held", "the sidecar shows the new bytes without a commit marker"
+    return "held", "the target matches neither recorded digest"
+
+
+def _classify_create(root: str, db: Any, op: RecoveryOp) -> tuple[str, str]:
+    """Untracked-format creation: the batch's data-row insert is the
+    commit witness; rolled-back rows mean the created file is ours to
+    remove."""
+    if not op.target_rel or not op.new_sha256:
+        return "held", "record is missing its creation fields"
+    if _data_row(db, op.book_id, op.fmt or ""):
+        if _sha256(os.path.join(root, op.target_rel)) is None:
+            return "held", "the created file is gone"
+        return "converged_after", ""
+    digest = _sha256(os.path.join(root, op.target_rel))
+    if digest is None:
+        return "converged_before", ""  # never placed
+    if digest == op.new_sha256:
+        return "converged_before", ""  # placed, rows rolled back: remove
+    return "held", "the created file matches neither recorded digest"
+
+
+def _classify_stage(db: Any, op: RecoveryOp) -> tuple[str, str]:
+    """add_book staging: the batch's books-row insert is the witness.
+    Byte verification happens at restore time, where a mismatch holds
+    instead of deleting uncertain bytes."""
+    if not op.dir_rel:
+        return "held", "record is missing its staging fields"
+    return (
+        ("converged_after", "")
+        if _books_row(db, op.book_id)
+        else ("converged_before", "")
+    )
+
+
 def _restore_swap(root: str, op: RecoveryOp) -> str | None:
     target = os.path.join(root, op.target_rel or "")
     if _sha256(target) == op.old_sha256:
@@ -520,7 +853,7 @@ def recover_journals(
             continue
         report = classify_journal(loaded, db)
         if apply and not report.foreign:
-            failure = _converge(root, loaded, report)
+            failure = _converge(root, db, loaded, report)
             if failure is None:
                 loaded.complete()
                 report = RecoveryReport(
@@ -545,26 +878,142 @@ def recover_journals(
 
 
 def _converge(
-    root: str, journal: RecoveryJournal, report: RecoveryReport
+    root: str, db: Any, journal: RecoveryJournal, report: RecoveryReport
 ) -> str | None:
-    """Bring the disk to the recorded state; None means success."""
+    """Bring the disk to the recorded state; None means success.
+
+    Converged-after queue journals replay their uninstalled ops forward
+    (the committed after-state is the truth); converged-before
+    transactions restore their recorded prior state. Any OSError or
+    ValueError during the work becomes a held reason instead of a
+    traceback; held journals still need a person.
+    """
     if report.verdict == "converged_after":
-        return None  # reap only
+        for index, raw in enumerate(journal.payload["ops"]):
+            parsed = _validated_op(raw)
+            if isinstance(parsed, str):
+                return f"op {index}: {parsed}"
+            if parsed.stage == "installed":
+                continue
+            failure = _replay_op(root, db, parsed)
+            if failure is not None:
+                return f"op {index}: {failure}"
+        return None
     if report.verdict != "converged_before":
         return "held journals need a person"
     for index, raw in enumerate(journal.payload["ops"]):
         parsed = _validated_op(raw)
         if isinstance(parsed, str):
             return f"op {index}: {parsed}"
-        op = parsed
-        if op.kind == "format_swap":
-            failure = _restore_swap(root, op)
-        elif op.kind == "path_repair":
-            failure = _restore_repair(root, op)
-        else:
-            failure = "unknown op kind"
+        failure = _restore_op(root, parsed)
         if failure is not None:
-            return failure
+            return f"op {index}: {failure}"
+    return None
+
+
+def _restore_op(root: str, op: RecoveryOp) -> str | None:
+    """Converged-before: bring the disk back to the recorded prior state.
+
+    Queue kinds never ran (the flush starts only after the committed
+    marker is written), so they have nothing to restore."""
+    try:
+        if op.kind == "format_swap":
+            return _restore_swap(root, op)
+        if op.kind == "path_repair":
+            return _restore_repair(root, op)
+        if op.kind == "opf_write":
+            return _restore_opf(root, op)
+        if op.kind == "book_stage":
+            return _restore_stage(root, op)
+        if op.kind == "format_create":
+            return _restore_create(root, op)
+        return None  # queue kinds: the work never started
+    except (OSError, ValueError) as error:
+        return f"{type(error).__name__}: {error}"
+
+
+def _restore_opf(root: str, op: RecoveryOp) -> str | None:
+    target = os.path.join(root, op.target_rel or "")
+    if op.old_sha256 is None:
+        # The intent recorded no prior sidecar: the before-state is its
+        # absence, so an installed file is ours to remove.
+        if os.path.lexists(target):
+            os.unlink(target)
+            _fsync_dir(os.path.dirname(target))
+        return None
+    if _sha256(target) == op.old_sha256:
+        return None  # already the recorded before-state (an intent crash)
+    backup = os.path.join(root, op.backup_rel) if op.backup_rel else None
+    if backup is None or not os.path.isfile(backup):
+        return "the backup file is gone; restore it by hand from the report"
+    os.replace(backup, target)
+    _fsync_dir(os.path.dirname(target))
+    return None
+
+
+def _restore_stage(root: str, op: RecoveryOp) -> str | None:
+    """Remove a rolled-back add_book's staged directory.
+
+    Only recorded bytes may be deleted: every file under the directory
+    must be a recorded format or cover whose digest still matches, so
+    external bytes hold instead of being removed (#303: no uncertain
+    deletes). A recorded file that is already gone is fine -- the crash
+    may have landed mid-staging."""
+    directory = os.path.join(root, op.dir_rel or "")
+    if not os.path.isdir(directory):
+        return None
+    recorded: dict[str, str | None] = {}
+    for _fmt, filename, sha, _size in op.files or []:
+        recorded[str(filename)] = None if sha is None else str(sha)
+    for dirpath, _dirnames, filenames in os.walk(directory):
+        for filename in filenames:
+            if filename not in recorded:
+                return (
+                    "unrecorded bytes sit in the staged directory; "
+                    "resolve them by hand from the report"
+                )
+            path = os.path.join(dirpath, filename)
+            expected = recorded[filename]
+            if expected is not None and _sha256(path) != expected:
+                return f"the staged bytes changed after the record: {filename}"
+    shutil.rmtree(directory)
+    _fsync_dir(os.path.dirname(directory))
+    return None
+
+
+def _restore_create(root: str, op: RecoveryOp) -> str | None:
+    """Remove a rolled-back untracked-format publication, then the
+    parent directories the install created (empty ones only)."""
+    target = os.path.join(root, op.target_rel or "")
+    digest = _sha256(target)
+    if digest is not None:
+        if digest != op.new_sha256:
+            return "the created file matches neither recorded digest"
+        os.unlink(target)
+        _fsync_dir(os.path.dirname(target))
+    for rel in reversed(op.created_dirs or []):
+        path = os.path.join(root, rel)
+        with contextlib.suppress(OSError):
+            os.rmdir(path)  # only succeeds when empty
+    return None
+
+
+def _replay_op(root: str, db: Any, op: RecoveryOp) -> str | None:
+    """Converged-after: complete the queue work a crash left undone.
+
+    The committed after-state is the truth, so recovery replays the
+    typed record forward through the same code the flush runs.
+    Pre-commit changes (swaps, repairs, OPF installs, staging,
+    creation) are already on disk and stay."""
+    if op.kind not in _QUEUE_KINDS:
+        return None
+    _maybe_crash(f"replay_{op.kind}")
+    try:
+        from cquarry._write_paths import _replay_queue_op
+
+        _replay_queue_op(root, db, op)
+    except (OSError, ValueError) as error:
+        return f"{type(error).__name__}: {error}"
     return None
 
 
@@ -580,22 +1029,33 @@ def abort_journals(writer: Any) -> None:
     """Abort this batch's journals after a survived rollback.
 
     Journals whose commit already landed belong to committed work (an
-    earlier batch's flush-failed tail): their records stay for recovery
-    to classify and reap.
-    """
+    earlier batch's flush-failed tail): their records stay, and their
+    handles stay on the writer so a later successful flush completes
+    them like any other committed work instead of stranding the records
+    for a manual recovery pass (issue #303 review)."""
     journals = getattr(writer, "_recovery_journals", None) or []
+    kept = []
     for journal in journals:
         if not journal.payload.get("committed"):
             journal.abort()
-    writer._recovery_journals = []
+        else:
+            kept.append(journal)
+    writer._recovery_journals = kept
 
 
-def pending_book_ids(db_path: str) -> set[int] | None:
-    """Books named by any unresolved journal (None: cannot scan)."""
+def pending_book_ids(db_path: str, ignore: Collection[str] = ()) -> set[int] | None:
+    """Books named by any unresolved journal (None: cannot scan).
+
+    ``ignore`` carries the transaction ids of the caller's own in-flight
+    records: a mid-batch staging journal is the same pass's pending work,
+    not a foreign unresolved state, and must never block the batch's own
+    verbs (#303 phase 2)."""
     ids: set[int] = set()
     for _path, loaded in scan_journals(db_path):
         if isinstance(loaded, str):
             return None  # unreadable journal: block conservatively
+        if loaded.tx_id in ignore:
+            continue
         for raw in loaded.payload["ops"]:
             book = raw.get("book_id")
             if isinstance(book, int):
@@ -603,9 +1063,18 @@ def pending_book_ids(db_path: str) -> set[int] | None:
     return ids
 
 
-def ensure_no_pending(db_path: str, book_id: int) -> None:
-    """Refuse a write whose book an unresolved journal names (#303)."""
-    ids = pending_book_ids(db_path)
+def ensure_no_pending(
+    db_path: str,
+    book_id: int,
+    *,
+    own_in_flight: Collection[str] = (),
+) -> None:
+    """Refuse a write whose book an unresolved journal names (#303).
+
+    ``own_in_flight`` skips the caller's own uncommitted records (see
+    :func:`pending_book_ids`); committed-but-unflushed tails the writer
+    holds still block, because recovery owns those books."""
+    ids = pending_book_ids(db_path, ignore=own_in_flight)
     if ids is None:
         raise RecoveryPendingError(
             "an unreadable recovery journal exists in .cquarry-journal/; "
@@ -621,6 +1090,21 @@ def ensure_no_pending(db_path: str, book_id: int) -> None:
 
 class RecoveryMixin:
     """Writer-facing recovery verbs (issue #303): explicit, never automatic."""
+
+    def _own_in_flight_ids(self) -> list[str]:
+        """This writer's own uncommitted transaction ids: the mid-batch
+        records (add_book staging) its verbs must never block themselves
+        on (#303 phase 2). Committed-but-unflushed tails still block."""
+        return [
+            journal.tx_id
+            for journal in (getattr(self, "_recovery_journals", None) or [])
+            if not journal.payload.get("committed")
+        ]
+
+    def _ensure_no_pending(self, book_id: int) -> None:
+        ensure_no_pending(
+            self.db_path, book_id, own_in_flight=self._own_in_flight_ids()
+        )
 
     def recovery_status(self) -> tuple[RecoveryReport, ...]:
         """Classify every unresolved journal. Reads only."""
