@@ -129,6 +129,16 @@ class _FormatSwap:
                 )
             )
         )
+        if journal is not None:
+            # Record the staging directory as soon as it exists: process
+            # death skips the in-process cleanup, and recovery reaps the
+            # recorded directory with the record (#356).
+            journal.note_paths(
+                op_index,
+                stage_dir_rel=os.path.relpath(
+                    os.fspath(directory), os.fspath(self.library)
+                ),
+            )
         staged = directory / "replacement"
         shutil.copyfile(self.source, staged)
         if staged.stat().st_size != self.size:
@@ -183,6 +193,17 @@ class _FormatSwap:
             )
         if self.original is not None:
             self._save_original(backup, self.original, undo)
+            if journal is not None:
+                # The created original rides the record so a converged-
+                # before restore removes it alongside the swap; otherwise
+                # a rolled-back batch strands an untracked ORIGINAL_<fmt>
+                # that blocks every later preserve_original swap (#356).
+                journal.note_paths(
+                    op_index,
+                    original_rel=os.path.relpath(
+                        os.fspath(self.original), os.fspath(self.library)
+                    ),
+                )
         os.replace(staged, self.target)
         # The undo entry exists BEFORE the journal notes the install: a
         # journal-write failure (disk full) after the destructive step
@@ -391,6 +412,9 @@ class _BooksMixin:
         _reject_unsafe_format_parts(fmt, name)
         if size < 0:
             raise ValueError(f"Format size must not be negative, got {size}")
+        # The row write participates in recovery classification (data-row
+        # witnesses); an unresolved journal naming this book refuses (#354).
+        self._ensure_no_pending(book_id)
         # ATTACH must precede the transaction (see _ensure_fts_attached).
         self._ensure_fts_attached()
         with self._write_tx():
@@ -632,10 +656,10 @@ class _BooksMixin:
         or permanent deletion of the file after the database commits."""
         if delete_files not in (None, "trash", "permanent"):
             raise ValueError("delete_files must be None, 'trash', or 'permanent'")
-        if delete_files is not None:
-            # The queued trash move or deletion is file work a pending
-            # journal could collide with (#303).
-            self._ensure_no_pending(book_id)
+        # Every path through here writes a data-row witness recovery
+        # classifies against, and delete_files queues file work besides
+        # (#303, guard widened to the row-only path in #354).
+        self._ensure_no_pending(book_id)
         self._ensure_fts_attached()
         with self._write_tx(flush=delete_files is not None):
             self._require_book(book_id)
@@ -738,6 +762,8 @@ class _BooksMixin:
         _reject_unsafe_format_parts(fmt, name)
         if size < 0:
             raise ValueError(f"Format size must not be negative, got {size}")
+        # Same recovery-classification participation as add_format (#354).
+        self._ensure_no_pending(book_id)
         size = int(size)  # uncompressed_size stores integers, like add_format
         # ATTACH must precede the transaction (see _ensure_fts_attached).
         self._ensure_fts_attached()
@@ -1049,6 +1075,10 @@ class _BooksMixin:
             raise ValueError("Format must not be empty")
         if "ORIGINAL" in fmt:
             raise ValueError("Cannot save an original of an original format")
+        # Copies a real file beside the original; an unresolved journal
+        # naming this book refuses (#354). Its own batch's records are
+        # exempt inside.
+        self._ensure_no_pending(book_id)
         # Attach before the batch opens so the nested add_format/set_format
         # can always queue (see _ensure_fts_attached).
         self._ensure_fts_attached()

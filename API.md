@@ -3,7 +3,7 @@
 The full per-method reference. The [README](README.md) keeps the hero, the
 quick-starts, and the search grammar; everything callable lives here.
 
-**Version:** 3.5.0
+**Version:** 3.6.0
 
 ## Public API
 
@@ -759,42 +759,42 @@ The separate, explicitly safe profile; the Calibre-parity exports stay verbatim.
 
 | Member | Returns | Description |
 |--------|---------|-------------|
-| `escape_markdown_literal(text)` | `str` | One untrusted run rendered literally: line-start structure, inline specials, wiki/transclusion shapes, HTML, and control characters all lose their powers. |
+| `escape_markdown_literal(text)` | `str` | One untrusted run rendered literally: line-start structure, inline specials, GFM tables and tilde fences, wiki/transclusion shapes, HTML, control characters, and the invisible bidi/separator characters all lose their powers. |
 | `render_safe_markdown(observations, *, heading=None)` | `str` | A reading journal from observation records: escaped quotes with witness lines, escaped notes with their own witnesses. |
-| `render_safe_note_html(db, colname, item_id, *, max_attachment_bytes=2 MiB, max_total_attachment_bytes=16 MiB)` | `SafeNoteExport` or None | The safe companion to `export_note_html`: stored note HTML rebuilt from a tag allowlist, event handlers/script content/remote resources/link targets gone, `calres://` images inlined only as bounded `data:` URIs. None when the note is absent, mirroring the parity exporter. |
+| `render_safe_note_html(db, colname, item_id, *, max_attachment_bytes=2 MiB, max_total_attachment_bytes=16 MiB)` | `SafeNoteExport` or None | The safe companion to `export_note_html`: stored note HTML rebuilt from a tag allowlist, event handlers/script content/remote resources/link targets gone, bitmap `calres://` images (png/jpeg/gif/webp only) inlined only as bounded `data:` URIs charged per emission. `item_id` must be an integer and the caps positive integers. None when the note is absent, mirroring the parity exporter. |
 
 | Type | Attributes |
 | --- | --- |
-| `SafeNoteExport` | `html`, `inline_bytes`, `coverage`; `to_dict()` |
-| `NoteCoverage` | `kind` (`"active_content_dropped"`, `"remote_resource_dropped"`, `"attachment_oversize"`, `"attachment_missing"`, `"attachment_malformed"`, `"attachment_unreadable"`, `"total_budget_exceeded"`, `"unknown_tag_flattened"`, `"attribute_dropped"`, `"markup_dropped"`), `detail`; `to_dict()` |
+| `SafeNoteExport` | `html`, `inline_bytes` (emitted data-URI characters, charged per reference since 3.6.0), `coverage`; `to_dict()` |
+| `NoteCoverage` | `kind` (`"active_content_dropped"`, `"remote_resource_dropped"`, `"attachment_oversize"`, `"attachment_missing"`, `"attachment_malformed"`, `"attachment_unreadable"`, `"attachment_not_image"`, `"total_budget_exceeded"`, `"unknown_tag_flattened"`, `"attribute_dropped"`, `"markup_dropped"`), `detail`; `to_dict()` |
 
 ### Write recovery (from `cquarry._write_recovery`, surfaced on `WritableCalibreDB`, since 3.3.0; every deferred write since 3.5.0)
 
 | Member | Returns | Description |
 |--------|---------|-------------|
-| `recovery_status()` | `tuple[RecoveryReport, ...]` | Classify every unresolved journal against the real files and rows. Reads only. |
-| `recover_interrupted()` | `tuple[RecoveryReport, ...]` | Restore converged-before transactions to their recorded prior state, replay a committed queue's uninstalled work forward (idempotent, the way a retried flush always was), reap converged-after records, and leave held records untouched. Idempotent. |
-| `acknowledge_held(tx_id)` | `bool` | The sanctioned human escape for a held record: its bytes move to `<tx>.acknowledged` (kept on disk, no longer scanned). False when the id names no live journal. |
+| `recovery_status()` | `tuple[RecoveryReport, ...]` | Classify every unresolved journal against the real files and rows; forged or symlinked records and a non-directory journal root hold instead of crashing (3.6.0). Refuses inside `batch()` (3.6.0). Reads only. |
+| `recover_interrupted()` | `tuple[RecoveryReport, ...]` | Restore converged-before transactions to their recorded prior state, replay a committed queue's uninstalled work forward (idempotent, the way a retried flush always was), reap converged-after records, and leave held records untouched. Multi-op journals take the strictest per-op verdict (3.6.0). Refuses inside `batch()`. Idempotent. |
+| `acknowledge_held(tx_id)` | `bool` | The sanctioned human escape for a held record: its bytes move to `<tx>.acknowledged` (kept on disk, no longer scanned). `tx_id` must be a single safe path component (ValueError otherwise, 3.6.0). False when the id names no live journal. Refuses inside `batch()`. |
 
 | Type | Attributes |
 | --- | --- |
 | `RecoveryReport` | `tx_id`, `library_uuid`, `created`, `ops`, `verdict` (`"converged_before"`/`"converged_after"`/`"held"`/`"recovered"`), `reasons`, `foreign`; `to_dict()` |
-| `RecoveryOp` | `kind` (`"format_swap"`, `"path_repair"`, `"opf_write"`, `"format_create"`, `"book_stage"`, or the queue kinds `"relayout"`, `"cover_write"`, `"cover_remove"`, `"format_remove"`, `"format_sweep"`, `"format_restore"`, `"trash_cleanup"`, `"book_restore"`, `"original_save"`, `"original_restore"`, `"book_removal"`), `book_id`, per-kind path/digest/witness fields, `stage`; `to_dict()` |
+| `RecoveryOp` | `kind` (`"format_swap"`, `"path_repair"`, `"opf_write"`, `"format_create"`, `"book_stage"`, or the queue kinds `"relayout"`, `"cover_write"`, `"cover_remove"`, `"format_remove"`, `"format_sweep"`, `"format_restore"`, `"trash_cleanup"`, `"book_restore"`, `"original_save"`, `"original_restore"`, `"book_removal"`), `book_id`, per-kind path/digest/witness fields (swaps carry `old_size`, `original_rel`, and `stage_dir_rel` since 3.6.0), `stage`; `to_dict()` |
 | `RecoveryPendingError` | Raised when a write names a book an unresolved journal covers (a writer's own mid-batch staging records never block its own verbs), or any journal is unreadable |
 
 ### Interrupted-transaction inspection (from `cquarry.recovery`, since 3.3.0)
 
 | Member | Returns | Description |
 |--------|---------|-------------|
-| `interrupted_transactions(db)` | `tuple[dict, ...]` | The read-side recovery plan: one JSON-ready record per unresolved journal with its verdict and reasons, classified exactly as the writer would. Never blocks a read, never writes. |
+| `interrupted_transactions(db)` | `tuple[dict, ...]` | The read-side recovery plan: one JSON-ready record per unresolved journal with its verdict and reasons, classified exactly as the writer would. Never blocks a read, never writes. The report types re-export here since 3.6.0. |
 
 ### Preservation receipts (from `cquarry.preservation`, since 3.4.0)
 
 | Member | Returns | Description |
 |--------|---------|-------------|
-| `make_receipt(**fields)` | `EventReceipt` | Total construction: unknown actions/outcomes/algorithms, bad digests, escaping or credential-shaped fields, and unserializable payloads raise; an idempotency key and event id are minted when absent. |
+| `make_receipt(**fields)` | `EventReceipt` | Total construction: unknown actions/outcomes/algorithms, bad digests, escaping or credential-shaped fields (at any depth, since 3.6.0), non-ISO timestamps, malformed invariants, non-receipt object entries, and unserializable payloads raise; an idempotency key and event id are minted when absent. |
 | `supersedes(original, *, correction, **overrides)` | `EventReceipt` | A correction receipt naming the event it supersedes; identity and action inherit, overrides win. History is append-only. |
-| `PreservationStore(path)` | store | The append-only JSONL ledger at the caller-configured path. `append()` refuses duplicates, missing predecessors, foreign events, and unknown schema versions; `read()` reports torn lines, foreign lines, and duplicates as coverage; `chain_digest()` gives tamper evidence; `export_events()`/`import_events()` move canonical JSONL without executing anything. |
+| `PreservationStore(path)` | store | The append-only JSONL ledger at the caller-configured path. `append()` refuses duplicates, missing predecessors, foreign events, self- or dangling-superseding receipts, and unknown schema versions; `read()` reports torn lines (torn UTF-8, NaN constants, and unhashable ids included since 3.6.0), foreign lines, and duplicates as coverage; `chain_digest()` gives tamper evidence; `export_events()`/`import_events()` move canonical JSONL without executing anything, and `import_events()` checks predecessor and supersede order before the first append, so a refusal anywhere leaves the ledger untouched (3.6.0). |
 | `check_plan(receipt, plan_digest)` | `str` or None | None when the receipt carries this plan's approval; otherwise the stale-plan or missing-approval reason. |
 | `synthetic_vectors()` | `list[dict]` | The six-receipt acceptance chain (import, stamp, repair, replace, rejected repair, restoration) with pinned digests for consumer schema-drift detection. |
 | `to_premis_summary(payload)` | `dict` | A PREMIS-aligned structural view; advisory, no conformance claim. |

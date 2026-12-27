@@ -368,10 +368,6 @@ class TestVectorsAndMapping(unittest.TestCase):
         )
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestPreservationReviewRegressions(unittest.TestCase):
     """The 2026-12-27 preservation review's fixes, pinned."""
 
@@ -476,3 +472,152 @@ class TestPreservationReviewRegressions(unittest.TestCase):
         before = self.store.chain_digest(library_uuid=LIB)
         self.store.append(_receipt(library_uuid="other"), library_uuid="other")
         self.assertEqual(self.store.chain_digest(library_uuid=LIB), before)
+
+
+class TestPreservationAuditRegressions(unittest.TestCase):
+    """Issue #357: the atomic import, cross-platform containment, the
+    validation gaps, and crash-proof reads, pinned."""
+
+    def setUp(self):
+        self.root = self.enterContext(tempfile.TemporaryDirectory())
+        self.store = PreservationStore(os.path.join(self.root, "ledger.jsonl"))
+
+    def _blob(self, *receipts):
+        return "\n".join(json.dumps(r.to_payload()) for r in receipts) + "\n"
+
+    def _pinned(self, n, **kwargs):
+        return _receipt(
+            event_id=hashlib.sha256(f"{n}".encode()).hexdigest(),
+            idempotency_key=hashlib.sha256(f"k{n}".encode()).hexdigest(),
+            **kwargs,
+        )
+
+    def test_an_out_of_order_import_persists_nothing(self):
+        e1 = self._pinned(1)
+        e3 = self._pinned(3)
+        e2 = self._pinned(2, predecessors=(e3.event_id,))
+        with self.assertRaises(ValueError):
+            self.store.import_events(self._blob(e1, e2, e3), library_uuid=LIB)
+        self.assertEqual(self.store.read(library_uuid=LIB).receipts, ())
+        # The ordered form imports whole.
+        e2 = self._pinned(2, predecessors=(e1.event_id,))
+        e3 = self._pinned(3, predecessors=(e2.event_id,))
+        digests = self.store.import_events(self._blob(e1, e2, e3), library_uuid=LIB)
+        self.assertEqual(len(digests), 3)
+
+    def test_a_double_supersede_refuses_atomically(self):
+        base = self._pinned(1)
+        self.store.append(base, library_uuid=LIB)
+        s1 = self._pinned(2, superseded_by=base.event_id)
+        s2 = self._pinned(3, superseded_by=base.event_id)
+        with self.assertRaises(ValueError):
+            self.store.import_events(self._blob(s1, s2), library_uuid=LIB)
+        (only,) = self.store.read(library_uuid=LIB).receipts
+        self.assertEqual(only["event_id"], base.event_id)
+
+    def test_a_supersede_must_name_a_prior_event_and_not_itself(self):
+        with self.assertRaises(ValueError):
+            self.store.append(_receipt(superseded_by="ghost"), library_uuid=LIB)
+        receipt = _receipt()
+        with self.assertRaises(ValueError):
+            self.store.append(
+                _receipt(superseded_by=receipt.event_id), library_uuid=LIB
+            )
+        self.assertEqual(self.store.read(library_uuid=LIB).receipts, ())
+
+    def test_credential_keys_are_screened_at_depth(self):
+        with self.assertRaises(ValueError):
+            _receipt(facts={"nested": {"api_token": "x"}})
+        with self.assertRaises(ValueError):
+            _receipt(claims={"wrap": [{"client_secret": "x"}]})
+        with self.assertRaises(ValueError):
+            _receipt(facts={1: "not a string key"})
+
+    def test_storage_refs_reject_cross_platform_traversal(self):
+        for bad in (
+            "..\\..\\etc\\passwd",
+            "C:\\Windows\\win.ini",
+            "\\\\server\\share",
+            "a\x00b",
+            "",
+            ".",
+        ):
+            with self.assertRaises(ValueError, msg=bad):
+                _receipt(objects=(EventObject(object_id="o", storage_ref=bad, size=1),))
+
+    def test_malformed_receipts_are_rejections_not_crashes(self):
+        with self.assertRaises(ValueError):
+            _receipt(objects=("not a receipt",))
+        # Missing action/outcome is a rejection on the interchange path,
+        # not a KeyError (#357).
+        forged = {
+            "schema_version": 1,
+            "event_id": "a" * 32,
+            "idempotency_key": "b" * 32,
+            "library_uuid": LIB,
+            "record_uuid": RECORD,
+            "outcome": "completed",
+            "completed": "2026-12-27T00:00:00+00:00",
+        }
+        with self.assertRaises(ValueError):
+            self.store.import_events(json.dumps(forged), library_uuid=LIB)
+        forged["action"] = "repair"
+        del forged["outcome"]
+        with self.assertRaises(ValueError):
+            self.store.import_events(json.dumps(forged), library_uuid=LIB)
+        # A boolean schema_version is not the integer 1 (#357).
+        forged["schema_version"] = True
+        forged["outcome"] = "completed"
+        with self.assertRaises(ValueError):
+            self.store.import_events(json.dumps(forged), library_uuid=LIB)
+        for bad in (5, ["a"] * 64):
+            with self.assertRaises(ValueError):
+                _receipt(
+                    objects=(EventObject(object_id="o", digest=bad),),
+                    outcome="held",
+                    completed=None,
+                )
+        # An interchange object without an object_id is a rejection, not
+        # a silently empty identifier (#357).
+        forged["objects"] = [{"digest": "a" * 64, "size": 1}]
+        with self.assertRaises(ValueError):
+            self.store.import_events(json.dumps(forged), library_uuid=LIB)
+        for bad_completed in ("", "not-a-date"):
+            with self.assertRaises(ValueError):
+                _receipt(completed=bad_completed)
+        with self.assertRaises(ValueError):
+            _receipt(invariants=["abc"])
+        with self.assertRaises(ValueError):
+            _receipt(superseded_by=["unhashable"])
+
+    def test_reads_survive_hostile_lines(self):
+        hostile = (
+            b'{"event_id": "ok-line", "library_uuid": "library-uuid-1"}\n'
+            b'{"event_id": ["unhashable"], "library_uuid": "library-uuid-1"}\n'
+            b'{"event_id": "nan-line", "size": NaN}\n'
+            b'{"a": "\xc3'  # torn UTF-8 in the final line
+        )
+        with open(self.store.path, "wb") as f:
+            f.write(hostile)
+        coverage = self.store.read(library_uuid=LIB)
+        self.assertEqual(coverage.torn_lines, (2, 3, 4))
+        (receipt,) = coverage.receipts
+        self.assertEqual(receipt["event_id"], "ok-line")
+        # The digest chain still rolls over the readable receipts.
+        self.assertIsNotNone(self.store.chain_digest(library_uuid=LIB))
+        self.assertEqual(
+            self.store.export_events(library_uuid=LIB),
+            json.dumps(receipt, sort_keys=True, separators=(",", ":")) + "\n",
+        )
+
+    def test_premis_summary_guards_partial_objects(self):
+        summary = to_premis_summary({"tool": None, "objects": [{"size": 5}]})
+        self.assertEqual(summary["agent"], {"identifier": "unknown"})
+        (obj,) = summary["objects"]
+        self.assertIsNone(obj["identifier"])
+        self.assertEqual(obj["characteristics"], {"size": 5})
+        self.assertNotIn("fixity", obj["characteristics"])
+
+
+if __name__ == "__main__":
+    unittest.main()

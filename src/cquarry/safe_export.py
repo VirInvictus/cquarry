@@ -59,6 +59,22 @@ _CONTROLS = {
     + [0x7F]
     + list(range(0x80, 0xA0))
 }
+# The invisible directionality and separator characters join them
+# (#353): a bidi override or U+2028 smuggled through a quote renders as
+# its own visible escape instead of steering the reader's terminal.
+_CONTROLS.update(
+    {
+        codepoint: f"\\u{codepoint:04x}"
+        for codepoint in (
+            0x200E,
+            0x200F,
+            0x2028,
+            0x2029,
+            *range(0x202A, 0x202F),
+            *range(0x2066, 0x206A),
+        )
+    }
+)
 
 # Constructs that become Markdown structure at a line start.
 _LINE_START = {
@@ -81,6 +97,13 @@ _MD_ESCAPE = {
     "!": "\\!",
     "(": "\\(",
     ")": "\\)",
+    # GFM table pipes, tilde fences and strikethrough, underscore spans,
+    # and definition/alignment colons lose their structure anywhere in
+    # the run (#353).
+    "~": "\\~",
+    "_": "\\_",
+    "|": "\\|",
+    ":": "\\:",
 }
 
 
@@ -263,6 +286,10 @@ _ALLOWED_ATTRS = {
     "ol": {"start"},
 }
 _SAFE_DATA_URI_PREFIX = "data:"
+# The fragment's one sink is img@src, and only bitmaps belong there:
+# SVG (script-capable XML) and everything else stays out even though
+# image/svg+xml carries an image/ prefix (#353 defense in depth).
+_INLINE_IMAGE_MIMES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
 
 
 class _SafeNoteParser(HTMLParser):
@@ -274,7 +301,10 @@ class _SafeNoteParser(HTMLParser):
         self.out: list[str] = []
         self.inline_bytes = 0
         self.coverage: list[NoteCoverage] = []
-        self._drop_depth = 0
+        # The open dropped-content contexts by tag name: a stray end tag
+        # (</embed> has no start to match -- embed is void) must not
+        # close a <template> or <object> it does not belong to (#353).
+        self._drop_stack: list[str] = []
         self._seen: set[tuple[str, str]] = set()
         self._resolved: dict[str, str | None] = {}
 
@@ -288,10 +318,10 @@ class _SafeNoteParser(HTMLParser):
         tag = tag.lower()
         if tag in _DROP_CONTENT_TAGS:
             if tag not in _VOID_DROP_TAGS:
-                self._drop_depth += 1
+                self._drop_stack.append(tag)
             self._note("active_content_dropped", f"<{tag}>")
             return
-        if self._drop_depth:
+        if self._drop_stack:
             return
         if tag not in _ALLOW_TAGS:
             self._note("unknown_tag_flattened", f"<{tag}> kept as text")
@@ -319,7 +349,7 @@ class _SafeNoteParser(HTMLParser):
         if tag in _DROP_CONTENT_TAGS:
             self._note("active_content_dropped", f"<{tag}/>")
             return
-        if self._drop_depth:
+        if self._drop_stack:
             return
         if tag not in _ALLOW_TAGS:
             self._note("unknown_tag_flattened", f"<{tag}/> kept as text")
@@ -330,16 +360,17 @@ class _SafeNoteParser(HTMLParser):
 
     def handle_endtag(self, tag: str) -> None:
         tag = tag.lower()
-        if tag in _DROP_CONTENT_TAGS:
-            self._drop_depth = max(0, self._drop_depth - 1)
-            return
-        if self._drop_depth:
+        if self._drop_stack:
+            # Only the end tag of the innermost dropped context closes it;
+            # anything else inside dropped content is content (#353).
+            if tag == self._drop_stack[-1]:
+                self._drop_stack.pop()
             return
         if tag in _ALLOW_TAGS and tag not in _VOID_TAGS:
             self.out.append(f"</{tag}>")
 
     def handle_data(self, data: str) -> None:
-        if self._drop_depth:
+        if self._drop_stack:
             return
         if data:
             self.out.append(html.escape(data, quote=False))
@@ -357,32 +388,39 @@ class _SafeNoteParser(HTMLParser):
         self._note("markup_dropped", f"declaration {decl[:24]!r}")
 
     def _safe_number(self, name: str, value: str) -> bool:
-        return value.isdigit() or (name == "start" and value.lstrip("-").isdigit())
+        # ASCII digits only: str.isdigit() accepts superscripts and other
+        # Unicode digit shapes, and lstrip("-") accepted "---5" (#353).
+        digits = value[1:] if name == "start" and value.startswith("-") else value
+        return bool(digits) and digits.isascii() and digits.isdigit()
 
     def _img_attrs(self, attrs: list[tuple[str, str | None]]) -> list[str] | None:
         pieces: list[str] = []
         src_ok = False
-        has_src = False
         for name, value in attrs:
             name = name.lower()
             if name == "alt" and value is not None:
                 pieces.append(f' alt="{html.escape(value, quote=True)}"')
             elif name == "src" and value is not None:
-                has_src = True
                 src = self._safe_src(value)
                 if src:
                     src_ok = True
                     pieces.append(f' src="{src}"')
             else:
                 self._note("attribute_dropped", f"img/[{name}]")
-        if has_src and not src_ok:
+        if not src_ok:
+            # No usable src: no broken-image shell either (#353).
             return None
         return pieces
 
     def _safe_src(self, uri: str) -> str | None:
         if uri.startswith(_SAFE_DATA_URI_PREFIX):
             # Pre-inlined by the author: inert in an img context, but it
-            # still counts against the byte budget (issue #311).
+            # still counts against the byte budget (issue #311). Only
+            # image payloads inline -- the one sink this fragment has
+            # (#353 defense in depth).
+            if not uri.lower().startswith("data:image/"):
+                self._note("attachment_not_image", uri[:60])
+                return None
             if (
                 len(uri) > self._max_one
                 or self.inline_bytes + len(uri) > self._max_total
@@ -396,22 +434,32 @@ class _SafeNoteParser(HTMLParser):
             return None
         # The db's own validator is the contract (it raises ValueError on
         # malformed identifiers, exactly like the parity exporter). The
-        # cache keys on the placement-stripped URI: one resource, one
-        # charge (#311 dedup attachments).
-        key = uri.split("?", 1)[0]
-        cached = self._resolved.get(key)
+        # cache keys on the FULL uri (#353): a malformed placement on one
+        # query string must not poison a valid one on the same resource,
+        # and vice versa.
+        cached = self._resolved.get(uri)
         if cached is not None:
+            # Every emission charges: a resource referenced twenty times
+            # costs twenty times its bytes, so the total budget bounds
+            # the rendered output rather than the deduplicated inputs
+            # (#353 amplification).
+            if self.inline_bytes + len(cached) > self._max_total:
+                self._note(
+                    "total_budget_exceeded", f"{self.inline_bytes} inline so far"
+                )
+                return None
+            self.inline_bytes += len(cached)
             return cached
-        if key in self._resolved:
+        if uri in self._resolved:
             return None  # resolved before, and dropped then
         try:
             path = self._db.get_note_resource_path(uri)
         except ValueError:
-            self._resolved[key] = None
+            self._resolved[uri] = None
             self._note("attachment_malformed", uri[:80])
             return None
         if path is None:
-            self._resolved[key] = None
+            self._resolved[uri] = None
             self._note("attachment_missing", uri[:80])
             return None
         match = _NOTE_RESOURCE_URI.fullmatch(uri.split("?", 1)[0])
@@ -429,17 +477,25 @@ class _SafeNoteParser(HTMLParser):
             self._note("attachment_unreadable", uri[:80])
             return None
         if len(payload) > self._max_one:
-            self._resolved[key] = None
+            self._resolved[uri] = None
             self._note("attachment_oversize", f"{uri[:60]} ({self._max_one} cap)")
             return None
-        if self.inline_bytes + len(payload) > self._max_total:
-            self._note("total_budget_exceeded", f"{self.inline_bytes} inline so far")
-            return None
         _filename, mime = self._db._note_resource_metadata(path, algorithm, digest)
-        self.inline_bytes += len(payload)
+        if mime not in _INLINE_IMAGE_MIMES:
+            self._resolved[uri] = None
+            self._note("attachment_not_image", f"{uri[:60]} ({mime})")
+            return None
         encoded = base64.b64encode(payload).decode("ascii")
         resolved = html.escape(f"data:{mime};base64,{encoded}", quote=True)
-        self._resolved[key] = resolved
+        # The per-emission charge counts the emitted data-URI length, the
+        # same unit the cache-hit path and author data: URIs use, so
+        # inline_bytes tracks the rendered fragment's weight uniformly
+        # (#353).
+        if self.inline_bytes + len(resolved) > self._max_total:
+            self._note("total_budget_exceeded", f"{self.inline_bytes} inline so far")
+            return None
+        self.inline_bytes += len(resolved)
+        self._resolved[uri] = resolved
         return resolved
 
 
@@ -456,11 +512,22 @@ def render_safe_note_html(
     The safe companion to ``export_note_html``: the stored doc is rebuilt
     from the tag allowlist, so nothing in it can activate. ``calres://``
     images inline as ``data:`` URIs only within the byte caps; a missing,
-    malformed, oversize, or remote resource is dropped and named in the
-    coverage. Returns None when the note is absent, mirroring the parity
-    exporter. The parity exporter itself is unchanged.
+    malformed, oversize, non-image, or remote resource is dropped and
+    named in the coverage. Returns None when the note is absent,
+    mirroring the parity exporter. The parity exporter itself is
+    unchanged.
     """
-    notes = db.get_entity_notes(item=int(item_id), colname=str(colname))
+    # True is an int in Python; the int() coercion used to accept it and
+    # silently render book 1 (#353).
+    if isinstance(item_id, bool) or not isinstance(item_id, int):
+        raise TypeError("item_id must be an integer")
+    for name, cap in (
+        ("max_attachment_bytes", max_attachment_bytes),
+        ("max_total_attachment_bytes", max_total_attachment_bytes),
+    ):
+        if isinstance(cap, bool) or not isinstance(cap, int) or cap <= 0:
+            raise ValueError(f"{name} must be a positive integer")
+    notes = db.get_entity_notes(item=item_id, colname=str(colname))
     if not notes:
         return None
     doc = str(notes[0].get("doc") or "")

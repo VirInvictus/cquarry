@@ -1067,6 +1067,10 @@ class _PathsMixin:
         never disagree inside a failed pass. Books with no stored path get
         the db-only correction, exactly like upstream.
         """
+        # A relayout moves the book's directory and format stems -- file
+        # work an unresolved journal could collide with or misclassify
+        # (#354). The writer's own mid-batch records never block it.
+        self._ensure_no_pending(book_id)
         new_rel = construct_book_path(title, [first_author], book_id)
         try:
             formats = [

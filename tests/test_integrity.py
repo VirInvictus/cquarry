@@ -508,6 +508,33 @@ class TestCheckLibraryDisk(unittest.TestCase):
         self.assertIn(2, [entry["book_id"] for entry in out["malformed_paths"]])
         self.assertNotIn(2, [entry["book_id"] for entry in out["extra_titles"]])
 
+    def test_the_write_journal_directory_is_not_a_false_positive(self):
+        # Issue #352: every library cquarry has written into carries
+        # .cquarry-journal/ (v3.5.0 leaves it behind after add_book, and
+        # acknowledged records persist there); the walk must ignore it.
+        os.makedirs(os.path.join(self.temp_dir, ".cquarry-journal"), exist_ok=True)
+        with open(
+            os.path.join(self.temp_dir, ".cquarry-journal", "t1.0.acknowledged"), "w"
+        ) as f:
+            f.write("{}")
+        out = check_library_disk(self.db)
+        # The fixture's one legitimate stray (Empty Author) still reports;
+        # the journal directory does not.
+        self.assertEqual(
+            [entry["path"] for entry in out["extra_authors"]], ["Empty Author"]
+        )
+        self.assertFalse(
+            any(".cquarry-journal" in entry["path"] for entry in out["extra_titles"])
+        )
+        out = check_library_disk(self.db, parity=True)
+        self.assertFalse(
+            any(".cquarry-journal" in entry["path"] for entry in out["invalid_titles"])
+        )
+        # Control: an unrecognized top-level directory still reports.
+        os.makedirs(os.path.join(self.temp_dir, "Stray Author"), exist_ok=True)
+        out = check_library_disk(self.db)
+        self.assertIn("Stray Author", [entry["path"] for entry in out["extra_authors"]])
+
     def test_parity_missing_formats_respect_the_catalogue_view(self):
         from contextlib import closing
         from unittest.mock import patch
