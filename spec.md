@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 3.5.0
+**Version:** 3.6.0
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -792,9 +792,13 @@ marker; any marker-absent cover journal, because a multi-verb batch moves the st
 a lone-verb cover witness would read and replaying from a misread deletes or places
 covers against rolled-back rows) -- are never touched, the affected write verbs refuse to run while an
 unresolved journal names their book (`RecoveryPendingError`; a writer's own mid-batch
-records never block its own verbs), and `acknowledge_held(tx_id)` is the one
+records never block its own verbs), forged records and symlinked journal paths hold
+instead of steering recovery I/O (#355), a multi-op journal always takes the
+strictest per-op verdict and an uncommitted same-size swap holds (3.6.0, #356), and
+`acknowledge_held(tx_id)` is the one
 sanctioned human escape, retiring the record's bytes on disk unchanged. Nothing runs
-automatically on open, reads never require recovery, and the read-only
+automatically on open, reads never require recovery, the recovery verbs refuse
+inside `batch()` (3.6.0, #354), and the read-only
 `cquarry.recovery.interrupted_transactions()` reports the same plan without a write
 handle. Process-crash convergence is proven with real process death at every
 checkpoint; power-loss convergence additionally depends on the filesystem honoring

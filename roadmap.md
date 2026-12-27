@@ -113,6 +113,7 @@ Standing rules for any lane, unchanged by the reopen:
 | Crash-durable write recovery | Fsynced journal intents for format swaps and path repairs, explicit classification and convergence verbs, blocked affected writes, and a read-only inspection module (#303, phase 1: format swap and relayout) | 2026-12-27 | v3.3.0 |
 | Preservation-event receipts | The append-only evidence-interchange contract: canonical receipts, chain verification, import/export, and synthetic vectors, with write-path recording left to consumers (#304) | 2026-12-27 | v3.4.0 |
 | Recovery for every deferred write | Phase 2 of the crash-durable journal: OPF writes, untracked creation, add-book staging, and the whole typed post-commit queue with replay and resume (#303) | 2026-12-27 | v3.5.0 |
+| Recovery containment and export hardening | The audit wave: forged-journal containment (#355), strictest-verdict classification with same-size and preserve_original witnesses (#356), the missed write-verb and recovery-verb guards with public recovery types (#354), safe-export structure and amplification defense (#353), atomic preservation imports and crash-proof reads (#357), and the disk-walk journal ignore (#352) | 2026-12-27 | v3.6.0 |
 
 ## The parity program (defined 2026-09-29)
 
