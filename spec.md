@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 3.3.0
+**Version:** 3.4.0
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -783,6 +783,19 @@ process death at every checkpoint; power-loss convergence additionally depends o
 the filesystem honoring fsyncs, which is documented, not claimed. The rename
 setters' deferred file work is future expansion; there is no global-atomicity promise
 across filesystems or attached databases (#303).
+
+### 3.20 Preservation-event receipts (`preservation.py`, cquarry ≥ 3.4)
+
+The evidence interchange contract: an explicitly located append-only JSONL ledger of
+canonical receipts, never a database and never a Calibre table. Identity is UUIDs;
+object identity is separate from the (relative, in-library) storage reference; facts
+are separate from claims; corrections supersede, never rewrite. Construction is
+total -- unknown versions, bad digests, escaping paths, credential-shaped fields, and
+unserializable payloads raise -- and the store duplicates none of it silently:
+duplicate ids, missing predecessors, and foreign events are refused on append and
+import, imports execute nothing, torn appends are reported coverage, and chain
+digests give tamper evidence only (never authorship). Recording receipts from the
+write path is consumer work; the shipped synthetic vectors pin the schema (#304).
 
 ## 4. Field location table
 

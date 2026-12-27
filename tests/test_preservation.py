@@ -1,0 +1,478 @@
+"""Preservation-event receipts (issue #304)."""
+
+import hashlib
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+
+from cquarry.preservation import (
+    EventObject,
+    PreservationStore,
+    check_plan,
+    make_receipt,
+    receipt_digest,
+    supersedes,
+    synthetic_vectors,
+    to_premis_summary,
+)
+
+LIB = "library-uuid-1"
+RECORD = "record-uuid-1"
+
+
+def _receipt(**kwargs):
+    base = {
+        "library_uuid": LIB,
+        "record_uuid": RECORD,
+        "action": "repair",
+        "outcome": "completed",
+        "completed": "2026-12-27T00:00:00+00:00",
+        "tool": {"name": "bindery", "version": "1"},
+    }
+    base.update(kwargs)
+    return make_receipt(**base)
+
+
+class TestReceiptConstruction(unittest.TestCase):
+    def test_total_construction_refuses_the_forbidden(self):
+        for kwargs in (
+            {"action": "alchemy"},
+            {"outcome": "vibes"},
+            {"library_uuid": ""},
+            {"record_uuid": None},
+            {"completed": 12},
+            {"objects": (EventObject(object_id="o", digest="zz", storage_ref="a/b"),)},
+            {
+                "objects": (
+                    EventObject(
+                        object_id="o",
+                        digest="a" * 64,
+                        storage_ref="/etc/passwd",
+                    ),
+                )
+            },
+            {
+                "objects": (
+                    EventObject(
+                        object_id="o",
+                        digest="a" * 64,
+                        storage_ref="../../etc/passwd",
+                    ),
+                )
+            },
+            {"approval_plan_digest": "short"},
+            {"recovery_ref": "   "},
+            {"facts": {"api_key": "value"}},
+            {"claims": {"password_hash": "value"}},
+            {"facts": {"set": {1, 2}}},
+        ):
+            with self.assertRaises((ValueError, TypeError)):
+                _receipt(**kwargs)
+
+    def test_completed_requires_completion_timestamp(self):
+        with self.assertRaises(ValueError):
+            _receipt(completed=None)
+        receipt = _receipt()
+        self.assertEqual(receipt.outcome, "completed")
+
+    def test_digest_is_deterministic_and_unicode_safe(self):
+        receipt = _receipt(facts={"note": "café — ünïcode ☕"})
+        self.assertEqual(receipt.digest(), receipt.digest())
+        self.assertEqual(receipt.digest(), receipt_digest(receipt.to_payload()))
+        payload = receipt.to_payload()
+        payload["facts"] = {"note": "different"}
+        self.assertNotEqual(receipt.digest(), receipt_digest(payload))
+        relocated = _receipt(
+            facts={"note": "café — ünïcode ☕"},
+            idempotency_key=receipt.idempotency_key,
+            event_id=receipt.event_id,
+        )
+        self.assertEqual(receipt.digest(), relocated.digest())
+
+    def test_idempotency_key_is_minted_when_absent(self):
+        receipt = _receipt(idempotency_key="given")
+        self.assertEqual(receipt.idempotency_key, "given")
+        self.assertNotEqual(_receipt().idempotency_key, "")
+
+    def test_supersedes_appends_never_rewrites(self):
+        original = _receipt()
+        snapshot = original.to_payload()
+        correction = supersedes(
+            original,
+            correction={"outcome_note": "observed mismatch"},
+            outcome="held",
+            completed=None,
+        )
+        self.assertEqual(correction.predecessors, (original.event_id,))
+        self.assertEqual(
+            correction.facts["correction"]["outcome_note"], "observed mismatch"
+        )
+        # The original's record is untouched by the correction.
+        self.assertEqual(original.to_payload(), snapshot)
+        self.assertIsNone(snapshot["superseded_by"])
+
+
+class TestStore(unittest.TestCase):
+    def setUp(self):
+        self.root = self.enterContext(tempfile.TemporaryDirectory())
+        self.path = os.path.join(self.root, "ledger", "preservation.jsonl")
+        self.store = PreservationStore(self.path)
+
+    def test_append_read_round_trip(self):
+        receipt = _receipt()
+        digest = self.store.append(receipt, library_uuid=LIB)
+        self.assertEqual(digest, receipt.digest())
+        coverage = self.store.read(library_uuid=LIB)
+        self.assertEqual(coverage.torn_lines, ())
+        self.assertEqual(coverage.duplicate_events, ())
+        self.assertEqual(coverage.receipts[0]["event_id"], receipt.event_id)
+
+    def test_refuses_duplicates_and_foreign_events(self):
+        receipt = _receipt()
+        self.store.append(receipt, library_uuid=LIB)
+        with self.assertRaises(ValueError):
+            self.store.append(receipt, library_uuid=LIB)
+        foreign = _receipt(library_uuid="other-library")
+        with self.assertRaises(ValueError):
+            self.store.append(foreign, library_uuid=LIB)
+
+    def test_missing_predecessor_refused(self):
+        orphan = _receipt(predecessors=("nonexistent-event",))
+        with self.assertRaises(ValueError):
+            self.store.append(orphan, library_uuid=LIB)
+
+    def test_unknown_schema_version_refused_on_write(self):
+        receipt = _receipt()
+        payload = receipt.to_payload()
+        # A v2 receipt cannot be built by this writer; forge the payload
+        # line past the builder and prove import refuses it.
+        forged = {**payload, "schema_version": 2, "event_id": "f" * 32}
+        with self.assertRaises(ValueError):
+            self.store.import_events(json.dumps(forged), library_uuid=LIB)
+
+    def test_duplicate_idempotency_key_refused(self):
+        first = _receipt(idempotency_key="same")
+        second = _receipt(idempotency_key="same", completed="2026-12-27T01:00:00+00:00")
+        self.store.append(first, library_uuid=LIB)
+        with self.assertRaises(ValueError):
+            self.store.append(second, library_uuid=LIB)
+
+    def test_torn_line_is_reported_not_hidden(self):
+        self.store.append(_receipt(), library_uuid=LIB)
+        with open(self.path, "a", encoding="utf-8") as f:
+            f.write('{"event_id": "torn", "library_uu')
+        self.store.append(_receipt(), library_uuid=LIB)
+        coverage = self.store.read(library_uuid=LIB)
+        self.assertEqual(len(coverage.torn_lines), 1)
+        self.assertEqual(len(coverage.receipts), 2)  # both good lines read
+        self.assertEqual(len(coverage.foreign_lines), 0)
+
+    def test_chain_digest_detects_any_tampering(self):
+        first = _receipt()
+        second = _receipt()
+        self.store.append(first, library_uuid=LIB)
+        self.store.append(second, library_uuid=LIB)
+        original_chain = self.store.chain_digest(library_uuid=LIB)
+        lines = Path(self.path).read_text(encoding="utf-8").splitlines()
+        payload = json.loads(lines[0])
+        payload["facts"] = {"tampered": True}
+        lines[0] = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        Path(self.path).write_text("\n".join(lines) + "\n", encoding="utf-8")
+        self.assertNotEqual(self.store.chain_digest(library_uuid=LIB), original_chain)
+
+    def test_export_import_round_trip_without_execution(self):
+        first = _receipt()
+        second = _receipt(action="restoration", outcome="failed")
+        self.store.append(first, library_uuid=LIB)
+        self.store.append(second, library_uuid=LIB)
+        blob = self.store.export_events(library_uuid=LIB)
+        other = PreservationStore(os.path.join(self.root, "other.jsonl"))
+        digests = other.import_events(blob, library_uuid=LIB)
+        self.assertEqual(len(digests), 2)
+        self.assertEqual(
+            other.read(library_uuid=LIB).receipts,
+            self.store.read(library_uuid=LIB).receipts,
+        )
+        # Foreign events abort the whole import with nothing appended.
+        blob = self.store.export_events(library_uuid=LIB)
+        blob += json.dumps(
+            {
+                "schema_version": 1,
+                "event_id": "a" * 32,
+                "idempotency_key": "b" * 32,
+                "library_uuid": "someone-else",
+                "record_uuid": RECORD,
+                "action": "fixity",
+                "outcome": "completed",
+            }
+        )
+        with self.assertRaises(ValueError):
+            other.import_events(blob, library_uuid=LIB)
+        self.assertEqual(len(other.read(library_uuid=LIB).receipts), 2)
+
+    def test_records_and_source_bytes_untouched_on_read(self):
+        receipt = _receipt()
+        digest = self.store.append(receipt, library_uuid=LIB)
+        before = Path(self.path).read_bytes()
+        self.store.read(library_uuid=LIB)
+        self.store.chain_digest(library_uuid=LIB)
+        self.store.export_events(library_uuid=LIB)
+        self.assertEqual(Path(self.path).read_bytes(), before)
+        self.assertEqual(digest, receipt.digest())
+
+
+class TestAcceptanceChain(unittest.TestCase):
+    """The issue's acceptance chain: import, stamp, repair, replace,
+    rejected repair, restoration -- with every refusal case."""
+
+    def setUp(self):
+        self.root = self.enterContext(tempfile.TemporaryDirectory())
+        self.store = PreservationStore(os.path.join(self.root, "ledger.jsonl"))
+        self.plan = hashlib.sha256(b"approved plan").hexdigest()
+        self.import_event = make_receipt(
+            library_uuid=LIB,
+            record_uuid=RECORD,
+            action="import",
+            outcome="completed",
+            completed="2026-12-27T00:00:00+00:00",
+            objects=(
+                EventObject(
+                    object_id=f"{RECORD}:EPUB",
+                    digest="aa" * 32,
+                    size=10,
+                    storage_ref="A/Title (1)/book.epub",
+                    provenance="legacy",
+                ),
+            ),
+        )
+        self.store.append(self.import_event, library_uuid=LIB)
+
+    def _chain(self):
+        return self.store.read(library_uuid=LIB).receipts
+
+    def test_full_chain_with_predecessors(self):
+        stamp = make_receipt(
+            library_uuid=LIB,
+            record_uuid=RECORD,
+            action="stamp",
+            outcome="completed",
+            completed="2026-12-27T00:00:01+00:00",
+            predecessors=(self.import_event.event_id,),
+        )
+        repair = make_receipt(
+            library_uuid=LIB,
+            record_uuid=RECORD,
+            action="repair",
+            outcome="completed",
+            completed="2026-12-27T00:00:02+00:00",
+            predecessors=(stamp.event_id,),
+            approval_plan_digest=self.plan,
+            objects=(
+                EventObject(
+                    object_id=f"{RECORD}:EPUB",
+                    digest="bb" * 32,
+                    size=11,
+                    storage_ref="A/Title (1)/book.epub",
+                    provenance="derived",
+                ),
+            ),
+        )
+        rejection = make_receipt(
+            library_uuid=LIB,
+            record_uuid=RECORD,
+            action="rejection",
+            outcome="failed",
+            completed="2026-12-27T00:00:03+00:00",
+            predecessors=(repair.event_id,),
+            approval_plan_digest=self.plan,
+            invariants=(("candidate_digest", "cc" * 32, "dd" * 32),),
+        )
+        restore = make_receipt(
+            library_uuid=LIB,
+            record_uuid=RECORD,
+            action="restoration",
+            outcome="completed",
+            completed="2026-12-27T00:00:04+00:00",
+            predecessors=(rejection.event_id,),
+            facts={"restored_to": "aa" * 32},
+        )
+        for receipt in (stamp, repair, rejection, restore):
+            self.store.append(receipt, library_uuid=LIB)
+        self.assertEqual(len(self._chain()), 5)
+        self.assertIsNone(check_plan(repair, self.plan))
+        self.assertIn("different plan", check_plan(rejection, "0" * 64))
+        self.assertIn("no approval plan", check_plan(stamp, self.plan))
+
+    def test_stale_plan_detected(self):
+        approved = _receipt(approval_plan_digest="1" * 64)
+        self.assertIsNone(check_plan(approved, "1" * 64))
+        self.assertIsNotNone(check_plan(approved, "2" * 64))
+
+    def test_preparation_is_not_completion(self):
+        prepared = _receipt(outcome="held", completed=None, claims={"prepared": True})
+        self.store.append(prepared, library_uuid=LIB)
+        records = [r for r in self._chain() if r["outcome"] == "held"]
+        self.assertEqual(len(records), 1)
+        self.assertIsNone(records[0]["completed"])
+        self.assertTrue(records[0]["claims"]["prepared"])
+        # and it is not a completion: the outcome field says held.
+
+    def test_recovery_linkage_recorded(self):
+        linked = _receipt(
+            outcome="failed",
+            recovery_ref="journal-tx-1",
+            completed="2026-12-27T01:00:00+00:00",
+        )
+        self.store.append(linked, library_uuid=LIB)
+        (record,) = [r for r in self._chain() if r["recovery_ref"]]
+        self.assertEqual(record["recovery_ref"], "journal-tx-1")
+
+    def test_superseding_correction_visible_without_rewrite(self):
+        original = _receipt()
+        self.store.append(original, library_uuid=LIB)
+        before = self._chain()
+        correction = supersedes(
+            original,
+            correction={"facts": "corrected"},
+            outcome="held",
+            completed=None,
+        )
+        self.store.append(correction, library_uuid=LIB)
+        after = self._chain()
+        self.assertEqual(len(after), len(before) + 1)
+        self.assertEqual(after[0], before[0])  # original untouched
+        self.assertEqual(after[-1]["predecessors"], [original.event_id])
+
+
+class TestVectorsAndMapping(unittest.TestCase):
+    def test_vectors_are_digest_stable(self):
+        vectors = synthetic_vectors()
+        self.assertEqual(len(vectors), 6)
+        again = synthetic_vectors()
+        self.assertEqual([v["digest"] for v in vectors], [v["digest"] for v in again])
+        for vector in vectors:
+            self.assertEqual(vector["digest"], receipt_digest(vector["receipt"]))
+
+    def test_premis_summary_maps_without_claiming_conformance(self):
+        (vector,) = [
+            v for v in synthetic_vectors() if v["receipt"]["action"] == "repair"
+        ]
+        summary = to_premis_summary(vector["receipt"])
+        self.assertEqual(summary["premis"], "aligned, not conformant")
+        self.assertEqual(summary["event"]["type"], "repair")
+        self.assertEqual(
+            summary["objects"][0]["characteristics"]["fixity"]["messageDigest"],
+            "bb" * 32,
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class TestPreservationReviewRegressions(unittest.TestCase):
+    """The 2026-12-27 preservation review's fixes, pinned."""
+
+    def setUp(self):
+        self.root = self.enterContext(tempfile.TemporaryDirectory())
+        self.store = PreservationStore(os.path.join(self.root, "ledger.jsonl"))
+
+    def test_forged_import_line_faces_the_contract(self):
+        forged = {
+            "schema_version": 1,
+            "event_id": "a" * 32,
+            "idempotency_key": "b" * 32,
+            "library_uuid": LIB,
+            "record_uuid": RECORD,
+            "action": "alchemy",
+            "outcome": "completed",
+            "completed": None,
+            "objects": [
+                {
+                    "object_id": "o",
+                    "algorithm": "sha256",
+                    "digest": "zz",
+                    "size": -5,
+                    "storage_ref": "/etc/passwd",
+                    "provenance": "weird",
+                }
+            ],
+            "facts": {"password": "hunter2"},
+            "approval_plan_digest": "short",
+        }
+        with self.assertRaises(ValueError):
+            self.store.import_events(json.dumps(forged), library_uuid=LIB)
+        self.assertEqual(self.store.read(library_uuid=LIB).receipts, ())
+
+    def test_real_book_titles_pass_the_storage_ref(self):
+        receipt = _receipt(
+            objects=(
+                EventObject(
+                    object_id="o",
+                    digest="a" * 64,
+                    size=1,
+                    storage_ref="Donna Tartt/The Secret History.epub",
+                ),
+            )
+        )
+        self.store.append(receipt, library_uuid=LIB)
+        (record,) = self.store.read(library_uuid=LIB).receipts
+        self.assertEqual(
+            record["objects"][0]["storage_ref"], "Donna Tartt/The Secret History.epub"
+        )
+
+    def test_tool_serializability_checked_at_construction(self):
+        with self.assertRaises(ValueError):
+            _receipt(tool={"v": {1, 2}})
+
+    def test_import_refusals_append_nothing(self):
+        base = _receipt()
+        self.store.append(base, library_uuid=LIB)
+        blob = self.store.export_events(library_uuid=LIB)
+        # a staged line that duplicates a store event, after a good line
+        extra = json.dumps(
+            {
+                **base.to_payload(),
+                "event_id": "c" * 32,
+                "idempotency_key": "d" * 32,
+            }
+        )
+        blob = blob + extra
+        with self.assertRaises(ValueError):
+            self.store.import_events(blob, library_uuid=LIB)
+        self.assertEqual(len(self.store.read(library_uuid=LIB).receipts), 1)
+
+    def test_supersedes_inherits_completion_and_merges_facts(self):
+        original = _receipt()
+        correction = supersedes(
+            original, correction={"note": "fix"}, facts={"extra": 1}
+        )
+        self.assertEqual(correction.completed, original.completed)
+        self.assertEqual(correction.facts["correction"]["note"], "fix")
+        self.assertEqual(correction.facts["extra"], 1)
+        self.assertEqual(correction.superseded_by, original.event_id)
+
+    def test_double_correction_refused(self):
+        original = _receipt()
+        self.store.append(original, library_uuid=LIB)
+        first = supersedes(
+            original, correction={"n": 1}, outcome="held", completed=None
+        )
+        second = supersedes(
+            original, correction={"n": 2}, outcome="held", completed=None
+        )
+        self.store.append(first, library_uuid=LIB)
+        with self.assertRaises(ValueError):
+            self.store.append(second, library_uuid=LIB)
+
+    def test_chain_digest_scoped_to_the_library_and_safe_when_fresh(self):
+        fresh = PreservationStore(os.path.join(self.root, "absent.jsonl"))
+        self.assertEqual(
+            fresh.chain_digest(library_uuid=LIB), hashlib.sha256(b"").hexdigest()
+        )
+        self.store.append(_receipt(), library_uuid=LIB)
+        before = self.store.chain_digest(library_uuid=LIB)
+        self.store.append(_receipt(library_uuid="other"), library_uuid="other")
+        self.assertEqual(self.store.chain_digest(library_uuid=LIB), before)

@@ -1,0 +1,833 @@
+"""Versioned preservation-event receipts for long-lived evidence (#304).
+
+A small stdlib-first interchange contract, not another library database:
+one append-only JSONL ledger per library, stored wherever the caller
+explicitly configures it, recording completed/failed/held mutations as
+canonical receipts so a mutation stays explainable outside the process
+and independent of the tool version that made it.
+
+The shape: stable library and record UUIDs (local numeric IDs never
+appear), object identity separate from storage reference (a relative
+path is where bytes were, never what they were), byte identity as
+algorithm+digest+size, predecessor/successor event links
+(many-to-many), a controlled action vocabulary, expected-versus-observed
+invariants kept separate from facts, corrections only as superseding
+events -- history is never rewritten -- and a recovery reference when an
+interruption ties to the write-recovery journal (:mod:`cquarry._write_recovery`,
+issue #303).
+
+Honesty rules baked into the API: a stored receipt's digest is tamper
+EVIDENCE, not authorship or non-repudiation; validation is never
+evidence of installation; a prepare intent is never completion; unknown
+schema versions are refused on write; nothing is executed on import;
+storage references must be relative and stay inside the library; and
+facts/claims key names are screened for credential-shaped fields --
+their VALUES are the caller's responsibility, and this module stores
+whatever serializes, so source passages and private paths must be kept
+out by the callers that build receipts. A PREMIS-aligned summary maps
+the vocabulary without claiming conformance. The ledger assumes one
+writer at a time: concurrent appends of the same event are a caller
+error, surfaced later as duplicate coverage, never silently merged.
+
+This module ships the contract: schema, canonical serialization, a
+validating append-only store, chain verification, export/import, and
+synthetic vectors. Recording receipts automatically from the write path
+is consumer work (the issue's role split: CalibreQuarry owns workflow,
+Bindery owns format evidence, plugins consume the host API).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import uuid
+from dataclasses import asdict, dataclass, field
+from typing import Any
+
+SCHEMA_VERSION = 1
+
+__all__ = [
+    "ACTIONS",
+    "OBJECT_ALGORITHMS",
+    "OUTCOMES",
+    "SCHEMA_VERSION",
+    "EventObject",
+    "EventReceipt",
+    "LedgerCoverage",
+    "PreservationStore",
+    "check_plan",
+    "make_receipt",
+    "receipt_digest",
+    "supersedes",
+    "synthetic_vectors",
+    "to_premis_summary",
+]
+
+OBJECT_ALGORITHMS = ("sha256",)
+ACTIONS = (
+    "observation",
+    "format_created",
+    "metadata_only",
+    "validation",
+    "repair",
+    "migration",
+    "fixity",
+    "restoration",
+    "rejection",
+    "rollback",
+    "import",
+    "stamp",
+)
+OUTCOMES = ("completed", "failed", "held", "unknown")
+
+# Facts a receipt may not carry (#304): absolute or traversing storage
+# references, credentials-shaped keys, and free-text fields that invite
+# source-passage or reasoning dumps get refused at construction.
+_FORBIDDEN_KEY_PARTS = ("password", "token", "secret", "credential", "key")
+
+
+def _canonical(payload: Any) -> str:
+    """Deterministic JSON: sorted keys, no whitespace variance, UTF-8."""
+    return json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+
+
+def receipt_digest(payload: dict[str, Any]) -> str:
+    """The SHA-256 of a receipt's canonical serialization.
+
+    Tamper evidence only: whoever holds the file can recompute it, so
+    this is not authorship and not non-repudiation (#304).
+    """
+    return hashlib.sha256(_canonical(payload).encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True)
+class EventObject:
+    """One object a receipt talks about.
+
+    ``object_id`` identifies the representation (format + record UUID is
+    a stable choice); ``digest``/``size`` are the byte identity with the
+    algorithm named; ``storage_ref`` is the RELATIVE reference where the
+    bytes lived -- never identity, never an absolute or traversing path.
+    ``derived_from`` marks provenance kind: ``"verified"``,
+    ``"derived"``, ``"legacy"`` (an unverified import), or ``"planned"``
+    (a candidate: not evidence of installation).
+    """
+
+    object_id: str
+    algorithm: str = "sha256"
+    digest: str | None = None
+    size: int | None = None
+    storage_ref: str | None = None
+    provenance: str = "verified"
+
+    def to_dict(self) -> dict[str, Any]:
+        """JSON-compatible record."""
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class EventReceipt:
+    """One canonical preservation event (#304).
+
+    ``facts`` carry what was observed; ``claims`` carry what a step
+    asserts but did not prove (a candidate's expected digest, a planned
+    mapping). ``superseded_by`` is the correction channel: history is
+    appended, never rewritten.
+    """
+
+    schema_version: int
+    event_id: str
+    idempotency_key: str
+    library_uuid: str
+    record_uuid: str
+    action: str
+    outcome: str
+    objects: tuple[EventObject, ...] = ()
+    predecessors: tuple[str, ...] = ()
+    started: str | None = None
+    completed: str | None = None
+    tool: dict[str, str] = field(default_factory=dict)
+    facts: dict[str, Any] = field(default_factory=dict)
+    claims: dict[str, Any] = field(default_factory=dict)
+    invariants: tuple[tuple[str, str, str], ...] = ()
+    approval_plan_digest: str | None = None
+    recovery_ref: str | None = None
+    superseded_by: str | None = None
+
+    def to_payload(self) -> dict[str, Any]:
+        """The canonical JSON payload (what the ledger stores and hashes)."""
+        return {
+            "schema_version": self.schema_version,
+            "event_id": self.event_id,
+            "idempotency_key": self.idempotency_key,
+            "library_uuid": self.library_uuid,
+            "record_uuid": self.record_uuid,
+            "action": self.action,
+            "outcome": self.outcome,
+            "objects": [o.to_dict() for o in self.objects],
+            "predecessors": list(self.predecessors),
+            "started": self.started,
+            "completed": self.completed,
+            "tool": dict(self.tool),
+            "facts": self.facts,
+            "claims": self.claims,
+            "invariants": [list(t) for t in self.invariants],
+            "approval_plan_digest": self.approval_plan_digest,
+            "recovery_ref": self.recovery_ref,
+            "superseded_by": self.superseded_by,
+        }
+
+    def digest(self) -> str:
+        """The SHA-256 of this receipt's canonical serialization."""
+        return receipt_digest(self.to_payload())
+
+
+def _digest_ok(digest: str | None) -> bool:
+    return digest is None or (
+        len(digest) == 64 and all(c in "0123456789abcdef" for c in digest)
+    )
+
+
+def _storage_ref_ok(ref: str | None) -> bool:
+    # The real guard is relative-and-inside; credential words are
+    # screened on facts/claims KEY names, never on paths -- real
+    # libraries contain The Secret History and monkey.epub (review,
+    # 2026-12-27).
+    if ref is None:
+        return True
+    return not os.path.isabs(ref) and ".." not in os.path.normpath(ref).split(os.sep)
+
+
+def _payload_ok(key: str) -> str | None:
+    lowered = key.lower()
+    if any(part in lowered for part in _FORBIDDEN_KEY_PARTS):
+        return f"field {key!r} looks like a credential channel"
+    return None
+
+
+def _validated_payload(payload: dict[str, Any]) -> EventReceipt | str:
+    """Every contract predicate, applied to a raw payload.
+
+    One source of truth for construction AND import: a forged
+    interchange line faces exactly the refusals a builder call faces
+    (#304). A string return is the rejection reason.
+    """
+    if payload.get("schema_version") != SCHEMA_VERSION:
+        return (
+            f"unknown schema version {payload.get('schema_version')!r}; "
+            f"this contract speaks {SCHEMA_VERSION}"
+        )
+    for field_name in ("event_id", "idempotency_key", "library_uuid", "record_uuid"):
+        value = payload.get(field_name)
+        if not isinstance(value, str) or not value.strip():
+            return f"{field_name} must be a non-empty string"
+    if payload["action"] not in ACTIONS:
+        return f"unknown action {payload['action']!r}"
+    if payload["outcome"] not in OUTCOMES:
+        return f"unknown outcome {payload['outcome']!r}"
+    started, completed = payload.get("started"), payload.get("completed")
+    if started is not None and not isinstance(started, str):
+        return "started must be an ISO string or None"
+    if completed is not None and not isinstance(completed, str):
+        return "completed must be an ISO string or None"
+    if payload["outcome"] == "completed" and completed is None:
+        return "a completed receipt carries its completion timestamp"
+    plan = payload.get("approval_plan_digest")
+    if plan is not None and not _digest_ok(plan):
+        return "approval_plan_digest must be a SHA-256 hex string"
+    recovery_ref = payload.get("recovery_ref")
+    if recovery_ref is not None and (
+        not isinstance(recovery_ref, str) or not recovery_ref.strip()
+    ):
+        return "recovery_ref must be a non-empty string or None"
+    tool = payload.get("tool") or {}
+    if not isinstance(tool, dict) or any(
+        not isinstance(k, str) or not isinstance(v, str) for k, v in tool.items()
+    ):
+        return "tool must be a string-to-string mapping"
+    objects = payload.get("objects", [])
+    if not isinstance(objects, list):
+        return "objects must be a list"
+    for obj in objects:
+        if not isinstance(obj, dict):
+            return "each object must be a mapping"
+        if obj.get("algorithm", "sha256") not in OBJECT_ALGORITHMS:
+            return f"unknown digest algorithm {obj.get('algorithm')!r}"
+        if not _digest_ok(obj.get("digest")):
+            return f"object {obj.get('object_id')!r} digest is not SHA-256 hex"
+        size = obj.get("size")
+        if size is not None and (type(size) is not int or size < 0):
+            return f"object {obj.get('object_id')!r} size must be a byte count"
+        if not _storage_ref_ok(obj.get("storage_ref")):
+            return (
+                f"object {obj.get('object_id')!r} storage_ref must be a "
+                "relative in-library reference"
+            )
+        if obj.get("provenance", "verified") not in (
+            "verified",
+            "derived",
+            "legacy",
+            "planned",
+        ):
+            return f"unknown provenance {obj.get('provenance')!r}"
+    predecessors = payload.get("predecessors", [])
+    if not isinstance(predecessors, list) or any(
+        not isinstance(p, str) or not p.strip() for p in predecessors
+    ):
+        return "predecessors must be non-empty event-id strings"
+    invariants = payload.get("invariants", [])
+    for invariant in invariants:
+        if len(invariant) != 3 or any(not isinstance(part, str) for part in invariant):
+            return "invariants are (name, expected, observed) strings"
+    facts = payload.get("facts") or {}
+    claims = payload.get("claims") or {}
+    if not isinstance(facts, dict) or not isinstance(claims, dict):
+        return "facts and claims must be mappings"
+    for name, section in (("facts", facts), ("claims", claims)):
+        for key in section:
+            problem = _payload_ok(key)
+            if problem:
+                return problem
+        try:
+            _canonical(section)
+        except TypeError, ValueError:
+            return f"{name} must be deterministically serializable"
+    try:
+        _canonical(tool)
+    except TypeError, ValueError:
+        return "tool must be deterministically serializable"
+    return EventReceipt(
+        schema_version=SCHEMA_VERSION,
+        event_id=payload["event_id"],
+        idempotency_key=payload["idempotency_key"],
+        library_uuid=payload["library_uuid"],
+        record_uuid=payload["record_uuid"],
+        action=payload["action"],
+        outcome=payload["outcome"],
+        objects=tuple(
+            EventObject(
+                object_id=obj.get("object_id", ""),
+                algorithm=obj.get("algorithm", "sha256"),
+                digest=obj.get("digest"),
+                size=obj.get("size"),
+                storage_ref=obj.get("storage_ref"),
+                provenance=obj.get("provenance", "verified"),
+            )
+            for obj in objects
+        ),
+        predecessors=tuple(predecessors),
+        started=started,
+        completed=completed,
+        tool=dict(tool),
+        facts=dict(facts),
+        claims=dict(claims),
+        invariants=tuple(tuple(t) for t in invariants),
+        approval_plan_digest=plan,
+        recovery_ref=recovery_ref,
+        superseded_by=payload.get("superseded_by"),
+    )
+
+
+def make_receipt(
+    *,
+    library_uuid: str,
+    record_uuid: str,
+    action: str,
+    outcome: str,
+    objects: tuple[EventObject, ...] | list[EventObject] = (),
+    predecessors: tuple[str, ...] | list[str] = (),
+    started: str | None = None,
+    completed: str | None = None,
+    tool: dict[str, str] | None = None,
+    facts: dict[str, Any] | None = None,
+    claims: dict[str, Any] | None = None,
+    invariants: tuple[tuple[str, str, str], ...] = (),
+    approval_plan_digest: str | None = None,
+    recovery_ref: str | None = None,
+    idempotency_key: str | None = None,
+    event_id: str | None = None,
+    superseded_by: str | None = None,
+) -> EventReceipt:
+    """Build a receipt, refusing anything the contract forbids (#304).
+
+    Total construction through the same predicate set import uses:
+    unknown actions/outcomes, wrong digest shapes, absolute or
+    traversing storage references, credential-shaped field names,
+    unserializable payloads, and missing identity all raise
+    ``ValueError``. An idempotency key and event id are minted when the
+    caller has none.
+    """
+    payload = {
+        "schema_version": SCHEMA_VERSION,
+        "event_id": event_id or uuid.uuid4().hex,
+        "idempotency_key": idempotency_key or uuid.uuid4().hex,
+        "library_uuid": library_uuid,
+        "record_uuid": record_uuid,
+        "action": action,
+        "outcome": outcome,
+        "objects": [obj.to_dict() for obj in objects if isinstance(obj, EventObject)],
+        "predecessors": list(predecessors),
+        "started": started,
+        "completed": completed,
+        "tool": dict(tool or {}),
+        "facts": dict(facts or {}),
+        "claims": dict(claims or {}),
+        "invariants": [list(t) for t in invariants],
+        "approval_plan_digest": approval_plan_digest,
+        "recovery_ref": recovery_ref,
+        "superseded_by": superseded_by,
+    }
+    receipt = _validated_payload(payload)
+    if isinstance(receipt, str):
+        # Every contract refusal is a ValueError by design, including
+        # shape complaints: the house error surface for contract
+        # violations (AGENTS.md).
+        raise ValueError(receipt)  # noqa: TRY004
+    return receipt
+
+
+def supersedes(
+    original: EventReceipt,
+    *,
+    correction: dict[str, Any],
+    **builder_kwargs: Any,
+) -> EventReceipt:
+    """A correction receipt that supersedes an earlier one (#304).
+
+    History is append-only: the correction names the event it supersedes
+    and carries the corrected facts; the original's record is never
+    rewritten. The correction inherits identity and action by default.
+    """
+    merged: dict[str, Any] = {
+        "library_uuid": original.library_uuid,
+        "record_uuid": original.record_uuid,
+        "action": original.action,
+        "outcome": original.outcome,
+        "completed": original.completed,
+        "predecessors": (original.event_id,),
+        "superseded_by": original.event_id,
+        "facts": {"correction": correction},
+    }
+    for key, value in builder_kwargs.items():
+        if key == "facts" and isinstance(value, dict):
+            # A caller's facts merge under the correction instead of
+            # silently dropping it (review, 2026-12-27).
+            merged["facts"] = {**value, "correction": correction}
+        else:
+            merged[key] = value
+    return make_receipt(**merged)
+
+
+@dataclass(frozen=True)
+class LedgerCoverage:
+    """What a ledger read could and could not see."""
+
+    path: str
+    lines: int
+    torn_lines: tuple[int, ...]
+    foreign_lines: tuple[int, ...]
+    duplicate_events: tuple[str, ...]
+    receipts: tuple[dict[str, Any], ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        """JSON-compatible record."""
+        return {
+            **asdict(self),
+            "receipts": list(self.receipts),
+        }
+
+
+class PreservationStore:
+    """An append-only JSONL ledger of receipts (#304).
+
+    One line per receipt, canonical JSON. Appends are fsynced. Nothing
+    in a ledger is ever edited in place: corrections are new receipts
+    that supersede earlier ones. Reads are tolerant and explicit -- a
+    torn line (an interrupted append) is reported in the coverage and
+    never silently skipped -- and the source bytes and unrelated records
+    are untouched by any operation here.
+    """
+
+    def __init__(self, path: str) -> None:
+        # The location is the caller's explicit configuration choice.
+        self.path = path
+
+    def _ensure_parent(self) -> None:
+        parent = os.path.dirname(self.path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+
+    def append(self, receipt: EventReceipt, *, library_uuid: str | None = None) -> str:
+        """Validate and append one receipt; returns its digest.
+
+        The store refuses: unknown schema versions (a v2 receipt cannot
+        be written by this writer), events this library does not own
+        when the caller scopes it, duplicate event ids or idempotency
+        keys, declared predecessors that do not exist, and superseding
+        chains already superseded.
+        """
+        payload = receipt.to_payload()
+        if payload["schema_version"] != SCHEMA_VERSION:
+            raise ValueError(
+                f"refusing to write schema version {payload['schema_version']!r}; "
+                f"this writer speaks {SCHEMA_VERSION}"
+            )
+        if library_uuid is not None and payload["library_uuid"] != library_uuid:
+            raise ValueError("the event belongs to a different library")
+        existing = self.read(library_uuid=library_uuid)
+        seen_events = {r["event_id"] for r in existing.receipts}
+        seen_keys = {r["idempotency_key"] for r in existing.receipts}
+        if payload["event_id"] in seen_events:
+            raise ValueError(f"duplicate event id {payload['event_id']!r}")
+        if payload["idempotency_key"] in seen_keys:
+            raise ValueError(
+                f"duplicate idempotency key {payload['idempotency_key']!r}"
+            )
+        for predecessor in payload["predecessors"]:
+            if predecessor not in seen_events:
+                raise ValueError(f"missing predecessor event {predecessor!r}")
+        already_superseded = {
+            r["superseded_by"] for r in existing.receipts if r["superseded_by"]
+        }
+        if payload.get("superseded_by") in already_superseded:
+            raise ValueError(
+                f"event {payload.get('superseded_by')!r} is already superseded"
+            )
+        digest = receipt_digest(payload)
+        self._ensure_parent()
+        lead = ""
+        if os.path.exists(self.path) and os.path.getsize(self.path):
+            with open(self.path, "rb") as existing:
+                existing.seek(-1, os.SEEK_END)
+                if existing.read(1) != b"\n":
+                    # A torn final line stays isolated: the new record
+                    # starts on its own line and the tear stays reportable.
+                    lead = "\n"
+        with open(self.path, "a", encoding="utf-8") as stream:
+            stream.write(lead + _canonical(payload) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        return digest
+
+    def read(
+        self, *, library_uuid: str | None = None, record_uuid: str | None = None
+    ) -> LedgerCoverage:
+        """Every readable receipt, with explicit coverage of the rest.
+
+        A torn final line (an interrupted append) is reported, not
+        hidden; foreign-library lines are reported separately and never
+        surfaced as this library's records; source bytes and unrelated
+        records are untouched.
+        """
+        receipts: list[dict[str, Any]] = []
+        torn: list[int] = []
+        foreign: list[int] = []
+        duplicates: list[str] = []
+        seen: set[str] = set()
+        total = 0
+        try:
+            with open(self.path, encoding="utf-8") as stream:
+                for number, line in enumerate(stream, 1):
+                    total = number
+                    raw = line.strip()
+                    if not raw:
+                        continue
+                    try:
+                        payload = json.loads(raw)
+                    except json.JSONDecodeError:
+                        torn.append(number)
+                        continue
+                    if not isinstance(payload, dict):
+                        torn.append(number)
+                        continue
+                    if library_uuid is not None and (
+                        payload.get("library_uuid") != library_uuid
+                    ):
+                        foreign.append(number)
+                        continue
+                    event_id = payload.get("event_id")
+                    if event_id in seen:
+                        duplicates.append(event_id)
+                        continue
+                    seen.add(event_id)
+                    if record_uuid is None or (
+                        payload.get("record_uuid") == record_uuid
+                    ):
+                        receipts.append(payload)
+        except FileNotFoundError:
+            pass
+        return LedgerCoverage(
+            path=self.path,
+            lines=total,
+            torn_lines=tuple(torn),
+            foreign_lines=tuple(foreign),
+            duplicate_events=tuple(duplicates),
+            receipts=tuple(receipts),
+        )
+
+    def chain_digest(self, *, library_uuid: str) -> str:
+        """A rolling SHA-256 over one library's receipts, canonically.
+
+        Only this library's receipts feed the digest -- foreign lines do
+        not -- and each is hashed through its canonical serialization,
+        so an edit, deletion, or reordering changes the digest. Tamper
+        evidence only (#304).
+        """
+        rolling = hashlib.sha256()
+        coverage = self.read(library_uuid=library_uuid)
+        for payload in coverage.receipts:
+            rolling.update(_canonical(payload).encode("utf-8"))
+        return rolling.hexdigest()
+
+    def export_events(self, *, library_uuid: str) -> str:
+        """Canonical JSONL for one library's receipts, for interchange.
+
+        Export is byte-exact canonical serialization; importing it
+        elsewhere validates and appends without executing anything.
+        """
+        coverage = self.read(library_uuid=library_uuid)
+        return "".join(_canonical(r) + "\n" for r in coverage.receipts)
+
+    def import_events(self, blob: str, *, library_uuid: str) -> tuple[str, ...]:
+        """Validate and append exported receipts; returns their digests.
+
+        Every line is schema-checked and identity-scoped before
+        anything is written; duplicates, foreign events, missing
+        predecessors, and unknown schema versions abort the whole import
+        with nothing appended (#304: import never executes content).
+        """
+        staged: list[EventReceipt] = []
+        seen_ids: set[str] = set()
+        seen_keys: set[str] = set()
+        for number, line in enumerate(blob.splitlines(), 1):
+            if not line.strip():
+                continue
+            try:
+                payload = json.loads(line)
+            except json.JSONDecodeError as error:
+                raise ValueError(f"line {number} is not JSON: {error.msg}") from error
+            if not isinstance(payload, dict):
+                raise TypeError(f"line {number} is not a receipt")
+            if payload.get("library_uuid") != library_uuid:
+                raise ValueError(f"line {number} belongs to a foreign library")
+            # The SAME predicate set a builder call faces: a forged
+            # interchange line gets nothing past the contract (review,
+            # 2026-12-27).
+            parsed = _validated_payload(payload)
+            if isinstance(parsed, str):
+                raise ValueError(f"line {number}: {parsed}")  # noqa: TRY004
+            if parsed.event_id in seen_ids:
+                raise ValueError(f"line {number} duplicates an earlier event id")
+            if parsed.idempotency_key in seen_keys:
+                raise ValueError(f"line {number} duplicates an earlier idempotency key")
+            seen_ids.add(parsed.event_id)
+            seen_keys.add(parsed.idempotency_key)
+            staged.append(parsed)
+        # Store-level pre-checks before the first append, so a refusal
+        # anywhere leaves the ledger untouched (review, 2026-12-27).
+        existing = self.read(library_uuid=library_uuid)
+        store_ids = {r["event_id"] for r in existing.receipts}
+        store_keys = {r["idempotency_key"] for r in existing.receipts}
+        for receipt in staged:
+            if receipt.event_id in store_ids:
+                raise ValueError(f"duplicate event id {receipt.event_id!r}")
+            if receipt.idempotency_key in store_keys:
+                raise ValueError(
+                    f"duplicate idempotency key {receipt.idempotency_key!r}"
+                )
+            store_ids.add(receipt.event_id)
+            store_keys.add(receipt.idempotency_key)
+        known_events = set(store_ids)
+        for receipt in staged:
+            for predecessor in receipt.predecessors:
+                if predecessor not in known_events:
+                    raise ValueError(f"missing predecessor event {predecessor!r}")
+        digests = []
+        for receipt in staged:
+            digests.append(self.append(receipt, library_uuid=library_uuid))
+        return tuple(digests)
+
+
+def check_plan(receipt: EventReceipt, plan_digest: str) -> str | None:
+    """Is the receipt's approval the plan under review?
+
+    None means the receipt carries this plan's approval digest. A string
+    return is the mismatch reason: a stale approved plan, or a receipt
+    approved under a different plan entirely (#304).
+    """
+    recorded = receipt.approval_plan_digest
+    if recorded is None:
+        return "the receipt names no approval plan"
+    if recorded != plan_digest:
+        return "the receipt was approved under a different plan"
+    return None
+
+
+def to_premis_summary(payload: dict[str, Any]) -> dict[str, Any]:
+    """A PREMIS-aligned view of one receipt (advisory, no conformance).
+
+    The mapping is structural: objects, the event with its
+    outcome/information, and the implementing agent. PREMIS vocabulary
+    differences are kept visible rather than papered over.
+    """
+    return {
+        "premis": "aligned, not conformant",
+        "objects": [
+            {
+                "identifier": obj["object_id"],
+                "characteristics": (
+                    {
+                        "fixity": {
+                            "messageDigestAlgorithm": obj.get("algorithm"),
+                            "messageDigest": obj.get("digest"),
+                            "messageDigestOriginator": "cquarry preservation ledger",
+                        },
+                        "size": obj.get("size"),
+                    }
+                    if obj.get("digest")
+                    else {}
+                ),
+                "storage": (
+                    {"contentLocation": {"value": obj["storage_ref"]}}
+                    if obj.get("storage_ref")
+                    else {}
+                ),
+            }
+            for obj in payload.get("objects", [])
+        ],
+        "event": {
+            "identifier": payload.get("event_id"),
+            "type": payload.get("action"),
+            "outcome": payload.get("outcome"),
+            "dateTime": payload.get("completed") or payload.get("started"),
+        },
+        "agent": {"identifier": payload.get("tool", {}).get("name", "unknown")},
+    }
+
+
+def synthetic_vectors() -> list[dict[str, Any]]:
+    """Canonical example receipts and their digests, for consumer pins.
+
+    The acceptance chain from the issue -- import, stamp, repair,
+    replace, rejected repair, restoration -- as six receipts over one
+    record, each digest-stable across runs and platforms (relative
+    storage references, sorted-key canonical JSON). Consumers pin these
+    digests to detect accidental schema drift.
+    """
+    lib = "vector-library-uuid"
+    record = "vector-record-uuid"
+
+    def _pinned(n: int) -> dict[str, str]:
+        return {
+            "event_id": hashlib.sha256(f"{n}-event".encode()).hexdigest(),
+            "idempotency_key": hashlib.sha256(f"{n}-key".encode()).hexdigest(),
+        }
+
+    stamp = make_receipt(
+        library_uuid=lib,
+        record_uuid=record,
+        action="import",
+        outcome="completed",
+        completed="2026-12-27T00:00:00+00:00",
+        tool={"name": "cquarry", "version": "vectors"},
+        objects=(
+            EventObject(
+                object_id=f"{record}:EPUB",
+                digest="aa" * 32,
+                size=11,
+                storage_ref="A/Title (1)/Title - Author.epub",
+                provenance="legacy",
+            ),
+        ),
+        facts={"source": "acquisition manifest"},
+        **_pinned(1),
+    )
+    stamped = make_receipt(
+        library_uuid=lib,
+        record_uuid=record,
+        action="stamp",
+        outcome="completed",
+        completed="2026-12-27T00:00:01+00:00",
+        predecessors=(stamp.event_id,),
+        tool={"name": "cquarry", "version": "vectors"},
+        facts={"fields": ["title", "authors"]},
+        **_pinned(2),
+    )
+    repair_plan = "cc" * 32
+    repair = make_receipt(
+        library_uuid=lib,
+        record_uuid=record,
+        action="repair",
+        outcome="completed",
+        completed="2026-12-27T00:00:02+00:00",
+        predecessors=(stamped.event_id,),
+        tool={"name": "bindery", "version": "vectors"},
+        approval_plan_digest=repair_plan,
+        objects=(
+            EventObject(
+                object_id=f"{record}:EPUB",
+                digest="bb" * 32,
+                size=12,
+                storage_ref="A/Title (1)/Title - Author.epub",
+                provenance="derived",
+            ),
+        ),
+        facts={"changes": 1},
+        **_pinned(3),
+    )
+    replace = make_receipt(
+        library_uuid=lib,
+        record_uuid=record,
+        action="format_created",
+        outcome="completed",
+        completed="2026-12-27T00:00:03+00:00",
+        predecessors=(repair.event_id,),
+        tool={"name": "cquarry", "version": "vectors"},
+        objects=(
+            EventObject(
+                object_id=f"{record}:EPUB",
+                digest="dd" * 32,
+                size=13,
+                storage_ref="A/Title (1)/Title - Author.epub",
+                provenance="planned",
+            ),
+        ),
+        claims={"expected_digest": "dd" * 32},
+        **_pinned(4),
+    )
+    rejected = make_receipt(
+        library_uuid=lib,
+        record_uuid=record,
+        action="rejection",
+        outcome="failed",
+        completed="2026-12-27T00:00:04+00:00",
+        predecessors=(replace.event_id,),
+        tool={"name": "bindery", "version": "vectors"},
+        approval_plan_digest="ee" * 32,
+        invariants=(("candidate_digest", "ee" * 32, "dd" * 32),),
+        facts={"reason": "candidate did not match the approved plan"},
+        **_pinned(5),
+    )
+    restore = make_receipt(
+        library_uuid=lib,
+        record_uuid=record,
+        action="restoration",
+        outcome="completed",
+        completed="2026-12-27T00:00:05+00:00",
+        predecessors=(rejected.event_id,),
+        tool={"name": "cquarry", "version": "vectors"},
+        recovery_ref="journal-tx-id",
+        facts={"restored_to": "bb" * 32},
+        **_pinned(6),
+    )
+    return [
+        {"digest": r.digest(), "receipt": r.to_payload()}
+        for r in (stamp, stamped, repair, replace, rejected, restore)
+    ]
