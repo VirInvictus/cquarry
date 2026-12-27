@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 3.0.0
+**Version:** 3.1.0
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -715,6 +715,28 @@ The expected list, its source, and its date come from the caller. A shared editi
 identifier or a full title with an author matches a book to an entry. A series number
 never does. A completeness answer needs an exhaustive, dated list with known release
 statuses and no ambiguous match. Otherwise the answer is unknown, with reasons.
+
+### 3.15 Reading-state snapshots (`reading_state.py`, cquarry ≥ 3.1)
+
+A snapshot covers one book format and is tied to the book UUID and the file's SHA-256.
+The default answer is presence, counts, and coverage, with the counts identical in
+summary and payload modes; anchors, rows, and users require `include_payload=True`. A
+missing or unreadable source table is a coverage state of its own, never an empty
+answer (#285), and an unreadable table makes the replacement impact `unknown`.
+`diff_reading_state()` grades a caller-supplied old-to-new CFI map: any unmappable or
+unassessed live anchor, last-read positions included, is `hold_required`. The verdict
+never gates a write; existing format APIs are unchanged (#301).
+
+### 3.16 Passage locators (`locators.py`, cquarry ≥ 3.1)
+
+A locator binds one passage to one representation (book UUID, format, SHA-256) with a
+typed anchor (EPUB CFI, EPUB text offset, PDF page, DjVu page) and at most one bounded
+quote carrying its SHA-256 witness. Construction is total: malformed input raises.
+Resolution is injected (`AnchorResolver`); cquarry checks identity, representation
+bytes, extraction-index freshness, uniqueness, and the quote witness, and reports
+`verified`/`stale`/`ambiguous`/`unresolved`/`unsupported`/`unknown` instead of guessing.
+Printed page labels are recorded, never inferred; offset conventions are stated and
+convertible, refusing offsets that land inside a surrogate pair (#306).
 
 ## 4. Field location table
 

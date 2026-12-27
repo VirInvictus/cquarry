@@ -3,7 +3,7 @@
 The full per-method reference. The [README](README.md) keeps the hero, the
 quick-starts, and the search grammar; everything callable lives here.
 
-**Version:** 3.0.0
+**Version:** 3.1.0
 
 ## Public API
 
@@ -680,6 +680,58 @@ expected = ExpectedSeries(
     authors=("Example Author",),
 )
 ```
+
+### Reading-state snapshots (from `cquarry.reading_state`, since 3.1.0)
+
+What reading state exists for one book format, tied to the bytes on disk. Nothing
+here writes, and no verdict gates a write.
+
+| Member | Returns | Description |
+|--------|---------|-------------|
+| `snapshot_reading_state(db, book_id, fmt, *, include_payload=False)` | `ReadingStateSnapshot` | Presence, counts, and coverage for the format. `include_payload=True` adds anchors, annotation rows, and last-read rows (the reviewed local export). Unknown book raises `ValueError`; unknown format raises `ValueError` with the available names. |
+| `snapshot_digest(snapshot)` | `str` | Deterministic SHA-256 over exactly what the snapshot captured; a summary snapshot does not commit to payload it never retained. |
+| `diff_reading_state(old, new, mapping)` | `ReadingStateDiff` | Grades an old-to-new CFI map (`None` = known unmappable; absent = unassessed) between two payload snapshots. Any unmappable or unassessed live anchor, last-read included, is `hold_required`. |
+| `format_replacement_impact(db, book_id, fmt)` | `ReplacementImpact` | The pre-flight check: `"none"`, `"recorded_state"`, `"live_positions"`, or `"unknown"` (a source table could not be read, so presence cannot be answered). |
+
+| Type | Attributes |
+| --- | --- |
+| `ReadingStateSnapshot` | `book_id`, `book_uuid`, `format`, `format_digest`, `format_state` (`"verified"`/`"absent"`/`"unreadable"`), `sources`, `annotations_split`, `annotations_kinds`, payload fields (None unless included); `annotations_dirty` (book-scoped property; the dirtied table has no format column), `counts`, `to_dict()` |
+| `SourceCoverage` | `source`, `status` (`"available"`/`"table_missing"`/`"unreadable"`), `count`, `detail`; `to_dict()` |
+| `LiveAnchor` | `kind`, `cfis`, `identity`, `live`; `to_dict()` |
+| `ReplacementImpact` | `book_id`, `book_uuid`, `format`, `format_digest`, `impact`, `counts`, `sources`; `to_dict()` |
+| `ReadingStateDiff` | `verdict` (`"unchanged"`/`"applicable"`/`"hold_required"`), `mapped`, `unmappable`, `unassessed`, `orphans`, `holds`; `to_dict()`. The four counts are CFIs, not anchors: one highlight with a start and an end is two. |
+
+`counts` never contains text and is the same in summary and payload modes. Sources
+are the `annotations`, `last_read_positions`, `book_storage`, and
+`annotations_dirtied` tables; a missing or unreadable table is that source's
+status, never an empty answer (#285).
+
+### Passage locators (from `cquarry.locators`, since 3.1.0)
+
+One passage in one exact representation, verified against the bytes on disk.
+Resolution is injected: cquarry never parses book markup.
+
+| Member | Returns | Description |
+|--------|---------|-------------|
+| `make_locator(*, book_uuid, format, representation_digest, anchor, library_uuid=None, extraction_version=None, quote=None, max_quote_chars=1000)` | `PassageLocator` | Total construction: malformed digests, unparseable CFIs, oversize quotes, unstated quote conventions, non-finite coordinates, and witness mismatches raise (`TypeError` for wrong types, `ValueError` otherwise). |
+| `verify_locator(db, locator, resolvers=None, *, check_text_index=True)` | `LocatorVerification` | Reads the file once: SHA-256 must match (`"stale"` otherwise), the extraction index's freshness is checked, then a registered resolver must resolve uniquely and the quote witness must match. |
+| `locators_from_snapshot(db, snapshot, *, extraction_version=None, max_quote_chars=1000)` | `tuple[PassageLocator, ...]` | One locator per live payload anchor whose CFI parses as EPUB CFI; requires payloads and a verified format digest. |
+| `utf16_units(text, index)` / `codepoint_index(text, units)` | `int` | Offset-convention conversions between code points and UTF-16 units; a mid-surrogate offset raises `ValueError`. |
+| `href_key(href)` | `str` | Comparison key for a spine href: percent-decoded, fragment-free, opaque to content. |
+| `anchor_identity(anchor)` | `str` | Position-only canonical key for receipts and reanchor maps. |
+
+| Type | Attributes |
+| --- | --- |
+| `PassageLocator` | `book_uuid`, `format`, `representation_digest`, `anchor`, `library_uuid`, `extraction_version`, `quote`; `digest()`, `to_dict()` |
+| Anchors | `EpubCfi(cfi)`, `EpubTextOffset(spine_index, offset, offset_convention, href=None)`, `PdfPage(page, printed_label=None, coordinates=None)`, `DjVuPage(page)` |
+| `BoundedQuote` | `text`, `offset_convention` (`"code_points"` or `"utf16_units"`), `witness_digest` (SHA-256 of the text) |
+| `ResolverAnswer` | `outcome` (`"resolved"`/`"unresolved"`/`"ambiguous"`/`"unsupported"`), `passages`, `detail` |
+| `ResolvedPassage` | `text`, `offset_convention`, `offset=None` |
+| `LocatorVerification` | `locator`, `status` (`"verified"`/`"stale"`/`"ambiguous"`/`"unresolved"`/`"unsupported"`/`"unknown"`), `reason`, `representation_state`, `text_index` (`"aligned"`/`"stale"`/`"absent"`/`"unreadable"`/`"not_checked"`), `resolved`; `to_dict()` |
+
+Printed page labels are recorded, never inferred. `resolvers` is one callable for
+every anchor kind or a mapping by anchor type; without a resolver the status is
+`"unsupported"` with representation facts still verified.
 
 ### Analytics (from `cquarry.analytics`)
 

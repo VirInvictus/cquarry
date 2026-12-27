@@ -152,6 +152,8 @@ The full per-method reference lives in [API.md](https://github.com/VirInvictus/c
 | `cquarry.fulltext` | Content search that checks extracted text against the files on disk, and says "no matches" only when everything in scope was checked. |
 | `cquarry.graph` | Exact links between books, authors, series, tags, and custom values, with bounded traversal and paging. |
 | `cquarry.expected_series` | Compare held books with a series list you supply, including unreleased, optional, and omnibus entries. |
+| `cquarry.reading_state` | What reading state exists for one book format (annotations, bookmarks, last-read positions, viewer storage), tied to the file's SHA-256, with digest snapshots, an anchor-map diff that says when a replacement must hold, and a replacement impact check. |
+| `cquarry.locators` | Typed passage locators (EPUB CFI, text offset, PDF page, DjVu page) verified against the exact bytes on disk, with bounded quote witnesses and injected resolution. |
 | `cquarry.analytics` | Shared derivations: addition timeline, per-author stats, rating distribution, genre distribution (hierarchical tag shares), virtual library (wing) overlap. |
 | `cquarry.write` | The opt-in mutation path (`WritableCalibreDB`): trigger-safe setters, `batch()` transactions, `remove_book` and the restore-from-trash family, the `add_book` creation path, typed preference writes (saved searches, virtual libraries, user categories), and the FTS queue/maintenance verbs. Every row mutation queues OPF resync. |
 | `cquarry.annotations` | Pure-stdlib EPUB CFI reading-order sort keys (`cfi_sort_key`, `annotation_sort_key`, `sort_annotations`) and `ChapterGroup` Markdown/plain-text annotation export. |
