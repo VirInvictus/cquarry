@@ -46,6 +46,7 @@ names their book.
 from __future__ import annotations
 
 import contextlib
+import itertools
 import json
 import os
 import shutil
@@ -165,6 +166,10 @@ class RecoveryReport:
         }
 
 
+# Journal creation order, process-local (#383): see RecoveryJournal.create.
+_JOURNAL_CREATION_SEQ = itertools.count(1)
+
+
 def journal_root(db_path: str) -> str:
     """The journal directory for a library (next to metadata.db)."""
     return os.path.join(os.path.dirname(db_path), JOURNAL_DIR)
@@ -237,7 +242,16 @@ class RecoveryJournal:
         library_uuid: str | None,
         ops: list[RecoveryOp],
     ) -> RecoveryJournal:
-        tx_id = uuid.uuid4().hex
+        # A monotonically increasing, zero-padded creation sequence
+        # prefixes the id (#383): journals of one batch are created in
+        # causal op order, and when coarse mtimes tie,
+        # scan_journals()'s name tie-break would otherwise sort them by
+        # random uuid -- a trash_cleanup could replay before the
+        # format_restore it depends on and permanently lose the trashed
+        # bytes. Within one library the writer holds the SQLite write
+        # lock across journal creation, so a process-local counter
+        # orders every tie that can happen.
+        tx_id = f"{next(_JOURNAL_CREATION_SEQ):08d}-{uuid.uuid4().hex}"
         payload = {
             "schema_version": SCHEMA_VERSION,
             "tx_id": tx_id,
@@ -332,7 +346,16 @@ class RecoveryJournal:
                 rel = op.get(key)
                 if not rel:
                     continue
-                target = os.path.join(library, rel)
+                try:
+                    # Cleanup targets resolve under the same containment
+                    # as every recorded path (#382): a symlinked parent
+                    # inside the library must not turn this unlink into
+                    # a delete outside it. A refused target stays on
+                    # disk -- a leftover backup/staging file, never
+                    # catalogued state.
+                    target = _contained_join(library, rel)
+                except ValueError:
+                    continue
                 with contextlib.suppress(OSError):
                     os.unlink(target)
                     _fsync_dir(os.path.dirname(target))
@@ -345,7 +368,10 @@ class RecoveryJournal:
                 and isinstance(stage_dir, str)
                 and is_safe_book_path(stage_dir)
             ):
-                directory = os.path.join(library, stage_dir)
+                try:
+                    directory = _contained_join(library, stage_dir)
+                except ValueError:
+                    continue
                 if os.path.isdir(directory) and not os.path.islink(directory):
                     shutil.rmtree(directory, ignore_errors=True)
                     _fsync_dir(os.path.dirname(directory))
@@ -405,6 +431,23 @@ def _validated_op(raw: Any) -> RecoveryOp | str:
         return "recorded name is not a single path component"
     if op.new_stem is not None and not is_safe_file_name(op.new_stem):
         return "recorded stem is not a single path component"
+    # The staged-files record: a list of [fmt, filename, sha256, size]
+    # with safe leaf names, or the restore walk crashes on it instead
+    # of holding (#382).
+    if op.files is not None:
+        if not isinstance(op.files, list):
+            return "recorded files are not a list"
+        for entry in op.files:
+            if (
+                not isinstance(entry, (list, tuple))
+                or len(entry) != 4
+                or not all(isinstance(part, str) for part in entry[:3])
+                or not is_safe_file_name(entry[1])
+                or not entry[2]
+            ):
+                return "recorded files are malformed"
+    if op.created_dirs is not None and not isinstance(op.created_dirs, list):
+        return "recorded created_dirs are not a list"
     if not isinstance(op.renames, list):
         return "recorded renames are not a list"
     for pair in op.renames:
@@ -576,6 +619,10 @@ def _classify_swap(
     digest = _sha256(target)
     if digest is None:
         return "held", "the target file is gone"
+    original_committed = (
+        bool(op.original_rel)
+        and _data_row(db, op.book_id, f"ORIGINAL_{op.fmt or ''}") is not None
+    )
     if digest == op.new_sha256:
         if committed:
             # Identical-byte swaps land here too: committed new bytes are
@@ -583,20 +630,30 @@ def _classify_swap(
             return "converged_after", ""
         if op.old_sha256 == op.new_sha256:
             # Byte-identical swap: converging to either recorded state
-            # leaves the same bytes on disk, so the reap is safe without
-            # a row witness (#356).
+            # leaves the same bytes on disk (#356) -- but a
+            # preserve_original swap has a second act the bytes cannot
+            # witness: the ORIGINAL_<fmt> row the committed transaction
+            # writes. When that row exists the commit landed, and
+            # reaping as before would delete the committed original
+            # file under its live row (#383).
+            if original_committed:
+                return "converged_after", ""
             return "converged_before", ""
         # The crash window: installed, and the durable committed marker
         # never written. The commit may or may not have landed; the row
         # size is the witness (#303: committed-state evidence) -- except
         # when a same-size swap makes both sides indistinguishable
         # (#356): rolled-back rows and committed rows then carry the same
-        # size, and only the recorded pre-swap size can say so.
+        # size, and only the recorded pre-swap size can say so. A
+        # preserve_original's ORIGINAL_<fmt> row is a second witness the
+        # rollback cannot fake (#383).
         if (
             op.old_size is not None
             and op.new_size is not None
             and op.old_size == op.new_size
         ):
+            if original_committed:
+                return "converged_after", ""
             return (
                 "held",
                 "a same-size swap's row size cannot witness the commit window",
@@ -631,10 +688,18 @@ def _classify_repair(
 
     old_exists = os.path.isdir(old_dir)
     new_exists = os.path.isdir(new_dir)
-    if old_exists and new_exists:
-        return "held", "both directories exist: an external edit or a crash mid-move"
-    if not old_exists and not new_exists:
-        return "held", "neither directory exists"
+    if op.old_rel_dir != op.new_rel_dir:
+        # The two-directory shape check only means something when the
+        # repair moved the book: a rename-only repair (same directory,
+        # new stems) sees the same directory twice and must witness on
+        # the renames instead (#383).
+        if old_exists and new_exists:
+            return (
+                "held",
+                "both directories exist: an external edit or a crash mid-move",
+            )
+        if not old_exists and not new_exists:
+            return "held", "neither directory exists"
     # Journaled repairs always change books.path, so the row is the
     # commit witness. On the after side it must agree with the disk
     # (#356): a row on the new path beside a disk still showing only the
@@ -644,6 +709,30 @@ def _classify_repair(
     # because the restore moves the directory only when it actually
     # moved.
     rows = _row_state(db, op)
+    if rows is None and committed:
+        # The durable marker says the commit landed, but a same-batch
+        # remove_book() took the books row the witness needs (#383):
+        # the after-state is the truth, and the install finishes the
+        # move idempotently if the disk still needs it.
+        return "converged_after", ""
+    if op.old_rel_dir == op.new_rel_dir:
+        # Rename-only repair: one path, so the row witness cannot
+        # decide and the two-directory shape check saw the same
+        # directory twice (#383). The stems decide: every recorded
+        # rename sits at the old or the new name on disk, or the
+        # directory holds foreign bytes.
+        for fmt, name in op.renames or []:
+            source = _format_file_path(old_dir, name, fmt)
+            target = _format_file_path(old_dir, op.new_stem or "", fmt)
+            if os.path.isfile(source):
+                continue
+            if os.path.isfile(target):
+                continue
+            return (
+                "held",
+                f"a renamed format sits at neither recorded stem: {name}",
+            )
+        return "converged_before", ""
     if rows == op.new_rel_dir:
         if new_exists and not old_exists:
             return "converged_after", ""
@@ -698,7 +787,7 @@ def _classify_op(
     if op.kind == "format_create":
         return _classify_create(root, db, op)
     if op.kind == "book_stage":
-        return _classify_stage(db, op)
+        return _classify_stage(db, op, committed)
     if op.kind == "relayout":
         return _classify_relayout(db, op, committed)
     if op.kind in ("cover_write", "cover_remove"):
@@ -847,7 +936,12 @@ def _classify_cover(
         digest = _sha256(os.path.join(directory, "cover.jpg"))
     if digest is not None:
         known = (op.old_sha256, op.new_sha256) if not removing else (op.old_sha256,)
+        # old_sha256 None means the write CREATED the cover: the new
+        # digest is still a known state, and a foreign cover.jpg must
+        # name the external edit instead of slipping past (#383).
         if all(state is not None for state in known) and digest not in known:
+            return "held", "the cover matches neither recorded digest"
+        if op.old_sha256 is None and not removing and digest != op.new_sha256:
             return "held", "the cover matches neither recorded digest"
         if not removing and op.new_sha256 and digest == op.new_sha256 and not committed:
             return "held", "the cover shows the new bytes without a commit marker"
@@ -885,6 +979,12 @@ def _classify_opf(root: str, op: RecoveryOp, committed: bool) -> tuple[str, str]
                 else ("held", "the sidecar shows the new bytes without a commit marker")
             )
         return "held", "the target matches neither recorded state"
+    if op.old_sha256 == op.new_sha256:
+        # Identical bytes: the sidecar matches both recorded states, so
+        # the commit marker is the only witness -- and the old-before-
+        # new ordering below used to hold every identical-byte
+        # post-commit crash as "rows committed but old bytes" (#383).
+        return ("converged_after", "") if committed else ("converged_before", "")
     if digest == op.old_sha256:
         if committed:
             return "held", "rows committed but the sidecar shows the old bytes"
@@ -921,10 +1021,15 @@ def _classify_create(root: str, db: Any, op: RecoveryOp) -> tuple[str, str]:
     return "held", "the created file matches neither recorded digest"
 
 
-def _classify_stage(db: Any, op: RecoveryOp) -> tuple[str, str]:
+def _classify_stage(
+    db: Any, op: RecoveryOp, committed: bool = False
+) -> tuple[str, str]:
     """add_book staging: the batch's books-row insert is the witness.
     Byte verification happens at restore time, where a mismatch holds
-    instead of deleting uncertain bytes."""
+    instead of deleting uncertain bytes. A committed marker whose row a
+    same-batch remove_book() deleted is the after-state (#383)."""
+    if committed:
+        return "converged_after", ""
     if not op.dir_rel:
         return "held", "record is missing its staging fields"
     return (
@@ -1111,19 +1216,28 @@ def _restore_stage(root: str, op: RecoveryOp) -> str | None:
     if not os.path.isdir(directory):
         return None
     recorded: dict[str, str | None] = {}
-    for _fmt, filename, sha, _size in op.files or []:
+    for entry in op.files or []:
+        _fmt, filename, sha, _size = entry
         recorded[str(filename)] = None if sha is None else str(sha)
-    for dirpath, _dirnames, filenames in os.walk(directory):
-        for filename in filenames:
-            if filename not in recorded:
-                return (
-                    "unrecorded bytes sit in the staged directory; "
-                    "resolve them by hand from the report"
-                )
-            path = os.path.join(dirpath, filename)
-            expected = recorded[filename]
-            if expected is not None and _sha256(path) != expected:
-                return f"the staged bytes changed after the record: {filename}"
+    # The stage directory is ours end to end: anything the record does
+    # not name exactly -- a subdirectory, a symlink, an unrecorded or
+    # moved file -- holds instead of letting the rmtree eat it (#382:
+    # the old walk compared leaf basenames at any depth, so an
+    # unrecorded subdirectory silently died with the directory).
+    for entry in os.scandir(directory):
+        if entry.name not in recorded:
+            return (
+                "unrecorded bytes sit in the staged directory; "
+                "resolve them by hand from the report"
+            )
+        if entry.is_symlink() or entry.is_dir():
+            return (
+                f"the staged directory holds a subdirectory or symlink "
+                f"the record does not describe: {entry.name}"
+            )
+        expected = recorded[entry.name]
+        if expected is not None and _sha256(entry.path) != expected:
+            return f"the staged bytes changed after the record: {entry.name}"
     shutil.rmtree(directory)
     _fsync_dir(os.path.dirname(directory))
     return None
@@ -1241,8 +1355,39 @@ def ensure_no_pending(
         )
 
 
+def ensure_library_clear_of_journals(
+    db_path: str,
+    *,
+    own_in_flight: Collection[str] = (),
+) -> None:
+    """Refuse a WHOLE-library write while any unresolved journal exists.
+
+    Unlike the per-book guard, even one named book blocks: a trash
+    sweep or a size refresh touches trash shelves and data rows any
+    record may own, and a pre-commit crash window could feed it
+    uncommitted state or delete bytes a replay needs (#382).
+    """
+    ids = pending_book_ids(db_path, ignore=own_in_flight)
+    if ids is None:
+        raise RecoveryPendingError(
+            "an unreadable recovery journal exists in .cquarry-journal/; "
+            "resolve it before writing (recovery_status())"
+        )
+    if ids:
+        raise RecoveryPendingError(
+            f"unresolved recovery journal(s) name book(s) {sorted(ids)[:5]}; "
+            "run recover_interrupted() first, or acknowledge_held() for a "
+            "record recovery may not resolve"
+        )
+
+
 class RecoveryMixin:
     """Writer-facing recovery verbs (issue #303): explicit, never automatic."""
+
+    def _ensure_library_clear(self) -> None:
+        ensure_library_clear_of_journals(
+            self.db_path, own_in_flight=self._own_in_flight_ids()
+        )
 
     def _own_in_flight_ids(self) -> list[str]:
         """This writer's own uncommitted transaction ids: the mid-batch
@@ -1301,7 +1446,15 @@ class RecoveryMixin:
         if not is_safe_file_name(tx_id):
             raise ValueError(f"invalid transaction id: {tx_id!r}")
         root = journal_root(self.db_path)
+        # scan_journals() and load_journal() refuse a symlinked journal
+        # directory or file (#355); the acknowledge path moves bytes, so
+        # it must refuse the same shapes or a symlinked root/file turns
+        # this rename into a move outside the library (#382).
+        if os.path.islink(root):
+            raise ValueError("the journal directory is a symlink")
         path = os.path.join(root, f"{tx_id}.json")
+        if os.path.islink(path):
+            raise ValueError("the journal file is a symlink")
         if not os.path.exists(path):
             return False
         os.replace(path, os.path.join(root, f"{tx_id}.acknowledged"))

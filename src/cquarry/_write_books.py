@@ -903,6 +903,11 @@ class _BooksMixin:
         connection, and a read-side holder must
         :meth:`refresh() <CalibreDB.refresh>` before its cache sees them.
         """
+        # A pending pre-commit format_swap journals row-size witnesses:
+        # this pass would overwrite data.uncompressed_size with the
+        # uncommitted file's new size and corrupt the classification
+        # (#382), so any unresolved journal blocks the refresh.
+        self._ensure_library_clear()
         changed = 0
         with self._write_tx():
             # One join builds every catalogued format path exactly like the

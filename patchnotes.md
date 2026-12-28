@@ -1,3 +1,48 @@
+## v3.13.2 (2026-12-29): The write-recovery containment and ordering fixes (#382-#383)
+
+Ten data-loss-class defect fixes in the crash-durable recovery layer,
+each with its crash window or forged-record repro as acceptance:
+
+Containment (#382): every path `RecoveryJournal.complete()`,
+`_replay_payload()`, and `_replay_queue_op()` touches resolves through
+`_contained_join`, so a symlinked parent inside the library can no
+longer steer an unlink, a copy, or an rmtree outside the root; a
+refused cleanup target stays on disk (a leftover, never catalogued
+state). `acknowledge_held()` refuses a symlinked journal directory or
+file, matching the #355 posture of the scanners. `_validated_op()`
+validates `op.files` (4-element records with safe leaf names) and
+`op.created_dirs` (a malformed record classifies held instead of
+crashing recovery with `TypeError`), and `_restore_stage()` holds when
+the staged directory carries a subdirectory, a symlink, or an
+unrecorded file instead of letting the rmtree eat it. Pending-journal
+guards: `refresh_format_sizes()` blocks (it would overwrite row-size
+witnesses), the trash verbs block (they would delete bytes a replay
+needs), the data-file verbs take the per-book guard, and
+`restore_database()` gates on the real `scan_journals()` (a symlinked
+or regular-file `.cquarry-journal` is a blocker, not a silent pass).
+
+Ordering and witnesses (#383): journal ids carry a monotonically
+increasing zero-padded creation sequence, so journals of one batch
+replay in causal op order even when coarse mtimes tie (a
+`trash_cleanup` sorting before the `format_restore` it depends on
+used to permanently lose the trashed bytes). An identical-byte
+`preserve_original=True` swap in the commit window witnesses on the
+`ORIGINAL_<fmt>` row instead of deleting the committed original file;
+an identical-byte `backup_metadata()` write classifies
+`converged_after` post-commit; a committed marker whose rows a
+same-batch `remove_book()` took converges instead of holding for
+witnesses that no longer exist; a cover the record created names a
+foreign `cover.jpg` instead of slipping past the old-digest gap;
+`_OriginalRestore` replays idempotently when the original already
+moved. Rename-only `update_path()` journals (and its classifier
+witnesses on the renamed stems, not the shared directory), and a
+pending format swap refuses to share a batch with a relayout.
+Queue journals bind to their queued entry's identity (retries note
+the right records), and the opener journals only newly queued
+entries, so retry tails are never re-journaled.
+
+Suite: 1974 tests + 454 subtests.
+
 ## v3.13.1 (2026-12-28): The read/write audit fixes (#384-#386)
 
 Seventeen audit-lane defect fixes across the write path, the

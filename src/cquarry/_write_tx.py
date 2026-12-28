@@ -460,12 +460,15 @@ class _TxMixin:
                 )
             elif (
                 isinstance(change, _PathRepair)
-                and change.old_rel != change.new_rel
-                # A pathless book's repair is a db-only correction: the
-                # empty old_rel_dir would classify as permanently held
-                # against a malformed empty path (#356), so it never
-                # journals.
+                # A rename-only repair (old_rel == new_rel, renames
+                # non-empty) still moves format stems on disk: a
+                # pre-commit crash must restore them, so it journals
+                # (#383). A pathless book's repair remains a db-only
+                # correction: the empty old_rel_dir would classify as
+                # permanently held against a malformed empty path
+                # (#356), so it never journals.
                 and change.old_rel
+                and (change.old_rel != change.new_rel or change.renames)
             ):
                 op = RecoveryOp(
                     kind="path_repair",
@@ -521,6 +524,7 @@ class _TxMixin:
         journals: dict[int, Any] = {}
         self._queue_recovery_journals = journals
         if not self._pending_post_commit:
+            self._queue_journaled_upto = 0
             return
         if not hasattr(self, "_recovery_journals"):
             self._recovery_journals = []
@@ -532,15 +536,29 @@ class _TxMixin:
             library_uuid = None
         root = os.fspath(Path(self.db_path).parent)
         try:
-            for index, (kind, entry) in enumerate(self._pending_post_commit):
-                op = queue_recovery_op(kind, entry, root)
+            # Only entries queued SINCE the last journal pass open a
+            # record (#383): a retry tail left by a partial flush is
+            # already journaled, and re-journaling it duplicates
+            # records recovery would replay twice. Journals bind to
+            # the entry's identity, not its list index, so a trimmed
+            # retry tail keeps its own record through every retry.
+            upto = getattr(self, "_queue_journaled_upto", 0)
+            pending = self._pending_post_commit
+            for index in range(upto, len(pending)):
+                # The binding key is the QUEUED TUPLE's identity (what
+                # the flush iterates), not the unpacked inner op.
+                queued = pending[index]
+                kind, inner = queued
+                op = queue_recovery_op(kind, inner, root)
                 if op is None:
+                    journals[id(queued)] = None
                     continue
                 journal = RecoveryJournal.create(self.db_path, library_uuid, [op])
                 self._recovery_journals.append(journal)
-                journals[index] = journal
+                journals[id(queued)] = journal
                 if op.kind == "cover_write":
-                    journal.stage_payload(0, entry[1].data)
+                    journal.stage_payload(0, inner[1].data)
+            self._queue_journaled_upto = len(pending)
         except BaseException:
             # Same rule as the file-change intents: no half-recorded
             # queues -- the records would block their books forever.

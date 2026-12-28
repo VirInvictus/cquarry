@@ -1428,3 +1428,335 @@ class TestClassificationRegressions(TestRecoveryBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestAudit382Containment(TestRecoveryBase):
+    """#382: recovery cleanup, replay, and acknowledge containment; the
+    forged-record and pending-journal guards."""
+
+    def _external_dir(self):
+        outside = Path(self.root) / "outside"
+        outside.mkdir(exist_ok=True)
+        link = Path(os.path.dirname(self.path)) / "link"
+        if not link.is_symlink():
+            os.symlink(outside, link)
+        return outside, link
+
+    def test_complete_refuses_symlinked_parents(self):
+        outside, _link = self._external_dir()
+        keep = outside / "backup.bin"
+        keep.write_bytes(b"keep me")
+        payload = {
+            "schema_version": scan_journals.__module__ and 1,
+            "tx_id": "tested382",
+            "ops": [
+                {
+                    "kind": "format_swap",
+                    "book_id": self.book,
+                    "fmt": "EPUB",
+                    "target_rel": os.path.join(os.path.basename(self.root), "x.epub"),
+                    "backup_rel": os.path.join("link", "backup.bin"),
+                    "stage": "installed",
+                }
+            ],
+            "status": "in_flight",
+        }
+        journal = RecoveryJournal(self.path, "tested382", payload)
+        journal.complete()
+        self.assertTrue(keep.is_file(), "the external backup must survive")
+
+    def test_replay_ops_refuse_symlinked_paths(self):
+        from cquarry._write_paths import _replay_queue_op
+
+        outside, _link = self._external_dir()
+        outside_file = outside / "moved.epub"
+        outside_file.write_bytes(b"outside")
+        root = os.path.dirname(self.path)
+        db = type("DB", (), {"conn": CalibreDB(self.path).conn})()
+        try:
+            for op in (
+                RecoveryOp(
+                    kind="format_restore",
+                    book_id=self.book,
+                    fmt="EPUB",
+                    src_rel=os.path.join("link", "moved.epub"),
+                    dest_rel=os.path.join("A", "Alpha (1)", "x.epub"),
+                ),
+                RecoveryOp(
+                    kind="format_sweep",
+                    book_id=self.book,
+                    fmt="EPUB",
+                    target_rel=os.path.join("link", "moved.epub"),
+                ),
+            ):
+                with self.assertRaises(ValueError):
+                    _replay_queue_op(root, db, op)
+            self.assertTrue(outside_file.is_file())
+        finally:
+            db.conn.close()
+
+    def test_acknowledge_held_refuses_symlinks(self):
+        from cquarry._write_recovery import RecoveryMixin
+
+        lib_dir = os.path.dirname(self.path)
+        root = os.path.join(lib_dir, JOURNAL_DIR)
+        real = Path(lib_dir) / "real-journal-dir"
+        real.mkdir(exist_ok=True)
+        if os.path.islink(root):
+            os.unlink(root)
+        elif os.path.isdir(root):
+            import shutil as _shutil
+
+            _shutil.rmtree(root)
+        os.symlink(real, root)
+        writer = object.__new__(WritableCalibreDB)
+        writer.db_path = self.path
+        writer._batch_depth = 0
+        writer._dry_run_active = False
+        with self.assertRaises(ValueError):
+            RecoveryMixin.acknowledge_held(writer, "whatever")
+        os.unlink(root)
+        os.makedirs(root, exist_ok=True)
+        linkfile = os.path.join(root, "symlinked.json")
+        os.symlink(os.path.join(self.root, "target.json"), linkfile)
+        writer2 = object.__new__(WritableCalibreDB)
+        writer2.db_path = self.path
+        writer2._batch_depth = 0
+        writer2._dry_run_active = False
+        with self.assertRaises(ValueError):
+            RecoveryMixin.acknowledge_held(writer2, "symlinked")
+
+    def test_forged_files_field_holds_not_crashes(self):
+        self._forge(
+            "forged382.json",
+            {
+                "schema_version": 1,
+                "tx_id": "forged382",
+                "ops": [
+                    {
+                        "kind": "book_stage",
+                        "book_id": 99,
+                        "dir_rel": "A/Staged (99)",
+                        "files": 123,
+                        "stage": "intent",
+                    }
+                ],
+                "status": "in_flight",
+            },
+        )
+        with WritableCalibreDB(self.path) as wdb:
+            report = wdb.recover_interrupted()
+        held = [r for r in report if r.tx_id == "forged382"]
+        self.assertEqual(len(held), 1)
+        self.assertEqual(held[0].verdict, "held")
+        self.assertTrue(any("files" in reason for reason in held[0].reasons))
+
+    def test_restore_stage_holds_on_subdirectory(self):
+        from cquarry._write_recovery import _restore_stage
+
+        stage_rel = os.path.join("A", "Staged (99)")
+        stage_dir = Path(os.path.dirname(self.path)) / stage_rel
+        (stage_dir / "sub").mkdir(parents=True)
+        (stage_dir / "sub" / "book.epub").write_bytes(b"hidden")
+        (stage_dir / "alpha.epub").write_bytes(b"recorded")
+        op = RecoveryOp(
+            kind="book_stage",
+            book_id=99,
+            dir_rel=stage_rel,
+            files=[["EPUB", "alpha.epub", self._digest_of(b"recorded"), "8"]],
+        )
+        reason = _restore_stage(os.path.dirname(self.path), op)
+        self.assertIsNotNone(reason)
+        self.assertTrue(stage_dir.is_dir(), "the stage directory must survive")
+
+    def test_restore_stage_holds_on_symlink(self):
+        from cquarry._write_recovery import _restore_stage
+
+        stage_rel = os.path.join("A", "Staged (98)")
+        stage_dir = Path(os.path.dirname(self.path)) / stage_rel
+        stage_dir.mkdir(parents=True)
+        (stage_dir / "alpha.epub").write_bytes(b"recorded")
+        os.symlink(self.replacement, stage_dir / "cover.jpg")
+        op = RecoveryOp(
+            kind="book_stage",
+            book_id=98,
+            dir_rel=stage_rel,
+            files=[["EPUB", "alpha.epub", self._digest_of(b"recorded"), "8"]],
+        )
+        reason = _restore_stage(os.path.dirname(self.path), op)
+        self.assertIsNotNone(reason)
+        self.assertTrue(stage_dir.is_dir())
+
+    def test_whole_library_verbs_refuse_pending_journals(self):
+        work = (
+            f"        wdb.replace_format_file({self.book}, 'EPUB', "
+            f"{str(self.replacement)!r})"
+        )
+        _child(self.src, self.path, work, "journal_installed")
+        self.assertTrue(self._journals())
+        with WritableCalibreDB(self.path) as wdb:
+            with self.assertRaises(RecoveryPendingError):
+                wdb.refresh_format_sizes()
+            with self.assertRaises(RecoveryPendingError):
+                wdb.empty_trash()
+            with self.assertRaises(RecoveryPendingError):
+                wdb.expire_trash()
+            with self.assertRaises(RecoveryPendingError):
+                wdb.delete_trash_entry(self.book, "f")
+            with self.assertRaises(RecoveryPendingError):
+                wdb.add_data_file(self.book, "x.txt", b"data")
+
+    def test_restore_database_refuses_symlinked_journal_root(self):
+        from cquarry.write import restore_database
+
+        lib_dir = os.path.dirname(self.path)
+        root = os.path.join(lib_dir, JOURNAL_DIR)
+        if os.path.isdir(root) and not os.path.islink(root):
+            import shutil as _shutil
+
+            _shutil.rmtree(root)
+        real = Path(lib_dir) / "elsewhere"
+        real.mkdir(exist_ok=True)
+        os.symlink(real, root)
+        with self.assertRaises(RecoveryPendingError):
+            restore_database(lib_dir)
+
+
+class TestAudit383Ordering(TestRecoveryBase):
+    """#383: causal replay order, identical-byte witnesses, rename-only
+    journaling, and retry-tail binding."""
+
+    def test_journal_ids_carry_a_causal_sequence(self):
+        from cquarry._write_recovery import RecoveryJournal
+
+        first = RecoveryJournal.create(self.path, None, [])
+        second = RecoveryJournal.create(self.path, None, [])
+        self.assertLess(first.tx_id, second.tx_id)
+        # Equal mtimes cannot reorder them: the name is the tie-break.
+        stamp = 1_000_000_000_000_000_000
+        for journal in (first, second):
+            os.utime(journal.path, ns=(stamp, stamp))
+        order = [journal.tx_id for path, journal in self._journals()]
+        self.assertEqual(
+            order, [first.tx_id, second.tx_id], "ties must keep causal order"
+        )
+        first.abort()
+        second.abort()
+
+    def test_identical_preserve_original_swap_keeps_the_original(self):
+        # The commit-to-marker window is not a named checkpoint on the
+        # plain swap path (commit() and note_committed() are adjacent),
+        # so this child kills the process inside note_committed itself:
+        # rows and the ORIGINAL_<fmt> row land, the durable marker
+        # never does (#383).
+        source = Path(self.root) / "identical.epub"
+        source.write_bytes(b"ORIGINAL-BYTES")  # the same bytes as live
+        script = (
+            "import os, sys\n"
+            f"sys.path.insert(0, {self.src!r})\n"
+            f"os.environ['PYTHONPATH'] = {self.src!r}\n"
+            "from cquarry._write_recovery import RecoveryJournal\n"
+            "RecoveryJournal.note_committed = lambda self: os._exit(97)\n"
+            "from cquarry.write import WritableCalibreDB\n"
+            f"with WritableCalibreDB({self.path!r}) as wdb:\n"
+            "    with wdb.batch():\n"
+            f"        wdb.replace_format_file({self.book}, 'EPUB', {str(source)!r}, preserve_original=True)\n"
+        )
+        subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            timeout=120,
+            check=False,
+        )
+        self.assertTrue(self._journals())
+        report = self._recover()
+        held = [r for r in report if r.verdict == "held"]
+        self.assertEqual(held, [], f"the swap must converge after: {held}")
+        with CalibreDB(self.path) as db:
+            original_path = db.get_format_path(self.book, "ORIGINAL_EPUB")
+        self.assertTrue(
+            Path(original_path).is_file(),
+            "the committed ORIGINAL file must survive recovery",
+        )
+
+    def test_identical_opf_post_commit_converges_after(self):
+        from cquarry._write_recovery import _classify_opf
+
+        opf = self.target.parent / "metadata.opf"
+        opf.write_bytes(b"<same/>")
+        op = RecoveryOp(
+            kind="opf_write",
+            book_id=self.book,
+            target_rel=os.path.relpath(opf, os.path.dirname(self.path)),
+            old_sha256=self._digest_of(b"<same/>"),
+            new_sha256=self._digest_of(b"<same/>"),
+        )
+        verdict, _reason = _classify_opf(os.path.dirname(self.path), op, committed=True)
+        self.assertEqual(verdict, "converged_after")
+
+    def test_rename_only_update_path_journals_and_restores(self):
+        # Rows AND file at a custom stem: update_path renames the stem
+        # back to the computed one with books.path unchanged -- the
+        # rename-only shape (#383).
+        with WritableCalibreDB(self.path) as wdb:
+            wdb.conn.execute(
+                "UPDATE data SET name = 'customstem' WHERE book = ? AND format = 'EPUB'",
+                (self.book,),
+            )
+            self.target.rename(self.target.with_name("customstem.epub"))
+        work = f"        wdb.update_path({self.book})"
+        _child(self.src, self.path, work, "pre_commit")
+        journals = self._journals()
+        self.assertTrue(journals, "a rename-only repair must journal")
+        report = self._recover()
+        self.assertTrue(
+            all(r.verdict != "held" for r in report), f"{[r.reasons for r in report]}"
+        )
+        with CalibreDB(self.path) as db:
+            row = db.conn.execute(
+                "SELECT name FROM data WHERE book = ? AND format = 'EPUB'",
+                (self.book,),
+            ).fetchone()
+        self.assertEqual(row["name"], "customstem", "rollback restores the stem")
+        self.assertTrue(
+            (self.target.parent / "customstem.epub").is_file(),
+            "the pre-commit file rename must be restored",
+        )
+
+    def test_committed_removal_converges_stage_and_cover(self):
+        from cquarry._write_recovery import _classify_cover, _classify_stage
+
+        class _DB:
+            class conn:  # noqa: N481 - shape only
+                @staticmethod
+                def execute(sql, *params):
+                    class _R:
+                        def fetchone(self_inner):
+                            return None
+
+                    return _R()
+
+        verdict, _ = _classify_stage(
+            _DB, RecoveryOp(kind="book_stage", book_id=9), True
+        )
+        self.assertEqual(verdict, "converged_after")
+
+        # A cover the record created: a foreign cover.jpg names the
+        # external edit instead of slipping past the old_sha256-None
+        # gap (#383).
+        with CalibreDB(self.path) as db:
+            book_dir = Path(db.get_format_path(self.book, "EPUB")).parent
+        foreign = book_dir / "cover.jpg"
+        foreign.write_bytes(b"foreign-bytes")
+        op = RecoveryOp(
+            kind="cover_write",
+            book_id=self.book,
+            new_sha256=self._digest_of(b"expected-new"),
+            old_sha256=None,
+        )
+        with CalibreDB(self.path) as db:
+            verdict, reason = _classify_cover(
+                os.path.dirname(self.path), db, op, False, False
+            )
+        self.assertEqual(verdict, "held")
+        self.assertIn("neither recorded digest", reason)
