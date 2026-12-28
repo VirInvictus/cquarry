@@ -1,3 +1,32 @@
+## v3.10.0 (2026-12-28): The opt-in bibliographic relationship catalogue (#388)
+
+The identity layer for reviewed bibliographic claims, as a separately
+rooted sidecar (`.calrelations/relations.db`) that never touches
+metadata.db and never replaces Calibre's schema:
+
+- **`cquarry.relations`** (read side, strictly `mode=ro`): LRM-lite
+  identities (work/expression/manifestation/item, locally minted
+  UUIDs) bound to Calibre books by UUID; typed relationship edges
+  (`translation-of`, `edition-of`, `contains-part`, `scan-of`,
+  `restoration-of`, ...), each with evidence, provenance, uncertainty,
+  and effective dates; `dossier(book_uuid)` (bindings, one-hop edges,
+  touching candidates, coverage counts), bounded deterministic
+  `graph()`, and `evidence_digest()` over claim content (wall-clock
+  fields stripped). A missing or foreign-schema sidecar is recorded
+  coverage (`available is False`), never an empty answer.
+- **`cquarry.writerelations`** (write side, its own opt-in module):
+  `initialize()` refuses foreign files; `batch()` owns every
+  transaction; verbs enforce vocabulary, UUID identity, serializable
+  evidence, and provenance strictly. Candidates are UNREVIEWED pair
+  proposals; `decide_candidate()` confirms (minting the reviewed
+  relationship with the candidate's merged evidence) or rejects, and a
+  decided candidate never flips -- corrections are new candidates.
+  Byte aliases record exact SHA-256 identity apart from semantic
+  equivalence. Similarity is never merging authority.
+
+Suite: 1841 tests (17 new: refusals, the candidate flow, rollback,
+read-only discipline, digest stability).
+
 ## v3.9.0 (2026-12-28): Verify the preservation ledger in one structured pass
 
 #364 (Option A, the issue's own recommendation: it strictly contains Option B, since `verify` without `db` is exactly the offline shape): `PreservationStore.verify(*, library_uuid, db=None)` makes the ledger auditable in one structured pass instead of first-error raising.

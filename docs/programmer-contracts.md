@@ -579,3 +579,28 @@ for release history.
 - **Notes sidecar writes (2.15.0, issue #157).** `cquarry.writenotes` plans and verifies in
   stdlib and delegates every write through Calibre's own interpreter; the runner module is
   never imported by cquarry itself.
+
+## The relationship catalogue (v3.10.0)
+
+- The relations tier is two modules by the read/write split: relations.py
+  reads (strictly `mode=ro`), writerelations.py writes. Read-only code
+  never imports the writer, and the writer never touches metadata.db --
+  the catalogue's only file is `.calrelations/relations.db`.
+- A missing or foreign-schema sidecar is recorded coverage
+  (`RelationStore.available is False`), and every read that needs the
+  store raises a ValueError that SAYS so. Absence of a catalogue is
+  never a fabricated empty answer.
+- Vocabulary is enforced at write time with strict ValueErrors: levels,
+  relationship kinds, candidate statuses, UUID identity (minted ids
+  only), provenance non-emptiness, and JSON-serializable evidence.
+  A decided candidate never flips; a confirmed candidate's relationship
+  inherits the candidate's merged evidence.
+- `evidence_digest()` strips `created`/`decided` before hashing: it
+  digests CLAIM content, not wall clock. Independently built stores
+  mint different UUIDs and digest differently BY DESIGN -- the digest's
+  promise is stability for one store across opens and sensitivity to
+  claim changes, not cross-store equality.
+- `batch()` returns a transaction gate (never the store): mutations
+  outside a `with store.batch() as writer:` block raise, the gate
+  refuses missing or foreign-schema catalogues before the body runs,
+  and nested batches commit only at the outermost exit.
