@@ -113,9 +113,8 @@ class TestWriteFlow(unittest.TestCase):
             with self.assertRaises(ValueError):
                 store.mint_entity("work", evidence={}, provenance="x")
             fresh = WritableRelationStore(Path(td) / "missing")
-            with self.assertRaises(ValueError):
-                with fresh.batch():
-                    pass
+            with self.assertRaises(ValueError), fresh.batch():
+                pass
 
     def test_batch_rollback_on_exception(self):
         with tempfile.TemporaryDirectory() as td:

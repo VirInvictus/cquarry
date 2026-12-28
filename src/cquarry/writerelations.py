@@ -28,7 +28,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -45,9 +45,7 @@ __all__ = ["WritableRelationStore"]
 
 
 def _utc_now() -> str:
-    return (
-        datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
-    )
+    return datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
 def _require_uuid(value: str, where: str) -> str:
@@ -72,10 +70,10 @@ class _RelationBatch:
     """The transaction gate `batch()` returns: opening (with the schema
     check), depth counting, and the commit/rollback/close on exit."""
 
-    def __init__(self, store: "WritableRelationStore"):
+    def __init__(self, store: WritableRelationStore):
         self._store = store
 
-    def __enter__(self) -> "WritableRelationStore":
+    def __enter__(self) -> WritableRelationStore:
         store = self._store
         if store._conn is None:
             if not store.path.is_file():

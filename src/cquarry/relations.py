@@ -64,20 +64,20 @@ RELATIONSHIPS = (
 CANDIDATE_STATUSES = ("prior", "confirmed", "rejected")
 
 __all__ = [
+    "CANDIDATE_STATUSES",
     "LEVELS",
     "RELATIONSHIPS",
-    "CANDIDATE_STATUSES",
     "SCHEMA_VERSION",
     "SIDECAR_DIR",
     "SIDECAR_NAME",
-    "sidecar_path",
-    "schema_sql",
-    "EntityRecord",
     "BindingRecord",
-    "RelationshipRecord",
-    "CandidateRecord",
     "ByteAliasRecord",
+    "CandidateRecord",
+    "EntityRecord",
     "RelationStore",
+    "RelationshipRecord",
+    "schema_sql",
+    "sidecar_path",
 ]
 
 
@@ -300,7 +300,7 @@ class RelationStore:
             self._conn.close()
             self._conn = None
 
-    def __enter__(self) -> "RelationStore":
+    def __enter__(self) -> RelationStore:
         return self
 
     def __exit__(self, *_exc) -> None:
