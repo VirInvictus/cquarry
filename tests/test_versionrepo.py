@@ -134,7 +134,9 @@ class TestAcquisition(_RepoCase):
             {derived["version_id"], master["version_id"]},
         )
         by_id = {m["version_id"]: m for m in history}
-        self.assertEqual(by_id[derived["version_id"]]["predecessor"], master["version_id"])
+        self.assertEqual(
+            by_id[derived["version_id"]]["predecessor"], master["version_id"]
+        )
 
     def test_predecessor_never_crosses_books(self):
         master = self.repo.acquire(

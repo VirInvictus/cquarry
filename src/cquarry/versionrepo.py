@@ -183,6 +183,13 @@ class VersionRepo:
         return self.root / "objects" / digest[:2] / digest
 
     def _version_path(self, version_id: str) -> Path:
+        import re
+
+        if not re.fullmatch(r"[0-9a-f]{32}", version_id or ""):
+            raise VersionRepoError(
+                f"{version_id!r} is not a version id (32 lowercase hex "
+                "characters); ids are minted by acquire(), never guessed"
+            )
         return self.root / "versions" / f"{version_id}.json"
 
     def _read_manifest(self, version_id: str) -> dict[str, Any]:
@@ -311,7 +318,7 @@ class VersionRepo:
             ) from e
         digest = hasher.hexdigest()
         try:
-            stored_size = self._write_staged_object(source, digest)
+            self._write_staged_object(source, digest)
         except VersionRepoError:
             raise
         except OSError as e:
@@ -337,7 +344,7 @@ class VersionRepo:
                     "format": fmt,
                     "algorithm": "sha256",
                     "digest": digest,
-                    "size": stored_size if stored_size != size else size,
+                    "size": size,
                     "storage_ref": f"objects/{digest[:2]}/{digest}",
                     "provenance": provenance,
                 }
