@@ -1,5 +1,15 @@
 ## v3.8.0 (2026-12-27): Warm-cache book reads, one-pass ledger imports and shared internal helpers
 
+## v3.9.0 (2026-12-28): Verify the preservation ledger in one structured pass
+
+#364 (Option A, the issue's own recommendation: it strictly contains Option B, since `verify` without `db` is exactly the offline shape): `PreservationStore.verify(*, library_uuid, db=None)` makes the ledger auditable in one structured pass instead of first-error raising.
+
+- **Code-keyed findings.** A frozen `LedgerFinding(code, line, event_id, detail)` per problem, collected all in one pass: `LEDGER-TORN`, `LEDGER-SCHEMA` (construction-time validation as the import-time gate, reason in the detail), `LEDGER-DUPLICATE-EVENT`, `LEDGER-IDEMPOTENCY-REUSE`, `LEDGER-MISSING-PREDECESSOR`, `LEDGER-PREDECESSOR-CYCLE` (once per cycle), `LEDGER-SUPERSEDE-SELF`, `LEDGER-SUPERSEDE-DANGLING`, plus fixity codes `FIXITY-UNSAFE-REF`/`FIXITY-MISSING`/`FIXITY-MISMATCH`. `LEDGER-FOREIGN` (another library sharing the file) is informational and never breaks validity; a line with no library uuid falls through to the schema check, which owns that rejection. Consumers branch on codes, never prose.
+- **Optional read-only fixity.** With a live `CalibreDB` given, every verified-provenance object's current bytes hash against its receipt digest through a safe relpath under the library root; nothing in the ledger or database is modified, and `fixity_checked` records whether the check ran.
+- **Result shape.** `LedgerVerification(path, library_uuid, valid, receipt_count, chain_digest, findings, fixity_checked)` with `.to_dict()`; `valid` means no defect-class findings, and `chain_digest` matches `chain_digest()` byte for byte on a clean ledger.
+- **Tests:** suite grew from 1805 to 1811: the clean ledger, the seven-defect single pass, the foreign-informational line, the predecessor cycle reported once, supersede-self, the fixity match/missing/mismatch triad over a fake db root, and the dict round trip.
+
+
 Hygiene and performance across the read and preservation surfaces, from the post-release audit wave (#365, #366, #367). Zero contract changes: every pinned digest byte-for-byte identical, all public exports unchanged.
 
 - **Warm-cache book reads (#365).** Once `get_all_books()` has hydrated the library, `get_book()` answers from a lazily built id index with zero SQLite queries and a two-level defensive copy (mutating a returned row's lists or dict payloads can no longer reach the cache), `get_book_by_uuid()` rides the same path with zero extra queries, and `export_annotations_markdown()` resolves titles from the warm cache instead of re-querying. The cold single-book path is untouched: one book on a cold handle still never hydrates the library. `refresh()` drops the index with the rest of the caches.
