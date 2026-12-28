@@ -55,6 +55,29 @@ def _annotation_scope(
     return conditions, params
 
 
+def _missing_annotation_schema(
+    exc: sqlite3.OperationalError,
+    conn: sqlite3.Connection,
+    sql: str,
+    params: list[Any],
+) -> bool:
+    if not _is_schema_error(exc):
+        return False
+    message = str(exc).lower()
+    if not message.startswith("no such column:"):
+        return message.startswith("no such table:")
+
+    # An unknown FTS5 field and a missing SQL column can produce identical
+    # errors. EXPLAIN resolves the SQL columns without evaluating MATCH.
+    try:
+        conn.execute("EXPLAIN " + sql, params)
+    except sqlite3.OperationalError as probe:
+        if _is_schema_error(probe) and str(probe) == str(exc):
+            return True
+        raise
+    return False
+
+
 def _annotation_match_filter(
     table: str,
     query: str,
@@ -1264,9 +1287,9 @@ class _AnnotationsMixin:
         try:
             rows = self.conn.execute(sql, params).fetchall()
         except sqlite3.OperationalError as e:
-            if not _is_schema_error(e):
-                return []  # schema predates the FTS tables
-            raise
+            if not _missing_annotation_schema(e, self.conn, sql, params):
+                raise
+            return []
         results = [dict(row) for row in rows]
         if include_snippets:
             for row in results:
@@ -1313,9 +1336,9 @@ class _AnnotationsMixin:
         try:
             return self.conn.execute(sql, params).fetchone()[0]
         except sqlite3.OperationalError as e:
-            if not _is_schema_error(e):
-                return 0
-            raise
+            if not _missing_annotation_schema(e, self.conn, sql, params):
+                raise
+            return 0
 
     def get_annotations_decoded(
         self, book_id: int | None = None
