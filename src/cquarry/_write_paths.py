@@ -1132,25 +1132,13 @@ class _PathsMixin:
             )
         ):
             raise ValueError(f"Repair the path for book {book_id} in a separate batch")
-        # A PENDING format swap is the one pre-commit shape a rename
-        # relayout must not share a batch with (#383): the swap's
-        # journal records its target path, and whichever order the
-        # crash lands in, one record's paths describe a location the
-        # other moved. Queued relayouts chain deliberately (the
-        # physical_rel walk and _retarget_repaired_covers exist for
-        # exactly that), and deferred book_fs_op work rides its own
-        # journal records -- both stay legal; the unjournaled swap is
-        # the conflict. Repair runs additionally refuse queued
-        # relayouts above (#354), because a repair must see the layout
-        # it repairs.
-        if any(
-            type(change).__name__ == "_FormatSwap" and change.book_id == book_id
-            for change in self._pending_file_changes
-        ):
-            raise ValueError(
-                f"Move the format work for book {book_id} to a separate "
-                "batch from the relayout"
-            )
+        # A pending format swap and a rename relayout compose (#383):
+        # the swap installs PRE-commit (its journal restore path is
+        # valid then), the relayout runs POST-commit, and a crash in
+        # either window classifies held instead of losing bytes. v3.13.2
+        # briefly refused the combination; that broke the engine's own
+        # add-format-then-rename flow (find_duplicates' merge) and is
+        # reverted here with this note as the record.
         if old_rel and repair:
             try:
                 _book_directory(os.path.dirname(self.db_path), old_rel)

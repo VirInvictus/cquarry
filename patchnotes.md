@@ -1,3 +1,17 @@
+## v3.13.3 (2026-12-29): Revert the v3.13.2 same-batch relayout refusal (#383)
+
+v3.13.2's #383 work added a refusal for a pending format swap sharing
+a batch with a rename relayout. The audited shape was wrong: a swap
+installs PRE-commit (its journal restore path is valid then), a
+relayout runs POST-commit, and a crash in either window classifies
+held instead of losing bytes -- and refusing the combination broke
+the engine's own add-format-then-rename flow (find_duplicates'
+merge, caught by that plugin's CI against the new release). The
+refusal is reverted; this note is the record. Every other v3.13.2
+fix is unchanged.
+
+Suite: 1974 tests + 454 subtests.
+
 ## v3.13.2 (2026-12-29): The write-recovery containment and ordering fixes (#382-#383)
 
 Ten data-loss-class defect fixes in the crash-durable recovery layer,
