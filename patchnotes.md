@@ -71,7 +71,7 @@ metadata.db and never replaces Calibre's schema:
   Byte aliases record exact SHA-256 identity apart from semantic
   equivalence. Similarity is never merging authority.
 
-Suite: 1841 tests (17 new: refusals, the candidate flow, rollback,
+Suite: 1824 tests (17 new: refusals, the candidate flow, rollback,
 read-only discipline, digest stability).
 
 ## v3.9.0 (2026-12-28): Verify the preservation ledger in one structured pass
