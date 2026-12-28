@@ -13,7 +13,7 @@ import sqlite3
 from collections.abc import Iterable
 from typing import Any
 
-from cquarry._db_hydration import _is_schema_error
+from cquarry._db_hydration import _is_schema_error, _require_book_id
 from cquarry._db_snapshot import _open_ro_with_snapshot
 from cquarry.annotations import (
     _COLLECTION_TYPE,
@@ -383,11 +383,12 @@ class _AnnotationsMixin:
         Returns ``{colname: [(item_id, display_name), ...]}`` omitting fields
         with no noted entities. Empty dict when the book or notes DB is absent.
         """
+        _require_book_id(book_id)
         conn = self._notes_connect()
         if conn is None:
             return {}
         exists = self.conn.execute(
-            "SELECT 1 FROM books WHERE id = ?", (int(book_id),)
+            "SELECT 1 FROM books WHERE id = ?", (book_id,)
         ).fetchone()
         if exists is None:
             return {}
@@ -437,7 +438,7 @@ class _AnnotationsMixin:
             if not ids_with_notes:
                 continue
             try:
-                rows = self.conn.execute(sql, (int(book_id),)).fetchall()
+                rows = self.conn.execute(sql, (book_id,)).fetchall()
             except sqlite3.OperationalError as exc:
                 if not _is_schema_error(exc):
                     raise
@@ -470,7 +471,7 @@ class _AnnotationsMixin:
                     f"SELECT c.id, c.value FROM books_custom_column_{cid}_link l "
                     f"JOIN custom_column_{cid} c ON c.id = l.value "
                     f"WHERE l.book = ? ORDER BY c.value",
-                    (int(book_id),),
+                    (book_id,),
                 ).fetchall()
             except sqlite3.OperationalError as exc:
                 if not _is_schema_error(exc):
