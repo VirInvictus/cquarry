@@ -300,7 +300,7 @@ class RelationStore:
             self._conn.close()
             self._conn = None
 
-    def __enter__(self) -> "RelationStore":  # noqa: PYI034 (runtime is self)
+    def __enter__(self) -> RelationStore:  # noqa: PYI034 (runtime is self)
         return self
 
     def __exit__(self, *_exc) -> None:
