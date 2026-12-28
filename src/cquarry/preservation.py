@@ -44,10 +44,13 @@ import os
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from cquarry.db import CalibreDB
 
 from cquarry._internal import canonical_json
-from cquarry.helpers import is_safe_book_path
+from cquarry.helpers import is_safe_book_path, safe_data_relpath
 
 SCHEMA_VERSION = 1
 
@@ -516,6 +519,60 @@ class LedgerCoverage:
         }
 
 
+# --- structured ledger verification (#364, Option A) -------------------------------
+
+# Stable diagnostic codes. LEDGER-FOREIGN is informational (another
+# library shares the file); every other code marks a defect and makes
+# verify() report valid=False.
+_INFORMATIONAL_CODES = ("LEDGER-FOREIGN",)
+
+
+@dataclass(frozen=True)
+class LedgerFinding:
+    """One diagnostic from a single verification pass: a stable code,
+    where it happened (line number and event id when known), and the
+    reason. Codes, never prose, are the contract consumers branch on."""
+
+    code: str
+    line: int | None
+    event_id: str | None
+    detail: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "code": self.code,
+            "line": self.line,
+            "event_id": self.event_id,
+            "detail": self.detail,
+        }
+
+
+@dataclass(frozen=True)
+class LedgerVerification:
+    """The whole pass's result: valid means no defect-class findings
+    (LEDGER-FOREIGN notes do not count), and ``fixity_checked`` says
+    whether a live library was consulted for byte identity."""
+
+    path: str
+    library_uuid: str
+    valid: bool
+    receipt_count: int
+    chain_digest: str
+    findings: tuple[LedgerFinding, ...]
+    fixity_checked: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "path": self.path,
+            "library_uuid": self.library_uuid,
+            "valid": self.valid,
+            "receipt_count": self.receipt_count,
+            "chain_digest": self.chain_digest,
+            "findings": [f.to_dict() for f in self.findings],
+            "fixity_checked": self.fixity_checked,
+        }
+
+
 class PreservationStore:
     """An append-only JSONL ledger of receipts (#304).
 
@@ -682,6 +739,261 @@ class PreservationStore:
         for payload in coverage.receipts:
             rolling.update(_canonical(payload).encode("utf-8"))
         return rolling.hexdigest()
+
+    def verify(
+        self,
+        *,
+        library_uuid: str,
+        db: CalibreDB | None = None,
+    ) -> LedgerVerification:
+        """One structured pass over the ledger (#364, Option A): every
+        torn line, schema rejection, duplicate id, reused idempotency
+        key, missing predecessor, predecessor cycle, and supersede
+        violation collected as code-keyed findings without stopping at
+        the first problem. With ``db`` given, each installed object's
+        current bytes are hashed against the receipt digest (read-only
+        fixity; the ledger and the database are never modified). The
+        ``db`` annotation is quoted, so no import cycle exists at
+        runtime."""
+        findings: list[LedgerFinding] = []
+        receipts: list[dict[str, Any]] = []
+        foreign = 0
+        receipt_count = 0
+        rolling = hashlib.sha256()
+        seen_events: set[str] = set()
+        idempotency: dict[str, str] = {}
+        by_id: dict[str, tuple[str, ...]] = {}
+        try:
+            with open(self.path, "rb") as stream:
+                for number, line_bytes in enumerate(stream, 1):
+                    try:
+                        line = line_bytes.decode("utf-8")
+                    except UnicodeDecodeError:
+                        findings.append(
+                            LedgerFinding(
+                                "LEDGER-TORN", number, None, "undecodable bytes"
+                            )
+                        )
+                        continue
+                    raw = line.strip()
+                    if not raw:
+                        continue
+                    try:
+                        payload = json.loads(raw, parse_constant=_reject_json_constant)
+                    except ValueError:
+                        findings.append(
+                            LedgerFinding(
+                                "LEDGER-TORN", number, None, "unparsable JSON"
+                            )
+                        )
+                        continue
+                    if not isinstance(payload, dict):
+                        findings.append(
+                            LedgerFinding(
+                                "LEDGER-TORN", number, None, "line is not an object"
+                            )
+                        )
+                        continue
+                    line_lib = payload.get("library_uuid")
+                    if (
+                        isinstance(line_lib, str)
+                        and line_lib.strip()
+                        and line_lib != library_uuid
+                    ):
+                        # A different library's line: informational here,
+                        # and excluded from the digest. A line with NO
+                        # library uuid falls through to the schema check,
+                        # which owns that rejection.
+                        foreign += 1
+                        findings.append(
+                            LedgerFinding(
+                                "LEDGER-FOREIGN",
+                                number,
+                                payload.get("event_id")
+                                if isinstance(payload.get("event_id"), str)
+                                else None,
+                                "another library's line; excluded from the digest",
+                            )
+                        )
+                        continue
+                    reason = _validated_payload(payload)
+                    if isinstance(reason, str):
+                        findings.append(
+                            LedgerFinding(
+                                "LEDGER-SCHEMA",
+                                number,
+                                payload.get("event_id")
+                                if isinstance(payload.get("event_id"), str)
+                                else None,
+                                reason,
+                            )
+                        )
+                        continue
+                    event_id = payload["event_id"]
+                    if event_id in seen_events:
+                        findings.append(
+                            LedgerFinding(
+                                "LEDGER-DUPLICATE-EVENT",
+                                number,
+                                event_id,
+                                "the same event id appears twice",
+                            )
+                        )
+                        continue
+                    seen_events.add(event_id)
+                    key = payload["idempotency_key"]
+                    if key in idempotency:
+                        findings.append(
+                            LedgerFinding(
+                                "LEDGER-IDEMPOTENCY-REUSE",
+                                number,
+                                event_id,
+                                f"idempotency key first used on {idempotency[key]}",
+                            )
+                        )
+                    else:
+                        idempotency[key] = event_id
+                    receipts.append(payload)
+                    by_id[event_id] = tuple(
+                        p
+                        for p in payload.get("predecessors", [])
+                        if isinstance(p, str) and p.strip()
+                    )
+                    rolling.update(_canonical(payload).encode("utf-8"))
+                    receipt_count += 1
+        except FileNotFoundError:
+            pass
+        digest = rolling.hexdigest()
+
+        # Graph checks over this library's receipts (in-memory; the file
+        # was read once).
+        for payload in receipts:
+            event_id = payload["event_id"]
+            for pred in payload.get("predecessors", []):
+                if pred not in seen_events:
+                    findings.append(
+                        LedgerFinding(
+                            "LEDGER-MISSING-PREDECESSOR",
+                            None,
+                            event_id,
+                            f"predecessor {pred!r} names no earlier event in this library",
+                        )
+                    )
+            superseded = payload.get("superseded_by")
+            if superseded is not None:
+                if superseded == event_id:
+                    findings.append(
+                        LedgerFinding(
+                            "LEDGER-SUPERSEDE-SELF",
+                            None,
+                            event_id,
+                            "a receipt cannot supersede itself",
+                        )
+                    )
+                elif superseded not in seen_events:
+                    findings.append(
+                        LedgerFinding(
+                            "LEDGER-SUPERSEDE-DANGLING",
+                            None,
+                            event_id,
+                            f"superseded_by {superseded!r} names no event in this library",
+                        )
+                    )
+
+        # Predecessor cycles: iterative DFS with a settled set; a cycle
+        # is reported once, at its entry point.
+        settled: set[str] = set()
+        for payload in receipts:
+            start = payload["event_id"]
+            if start in settled:
+                continue
+            trail: list[str] = []
+            position: dict[str, int] = {}
+            current: str | None = start
+            while (
+                current is not None
+                and current in seen_events
+                and current not in settled
+                and current not in position
+            ):
+                position[current] = len(trail)
+                trail.append(current)
+                preds = [p for p in by_id.get(current, ()) if p in seen_events]
+                current = preds[0] if preds else None
+            if current is not None and current in position:
+                cycle = trail[position[current] :]
+                findings.append(
+                    LedgerFinding(
+                        "LEDGER-PREDECESSOR-CYCLE",
+                        None,
+                        cycle[0],
+                        " -> ".join([*cycle, cycle[0]]),
+                    )
+                )
+            settled.update(trail)
+
+        # Optional live-library fixity: hash the current bytes of each
+        # verified-provenance object against the receipt digest.
+        fixity_checked = False
+        if db is not None:
+            fixity_checked = True
+            library_root = os.path.dirname(os.path.abspath(db.db_path))
+            for payload in receipts:
+                for obj in payload.get("objects", []):
+                    digest_value = obj.get("digest")
+                    storage_ref = obj.get("storage_ref")
+                    if (
+                        obj.get("provenance") != "verified"
+                        or not digest_value
+                        or not storage_ref
+                    ):
+                        continue
+                    parts = safe_data_relpath(storage_ref)
+                    if parts is None:
+                        findings.append(
+                            LedgerFinding(
+                                "FIXITY-UNSAFE-REF",
+                                None,
+                                payload["event_id"],
+                                f"storage_ref {storage_ref!r} is not a safe library path",
+                            )
+                        )
+                        continue
+                    current_path = os.path.join(library_root, *parts)
+                    if not os.path.isfile(current_path):
+                        findings.append(
+                            LedgerFinding(
+                                "FIXITY-MISSING",
+                                None,
+                                payload["event_id"],
+                                f"{obj.get('object_id')}: the stored bytes are gone",
+                            )
+                        )
+                        continue
+                    hasher = hashlib.sha256()
+                    with open(current_path, "rb") as file_stream:
+                        for chunk in iter(lambda: file_stream.read(1 << 20), b""):
+                            hasher.update(chunk)
+                    if hasher.hexdigest() != digest_value:
+                        findings.append(
+                            LedgerFinding(
+                                "FIXITY-MISMATCH",
+                                None,
+                                payload["event_id"],
+                                f"{obj.get('object_id')}: current bytes differ from the receipt digest",
+                            )
+                        )
+
+        defects = [f for f in findings if f.code not in _INFORMATIONAL_CODES]
+        return LedgerVerification(
+            path=str(self.path),
+            library_uuid=library_uuid,
+            valid=not defects,
+            receipt_count=receipt_count,
+            chain_digest=digest,
+            findings=tuple(findings),
+            fixity_checked=fixity_checked,
+        )
 
     def export_events(self, *, library_uuid: str) -> str:
         """Canonical JSONL for one library's receipts, for interchange.

@@ -695,3 +695,134 @@ class TestImportEventsSinglePass(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestLedgerVerification(unittest.TestCase):
+    """#364 Option A: verify() collects every defect in one pass with
+    stable codes, and optional fixity consults the live library
+    read-only."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self.path = os.path.join(self.root, "ledger.jsonl")
+        self.store = PreservationStore(self.path)
+
+    def _append_raw(self, raw: str) -> None:
+        with open(self.path, "a", encoding="utf-8") as stream:
+            stream.write(raw + "\n")
+
+    def _append(self, receipt, **override):
+        payload = receipt.to_payload()
+        payload.update(override)
+        self._append_raw(json.dumps(payload))
+
+    def test_clean_ledger_verifies_with_matching_chain_digest(self):
+        first = _receipt(event_id="e1", idempotency_key="k1")
+        second = _receipt(event_id="e2", idempotency_key="k2", predecessors=["e1"])
+        self._append(first)
+        self._append(second)
+        result = self.store.verify(library_uuid=LIB)
+        self.assertTrue(result.valid)
+        self.assertEqual(result.receipt_count, 2)
+        self.assertEqual(result.chain_digest, self.store.chain_digest(library_uuid=LIB))
+        self.assertFalse(result.fixity_checked)
+        self.assertEqual([f.code for f in result.findings], [])
+
+    def test_every_defect_is_collected_in_one_pass(self):
+        self._append_raw("{not json\n")
+        good = _receipt(event_id="e1", idempotency_key="k1")
+        self._append(good)
+        self._append(good, event_id="e1", idempotency_key="k1")  # duplicate id
+        self._append(_receipt(event_id="e3", idempotency_key="k1"))  # key reuse
+        self._append(
+            _receipt(event_id="e4", idempotency_key="k4", predecessors=["ghost"])
+        )
+        self._append(
+            _receipt(event_id="e5", idempotency_key="k5", superseded_by="ghost")
+        )
+        self._append_raw('{"schema_version": 1}\n')
+        result = self.store.verify(library_uuid=LIB)
+        self.assertFalse(result.valid)
+        codes = [f.code for f in result.findings]
+        self.assertIn("LEDGER-TORN", codes)
+        self.assertIn("LEDGER-DUPLICATE-EVENT", codes)
+        self.assertIn("LEDGER-IDEMPOTENCY-REUSE", codes)
+        self.assertIn("LEDGER-MISSING-PREDECESSOR", codes)
+        self.assertIn("LEDGER-SUPERSEDE-DANGLING", codes)
+        self.assertIn("LEDGER-SCHEMA", codes)
+        self.assertEqual(
+            len([f for f in result.findings if f.code == "LEDGER-SCHEMA"]), 1
+        )
+
+    def test_foreign_lines_are_informational_only(self):
+        self._append(_receipt(event_id="e1", idempotency_key="k1"))
+        self._append(
+            _receipt(event_id="f1", idempotency_key="kf1", library_uuid="other")
+        )
+        result = self.store.verify(library_uuid=LIB)
+        self.assertTrue(result.valid)
+        self.assertEqual(result.receipt_count, 1)
+        self.assertEqual([f.code for f in result.findings], ["LEDGER-FOREIGN"])
+
+    def test_predecessor_cycle_is_reported_once(self):
+        self._append(_receipt(event_id="e1", idempotency_key="k1", predecessors=["e2"]))
+        self._append(_receipt(event_id="e2", idempotency_key="k2", predecessors=["e1"]))
+        result = self.store.verify(library_uuid=LIB)
+        self.assertFalse(result.valid)
+        cycles = [f for f in result.findings if f.code == "LEDGER-PREDECESSOR-CYCLE"]
+        self.assertEqual(len(cycles), 1)
+
+    def test_supersede_self_is_refused_as_a_finding(self):
+        self._append(_receipt(event_id="e1", idempotency_key="k1", superseded_by="e1"))
+        result = self.store.verify(library_uuid=LIB)
+        codes = [f.code for f in result.findings]
+        self.assertIn("LEDGER-SUPERSEDE-SELF", codes)
+        self.assertFalse(result.valid)
+
+    def test_fixity_reports_missing_and_matching_bytes(self):
+        from cquarry.preservation import EventObject
+
+        stored = os.path.join(self.root, "book.epub")
+        digest = hashlib.sha256(b"cover to bytes").hexdigest()
+        with open(stored, "wb") as handle:
+            handle.write(b"cover to bytes")
+        relpath = os.path.relpath(stored, self.root)
+        receipt = _receipt(
+            event_id="e1",
+            idempotency_key="k1",
+            objects=[
+                EventObject(
+                    object_id="fmt-EPUB-record-uuid-1",
+                    digest=digest,
+                    size=14,
+                    storage_ref=relpath,
+                    provenance="verified",
+                )
+            ],
+        )
+        self._append(receipt)
+        # No db: no fixity claim.
+        result = self.store.verify(library_uuid=LIB)
+        self.assertFalse(result.fixity_checked)
+
+        # With a db whose library root holds the bytes: no fixity finding.
+        class _FakeDB:
+            db_path = os.path.join(self.root, "metadata.db")
+
+        result = self.store.verify(library_uuid=LIB, db=_FakeDB())
+        self.assertTrue(result.fixity_checked)
+        self.assertNotIn("FIXITY-MISMATCH", [f.code for f in result.findings])
+        self.assertNotIn("FIXITY-MISSING", [f.code for f in result.findings])
+        # Now mutate the bytes: a mismatch finding, ledger untouched.
+        with open(stored, "ab") as handle:
+            handle.write(b"tampered")
+        result = self.store.verify(library_uuid=LIB, db=_FakeDB())
+        self.assertIn("FIXITY-MISMATCH", [f.code for f in result.findings])
+        self.assertEqual(result.receipt_count, 1)
+
+    def test_to_dict_round_trip(self):
+        self._append(_receipt(event_id="e1", idempotency_key="k1"))
+        payload = self.store.verify(library_uuid=LIB).to_dict()
+        self.assertEqual(payload["valid"], True)
+        self.assertEqual(payload["receipt_count"], 1)
+        self.assertIsInstance(payload["findings"], list)
