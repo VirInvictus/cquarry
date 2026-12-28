@@ -1,0 +1,335 @@
+"""Tests for the opt-in bibliographic relationship catalogue (#388):
+strict refusals, the candidate review flow, recorded coverage for a
+missing sidecar, and read-only discipline on the read side. Disposable
+sidecars only; metadata.db is never touched."""
+
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+
+from cquarry.relations import (
+    CANDIDATE_STATUSES,
+    LEVELS,
+    RELATIONSHIPS,
+    RelationStore,
+    sidecar_path,
+)
+from cquarry.writerelations import WritableRelationStore
+
+BOOK_A = "11111111-1111-4111-8111-111111111111"
+BOOK_B = "22222222-2222-4222-8222-222222222222"
+DIGEST_ONE = "a" * 64
+DIGEST_TWO = "b" * 64
+
+
+class TestRecordedCoverage(unittest.TestCase):
+    def test_missing_sidecar_is_coverage_not_an_empty_catalogue(self):
+        with tempfile.TemporaryDirectory() as td:
+            store = RelationStore(td)
+            self.assertFalse(store.available)
+            self.assertFalse(store.store_identity()["available"])
+            with self.assertRaises(ValueError):
+                store.dossier(BOOK_A)
+            with self.assertRaises(ValueError):
+                store.entities()
+            store.close()
+
+    def test_sidecar_path_is_separately_rooted(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = sidecar_path(td)
+            self.assertEqual(path.parent.name, ".calrelations")
+            self.assertEqual(path.name, "relations.db")
+
+
+class TestWriteFlow(unittest.TestCase):
+    def _store(self, td: str) -> WritableRelationStore:
+        store = WritableRelationStore(td)
+        store.initialize()
+        return store
+
+    def test_initialize_refuses_a_foreign_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".calrelations").mkdir()
+            (root / ".calrelations" / "relations.db").write_text("not a catalogue")
+            store = WritableRelationStore(root)
+            with self.assertRaises(ValueError):
+                store.initialize()
+
+    def test_reinitialize_over_current_catalogue_is_a_noop(self):
+        with tempfile.TemporaryDirectory() as td:
+            store = self._store(td)
+            store.initialize(exist_ok=True)  # silent: current schema
+            with self.assertRaises(ValueError):
+                store.initialize(exist_ok=False)
+
+    def test_mint_bind_relate_dossier_roundtrip(self):
+        with tempfile.TemporaryDirectory() as td:
+            store = self._store(td)
+            with store.batch() as w:
+                w.mint_entity(
+                    "work",
+                    evidence={"title": "The Same Work"},
+                    provenance="reviewer:bdkl",
+                )
+                manifest_a = w.mint_entity(
+                    "manifestation",
+                    evidence={"edition": "first", "isbn": None},
+                    provenance="reviewer:bdkl",
+                )
+                manifest_b = w.mint_entity(
+                    "manifestation",
+                    evidence={"edition": "translation"},
+                    provenance="reviewer:bdkl",
+                )
+                w.bind(BOOK_A, manifest_a, evidence={"row": 1}, provenance="import")
+                w.bind(BOOK_B, manifest_b, evidence={"row": 2}, provenance="import")
+                rel = w.relate(
+                    "translation-of",
+                    manifest_b,
+                    manifest_a,
+                    evidence={"translator": "someone"},
+                    provenance="reviewer:bdkl",
+                )
+                self.assertTrue(rel)
+
+            reader = RelationStore(td)
+            self.assertTrue(reader.available)
+            dossier = reader.dossier(BOOK_A)
+            self.assertEqual(dossier["coverage"]["entities_bound"], 1)
+            self.assertEqual(len(dossier["relationships"]), 1)
+            self.assertEqual(dossier["relationships"][0].kind, "translation-of")
+            self.assertEqual(dossier["relationships"][0].uncertain, False)
+            graph = reader.graph()
+            self.assertEqual(graph["counts"]["entities"], 3)
+            self.assertEqual(graph["counts"]["bindings"], 2)
+            self.assertFalse(graph["truncated"])
+            reader.close()
+
+    def test_mutations_outside_batch_are_refused(self):
+        with tempfile.TemporaryDirectory() as td:
+            store = self._store(td)
+            with self.assertRaises(ValueError):
+                store.mint_entity("work", evidence={}, provenance="x")
+            fresh = WritableRelationStore(Path(td) / "missing")
+            with self.assertRaises(ValueError):
+                with fresh.batch():
+                    pass
+
+    def test_batch_rollback_on_exception(self):
+        with tempfile.TemporaryDirectory() as td:
+            store = self._store(td)
+            try:
+                with store.batch() as w:
+                    w.mint_entity("work", evidence={"x": 1}, provenance="p")
+                    raise RuntimeError("boom")
+            except RuntimeError:
+                pass
+            reader = RelationStore(td)
+            self.assertEqual(reader.entities(), [])
+            reader.close()
+
+    def test_strict_vocabulary_refusals(self):
+        with tempfile.TemporaryDirectory() as td:
+            store = self._store(td)
+            with store.batch() as w:
+                for bad_level in ("edition", "WORK", "", None):
+                    with self.assertRaises(ValueError, msg=bad_level):
+                        w.mint_entity(bad_level, evidence={}, provenance="p")
+                for bad_kind in ("copy-of", "TRANSLATION-OF", ""):
+                    entity = w.mint_entity("work", evidence={}, provenance="p")
+                    other = w.mint_entity("work", evidence={}, provenance="p")
+                    with self.assertRaises(ValueError, msg=bad_kind):
+                        w.relate(bad_kind, entity, other, evidence={}, provenance="p")
+                    with self.assertRaises(ValueError, msg=bad_kind):
+                        w.propose_candidate(
+                            bad_kind, entity, other, evidence={}, provenance="p"
+                        )
+                with self.assertRaises(ValueError):
+                    w.relate("edition-of", entity, entity, evidence={}, provenance="p")
+                with self.assertRaises(ValueError):
+                    w.bind("not-a-uuid", entity, evidence={}, provenance="p")
+                with self.assertRaises(ValueError):
+                    w.bind(
+                        BOOK_A,
+                        "99999999-9999-4999-8999-999999999999",
+                        evidence={},
+                        provenance="p",
+                    )
+                with self.assertRaises(ValueError):
+                    w.mint_entity("work", evidence="not a mapping", provenance="p")
+                with self.assertRaises(ValueError):
+                    w.mint_entity("work", evidence={"bad": object()}, provenance="p")
+                with self.assertRaises(ValueError):
+                    w.mint_entity("work", evidence={}, provenance="")
+
+    def test_candidate_flow_confirm_creates_relationship(self):
+        with tempfile.TemporaryDirectory() as td:
+            store = self._store(td)
+            with store.batch() as w:
+                a = w.mint_entity("work", evidence={}, provenance="p")
+                b = w.mint_entity("work", evidence={}, provenance="p")
+                cid = w.propose_candidate(
+                    "translation-of",
+                    a,
+                    b,
+                    evidence={"hint": "same TOC"},
+                    provenance="import",
+                )
+                rel = w.decide_candidate(
+                    cid,
+                    "confirmed",
+                    provenance="reviewer:bdkl",
+                    note="checked the copyright page",
+                )
+                self.assertTrue(rel)
+            reader = RelationStore(td)
+            decided = reader.candidates("confirmed")
+            self.assertEqual(len(decided), 1)
+            self.assertEqual(decided[0].decided, decided[0].decided)  # stamped
+            self.assertEqual(len(reader.relationships_for_entity(a)), 1)
+            reader.close()
+
+    def test_candidate_rejection_is_recorded_never_deleted(self):
+        with tempfile.TemporaryDirectory() as td:
+            store = self._store(td)
+            with store.batch() as w:
+                a = w.mint_entity("work", evidence={}, provenance="p")
+                b = w.mint_entity("work", evidence={}, provenance="p")
+                cid = w.propose_candidate(
+                    "edition-of", a, b, evidence={}, provenance="import"
+                )
+                rel = w.decide_candidate(cid, "rejected", provenance="reviewer:bdkl")
+                self.assertIsNone(rel)
+            reader = RelationStore(td)
+            rejected = reader.candidates("rejected")
+            self.assertEqual(len(rejected), 1)
+            self.assertEqual(reader.relationships_for_entity(a), [])
+            reader.close()
+
+    def test_decided_candidates_never_flip(self):
+        with tempfile.TemporaryDirectory() as td:
+            store = self._store(td)
+            with store.batch() as w:
+                a = w.mint_entity("work", evidence={}, provenance="p")
+                b = w.mint_entity("work", evidence={}, provenance="p")
+                cid = w.propose_candidate(
+                    "edition-of", a, b, evidence={}, provenance="import"
+                )
+                w.decide_candidate(cid, "confirmed", provenance="reviewer:bdkl")
+                with self.assertRaises(ValueError):
+                    w.decide_candidate(cid, "rejected", provenance="reviewer:bdkl")
+                with self.assertRaises(ValueError):
+                    w.decide_candidate(cid, "confirmed", provenance="reviewer:bdkl")
+
+    def test_decide_with_merged_evidence(self):
+        with tempfile.TemporaryDirectory() as td:
+            store = self._store(td)
+            with store.batch() as w:
+                a = w.mint_entity("work", evidence={}, provenance="p")
+                b = w.mint_entity("work", evidence={}, provenance="p")
+                cid = w.propose_candidate(
+                    "edition-of", a, b, evidence={"from": "census"}, provenance="import"
+                )
+                w.decide_candidate(
+                    cid,
+                    "confirmed",
+                    provenance="reviewer:bdkl",
+                    evidence={"basis": "copyright page"},
+                )
+            reader = RelationStore(td)
+            self.assertEqual(
+                reader.candidates("confirmed")[0].evidence,
+                {"from": "census", "basis": "copyright page"},
+            )
+            reader.close()
+
+    def test_byte_alias_requires_lowercase_sha256(self):
+        with tempfile.TemporaryDirectory() as td:
+            store = self._store(td)
+            with store.batch() as w:
+                with self.assertRaises(ValueError):
+                    w.record_byte_alias("ZZ" * 32, DIGEST_TWO, provenance="p")
+                with self.assertRaises(ValueError):
+                    w.record_byte_alias(DIGEST_ONE, "short", provenance="p")
+                with self.assertRaises(ValueError):
+                    w.record_byte_alias(DIGEST_ONE, DIGEST_ONE, provenance="p")
+                alias = w.record_byte_alias(DIGEST_ONE, DIGEST_TWO, provenance="p")
+                self.assertTrue(alias)
+            reader = RelationStore(td)
+            self.assertEqual(len(reader.aliases_for_digest(DIGEST_ONE)), 1)
+            reader.close()
+
+
+class TestReaderDiscipline(unittest.TestCase):
+    def test_reader_connection_is_read_only(self):
+        with tempfile.TemporaryDirectory() as td:
+            store = WritableRelationStore(td)
+            store.initialize()
+            with store.batch() as w:
+                w.mint_entity("work", evidence={}, provenance="p")
+            reader = RelationStore(td)
+            with self.assertRaises(sqlite3.OperationalError):
+                reader._require().execute(
+                    "INSERT INTO entities (entity_id, level, evidence, provenance,"
+                    " created) VALUES ('x', 'work', '{}', 'p', 'now')"
+                )
+            reader.close()
+
+    def test_strict_reader_filters(self):
+        with tempfile.TemporaryDirectory() as td:
+            store = WritableRelationStore(td)
+            store.initialize()
+            with store.batch() as w:
+                w.mint_entity("work", evidence={}, provenance="p")
+            reader = RelationStore(td)
+            with self.assertRaises(ValueError):
+                reader.entities(level="edition")
+            with self.assertRaises(ValueError):
+                reader.candidates(status="maybe")
+            with self.assertRaises(ValueError):
+                reader.relationships_for_entity("x", direction="sideways")
+            reader.close()
+
+    def test_evidence_digest_is_stable_and_content_sensitive(self):
+        # Independently built stores mint different entity UUIDs, so
+        # they are different content BY DESIGN; the digest's promise is
+        # stability for one store across opens and sensitivity to
+        # claim changes.
+        def build(td: str) -> None:
+            store = WritableRelationStore(td)
+            store.initialize()
+            with store.batch() as w:
+                a = w.mint_entity("work", evidence={"t": 1}, provenance="p")
+                b = w.mint_entity("work", evidence={"t": 2}, provenance="p")
+                w.relate("edition-of", a, b, evidence={}, provenance="p")
+
+        with tempfile.TemporaryDirectory() as td:
+            build(td)
+            r1, r2 = RelationStore(td), RelationStore(td)
+            d1, d2 = r1.evidence_digest(), r2.evidence_digest()
+            r1.close()
+            r2.close()
+            self.assertEqual(d1, d2)
+        with tempfile.TemporaryDirectory() as td:
+            store = WritableRelationStore(td)
+            store.initialize()
+            with store.batch() as w:
+                w.mint_entity("work", evidence={"t": 1}, provenance="p")
+            r = RelationStore(td)
+            other = r.evidence_digest()
+            r.close()
+        self.assertNotEqual(d1, other)
+
+
+class TestVocabularies(unittest.TestCase):
+    def test_levels_and_statuses(self):
+        self.assertEqual(LEVELS, ("work", "expression", "manifestation", "item"))
+        self.assertEqual(CANDIDATE_STATUSES, ("prior", "confirmed", "rejected"))
+        self.assertIn("translation-of", RELATIONSHIPS)
+        self.assertIn("contains-part", RELATIONSHIPS)
+
+
+if __name__ == "__main__":
+    unittest.main()

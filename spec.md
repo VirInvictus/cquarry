@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 3.9.0
+**Version:** 3.10.0
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -819,6 +819,31 @@ digests give tamper evidence only (never authorship). Recording receipts from th
 write path is consumer work; the shipped synthetic vectors pin the schema (#304).
 
 Verification (#364, Option A): `PreservationStore.verify(*, library_uuid, db=None)` makes the ledger auditable in one structured pass -- code-keyed findings (`LEDGER-TORN`, `LEDGER-SCHEMA`, `LEDGER-DUPLICATE-EVENT`, `LEDGER-IDEMPOTENCY-REUSE`, `LEDGER-MISSING-PREDECESSOR`, `LEDGER-PREDECESSOR-CYCLE`, `LEDGER-SUPERSEDE-SELF`, `LEDGER-SUPERSEDE-DANGLING`, `FIXITY-UNSAFE-REF`, `FIXITY-MISSING`, `FIXITY-MISMATCH`, with `LEDGER-FOREIGN` informational), never first-error, reusing the construction-time validation as the import-time gate. With a live handle given, byte fixity is checked read-only against each verified object's receipt digest; nothing in the ledger or database is modified, and `valid` means no defect-class findings.
+
+### 3.21 The bibliographic relationship catalogue (`relations.py` + `writerelations.py`, cquarry ≥ 3.10)
+
+The opt-in identity layer (#388): a separately rooted SQLite sidecar
+(`.calrelations/relations.db`), never a Calibre table and never a
+metadata.db write. IFLA LRM-lite identities (work/expression/
+manifestation/item, locally minted UUIDs) bind to Calibre books by
+UUID; typed relationship edges (translation-of, edition-of, contains-
+part, scan-of, restoration-of, and more) carry evidence, provenance,
+uncertainty, and effective dates; candidates are UNREVIEWED pair
+proposals whose confirmation or rejection is a human decision, and a
+decided candidate never flips (corrections are new candidates). Exact-
+byte aliases (two SHA-256-equal representations) are recorded apart
+from semantic equivalence. The read side opens the sidecar strictly
+read-only and treats a missing or foreign-schema sidecar as recorded
+coverage (`RelationStore.available is False`), never an empty answer;
+`dossier(book_uuid)` answers with bindings, one-hop edges, and touching
+candidates plus coverage counts; `graph()` is a bounded deterministic
+projection; `evidence_digest()` digests the claim content without wall-
+clock fields. The write side (`writerelations.WritableRelationStore`) is
+its own opt-in module: `initialize()` refuses foreign files, `batch()`
+owns every transaction, and every verb validates vocabulary, UUID
+identity, evidence serializability, and provenance strictly. Similarity
+is never merging authority; the catalogue never normalizes taxonomy and
+never writes metadata.db. Surface wiring is consumer work.
 
 ## 4. Field location table
 
