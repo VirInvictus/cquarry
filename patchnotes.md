@@ -1,3 +1,26 @@
+## v3.12.0 (2026-12-28): The version repository (#389 engine)
+
+`cquarry.versionrepo`: the opt-in, separately rooted store for
+retained representations -- immutable masters, accepted reading
+copies, derived alternatives, held/rejected candidates. Objects are
+content-addressed by their own SHA-256; identical bytes deduplicate
+ONLY within one repository root and only after the stored bytes are
+re-read and verified (a manifest's word is never proof); the live
+library file is never hardlinked -- every acquisition copies bytes,
+and objects land read-only. Versions are immutable manifests: role
+moves append to an in-manifest `role_history` (`master` and
+`rejected` are terminal), predecessors never cross books, and #304
+receipt digests may witness a version. The read side reports a
+missing or foreign root as recorded coverage (`available is False`);
+storage failure and mid-copy source changes record nothing; an
+interrupted publish leaves an unreferenced object that `verify()`
+reports as a prune candidate, never a defect. `retention_plan()` is
+a dry run only -- this release never deletes -- and `restore()`
+writes digest-verified new files into an empty caller-named target;
+the library is never touched. Surface wiring (CalibreQuarry's CLI)
+is consumer work; an OCFL 1.1 adapter stays an explicit future
+evaluation.
+
 ## v3.11.0 (2026-12-28): Stable edition-bound citations (#392 foundation)
 
 `cquarry.citations`: the research-citation foundation over the #388
