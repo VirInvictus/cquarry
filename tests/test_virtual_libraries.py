@@ -324,3 +324,36 @@ class TestCombinedPlansAndScopes(unittest.TestCase):
             self.assertEqual(
                 analyze_membership(db, ["Alpha"], candidates=[]).universe, ()
             )
+
+
+class TestShadowedGroupedTerms386(unittest.TestCase):
+    """Issue #386: a real field shadows same-named grouped_search_terms
+    in the search engine, and the dependency graph must report the same
+    routing instead of a fabricated vl: edge."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        create_library(self.temp.name)
+        self.path = Path(self.temp.name) / "metadata.db"
+        with WritableCalibreDB(self.path) as writer:
+            self.book = writer.add_book("Archive Title", ["Author"], tags=["KeepMe"])
+            writer.set_preference("grouped_search_terms", {"title": ["vl"]})
+            writer.virtual_library_add("Archive", "tags:KeepMe")
+            writer.virtual_library_add("UseTitle", "title:Archive")
+
+    def test_shadowed_group_adds_no_dependency_edge(self):
+        with CalibreDB(self.path) as db:
+            statuses = {s.reference.name: s for s in inspect_definitions(db)}
+            self.assertEqual(statuses["UseTitle"].direct, ())
+            # The engine itself answers through the real title field, so
+            # the graph's claim and the engine's routing agree.
+            self.assertEqual(db.search("title:Archive"), {self.book})
+
+    def test_unshadowed_group_still_reports_the_edge(self):
+        with WritableCalibreDB(self.path) as writer:
+            writer.virtual_library_add("UseMixed", 'mixed:"Archive"')
+            writer.set_preference("grouped_search_terms", {"mixed": ["vl", "title"]})
+        with CalibreDB(self.path) as db:
+            statuses = {s.reference.name: s for s in inspect_definitions(db)}
+            self.assertEqual(statuses["UseMixed"].direct[0].name, "Archive")

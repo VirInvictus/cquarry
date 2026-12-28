@@ -5139,3 +5139,45 @@ class TestCatalogueNumericGuards(unittest.TestCase):
         with CalibreDB(path) as db:
             self.assertEqual(db.field(book, "#saga_index"), 8.0)
             self.assertEqual(db.get_book(book)["series_index"], 5.0)
+
+
+class TestOpfNullCustom384(unittest.TestCase):
+    """Issue #384: a sparse OPF's null custom-column slots must not wipe
+    the destination book's populated values."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.temp_dir, True)
+        lib = os.path.join(self.temp_dir, "lib")
+        os.makedirs(lib)
+        create_library(lib)
+        self.db_path = os.path.join(lib, "metadata.db")
+
+    def test_null_custom_slot_preserves_destination_value(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            donor = wdb.add_book("Donor", ["A"])
+            target = wdb.add_book("Target", ["B"])
+            wdb.create_custom_column("shelf", "Shelf", "text")
+            wdb.set_custom_column(target, "shelf", "Top")
+        with CalibreDB(self.db_path) as db:
+            # book_to_opf() emits every library custom column, with a
+            # null #value# for the donor's unset slot.
+            sparse = db.book_to_opf(donor)
+        self.assertIn("&quot;#value#&quot;: null", sparse)
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.set_metadata_from_opf(target, sparse)
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(db.field(target, "#shelf"), "Top")
+
+    def test_explicit_custom_value_still_applies(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            donor = wdb.add_book("Donor", ["A"])
+            target = wdb.add_book("Target", ["B"])
+            wdb.create_custom_column("shelf", "Shelf", "text")
+            wdb.set_custom_column(donor, "shelf", "Kept")
+        with CalibreDB(self.db_path) as db:
+            populated = db.book_to_opf(donor)
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.set_metadata_from_opf(target, populated)
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(db.field(target, "#shelf"), "Kept")

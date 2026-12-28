@@ -64,11 +64,14 @@ def create_library(
 ) -> str:
     """Create a Calibre v28 library, preserving any existing destination files."""
     destination = _directory(dest_dir)
+    # The symlink/junction refusal must precede mkdir(): a dangling
+    # symlink makes exists() False and mkdir() raise a raw
+    # FileExistsError instead of this ValueError (#384).
+    if destination.is_symlink() or destination.is_junction():
+        raise ValueError("Library destination cannot be a symlink or junction")
     was_present = destination.exists()
     destination.mkdir(parents=True, exist_ok=True)
     try:
-        if destination.is_symlink() or destination.is_junction():
-            raise ValueError("Library destination cannot be a symlink or junction")
         if not allow_nonempty and any(destination.iterdir()):
             raise ValueError(f"Library destination is not empty: {destination}")
         target = Path(_contained_path(os.fspath(destination), "metadata.db"))

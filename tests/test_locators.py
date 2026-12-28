@@ -515,6 +515,31 @@ class TestFromSnapshot(unittest.TestCase):
         # The bookmark keeps its own locator, with no borrowed quote.
         self.assertIsNone(by_cfi["epubcfi(/6/4!/4/4)"].quote)
 
+    def test_lone_surrogate_in_payload_raises_valueerror(self):
+        # The JSON escape keeps the surrogate through SQLite and the
+        # payload parse; the witness construction must surface it as the
+        # contract error, not a raw UnicodeEncodeError (#385).
+        with closing(sqlite3.connect(self.path)) as conn, conn:
+            conn.execute(
+                "INSERT INTO annotations (book, format, user_type, user,"
+                " timestamp, annot_id, annot_type, annot_data)"
+                " VALUES (?, 'EPUB', 'local', 'viewer', 1.0, 'surro',"
+                " 'highlight', ?)",
+                (
+                    self.book,
+                    (
+                        '{"type": "highlight", "highlighted_text": "\\ud800",'
+                        ' "start_cfi": "epubcfi(/6/4!/4/2:0)"}'
+                    ),
+                ),
+            )
+        with CalibreDB(self.path) as db:
+            snapshot = snapshot_reading_state(
+                db, self.book, "EPUB", include_payload=True
+            )
+            with self.assertRaises(ValueError):
+                locators_from_snapshot(db, snapshot)
+
 
 class TestLocators361Regressions(TestVerify):
     """Issue #361: full-parse anchors, strict construction, resolver
@@ -644,6 +669,31 @@ class TestLocators361Regressions(TestVerify):
                 (self.book,),
             )
         self.assertEqual(self._verify(locator).text_index, "stale")
+
+
+class TestLocators385Regressions(TestVerify):
+    """Issue #385: pre-extraction dirty state and payload text guards."""
+
+    def test_dirtied_without_books_text_reports_dirty(self):
+        # A newly added format sits in dirtied_formats before its first
+        # extraction; "absent" claimed the index described nothing rather
+        # than that it was about to (#385).
+        locator = self._locator()
+        self._sidecar_row(hashlib.sha1(self.data).hexdigest())
+        self.assertEqual(self._verify(locator).text_index, "aligned")
+        self._sidecar_sql("DELETE FROM books_text")
+        self._sidecar_sql(
+            f"INSERT INTO dirtied_formats (book, format) VALUES ({self.book}, 'EPUB')"
+        )
+        self.assertEqual(self._verify(locator).text_index, "dirty")
+
+    def test_dirtied_format_match_is_case_insensitive(self):
+        locator = self._locator()
+        self._sidecar_row(hashlib.sha1(self.data).hexdigest())
+        self._sidecar_sql(
+            f"INSERT INTO dirtied_formats (book, format) VALUES ({self.book}, 'epub')"
+        )
+        self.assertEqual(self._verify(locator).text_index, "dirty")
 
 
 if __name__ == "__main__":

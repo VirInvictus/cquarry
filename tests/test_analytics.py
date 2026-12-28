@@ -454,3 +454,27 @@ class TestGenreDistributionHierarchySurvivors(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestVlOverlapArityGuard386(unittest.TestCase):
+    """Issue #386: max_arity values that can never overlap refuse instead
+    of silently answering an empty dict."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        from cquarry.write import create_library
+
+        self.db_path = create_library(os.path.join(temp.name, "lib"))
+
+    def test_max_arity_below_two_or_bool_refuses(self):
+        from cquarry.analytics import vl_overlap
+
+        with CalibreDB(self.db_path) as db:
+            for bad in (True, 0, 1, -3):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    vl_overlap(db, max_arity=bad)
+
+
+if __name__ == "__main__":
+    unittest.main()

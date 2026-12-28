@@ -1,3 +1,70 @@
+## v3.13.1 (2026-12-28): The read/write audit fixes (#384-#386)
+
+Seventeen audit-lane defect fixes across the write path, the
+observation/locator contract, and the read side, each regression-tested:
+
+`_write_entities` (#384): a whole-library tag split re-cases the source
+row exactly like `_edit_custom_item`'s #327 rule (`"sci-fi"` ->
+`"Sci-Fi, Fantasy"` no longer leaves the row storing the old spelling;
+partial scopes keep the shared spelling), author rename merge detection
+probes the comma form of a piped name so `Alice` -> `Doe| Jane` merges
+into a stored `Doe, Jane` row instead of duplicating the display name,
+`set_tags()` rejects `bytes` and non-string elements, and
+`set_languages()` skips `None` elements and rejects `bytes` (a bare
+comma-separated string stays supported).
+
+`_write_opf` (#384): `set_metadata_from_opf()` skips custom-column
+slots whose `#value#` is null, so applying a sparse OPF no longer wipes
+the destination book's populated columns -- the same rule the standard
+fields always followed.
+
+`_write_library` / `_write_extras` (#384): `create_library()` checks
+the symlink/junction refusal before `mkdir()`, so a dangling symlink
+raises the documented `ValueError` instead of a raw
+`FileExistsError`; `add_data_file(..., replace=True)` refuses a
+directory target with `ValueError` instead of surfacing
+`IsADirectoryError` from the atomic replace.
+
+`observations` (#385): `observe_annotations()` materializes `book_ids`
+once (generator inputs used to exhaust themselves in the validation
+loop and silently answer an empty scope), `ObservationSet` records its
+capture shape (`include_text`, `user_type`, `user` -- carried in the
+digest and `to_dict()`), `compare_observations()` classifies
+out-of-filter absences as `removed_partial` instead of fabricated
+deletions and reports `note`/`excerpt` when the last text is cleared
+between two `include_text=True` snapshots instead of a phantom
+`capture_scope`, and the kind resolution that decides highlight text
+capture is shared with the `text_truncated` count (an empty `""` type
+used to dodge the count while the text was still cut).
+
+`locators` (#385): `verify_locator()` reports `text_index="dirty"` when
+a format sits in `dirtied_formats` before its first `books_text` row
+(matching `fulltext._assess`, and matching case-insensitively), and
+`locators_from_snapshot()` surfaces lone surrogates in stored
+`highlighted_text` as `ValueError` instead of a raw
+`UnicodeEncodeError`.
+
+Read side (#386): `get_book()` answers digit-string ids identically on
+cold and warm caches (the warm id map used to answer None) and refuses
+`bool` ids on both paths, as do `list_books(ids=...)` and
+`items_with_notes_in_book()`; corrupt optional sidecars
+(`full-text-search.db`, `.calnotes/notes.db`) degrade to the
+missing-sidecar answer instead of raising `sqlite3.DatabaseError`;
+`inspect_definitions()` stops reporting `vl:` dependency edges for
+grouped-search terms a real field shadows (the engine never walked
+them); `tags_older_than()` skips the `0101-01-01`/`0100-01-01`
+sentinel timestamps every other date consumer already skips;
+`backup_to()` refuses a NaN/bool/negative leash (NaN disabled its own
+deadline), `vl_overlap()` refuses `max_arity` values below 2 or booleans
+instead of silently answering an empty dict;
+`compare_expected_series()` normalizes a `datetime` `as_of`,
+`Confirmation` refuses non-int book ids, and `ExpectedSeries` refuses
+non-boolean `exhaustive` ("false" used to be truthy);
+`_connection_view()` initializes its snapshot cell so `close()` no
+longer hits an `AttributeError`.
+
+Suite: 1961 tests + 454 subtests.
+
 ## v3.13.0 (2026-12-28): The preservation-verify and safe-export audit fixes (#379-#381)
 
 Three audit-lane defect fixes, each regression-tested:

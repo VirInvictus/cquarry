@@ -15,6 +15,7 @@ to empty results rather than errors on schemas that predate a table.
 """
 
 import contextlib
+import math
 import os
 import sqlite3
 import tempfile
@@ -122,6 +123,10 @@ class CalibreDB(
         view._source_db_path = os.path.realpath(db_path)
         view._tmp_path = None
         view.conn = conn
+        # The snapshot cell every other path initializes (#198): without
+        # it the view's close() hit `self._snapshot_finalizer` as an
+        # AttributeError (#386).
+        view._snapshot_finalizer = None
         view._init_caches()
         view._sidecar_cell = []
         view._sidecar_finalizer = None
@@ -303,6 +308,15 @@ class CalibreDB(
         # indistinguishable and the docstring's escape hatch was
         # unreachable.
         bound = self.SNAPSHOT_LEASH if leash is _LEASH_DEFAULT else leash
+        if bound is not None and (
+            isinstance(bound, bool)
+            or not isinstance(bound, (int, float))
+            or not math.isfinite(bound)
+            or bound < 0
+        ):
+            # A NaN deadline compares False forever, so the leash
+            # silently disabled itself instead of erroring (#386).
+            raise ValueError("leash must be a finite, non-negative number or None")
         try:
             os.close(fd)
             with contextlib.closing(sqlite3.connect(tmp)) as dst:

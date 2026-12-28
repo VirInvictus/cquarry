@@ -393,6 +393,10 @@ class _AnnotationsMixin:
         Returns ``{colname: [(item_id, display_name), ...]}`` omitting fields
         with no noted entities. Empty dict when the book or notes DB is absent.
         """
+        # True is an int in Python and aliased book 1 (#386); the guard
+        # matches get_book's refusal.
+        if isinstance(book_id, bool) or not isinstance(book_id, int):
+            raise TypeError(f"book_id must be an integer, got {type(book_id).__name__}")
         conn = self._notes_connect()
         if conn is None:
             return {}

@@ -834,3 +834,77 @@ class TestAuthorInputGuards(unittest.TestCase):
             self.wdb.conn.execute("SELECT sort FROM authors").fetchone()[0],
             "Alice Sort",
         )
+
+
+class TestAudit384EntityParity(unittest.TestCase):
+    """Issue #384: split re-casing, author merge detection, and the
+    set_tags/set_languages input guards, on a real v28 library."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.temp_dir, ignore_errors=True)
+        self.db_path = create_library(os.path.join(self.temp_dir, "lib"))
+
+    def _names(self, table, column):
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            return sorted(r[0] for r in conn.execute(f"SELECT {column} FROM {table}"))
+
+    def _wdb(self):
+        return WritableCalibreDB(self.db_path)
+
+    def test_split_tag_whole_library_recases_source_row(self):
+        with self._wdb() as wdb:
+            b1 = wdb.add_book("Alpha", ["A"])
+            b2 = wdb.add_book("Beta", ["B"])
+            wdb.add_tag(b1, "sci-fi")
+            wdb.add_tag(b2, "sci-fi")
+            wdb.rename_entity("tags", "sci-fi", "Sci-Fi, Fantasy", split_multi=True)
+        self.assertEqual(self._names("tags", "name"), ["Fantasy", "Sci-Fi"])
+
+    def test_split_tag_partial_scope_keeps_shared_spelling(self):
+        with self._wdb() as wdb:
+            b1 = wdb.add_book("Alpha", ["A"])
+            b2 = wdb.add_book("Beta", ["B"])
+            wdb.add_tag(b1, "sci-fi")
+            wdb.add_tag(b2, "sci-fi")
+            wdb.rename_entity(
+                "tags",
+                "sci-fi",
+                "Sci-Fi, Fantasy",
+                restrict_to_book_ids=[b1],
+                split_multi=True,
+            )
+        # b2 still links the shared row, so its stored spelling stays.
+        self.assertEqual(self._names("tags", "name"), ["Fantasy", "sci-fi"])
+
+    def test_author_rename_to_piped_form_merges_into_comma_row(self):
+        with self._wdb() as wdb:
+            wdb.add_book("Alpha", ["Jane"])
+            wdb.add_book("Beta", ["Alice"])
+            wdb.rename_entity("authors", "Jane", "Doe, Jane")
+            wdb.rename_entity("authors", "Alice", "Doe| Jane")
+        # The piped spelling nocase-matches the stored comma row through
+        # its display form; two rows with one display name used to
+        # result, and the comma-form survivor keeps its spelling (#384).
+        self.assertEqual(self._names("authors", "name"), ["Doe, Jane"])
+
+    def test_set_tags_rejects_bytes_and_non_string_elements(self):
+        with self._wdb() as wdb:
+            book = wdb.add_book("Alpha", ["A"])
+            with self.assertRaises(TypeError):
+                wdb.set_tags(book, b"abc")
+            with self.assertRaises(TypeError):
+                wdb.set_tags(book, ["ok", 7])
+
+    def test_set_languages_skips_none_and_rejects_bytes(self):
+        with self._wdb() as wdb:
+            book = wdb.add_book("Alpha", ["A"])
+            self.assertTrue(wdb.set_languages(book, [None, "English"]))
+            self.assertEqual(self._names("languages", "lang_code"), ["eng"])
+            self.assertFalse(wdb.set_languages(book, ["eng"]))
+            with self.assertRaises(TypeError):
+                wdb.set_languages(book, b"eng")
+            with self.assertRaises(TypeError):
+                wdb.set_languages(book, ["eng", b"fre"])
+            # A None element alone is no change, not a "None" row (#384).
+            self.assertFalse(wdb.set_languages(book, [None, "eng"]))

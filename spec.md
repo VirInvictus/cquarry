@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 3.13.0
+**Version:** 3.13.1
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -74,7 +74,12 @@ actionable `OperationalError`, because a raw main-file copy can read uncommitted
 spilled rollback-journal writer left in the main file. A writer that releases before the
 deadline still yields a consistent snapshot, and a lock that clears inside the probe's
 own busy window never needs one (the reader opens directly). The temp path is stored and
-cleaned up by `close()`.
+cleaned up by `close()`. Since 3.13.1 (#386), the optional sidecar opens degrade the
+same way for corrupt files, not just locked or hot-journal ones: a truncated or
+non-SQLite `full-text-search.db` / `.calnotes/notes.db` answers as missing instead of
+raising `sqlite3.DatabaseError`, while the primary catalogue keeps raising.
+`backup_to()`'s `leash` must be a finite non-negative number or an explicit `None`; a
+NaN deadline used to compare false forever and silently disable its own wait.
 
 **Caching.** `get_all_books()` executes a 6-JOIN query over `books` (series, ratings,
 publishers) and hydrates the list-type fields in Python from per-table reads; the result
@@ -108,7 +113,11 @@ QUERIES stay literal display form, so a piped query matches nothing exactly like
 upstream's bar), and `get_categories` buckets authors the same way so every node's
 expression reproduces its own id set, and facet counts plus the builtin link-map author
 keys answer display form too (>= 1.29.3: every read surface display form, only the
-hydrated rows raw).
+hydrated rows raw). Since 3.13.1 (#386) `get_book()` applies one id gate over both
+paths: `bool` ids are refused (`True` used to alias book 1), digit strings coerce
+exactly like the cold path's INTEGER affinity always did (the warm id map used to
+answer None for the same string), and `list_books(ids=...)` and
+`items_with_notes_in_book()` refuse booleans the same way.
 
 **Custom column dispatch.** `load_custom_column()` checks `sqlite_master` for the
 existence of `books_custom_column_N_link` to decide between the normalized path (text,
@@ -472,6 +481,20 @@ Case-only changes retain the existing index. Numeric arguments to series,
 rating, format size, page, and trash expiry setters reject booleans.
 Trash expiry also rejects non-finite ages.
 
+**Entity-parity and input guards (cquarry ≥ 3.13.1, #384).** A
+whole-library tag split re-cases the source row like any
+case-only rename (a partial scope keeps the shared spelling); an
+author rename to a piped spelling merges into a stored comma-form row
+through its display form, and vice versa, so one display name never
+owns two rows. Applying an OPF whose custom-column slots carry a null
+`#value#` preserves the destination book's populated columns, the same
+rule the standard fields follow. `set_tags()` rejects bytes and
+non-string elements; `set_languages()` skips `None` elements and
+rejects bytes. `create_library()` refuses a symlinked destination
+(including a dangling one) before touching the filesystem, and
+`add_data_file(..., replace=True)` refuses a directory target with the
+contract `ValueError`.
+
 **Book relayout and trash collisions (cquarry ≥ 2.20.2).** Title and author
 changes and whole-book trash moves refuse occupied destinations before
 commit. If a destination appears after commit, the move stays queued for
@@ -650,11 +673,16 @@ of books with no tags is the `.untagged` attribute, and since 3.0.0, issue #228,
 mapping carries only real tag paths), and `vl_overlap(db, names=None,
 *, max_arity=None)` (books in two or more virtual libraries as `{(wing, ...): [ids]}`,
 unknown names raising through `resolve_vl`; `max_arity` since 1.30.0, issue #31, caps
-the combination size, `None` staying unbounded).
+the combination size, `None` staying unbounded, and since 3.13.1 refuses booleans
+and values below 2, which can never overlap, instead of silently answering an
+empty dict (#386)).
 
 ### 3.9 Virtual-library management (`virtual_libraries.py`, cquarry ≥ 2.22)
 
-The virtual-library graph follows parsed `vl:` and `search:` references. A
+The virtual-library graph follows parsed `vl:` and `search:` references, and
+routes locations exactly like the search engine: a real field shadows a
+same-named grouped-search term, so the graph reports no dependency edge the
+engine would not walk (#386). A
 consistent catalogue view contains source definitions, direct edges, reachable
 references, dependents, and diagnostics. Membership analysis uses the same
 search engine and distinguishes valid empty results from unresolved ones.
@@ -715,6 +743,10 @@ The expected list, its source, and its date come from the caller. A shared editi
 identifier or a full title with an author matches a book to an entry. A series number
 never does. A completeness answer needs an exhaustive, dated list with known release
 statuses and no ambiguous match. Otherwise the answer is unknown, with reasons.
+Since 3.13.1 (#386) the inputs validate at the edges: `exhaustive` must be a real
+boolean ("false" used to be truthy), a `Confirmation` refuses non-integer book ids
+(`True` used to alias book 1), a `datetime` `as_of` normalizes to its date instead of
+crashing on the freshness subtraction, and a non-date `as_of` is a `TypeError`.
 
 ### 3.15 Reading-state snapshots (`reading_state.py`, cquarry ≥ 3.1)
 
@@ -736,7 +768,10 @@ Resolution is injected (`AnchorResolver`); cquarry checks identity, representati
 bytes, extraction-index freshness, uniqueness, and the quote witness, and reports
 `verified`/`stale`/`ambiguous`/`unresolved`/`unsupported`/`unknown` instead of guessing.
 Printed page labels are recorded, never inferred; offset conventions are stated and
-convertible, refusing offsets that land inside a surrogate pair (#306).
+convertible, refusing offsets that land inside a surrogate pair (#306). A format
+queued in `dirtied_formats` before its first extraction reports `dirty`, not
+`absent`, and payload text that cannot be encoded as UTF-8 is a contract `ValueError`,
+not a raw codec traceback (#385).
 
 ### 3.17 Annotation observations (`observations.py`, cquarry ≥ 3.2)
 
@@ -747,7 +782,11 @@ an edition change is a reported digest change, not a different annotation. Text 
 excerpt and authored note alike -- appears only with `include_text=True`; the default
 answer is metadata and locators. Comparison keys on identity, never on text: absence
 from an incomplete snapshot is never deletion, and a locator change is a reanchor
-candidate until a verified map proves otherwise (#310).
+candidate until a verified map proves otherwise (#310). Each set records its own
+capture shape (`include_text`, `user_type`, `user`), so a user-filtered after set is
+a partial view (out-of-filter absences are `removed_partial`, never deletions) and a
+cleared last note between two text-capturing snapshots reports the honest
+`note`/`excerpt` change, not a phantom capture-mode change (#385).
 
 ### 3.18 Safe evidence projection (`safe_export.py`, cquarry ≥ 3.2)
 

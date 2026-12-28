@@ -240,6 +240,13 @@ def vl_overlap(
     keeps combinations up to r wings (None, the default, is unbounded and
     matches the pre-1.30 answers).
     """
+    if max_arity is not None and (
+        isinstance(max_arity, bool) or not isinstance(max_arity, int) or max_arity < 2
+    ):
+        # True/0/1/negative silently answered {} -- an arity below 2 can
+        # never overlap, so refusing beats an empty answer that reads as
+        # "no overlaps exist" (#386).
+        raise ValueError("max_arity must be an integer >= 2, or None")
     if names is None:
         names = sorted(db.get_virtual_libraries())
     ids_by_wing: dict[str, set[int]] = {}

@@ -64,6 +64,12 @@ class _ExtrasMixin:
         if data_dir is None:
             raise ValueError(f"Book {book_id} has no on-disk directory")
         dest = _contained_path(data_dir, *parts)
+        if replace and os.path.isdir(dest) and not os.path.islink(dest):
+            # A directory target cannot be atomically replaced; without
+            # this refusal _atomic_output() surfaced a raw
+            # IsADirectoryError, where rename_data_file(replace=True)
+            # raises ValueError on the same shape (#384).
+            raise ValueError(f"Cannot replace a directory with a data file: {dest}")
         if os.path.lexists(dest) and not replace:
             if not auto_rename:
                 return None

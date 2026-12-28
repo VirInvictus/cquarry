@@ -3907,3 +3907,72 @@ class TestWarmCacheBookReads(unittest.TestCase):
             True,
             [s.startswith("SELECT id, title FROM books") for s in statements],
         )
+
+
+class TestAudit386ReadParity(unittest.TestCase):
+    """Issue #386: cold/warm get_book parity, bool id refusal, and the
+    sentinel-date skip in tags_older_than, on real v28 libraries."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        from cquarry.write import WritableCalibreDB, create_library
+
+        self.db_path = create_library(os.path.join(self.tmp.name, "lib"))
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.add_book("Alpha", ["A"])
+            wdb.add_tag(1, "KeepMe")
+            wdb.set_timestamp(1, None)
+
+    def test_get_book_str_id_answers_the_same_row_cold_and_warm(self):
+        db = CalibreDB(self.db_path)
+        try:
+            cold = db.get_book("1")
+            self.assertEqual(cold["id"], 1)
+            db.get_all_books()
+            warm = db.get_book("1")
+            self.assertIsNotNone(warm)
+            self.assertEqual(warm["id"], 1)
+            self.assertEqual(warm["pages"], cold["pages"])
+            # A non-numeric string finds no row on either path.
+            self.assertIsNone(db.get_book("no-such"))
+            db.get_all_books()
+            self.assertIsNone(db.get_book("no-such"))
+        finally:
+            db.close()
+
+    def test_get_book_refuses_bool_ids(self):
+        db = CalibreDB(self.db_path)
+        try:
+            with self.assertRaises(TypeError):
+                db.get_book(True)
+            db.get_all_books()
+            with self.assertRaises(TypeError):
+                db.get_book(False)
+        finally:
+            db.close()
+
+    def test_list_books_refuses_bool_ids(self):
+        with CalibreDB(self.db_path) as db:
+            with self.assertRaises(TypeError):
+                db.list_books(ids=[True])
+            with self.assertRaises(TypeError):
+                db.list_books(ids=[1, False])
+
+    def test_items_with_notes_in_book_refuses_bool_ids(self):
+        with CalibreDB(self.db_path) as db, self.assertRaises(TypeError):
+            db.items_with_notes_in_book(True)
+
+    def test_tags_older_than_skips_sentinel_timestamps(self):
+        with CalibreDB(self.db_path) as db:
+            # timestamp is None here; stamp the sentinel form every
+            # other date consumer skips.
+            self.assertEqual(db.tags_older_than("KeepMe", 30), set())
+        with contextlib.closing(sqlite3.connect(self.db_path)) as con, con:
+            con.execute(
+                "UPDATE books SET timestamp = '0101-01-01T00:00:00+00:00' WHERE id = 1"
+            )
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(db.tags_older_than("KeepMe", 30), set())
+            db.refresh()
+            self.assertEqual(db.tags_older_than("KeepMe", 30), set())
