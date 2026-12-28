@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 3.8.0
+**Version:** 3.9.0
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -817,6 +817,8 @@ duplicate ids, missing predecessors, and foreign events are refused on append an
 import, imports execute nothing, torn appends are reported coverage, and chain
 digests give tamper evidence only (never authorship). Recording receipts from the
 write path is consumer work; the shipped synthetic vectors pin the schema (#304).
+
+Verification (#364, Option A): `PreservationStore.verify(*, library_uuid, db=None)` makes the ledger auditable in one structured pass -- code-keyed findings (`LEDGER-TORN`, `LEDGER-SCHEMA`, `LEDGER-DUPLICATE-EVENT`, `LEDGER-IDEMPOTENCY-REUSE`, `LEDGER-MISSING-PREDECESSOR`, `LEDGER-PREDECESSOR-CYCLE`, `LEDGER-SUPERSEDE-SELF`, `LEDGER-SUPERSEDE-DANGLING`, `FIXITY-UNSAFE-REF`, `FIXITY-MISSING`, `FIXITY-MISMATCH`, with `LEDGER-FOREIGN` informational), never first-error, reusing the construction-time validation as the import-time gate. With a live handle given, byte fixity is checked read-only against each verified object's receipt digest; nothing in the ledger or database is modified, and `valid` means no defect-class findings.
 
 ## 4. Field location table
 
