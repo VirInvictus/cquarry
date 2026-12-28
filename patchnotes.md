@@ -1,3 +1,27 @@
+## v3.11.0 (2026-12-28): Stable edition-bound citations (#392 foundation)
+
+`cquarry.citations`: the research-citation foundation over the #388
+identity layer. `build_citation_record()` normalizes a hydrated book
+row into a record keyed `cit-<uuid8>-<entity8>` -- book UUID plus the
+bound #388 manifestation entity, so numeric ids never appear and two
+editions of one work never share a key. `to_csl_json()` emits the
+book-shaped CSL-JSON with absent facts as ABSENT KEYS;
+`to_bibtex()` renders a conservative, escaped `@book` projection;
+`citation_losses()` itemizes every missing or uncertain field instead
+of dropping it silently.
+
+Honesty rules: Calibre's "Unknown" sentinel author/publisher exports
+as missing, never as a name; a missing date is a loss row, never a
+fabricated year; comments and abstracts are never copied (privacy is
+the default); no page number is inferred from an EPUB position; DOI
+and ISBN ride along only when the caller's row carries them. The CLI's
+catalog-parity bibtex exporter is a separate surface and is untouched;
+the CQ research-export verb that consumes this module is consumer
+work.
+
+Suite: 1838 tests (14 new: key stability, sentinel/loss honesty, the
+CSL shape, and the BibTeX escaping).
+
 ## v3.10.0 (2026-12-28): The opt-in bibliographic relationship catalogue (#388)
 
 The identity layer for reviewed bibliographic claims, as a separately
