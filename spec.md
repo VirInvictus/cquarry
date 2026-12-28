@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 3.10.0
+**Version:** 3.11.0
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -845,6 +845,20 @@ identity, evidence serializability, and provenance strictly. Similarity
 is never merging authority; the catalogue never normalizes taxonomy and
 never writes metadata.db. Surface wiring is consumer work.
 
+### 3.22 Stable edition-bound citations (`citations.py`, cquarry ≥ 3.11)
+
+The research-citation foundation (#392): `build_citation_record()`
+normalizes one hydrated book row into a record whose key is
+`cit-<uuid8>-<entity8>` -- book UUID plus, when supplied, the #388
+manifestation entity (numeric ids never appear; translations, scans and
+omnibus constituents carry different keys by construction).
+`to_csl_json()` emits the book-shaped CSL-JSON with absent facts as
+ABSENT KEYS, `to_bibtex()` a conservative escaped `@book` projection,
+and `citation_losses()` the explicit missing/uncertain list. Sentinels
+(the literal "Unknown" author/publisher) export as missing, dates are
+never fabricated, comments/abstracts are never copied, and no page
+number is inferred from an EPUB position. The CLI's catalog-parity
+bibtex output is a separate, untouched surface.
 ## 4. Field location table
 
 Canonical locations, their datatypes, and recognized aliases. Custom columns are registered dynamically from the `custom_columns` table and use `#label` as their location token; series custom columns additionally register `#<label>_index` (cquarry ≥ 1.18), a float fed by the link table's `extra` column (a real column literally labeled `<x>_index` keeps the token).
