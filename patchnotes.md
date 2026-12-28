@@ -1,5 +1,3 @@
-## v3.8.0 (2026-12-27): Warm-cache book reads, one-pass ledger imports and shared internal helpers
-
 ## v3.9.0 (2026-12-28): Verify the preservation ledger in one structured pass
 
 #364 (Option A, the issue's own recommendation: it strictly contains Option B, since `verify` without `db` is exactly the offline shape): `PreservationStore.verify(*, library_uuid, db=None)` makes the ledger auditable in one structured pass instead of first-error raising.
@@ -9,6 +7,7 @@
 - **Result shape.** `LedgerVerification(path, library_uuid, valid, receipt_count, chain_digest, findings, fixity_checked)` with `.to_dict()`; `valid` means no defect-class findings, and `chain_digest` matches `chain_digest()` byte for byte on a clean ledger.
 - **Tests:** suite grew from 1805 to 1811: the clean ledger, the seven-defect single pass, the foreign-informational line, the predecessor cycle reported once, supersede-self, the fixity match/missing/mismatch triad over a fake db root, and the dict round trip.
 
+## v3.8.0 (2026-12-27): Warm-cache book reads, one-pass ledger imports and shared internal helpers
 
 Hygiene and performance across the read and preservation surfaces, from the post-release audit wave (#365, #366, #367). Zero contract changes: every pinned digest byte-for-byte identical, all public exports unchanged.
 
