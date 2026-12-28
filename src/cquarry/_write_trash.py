@@ -131,6 +131,10 @@ class _TrashMixin:
         call :meth:`list_trash` first if review is wanted. Returns the
         number of trash entries removed."""
         self._require_live_writer()
+        # The sweep deletes .caltrash bytes a pending book_restore or
+        # format_restore replay may still need (#382): any unresolved
+        # journal blocks the whole-library verb.
+        self._ensure_library_clear()
         # Validate the root and both categories through _contained_path
         # before anything is counted or removed (issue #170): a symlinked
         # .caltrash tree raises here, with the outside directories
@@ -154,6 +158,9 @@ class _TrashMixin:
         but honored here for parity). Returns the number of entries
         removed."""
         self._require_live_writer()
+        # Same pending-journal block as empty_trash: expiry deletes
+        # .caltrash bytes a replay may need (#382).
+        self._ensure_library_clear()
         _reject_boolean_numbers(older_than=older_than)
         if older_than is None:
             age = float(self._TRASH_DEFAULT_EXPIRY_SECONDS)
@@ -290,6 +297,9 @@ class _TrashMixin:
         library with no trash at all stays untouched (no tree is
         materialized)."""
         self._require_live_writer()
+        # A pending book_restore/format_restore may replay from this
+        # exact trash shelf (#382).
+        self._ensure_no_pending(book_id)
         path = self._trash_entry_path(category, book_id)
         if not os.path.isdir(path):
             return False

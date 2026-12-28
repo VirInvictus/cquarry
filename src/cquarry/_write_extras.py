@@ -57,6 +57,10 @@ class _ExtrasMixin:
         ValueError -- the same guard the read side applies -- and a book
         with no on-disk directory raises too.
         """
+        # A pending path_repair may be mid-flight for this book's
+        # directory: writing into old_dir/data now creates both dirs and
+        # forces recovery held (#382).
+        self._ensure_no_pending(book_id)
         parts = safe_data_relpath(relpath, strict=True)
         if parts is None:
             raise ValueError(f"Unsafe data-file path: {relpath!r}")
@@ -126,6 +130,7 @@ class _ExtrasMixin:
         the target exists without ``replace``; unsafe paths raise ValueError
         (the shared guard).
         """
+        self._ensure_no_pending(book_id)
         src_parts = safe_data_relpath(relpath)
         dst_parts = safe_data_relpath(new_relpath, strict=True)
         if src_parts is None:
@@ -157,6 +162,7 @@ class _ExtrasMixin:
         ``{relpath: None | the OSError}`` per requested path; unsafe paths
         raise ValueError before anything is removed.
         """
+        self._ensure_no_pending(book_id)
         results: dict[str, Exception | None] = {}
         paths: dict[str, str] = {}
         data_dir = self._book_data_dir(book_id)

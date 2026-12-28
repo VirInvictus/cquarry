@@ -16,6 +16,7 @@ from cquarry._db_hydration import _TRASH_DIR_NAME
 from cquarry._write_preview import FileOperation
 from cquarry._write_recovery import (
     RecoveryOp,
+    _contained_join,
     _maybe_crash,
 )
 from cquarry.helpers import (
@@ -482,6 +483,16 @@ class _OriginalRestore:
         )
 
     def __call__(self) -> None:
+        # A replay after a crash between the placement and the unlink
+        # finds the original already gone; the placed bytes at dest are
+        # the completed state, and a missing source with no placed copy
+        # is a real divergence that holds (#383).
+        if not os.path.lexists(self.orig_path):
+            if not os.path.isfile(self.dest):
+                raise FileNotFoundError(
+                    f"the original is gone and no placed copy sits at {self.dest}"
+                )
+            return
         # Streaming placement (issue #254): the ORIGINAL file is the
         # source and its unlink runs only after this copy (one record,
         # queue order preserved), so nothing buffers whole-file bytes.
@@ -523,7 +534,11 @@ def _replay_book_path(db: Any, op: Any) -> str:
 
 
 def _replay_payload(root: str, op: Any) -> bytes:
-    path = os.path.join(root, op.stage_rel or "")
+    # Journal-recorded paths replay under the same containment the
+    # classifiers use (#382): a symlinked parent inside the library
+    # must not steer a read (or the writes downstream of it) outside
+    # the root; the ValueError holds the record like any divergence.
+    path = _contained_join(root, op.stage_rel)
     try:
         with open(path, "rb") as stream:
             return stream.read()
@@ -702,8 +717,8 @@ def _replay_queue_op(root: str, db: Any, op: Any) -> None:
         _FormatRestore(
             op.book_id,
             op.fmt or "",
-            os.path.join(root, op.src_rel or ""),
-            os.path.join(root, op.dest_rel or ""),
+            _contained_join(root, op.src_rel),
+            _contained_join(root, op.dest_rel),
             int(op.new_size or 0),
         )()
         return
@@ -711,15 +726,15 @@ def _replay_queue_op(root: str, db: Any, op: Any) -> None:
         _TrashCleanup(
             op.book_id,
             op.fmt or "",
-            os.path.join(root, op.entry_rel or ""),
-            os.path.join(root, op.consumed_rel or ""),
+            _contained_join(root, op.entry_rel),
+            _contained_join(root, op.consumed_rel),
         )()
         return
     if op.kind == "book_restore":
         _BookRestore(
             op.book_id,
-            os.path.join(root, op.src_rel or ""),
-            os.path.join(root, op.dest_rel or ""),
+            _contained_join(root, op.src_rel),
+            _contained_join(root, op.dest_rel),
         )()
         return
     if op.kind == "original_save":
@@ -727,8 +742,8 @@ def _replay_queue_op(root: str, db: Any, op: Any) -> None:
             op.book_id,
             op.fmt or "",
             op.original_fmt or op.fmt or "",
-            os.path.join(root, op.src_rel or ""),
-            os.path.join(root, op.dest_rel or ""),
+            _contained_join(root, op.src_rel),
+            _contained_join(root, op.dest_rel),
             int(op.new_size or 0),
         )()
         return
@@ -737,8 +752,8 @@ def _replay_queue_op(root: str, db: Any, op: Any) -> None:
             op.book_id,
             op.fmt or "",
             op.original_fmt or "",
-            os.path.join(root, op.src_rel or ""),
-            os.path.join(root, op.dest_rel or ""),
+            _contained_join(root, op.src_rel),
+            _contained_join(root, op.dest_rel),
             int(op.new_size or 0),
         )()
         return
@@ -746,13 +761,16 @@ def _replay_queue_op(root: str, db: Any, op: Any) -> None:
         _remove_book_dir_path(
             root,
             op.book_id,
-            os.path.join(root, op.dir_rel or ""),
+            _contained_join(root, op.dir_rel),
             op.mode or "permanent",
         )
         return
     if op.kind == "format_sweep":
+        # Containment first (#382): a forged target must hold, not
+        # vanish into the OSError suppress.
+        target = _contained_join(root, op.target_rel)
         with contextlib.suppress(OSError):
-            os.unlink(os.path.join(root, op.target_rel or ""))
+            os.unlink(target)
         return
     raise ValueError(f"unknown queue kind {op.kind!r}")
 
@@ -1114,6 +1132,25 @@ class _PathsMixin:
             )
         ):
             raise ValueError(f"Repair the path for book {book_id} in a separate batch")
+        # A PENDING format swap is the one pre-commit shape a rename
+        # relayout must not share a batch with (#383): the swap's
+        # journal records its target path, and whichever order the
+        # crash lands in, one record's paths describe a location the
+        # other moved. Queued relayouts chain deliberately (the
+        # physical_rel walk and _retarget_repaired_covers exist for
+        # exactly that), and deferred book_fs_op work rides its own
+        # journal records -- both stay legal; the unjournaled swap is
+        # the conflict. Repair runs additionally refuse queued
+        # relayouts above (#354), because a repair must see the layout
+        # it repairs.
+        if any(
+            type(change).__name__ == "_FormatSwap" and change.book_id == book_id
+            for change in self._pending_file_changes
+        ):
+            raise ValueError(
+                f"Move the format work for book {book_id} to a separate "
+                "batch from the relayout"
+            )
         if old_rel and repair:
             try:
                 _book_directory(os.path.dirname(self.db_path), old_rel)
@@ -1305,10 +1342,16 @@ class _PathsMixin:
         journals = getattr(self, "_queue_recovery_journals", None) or {}
         completed = 0
         try:
-            for index, (kind, op) in enumerate(pending):
-                journal = journals.get(index)
+            for entry in list(pending):
+                kind, op = entry
+                # Journals bind to the entry's identity (#383): after a
+                # partial failure trims the list, a retry reads each
+                # entry's OWN record -- the old index lookup noted the
+                # wrong journals and left the failed op's record stuck
+                # at intent.
+                journal = journals.get(id(entry))
                 if journal is not None:
-                    _maybe_crash(f"queue_{kind}_{index}")
+                    _maybe_crash(f"queue_{kind}_{completed}")
                 if kind == "removal":
                     self._remove_book_dir(*op)
                 elif kind == "relayout":
@@ -1327,6 +1370,18 @@ class _PathsMixin:
                 completed += 1
         finally:
             del pending[:completed]
+            if completed:
+                # Drop the trimmed entries' bindings (their ids could be
+                # reused) and pull the journal watermark back with them,
+                # so the surviving tail keeps its records.
+                live = {id(item) for item in pending}
+                for key in list(journals):
+                    if key not in live:
+                        del journals[key]
+                if hasattr(self, "_queue_journaled_upto"):
+                    self._queue_journaled_upto = max(
+                        0, self._queue_journaled_upto - completed
+                    )
 
     def _relayout_directories(
         self, old_rel: str, new_rel: str, renames: list[tuple[str, str]], new_stem: str

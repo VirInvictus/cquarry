@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from cquarry._write_paths import _reject_unsafe_format_parts
-from cquarry._write_recovery import JOURNAL_DIR, RecoveryPendingError
+from cquarry._write_recovery import JOURNAL_DIR, RecoveryPendingError, scan_journals
 from cquarry._write_schema import initialize_schema
 from cquarry.db import CalibreDB
 from cquarry.helpers import (
@@ -501,13 +501,16 @@ def restore_database(
     # could mislead the on-disk scan itself. Refuse before scanning, for
     # the dry-run plan and the apply alike, until it is resolved or
     # acknowledged (#354).
-    journal_root = Path(library, JOURNAL_DIR)
-    live_records = list(journal_root.glob("*.json")) if journal_root.is_dir() else []
+    # The same scanner the recovery verbs use (#382): a symlinked or
+    # regular-file .cquarry-journal is an unreadable blocker, not a
+    # silent pass, and journals load with their real reasons.
+    journal_db = str(Path(library, "metadata.db"))
+    live_records = scan_journals(journal_db)
     if live_records:
         raise RecoveryPendingError(
             "Resolve or acknowledge the unresolved write journal first "
-            f"({journal_root}); a restore would reclassify its records "
-            "against the restored catalogue"
+            f"({Path(library, JOURNAL_DIR)}); a restore would reclassify "
+            "its records against the restored catalogue"
         )
     books, errors = _scan_books(library)
     prefs, custom = _recover_preferences(library, books, errors)
