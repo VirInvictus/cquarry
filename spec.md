@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 3.12.0
+**Version:** 3.13.0
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -818,7 +818,7 @@ import, imports execute nothing, torn appends are reported coverage, and chain
 digests give tamper evidence only (never authorship). Recording receipts from the
 write path is consumer work; the shipped synthetic vectors pin the schema (#304).
 
-Verification (#364, Option A): `PreservationStore.verify(*, library_uuid, db=None)` makes the ledger auditable in one structured pass -- code-keyed findings (`LEDGER-TORN`, `LEDGER-SCHEMA`, `LEDGER-DUPLICATE-EVENT`, `LEDGER-IDEMPOTENCY-REUSE`, `LEDGER-MISSING-PREDECESSOR`, `LEDGER-PREDECESSOR-CYCLE`, `LEDGER-SUPERSEDE-SELF`, `LEDGER-SUPERSEDE-DANGLING`, `FIXITY-UNSAFE-REF`, `FIXITY-MISSING`, `FIXITY-MISMATCH`, with `LEDGER-FOREIGN` informational), never first-error, reusing the construction-time validation as the import-time gate. With a live handle given, byte fixity is checked read-only against each verified object's receipt digest; nothing in the ledger or database is modified, and `valid` means no defect-class findings.
+Verification (#364, Option A): `PreservationStore.verify(*, library_uuid, db=None)` makes the ledger auditable in one structured pass -- code-keyed findings (`LEDGER-TORN`, `LEDGER-SCHEMA`, `LEDGER-DUPLICATE-EVENT`, `LEDGER-IDEMPOTENCY-REUSE`, `LEDGER-MISSING-PREDECESSOR`, `LEDGER-FORWARD-REF`, `LEDGER-PREDECESSOR-CYCLE`, `LEDGER-SUPERSEDE-SELF`, `LEDGER-SUPERSEDE-DANGLING`, `LEDGER-SUPERSEDE-DUPLICATE`, `FIXITY-UNSAFE-REF`, `FIXITY-MISSING`, `FIXITY-MISMATCH`, `FIXITY-UNREADABLE`, with `LEDGER-FOREIGN` informational), never first-error, reusing the construction-time validation as the import-time gate. With a live handle given, byte fixity is checked read-only against each verified object's receipt digest through link-refusing containment (a symlinked ref reports `FIXITY-UNSAFE-REF` instead of being followed) and an unreadable object reports `FIXITY-UNREADABLE` instead of crashing; nothing in the ledger or database is modified, and `valid` means no defect-class findings. The graph pass mirrors what `append()` and `import_events()` refuse: forward references (`LEDGER-FORWARD-REF`) and double supersedes (`LEDGER-SUPERSEDE-DUPLICATE`) are defects, and the cycle walk follows every predecessor edge, not just the first (#379).
 
 ### 3.21 The bibliographic relationship catalogue (`relations.py` + `writerelations.py`, cquarry ≥ 3.10)
 

@@ -50,7 +50,7 @@ if TYPE_CHECKING:
     from cquarry.db import CalibreDB
 
 from cquarry._internal import canonical_json
-from cquarry.helpers import is_safe_book_path, safe_data_relpath
+from cquarry.helpers import _contained_path, is_safe_book_path, safe_data_relpath
 
 SCHEMA_VERSION = 1
 
@@ -62,6 +62,8 @@ __all__ = [
     "EventObject",
     "EventReceipt",
     "LedgerCoverage",
+    "LedgerFinding",
+    "LedgerVerification",
     "PreservationStore",
     "check_plan",
     "make_receipt",
@@ -212,9 +214,13 @@ def _storage_ref_ok(ref: str | None) -> bool:
     # libraries contain The Secret History and monkey.epub (review,
     # 2026-12-27). is_safe_book_path carries the cross-platform component
     # checks (backslash steps, drive prefixes, NUL, "."/".."), which the
-    # hand-rolled POSIX split missed (#357).
+    # hand-rolled POSIX split missed (#357). The explicit strip check
+    # aligns with safe_data_relpath(), which verify(db=...) applies to
+    # the same string: a receipt accepted here must never fail there (#379).
     if ref is None:
         return True
+    if not ref.strip():
+        return False
     return is_safe_book_path(ref)
 
 
@@ -299,7 +305,9 @@ def _validated_payload(payload: dict[str, Any]) -> EventReceipt | str:
         not isinstance(superseded_by, str) or not superseded_by.strip()
     ):
         return "superseded_by must be a non-empty string or None"
-    tool = payload.get("tool") or {}
+    # `or {}` would silently coerce a falsy non-mapping into an empty
+    # tool record; null and non-mappings are schema rejections (#379).
+    tool = payload.get("tool", {})
     if not isinstance(tool, dict) or any(
         not isinstance(k, str) or not isinstance(v, str) for k, v in tool.items()
     ):
@@ -337,6 +345,10 @@ def _validated_payload(payload: dict[str, Any]) -> EventReceipt | str:
     ):
         return "predecessors must be non-empty event-id strings"
     invariants = payload.get("invariants", [])
+    # A null or scalar invariants field is a schema rejection, not a
+    # TypeError at iteration time (#379).
+    if not isinstance(invariants, (list, tuple)):
+        return "invariants must be a list of (name, expected, observed)"
     for invariant in invariants:
         # A bare "abc" string has len 3 and string parts; only a real
         # 3-tuple carries the (name, expected, observed) shape (#357).
@@ -346,8 +358,11 @@ def _validated_payload(payload: dict[str, Any]) -> EventReceipt | str:
             or any(not isinstance(part, str) for part in invariant)
         ):
             return "invariants are (name, expected, observed) strings"
-    facts = payload.get("facts") or {}
-    claims = payload.get("claims") or {}
+    # `or {}` would silently coerce a falsy non-mapping ("" , [], 0,
+    # false) into an empty section; null and non-mappings are schema
+    # rejections instead (#379).
+    facts = payload.get("facts", {})
+    claims = payload.get("claims", {})
     if not isinstance(facts, dict) or not isinstance(claims, dict):
         return "facts and claims must be mappings"
     for name, section in (("facts", facts), ("claims", claims)):
@@ -763,6 +778,7 @@ class PreservationStore:
         seen_events: set[str] = set()
         idempotency: dict[str, str] = {}
         by_id: dict[str, tuple[str, ...]] = {}
+        line_of: dict[str, int] = {}
         try:
             with open(self.path, "rb") as stream:
                 for number, line_bytes in enumerate(stream, 1):
@@ -854,6 +870,7 @@ class PreservationStore:
                     else:
                         idempotency[key] = event_id
                     receipts.append(payload)
+                    line_of[event_id] = number
                     by_id[event_id] = tuple(
                         p
                         for p in payload.get("predecessors", [])
@@ -866,7 +883,10 @@ class PreservationStore:
         digest = rolling.hexdigest()
 
         # Graph checks over this library's receipts (in-memory; the file
-        # was read once).
+        # was read once). These mirror what append() and import_events()
+        # refuse (#379): a ledger import_events() would reject must never
+        # pass verify() with valid=True.
+        superseded_by_targets: dict[str, str] = {}
         for payload in receipts:
             event_id = payload["event_id"]
             for pred in payload.get("predecessors", []):
@@ -877,6 +897,16 @@ class PreservationStore:
                             None,
                             event_id,
                             f"predecessor {pred!r} names no earlier event in this library",
+                        )
+                    )
+                elif line_of.get(pred, 0) > line_of.get(event_id, 0):
+                    findings.append(
+                        LedgerFinding(
+                            "LEDGER-FORWARD-REF",
+                            None,
+                            event_id,
+                            f"predecessor {pred!r} names a later line "
+                            "(append() and import_events() refuse forward references)",
                         )
                     )
             superseded = payload.get("superseded_by")
@@ -899,38 +929,85 @@ class PreservationStore:
                             f"superseded_by {superseded!r} names no event in this library",
                         )
                     )
+                elif line_of.get(superseded, 0) > line_of.get(event_id, 0):
+                    findings.append(
+                        LedgerFinding(
+                            "LEDGER-FORWARD-REF",
+                            None,
+                            event_id,
+                            f"superseded_by {superseded!r} names a later line "
+                            "(append() and import_events() refuse forward references)",
+                        )
+                    )
+                elif superseded in superseded_by_targets:
+                    findings.append(
+                        LedgerFinding(
+                            "LEDGER-SUPERSEDE-DUPLICATE",
+                            None,
+                            event_id,
+                            f"event {superseded!r} is already superseded by "
+                            f"{superseded_by_targets[superseded]!r} "
+                            "(append() and import_events() refuse double supersedes)",
+                        )
+                    )
+                else:
+                    superseded_by_targets[superseded] = event_id
 
-        # Predecessor cycles: iterative DFS with a settled set; a cycle
-        # is reported once, at its entry point.
-        settled: set[str] = set()
+        # Predecessor cycles: 3-color iterative DFS over ALL predecessor
+        # edges. Predecessors are many-to-many, so a cycle reachable only
+        # through a second or third predecessor edge must still be found
+        # (#379) -- the old walk followed preds[0] alone. A cycle is
+        # reported once, at its back-edge entry point.
+        WHITE, GRAY, BLACK = 0, 1, 2
+        color: dict[str, int] = {event_id: WHITE for event_id in seen_events}
+        reported_cycles: set[str] = set()
         for payload in receipts:
             start = payload["event_id"]
-            if start in settled:
+            if color.get(start, WHITE) != WHITE:
                 continue
-            trail: list[str] = []
-            position: dict[str, int] = {}
-            current: str | None = start
-            while (
-                current is not None
-                and current in seen_events
-                and current not in settled
-                and current not in position
-            ):
-                position[current] = len(trail)
-                trail.append(current)
-                preds = [p for p in by_id.get(current, ()) if p in seen_events]
-                current = preds[0] if preds else None
-            if current is not None and current in position:
-                cycle = trail[position[current] :]
-                findings.append(
-                    LedgerFinding(
-                        "LEDGER-PREDECESSOR-CYCLE",
-                        None,
-                        cycle[0],
-                        " -> ".join([*cycle, cycle[0]]),
-                    )
-                )
-            settled.update(trail)
+            stack: list[tuple[str, Any]] = [
+                (start, iter(p for p in by_id.get(start, ()) if p in seen_events))
+            ]
+            color[start] = GRAY
+            trail = [start]
+            position = {start: 0}
+            while stack:
+                node, edge_iter = stack[-1]
+                advanced = False
+                for nxt in edge_iter:
+                    state = color.get(nxt, WHITE)
+                    if state == GRAY:
+                        cycle = trail[position[nxt] :]
+                        if cycle[0] not in reported_cycles:
+                            reported_cycles.add(cycle[0])
+                            findings.append(
+                                LedgerFinding(
+                                    "LEDGER-PREDECESSOR-CYCLE",
+                                    None,
+                                    cycle[0],
+                                    " -> ".join([*cycle, cycle[0]]),
+                                )
+                            )
+                        continue
+                    if state == WHITE:
+                        color[nxt] = GRAY
+                        position[nxt] = len(trail)
+                        trail.append(nxt)
+                        stack.append(
+                            (
+                                nxt,
+                                iter(p for p in by_id.get(nxt, ()) if p in seen_events),
+                            )
+                        )
+                        advanced = True
+                        break
+                    # BLACK: already proven cycle-free
+                if not advanced:
+                    color[node] = BLACK
+                    stack.pop()
+                    if trail and trail[-1] == node:
+                        trail.pop()
+                        position.pop(node, None)
 
         # Optional live-library fixity: hash the current bytes of each
         # verified-provenance object against the receipt digest.
@@ -959,7 +1036,23 @@ class PreservationStore:
                             )
                         )
                         continue
-                    current_path = os.path.join(library_root, *parts)
+                    # Lexical safety is not containment: a file or
+                    # directory symlink inside the library pointing
+                    # outside must be refused, not followed and hashed
+                    # (#379).
+                    try:
+                        current_path = _contained_path(library_root, *parts)
+                    except ValueError:
+                        findings.append(
+                            LedgerFinding(
+                                "FIXITY-UNSAFE-REF",
+                                None,
+                                payload["event_id"],
+                                f"storage_ref {storage_ref!r} escapes the "
+                                "library through a link",
+                            )
+                        )
+                        continue
                     if not os.path.isfile(current_path):
                         findings.append(
                             LedgerFinding(
@@ -971,9 +1064,21 @@ class PreservationStore:
                         )
                         continue
                     hasher = hashlib.sha256()
-                    with open(current_path, "rb") as file_stream:
-                        for chunk in iter(lambda: file_stream.read(1 << 20), b""):
-                            hasher.update(chunk)
+                    try:
+                        with open(current_path, "rb") as file_stream:
+                            for chunk in iter(lambda: file_stream.read(1 << 20), b""):
+                                hasher.update(chunk)
+                    except OSError as exc:
+                        findings.append(
+                            LedgerFinding(
+                                "FIXITY-UNREADABLE",
+                                None,
+                                payload["event_id"],
+                                f"{obj.get('object_id')}: the stored bytes are "
+                                f"unreadable ({type(exc).__name__})",
+                            )
+                        )
+                        continue
                     if hasher.hexdigest() != digest_value:
                         findings.append(
                             LedgerFinding(

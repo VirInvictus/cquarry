@@ -14,6 +14,16 @@ from collections.abc import Iterable
 from typing import Any
 
 from cquarry._db_hydration import _is_schema_error
+
+
+def _is_missing_fts_table(exc: sqlite3.OperationalError) -> bool:
+    """#381: True only for the documented degrade shape -- a schema
+    predating annotations_fts. An FTS5 query-syntax error carries the
+    same SQLITE_ERROR code, so the message is checked directly; BUSY,
+    IOERR, and every other failure stay False and propagate."""
+    return "no such table" in str(exc).lower()
+
+
 from cquarry._db_snapshot import _open_ro_with_snapshot
 from cquarry.annotations import (
     _COLLECTION_TYPE,
@@ -1264,7 +1274,12 @@ class _AnnotationsMixin:
         try:
             rows = self.conn.execute(sql, params).fetchall()
         except sqlite3.OperationalError as e:
-            if not _is_schema_error(e):
+            # #381: only a MISSING FTS TABLE degrades to []; a plain
+            # SQLITE_ERROR also covers FTS5 query-syntax errors (which
+            # this contract raises, see below) and BUSY/IOERR must
+            # propagate -- the inverted guard swallowed all three into
+            # one arm.
+            if _is_missing_fts_table(e):
                 return []  # schema predates the FTS tables
             raise
         results = [dict(row) for row in rows]
@@ -1313,8 +1328,8 @@ class _AnnotationsMixin:
         try:
             return self.conn.execute(sql, params).fetchone()[0]
         except sqlite3.OperationalError as e:
-            if not _is_schema_error(e):
-                return 0
+            if _is_missing_fts_table(e):
+                return 0  # schema predates the FTS tables
             raise
 
     def get_annotations_decoded(

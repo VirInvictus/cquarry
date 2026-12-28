@@ -389,6 +389,74 @@ class TestAnnotationsFts(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.temp_dir)
 
+    def test_missing_fts_table_degrades_and_locks_propagate(self):
+        # #381: the inverted guard made "no such table" raise and made
+        # BUSY/IOERR degrade. Both arms are pinned here: drop the FTS
+        # tables -> the documented [] / 0 degrade; raise BUSY -> it
+        # propagates. An FTS5 SYNTAX error keeps raising in both arms.
+        con = sqlite3.connect(self.db_path)
+        con.executescript(
+            "DROP TABLE annotations_fts_stemmed; DROP TABLE annotations_fts;"
+        )
+        con.commit()
+        con.close()
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(db.search_annotations("heaven"), [])
+            self.assertEqual(db.annotation_search_count("heaven"), 0)
+
+        con = sqlite3.connect(self.db_path)
+        con.executescript(
+            """
+            CREATE VIRTUAL TABLE annotations_fts USING fts5(searchable_text,
+                content='annotations', content_rowid='id',
+                tokenize='unicode61 remove_diacritics 2');
+            CREATE VIRTUAL TABLE annotations_fts_stemmed USING fts5(searchable_text,
+                content='annotations', content_rowid='id',
+                tokenize='porter unicode61 remove_diacritics 2');
+            """
+        )
+        con.commit()
+        con.close()
+
+        class _LockedConnection:
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+            def execute(self, sql, params=()):
+                if "annotations_fts" in sql:
+                    raise sqlite3.OperationalError("database is locked")
+                return self._inner.execute(sql, params)
+
+        with (
+            CalibreDB(self.db_path) as db,
+            self.assertRaises(sqlite3.OperationalError),
+        ):
+            locked = _LockedConnection()
+            locked._inner = db.conn
+            db.conn = locked
+            try:
+                db.search_annotations("heaven")
+            finally:
+                db.conn = locked._inner
+
+        with (
+            CalibreDB(self.db_path) as db,
+            self.assertRaises(sqlite3.OperationalError),
+        ):
+            locked = _LockedConnection()
+            locked._inner = db.conn
+            db.conn = locked
+            try:
+                db.annotation_search_count("heaven")
+            finally:
+                db.conn = locked._inner
+
+        with (
+            CalibreDB(self.db_path) as db,
+            self.assertRaises(sqlite3.OperationalError),
+        ):
+            db.search_annotations("AND")  # fts5 syntax error keeps raising
+
     def test_collection_merge_search_and_tombstone(self):
         from contextlib import closing
 

@@ -3,7 +3,7 @@
 The full per-method reference. The [README](README.md) keeps the hero, the
 quick-starts, and the search grammar; everything callable lives here.
 
-**Version:** 3.12.0
+**Version:** 3.13.0
 
 ## Public API
 
@@ -551,7 +551,7 @@ for result in report.results:
 
 ### Preservation verification (`PreservationStore.verify()`, #364 Option A)
 
-- **`verify(*, library_uuid, db=None)`**: one structured pass over the ledger returning a frozen `LedgerVerification` (`path`, `library_uuid`, `valid`, `receipt_count`, `chain_digest`, `findings`, `fixity_checked`, `.to_dict()`). Every defect is collected, never first-error: `LEDGER-TORN` (undecodable/unparsable/non-object lines), `LEDGER-SCHEMA` (a `_validated_payload` rejection, detail = the reason), `LEDGER-DUPLICATE-EVENT`, `LEDGER-IDEMPOTENCY-REUSE`, `LEDGER-MISSING-PREDECESSOR`, `LEDGER-PREDECESSOR-CYCLE` (reported once per cycle), `LEDGER-SUPERSEDE-SELF`, `LEDGER-SUPERSEDE-DANGLING`, `FIXITY-UNSAFE-REF`, `FIXITY-MISSING`, `FIXITY-MISMATCH`. `LEDGER-FOREIGN` is informational (another library sharing the file) and never breaks validity; a line with no library uuid falls through to the schema check, which owns that rejection. Each finding is a frozen `LedgerFinding(code, line, event_id, detail)` with `.to_dict()`. With `db` given, every verified-provenance object's current bytes hash against the receipt digest through the library root (read-only; nothing in the ledger or database is touched) and `fixity_checked` records that the check ran. `valid` means no defect-class findings. Findings branch on codes, never prose.
+- **`verify(*, library_uuid, db=None)`**: one structured pass over the ledger returning a frozen `LedgerVerification` (`path`, `library_uuid`, `valid`, `receipt_count`, `chain_digest`, `findings`, `fixity_checked`, `.to_dict()`). Every defect is collected, never first-error: `LEDGER-TORN` (undecodable/unparsable/non-object lines), `LEDGER-SCHEMA` (a `_validated_payload` rejection, detail = the reason), `LEDGER-DUPLICATE-EVENT`, `LEDGER-IDEMPOTENCY-REUSE`, `LEDGER-MISSING-PREDECESSOR`, `LEDGER-FORWARD-REF` (a predecessor or superseded_by naming a later line), `LEDGER-PREDECESSOR-CYCLE` (reported once per cycle, across every predecessor edge), `LEDGER-SUPERSEDE-SELF`, `LEDGER-SUPERSEDE-DANGLING`, `LEDGER-SUPERSEDE-DUPLICATE` (a second receipt superseding the same target), `FIXITY-UNSAFE-REF` (lexically unsafe OR escaping the library through a link), `FIXITY-MISSING`, `FIXITY-MISMATCH`, `FIXITY-UNREADABLE` (permission or I/O failure reported instead of raised). `LEDGER-FOREIGN` is informational (another library sharing the file) and never breaks validity; a line with no library uuid falls through to the schema check, which owns that rejection. Each finding is a frozen `LedgerFinding(code, line, event_id, detail)` with `.to_dict()`. With `db` given, every verified-provenance object's current bytes hash against the receipt digest through the library root via link-refusing containment (read-only; nothing in the ledger or database is touched) and `fixity_checked` records that the check ran. `valid` means no defect-class findings. Findings branch on codes, never prose.
 
 ## Curation evidence (from `cquarry.curation`)
 

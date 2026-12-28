@@ -75,15 +75,14 @@ _CONTROLS.update(
     }
 )
 
-# Constructs that become Markdown structure at a line start.
+# Constructs that become Markdown structure at a line start. Only the
+# characters the earlier passes do not already rewrite live here: `>`
+# becomes an entity above, and `|`, `` ` `` and `*` are inline-escaped
+# by _MD_ESCAPE (#380 pruned the dead entries).
 _LINE_START = {
     "#": "\\#",
-    ">": "\\>",
-    "|": "\\|",
-    "`": "\\`",
     "-": "\\-",
     "+": "\\+",
-    "*": "\\*",
     "=": "\\=",
 }
 # `1.` / `1)` at a line start opens an ordered list.
@@ -98,11 +97,14 @@ _MD_ESCAPE = {
     ")": "\\)",
     # GFM table pipes, tilde fences and strikethrough, underscore spans,
     # and definition/alignment colons lose their structure anywhere in
-    # the run (#353).
+    # the run (#353). Asterisk emphasis/strong is inline structure too:
+    # `hello *italic* and **bold**` must render as literal characters
+    # (#380).
     "~": "\\~",
     "_": "\\_",
     "|": "\\|",
     ":": "\\:",
+    "*": "\\*",
 }
 
 
@@ -395,8 +397,16 @@ class _SafeNoteParser(HTMLParser):
     def _img_attrs(self, attrs: list[tuple[str, str | None]]) -> list[str] | None:
         pieces: list[str] = []
         src_ok = False
+        seen: set[str] = set()
         for name, value in attrs:
             name = name.lower()
+            # HTML5 is first-attribute-wins: a duplicate src must not
+            # emit two attributes on one tag or charge the inline byte
+            # budget twice (#380).
+            if name in seen:
+                self._note("attribute_dropped", f"img/[{name}] duplicate")
+                continue
+            seen.add(name)
             if name == "alt" and value is not None:
                 pieces.append(f' alt="{html.escape(value, quote=True)}"')
             elif name == "src" and value is not None:
@@ -412,12 +422,17 @@ class _SafeNoteParser(HTMLParser):
         return pieces
 
     def _safe_src(self, uri: str) -> str | None:
-        if uri.startswith(_SAFE_DATA_URI_PREFIX):
+        lowered = uri.lower()
+        if lowered.startswith(_SAFE_DATA_URI_PREFIX):
             # Pre-inlined by the author: inert in an img context, but it
-            # still counts against the byte budget (issue #311). Only
-            # image payloads inline -- the one sink this fragment has
-            # (#353 defense in depth).
-            if not uri.lower().startswith("data:image/"):
+            # still counts against the byte budget (issue #311). Only the
+            # inline image allowlist passes -- the MIME type comes from
+            # the URI itself, parsed case-insensitively, so
+            # data:image/svg+xml (active markup) drops exactly like a
+            # non-image payload, and uppercase DATA: schemes match
+            # (#380).
+            mime = lowered[len("data:") :].partition(";")[0].strip()
+            if mime not in _INLINE_IMAGE_MIMES:
                 self._note("attachment_not_image", uri[:60])
                 return None
             if (
