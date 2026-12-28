@@ -162,6 +162,19 @@ def _open_ro_with_snapshot(
             if optional:
                 return None, None
             raise
+    except sqlite3.DatabaseError:
+        # A non-OperationalError DatabaseError -- "file is not a database"
+        # from a truncated or non-SQLite sidecar file -- is the PARENT
+        # class, so it escaped every guard above and crashed reads of
+        # optional sidecars instead of degrading (#386; fulltext.py
+        # already tolerates it). Same rule as the shapes above: an
+        # optional=True sidecar degrades to None, the primary catalogue
+        # keeps raising. Lock/busy are OperationalErrors and never land
+        # here, so the snapshot path stays theirs.
+        _close_ro_handle(conn, None)
+        if optional:
+            return None, None
+        raise
     except BaseException:
         _close_ro_handle(conn, None)
         raise

@@ -297,6 +297,18 @@ class _DefinitionGraph:
             spans = []
             for loc, raw, start, end in parser.references:
                 canonical = self.engine._canonical(loc)
+                if (
+                    canonical not in {"vl", "search"}
+                    and self.engine._datatype(canonical) is not None
+                ):
+                    # A real field shadows same-named grouped_search_terms:
+                    # SearchEngine._get_matches checks the datatype before
+                    # the group table (vl/search are dispatched before it
+                    # ever consults one), so `title:Archive` with a
+                    # {"title": ["vl"]} group searches plain title -- the
+                    # graph reported a vl: dependency edge the engine
+                    # never walked (#386).
+                    continue
                 kinds = (
                     (canonical,)
                     if canonical in {"vl", "search"}

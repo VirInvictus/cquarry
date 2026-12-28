@@ -471,18 +471,23 @@ def _text_index_state(
                     "WHERE book = ? AND upper(format) = ?",
                     (book_id, fmt),
                 ).fetchone()
-                if row is not None:
-                    try:
-                        queued = conn.execute(
-                            "SELECT 1 FROM dirtied_formats WHERE book = ? AND format = ?",
-                            (book_id, fmt),
-                        ).fetchone()
-                    except sqlite3.OperationalError:
-                        # A sidecar without the dirtied_formats table
-                        # degrades to the hash comparison only.
-                        queued = None
-                    if queued:
-                        return "dirty"
+                try:
+                    queued = conn.execute(
+                        "SELECT 1 FROM dirtied_formats "
+                        "WHERE book = ? AND upper(format) = ?",
+                        (book_id, fmt),
+                    ).fetchone()
+                except sqlite3.OperationalError:
+                    # A sidecar without the dirtied_formats table
+                    # degrades to the hash comparison only.
+                    queued = None
+                if queued:
+                    # Queued beats every row state, including no row yet:
+                    # a newly added format sits in dirtied_formats before
+                    # its first extraction, and "absent" there claimed the
+                    # index described nothing rather than that it was
+                    # about to (#385, diverging from fulltext._assess).
+                    return "dirty"
             except sqlite3.DatabaseError:
                 return "unreadable"
     except sqlite3.DatabaseError:
@@ -682,7 +687,16 @@ def locators_from_snapshot(
         data = row.get("annot_data")
         text = data.get("highlighted_text") if isinstance(data, dict) else None
         if isinstance(text, str) and text and len(text) <= max_quote_chars:
-            quote = BoundedQuote(text, "code_points", _witness(text))
+            try:
+                witness = _witness(text)
+            except UnicodeEncodeError as exc:
+                # Stored text should be clean UTF-8; a lone surrogate in
+                # the payload surfaces here as the contract error, not a
+                # raw codec traceback (#385).
+                raise ValueError(
+                    f"highlighted_text is not encodable as UTF-8: {exc}"
+                ) from exc
+            quote = BoundedQuote(text, "code_points", witness)
         for cfi in anchor.cfis:
             if not _cfi_parses(cfi):
                 continue

@@ -565,5 +565,98 @@ class TestObservations362Regressions(TestObservations):
         self.assertEqual(diff.changed[0].kinds, ("capture_scope",))
 
 
+class TestObservations385Regressions(TestObservations):
+    """Issue #385: generator scopes, recorded capture shape, and honest
+    diff classification."""
+
+    def test_generator_book_ids_answer_the_same_scope_as_a_list(self):
+        self._annot(
+            [(self.book, "EPUB", "local", "viewer", 1.0, "a1", "highlight", _HL_A)]
+        )
+        from_list = self._observe(book_ids=[self.book])
+        from_generator = self._observe(book_ids=(b for b in [self.book]))
+        # A generator exhausted itself in the validation loop and
+        # silently answered scope=() with no observations (#385).
+        self.assertEqual(from_generator.scope, from_list.scope)
+        self.assertEqual(len(from_generator.observations), len(from_list.observations))
+
+    def test_user_filtered_after_set_is_removed_partial_not_removed(self):
+        self._annot(
+            [
+                (self.book, "EPUB", "local", "alice", 1.0, "a1", "highlight", _HL_A),
+                (self.book, "EPUB", "local", "bob", 1.0, "b1", "highlight", _HL_B),
+            ]
+        )
+        before = self._observe(include_text=True)
+        after = self._observe(user="alice", include_text=True)
+        diff = compare_observations(before, after)
+        # Both sets are complete over their own capture; bob's row is
+        # absent because of the filter, not deleted (#385).
+        self.assertTrue(after.complete)
+        self.assertEqual(len(diff.removed), 0)
+        self.assertEqual(len(diff.removed_partial), 1)
+        self.assertEqual(diff.removed_partial[0].identity.native_id, "b1")
+
+    def test_cleared_last_note_between_text_snapshots_reports_note(self):
+        self._annot(
+            [(self.book, "EPUB", "local", "viewer", 1.0, "a1", "highlight", _HL_A)]
+        )
+        before = self._observe(include_text=True)
+        cleared = (
+            '{"type": "highlight", "highlighted_text": "quoted words", '
+            '"style": {"kind": "color", "which": "yellow"}, '
+            '"start_cfi": "epubcfi(/6/4!/4/2:0)", '
+            '"end_cfi": "epubcfi(/6/4!/4/2:100)"}'
+        )
+        self._run(
+            "UPDATE annotations SET annot_data = ? WHERE annot_id = 'a1'",
+            (cleared,),
+        )
+        after = self._observe(include_text=True)
+        diff = compare_observations(before, after)
+        self.assertEqual(len(diff.changed), 1)
+        self.assertEqual(diff.changed[0].kinds, ("note",))
+
+    def test_empty_type_string_counts_truncation(self):
+        long_text = "x" * 25000
+        self._annot(
+            [
+                (
+                    self.book,
+                    "EPUB",
+                    "local",
+                    "viewer",
+                    1.0,
+                    "a1",
+                    "highlight",
+                    f'{{"type": "", "highlighted_text": "{long_text}"}}',
+                )
+            ]
+        )
+        observed = self._observe(include_text=True)
+        # The empty "" type used to dodge the truncation count while
+        # _observation still captured and cut the text (#385).
+        self.assertEqual(observed.text_truncated, 1)
+        self.assertFalse(observed.complete)
+        self.assertEqual(len(observed.observations[0].excerpt.text), 20000)
+
+    def test_capture_shape_is_recorded_on_the_set(self):
+        plain = self._observe()
+        filtered = self._observe(user="alice", user_type="local")
+        with_text = self._observe(include_text=True)
+        self.assertFalse(plain.include_text)
+        self.assertTrue(with_text.include_text)
+        self.assertIsNone(plain.user)
+        self.assertEqual(filtered.user, "alice")
+        self.assertEqual(filtered.user_type, "local")
+        recorded = with_text.to_dict()
+        self.assertEqual(recorded["include_text"], True)
+        self.assertEqual(recorded["user_type"], None)
+        self.assertEqual(recorded["user"], None)
+        # The recorded shape rides the digest: two sets differing only in
+        # capture mode do not share a digest.
+        self.assertNotEqual(plain.digest(), with_text.digest())
+
+
 if __name__ == "__main__":
     unittest.main()

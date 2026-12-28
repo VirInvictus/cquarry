@@ -169,10 +169,12 @@ class _EntitiesMixin:
 
     def set_tags(self, book_id: int, tags: Iterable[str]) -> bool:
         """Replace a book's tags. A case-only change follows add_tag()."""
-        if isinstance(tags, str):
+        if isinstance(tags, (str, bytes)):
             raise TypeError("tags must be an iterable of tag names, not a string")
         wanted: dict[str, str] = {}
         for raw_tag in tags:
+            if not isinstance(raw_tag, str):
+                raise TypeError(f"Tag must be a string, got {type(raw_tag).__name__}")
             tag = raw_tag.strip()
             if not tag:
                 raise ValueError("Tag must not be empty")
@@ -758,16 +760,22 @@ class _EntitiesMixin:
             if other is None and table == "authors":
                 # Merge detection by the display form too (1.27, upstream
                 # compares id_map display forms): renaming to a comma
-                # spelling merges into an existing piped row, whose stored
-                # name the survivor keeps -- exactly upstream's replace
-                # path.
-                piped_new = new.replace(",", "|")
-                if piped_new != new:
+                # spelling merges into an existing piped row, and renaming
+                # to a piped spelling merges into an existing comma row --
+                # either way the survivor keeps its stored name, exactly
+                # upstream's replace path. Without the comma-form probe,
+                # "Alice" -> "Doe| Jane" beside a stored "Doe, Jane" made
+                # two rows with the same display name (#384).
+                for alias in (new.replace(",", "|"), new.replace("|", ",")):
+                    if alias == new:
+                        continue
                     other = self.conn.execute(
                         f"SELECT id FROM {table} WHERE {name_col} = ? COLLATE NOCASE "
                         f"AND id != ?",
-                        (piped_new, row["id"]),
+                        (alias, row["id"]),
                     ).fetchone()
+                    if other is not None:
+                        break
             series_policy = (
                 self._series_write_preference()
                 if table == "series" and other is not None and use_series_preference
@@ -968,25 +976,31 @@ class _EntitiesMixin:
         return len(affected)
 
     def _split_tag_item(self, old: str, new: str, scope: Iterable[int] | None) -> int:
-        names = list(
-            dict.fromkeys(part.strip() for part in new.split(",") if part.strip())
-        )
+        # Case-insensitive dedup keeps the first spelling of each item,
+        # exactly like _edit_custom_item's split (#384).
+        spellings: dict[str, str] = {}
+        for part in new.split(","):
+            if tag := part.strip():
+                spellings.setdefault(tag.lower(), tag)
+        names = list(spellings.values())
         if not names:
             raise ValueError("Split rename needs at least one tag")
         if len(names) == 1:
             return self.rename_entity("tags", old, names[0], restrict_to_book_ids=scope)
         selected = set(scope) if scope is not None else None
         with self.batch():
-            row = self._resolve_entity_row("tags", "name", old)
+            row = self._resolve_entity_row("tags", "name", old, columns="id, name")
             if row is None:
                 raise ValueError(f"No tags row matching {old!r}")
             old_id = row["id"]
-            books = [
+            linked = [
                 book_id
                 for (book_id,) in self.conn.execute(
                     "SELECT book FROM books_tags_link WHERE tag = ?", (old_id,)
                 )
-                if selected is None or book_id in selected
+            ]
+            books = [
+                book_id for book_id in linked if selected is None or book_id in selected
             ]
             if not books:
                 return 0
@@ -994,6 +1008,20 @@ class _EntitiesMixin:
                 self._resolve_or_create("tags", "name", name, case_change=False)[0]
                 for name in names
             }
+            # A split spelling that nocase-resolves to the source row
+            # re-cases it when the scope covers every linked book,
+            # mirroring _edit_custom_item's #327 rule: "sci-fi" ->
+            # "Sci-Fi, Fantasy" must not leave the row storing the old
+            # spelling. A partial scope keeps the shared spelling.
+            recased = False
+            if len(books) == len(linked) and row["name"] not in names:
+                for name in names:
+                    if name.lower() == row["name"].lower():
+                        self.conn.execute(
+                            "UPDATE tags SET name = ? WHERE id = ?", (name, old_id)
+                        )
+                        recased = True
+                        break
             changed = 0
             for book_id in books:
                 before = self.conn.total_changes
@@ -1009,6 +1037,12 @@ class _EntitiesMixin:
                 if self.conn.total_changes != before:
                     self._touch_book(book_id)
                     changed += 1
+            if recased:
+                # The surviving row's spelling changed for every linked
+                # book, link changes or not.
+                for book_id in books:
+                    self._touch_book(book_id)
+                changed = len(books)
             self._prune_unlinked("tags", "books_tags_link", "tag", old_id)
             return changed
 
@@ -1576,12 +1610,28 @@ class _EntitiesMixin:
         """
         from .search import canonical_language
 
+        if isinstance(codes, bytes):
+            # A bytes argument would otherwise iterate as integers (#384,
+            # matching set_authors' #329 guard); a bare str stays supported.
+            raise TypeError("codes must be language names or codes, not bytes")
         if codes is None or codes == "":
             raw_items: list[str] = []
         elif isinstance(codes, str):
             raw_items = [p for p in (x.strip() for x in codes.split(",")) if p]
         else:
-            raw_items = [str(c).strip() for c in codes]
+            raw_items = []
+            for c in codes:
+                if c is None:
+                    # set_tags() and set_custom_column() skip Nones; a
+                    # stringified None inserted a "None" language row (#384).
+                    continue
+                if not isinstance(c, str):
+                    raise TypeError(
+                        f"Language must be a string, got {type(c).__name__}"
+                    )
+                item = c.strip()
+                if item:
+                    raw_items.append(item)
         cleaned: list[str] = []
         for item in raw_items:
             canon = canonical_language(item)

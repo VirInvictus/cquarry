@@ -275,5 +275,60 @@ class TestExpectedSeries363Regressions(unittest.TestCase):
         self.assertEqual(coverage.unexpected, ())  # neither book is unexpected
 
 
+class TestExpectedSeries386Regressions(TestExpectedSeries363Regressions):
+    """Issue #386: the remaining validation gaps."""
+
+    def test_string_exhaustive_is_refused_everywhere(self):
+        from cquarry.expected_series import ExpectedSeries
+
+        payload = self._series(exhaustive=True).to_dict()
+        payload["exhaustive"] = "false"
+        # "false" is a truthy string and flipped the completeness answer
+        # it named (#386).
+        with self.assertRaises(ValueError):
+            ExpectedSeries.from_dict(payload)
+        # Direct construction refuses with TypeError; from_dict wraps it
+        # as its malformed-payload ValueError.
+        with self.assertRaises(TypeError):
+            self._series(exhaustive="true")
+
+    def test_bool_confirmation_book_id_is_refused(self):
+        from cquarry.expected_series import Confirmation
+
+        with self.assertRaises(TypeError):
+            Confirmation(key="k1", book_id=True)
+        with self.assertRaises(TypeError):
+            Confirmation(key="k1", book_id="1")
+
+    def test_datetime_as_of_is_normalized(self):
+        import datetime as _dt
+        import tempfile
+
+        from cquarry.db import CalibreDB
+        from cquarry.expected_series import compare_expected_series
+        from cquarry.write import WritableCalibreDB, create_library
+
+        root = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, root, True)
+        path = create_library(root + "/lib")
+        with WritableCalibreDB(path) as wdb:
+            wdb.add_book("One", ["A"], series="The Cycle", series_index=1.0)
+        series = self._series(exhaustive=True)
+        with CalibreDB(path) as db:
+            by_date = compare_expected_series(
+                db, series, as_of=_dt.date(2026, 1, 2), max_age_days=30
+            )
+            # datetime minus date used to crash the freshness gate (#386).
+            by_datetime = compare_expected_series(
+                db,
+                series,
+                as_of=_dt.datetime(2026, 1, 2, 9, 30, tzinfo=_dt.UTC),
+                max_age_days=30,
+            )
+            with self.assertRaises(TypeError):
+                compare_expected_series(db, series, as_of="2026-01-02", max_age_days=30)
+        self.assertEqual(by_date.complete, by_datetime.complete)
+
+
 if __name__ == "__main__":
     unittest.main()

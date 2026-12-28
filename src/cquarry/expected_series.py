@@ -13,7 +13,7 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass
-from datetime import date
+from datetime import date, datetime
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
 from cquarry.curation import (
@@ -80,6 +80,11 @@ class ExpectedSeries:
     exhaustive: bool = False
 
     def __post_init__(self) -> None:
+        if not isinstance(self.exhaustive, bool):
+            # "false" is truthy as a string and flipped the completeness
+            # answer it named (#386); from_dict wraps this as its
+            # malformed-payload ValueError.
+            raise TypeError("exhaustive must be a boolean")
         if not self.name.strip() or not self.source.strip():
             raise ValueError("An expected series needs a name and a source")
         if not self.entries:
@@ -148,6 +153,11 @@ class Confirmation:
     key: str
     book_id: int
     relation: Literal["equivalent", "contains"] = "equivalent"
+
+    def __post_init__(self) -> None:
+        # True is an int in Python and aliased book 1 (#386).
+        if isinstance(self.book_id, bool) or not isinstance(self.book_id, int):
+            raise TypeError("book_id must be an integer")
 
 
 @dataclass(frozen=True)
@@ -271,6 +281,13 @@ def compare_expected_series(
         # True, 0, and negative ages would silently widen or disable the
         # freshness gate (#363).
         raise ValueError("max_age_days must be a positive integer")
+    if isinstance(as_of, datetime):
+        # A datetime names an instant and the freshness math is
+        # day-based; normalize it instead of crashing on
+        # datetime - date subtraction (#386).
+        as_of = as_of.date()
+    elif as_of is not None and (isinstance(as_of, bool) or not isinstance(as_of, date)):
+        raise TypeError("as_of must be a date or datetime, or None")
     library = _Library(db)
     confirmed: dict[str, dict[int, str]] = {}
     keys = {entry.key for entry in expected.entries}

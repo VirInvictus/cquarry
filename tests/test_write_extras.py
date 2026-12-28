@@ -586,3 +586,27 @@ class TestLegacyExtraFileRemoval(unittest.TestCase):
                 with self.subTest(bad=bad), self.assertRaises(ValueError):
                     wdb.remove_data_files(book, [bad])
             self.assertEqual(sorted(os.listdir(data)), ["keep.txt", "link"])
+
+
+class TestAddDataFileReplaceDirectory384(unittest.TestCase):
+    """Issue #384: add_data_file(replace=True) over a directory target
+    raises the contract ValueError, not a raw IsADirectoryError."""
+
+    def setUp(self):
+        from cquarry.write import create_library
+
+        self.temp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.temp_dir, True)
+        self.db_path = create_library(os.path.join(self.temp_dir, "lib"))
+
+    def test_replace_directory_raises_valueerror(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            book = wdb.add_book("Alpha", ["A"])
+            wdb.add_data_file(book, "sub/a.txt", b"x")
+            book_dir = wdb.book_dir_path(book)
+            with self.assertRaises(ValueError):
+                wdb.add_data_file(book, "sub", b"y", replace=True)
+            # The directory is untouched by the refusal.
+            self.assertTrue(
+                os.path.isfile(os.path.join(book_dir, "data", "sub", "a.txt"))
+            )

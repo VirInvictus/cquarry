@@ -332,6 +332,11 @@ class _OpfWritesMixin:
             ):
                 continue
             value = field.get("#value#")
+            if value is None:
+                # A sparse OPF records unset columns as null; applying it
+                # must not wipe the destination's populated value -- the
+                # same rule the standard fields follow above (#384).
+                continue
             if dtype == "rating" and isinstance(value, (int, float)):
                 value /= 2
             if dtype == "datetime" and isinstance(value, dict):

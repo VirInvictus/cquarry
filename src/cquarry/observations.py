@@ -149,6 +149,13 @@ class ObservationSet:
     observations: tuple[AnnotationObservation, ...]
     text_truncated: int
     scope: tuple[int, ...]
+    # The capture's own shape, recorded since #385: comparison needs to
+    # know the filters and text mode, not infer them from what happened
+    # to be captured (a user-filtered after set is a partial view, and a
+    # cleared last note must not read as a capture-mode change).
+    include_text: bool = False
+    user_type: str | None = None
+    user: str | None = None
 
     @property
     def complete(self) -> bool:
@@ -165,6 +172,9 @@ class ObservationSet:
                 "coverage": [s.to_dict() for s in self.coverage],
                 "text_truncated": self.text_truncated,
                 "scope": list(self.scope),
+                "include_text": self.include_text,
+                "user_type": self.user_type,
+                "user": self.user,
                 "observations": [o.to_dict() for o in self.observations],
             },
         )
@@ -178,6 +188,9 @@ class ObservationSet:
             "observations": [o.to_dict() for o in self.observations],
             "text_truncated": self.text_truncated,
             "scope": list(self.scope),
+            "include_text": self.include_text,
+            "user_type": self.user_type,
+            "user": self.user,
             "complete": self.complete,
             "digest": self.digest(),
         }
@@ -289,6 +302,18 @@ def _unknown_value(value: Any, include_text: bool) -> str:
     return f"<opaque: {len(rendered)} chars>"
 
 
+def _annotation_kind(row: dict[str, Any]) -> str:
+    """The one kind resolution the observation and the truncation count
+    share: an empty ``"type"`` string falls through like a missing one,
+    so a truncated highlight is counted exactly when it is captured
+    (#384/#385 -- the divergent resolution left text_truncated at 0
+    while _observation truncated the text)."""
+    data = row.get("annot_data")
+    kind = data.get("type") if isinstance(data, dict) else None
+    kind = kind or row.get("annot_type") or "unknown"
+    return kind if isinstance(kind, str) else str(kind)
+
+
 def _observation(
     db: CalibreDB,
     row: dict[str, Any],
@@ -311,9 +336,7 @@ def _observation(
             for key, value in sorted(data.items())
             if key not in _KNOWN_FIELDS
         )
-    kind = data.get("type") or row.get("annot_type") or "unknown"
-    if not isinstance(kind, str):
-        kind = str(kind)
+    kind = _annotation_kind(row)
     style = data.get("style")
     if not isinstance(style, dict):
         style = None
@@ -386,12 +409,15 @@ def observe_annotations(
     if book_ids is None:
         scope = tuple(sorted(known))
     else:
-        for b in book_ids:
+        # Materialize once: a generator input exhausted itself in the
+        # validation loop and silently answered an empty scope (#385).
+        requested = list(book_ids)
+        for b in requested:
             # True is an int in Python; a bool or a digit string used to
             # coerce into a scope it never named (#362).
             if isinstance(b, bool) or not isinstance(b, int):
                 raise TypeError("book_ids must be integers")
-        scope = tuple(sorted({int(b) for b in book_ids}))
+        scope = tuple(sorted({int(b) for b in requested}))
         unknown = [book for book in scope if book not in known]
         if unknown:
             raise ValueError(f"no book with id {unknown[0]}")
@@ -432,14 +458,10 @@ def observe_annotations(
                     digests[key] = None
             if include_text:
                 data = row.get("annot_data")
-                derived = (
-                    data.get("type")
-                    if isinstance(data, dict) and isinstance(data.get("type"), str)
-                    else row.get("annot_type")
-                )
+                kind = _annotation_kind(row)
                 text = (
                     data.get("highlighted_text")
-                    if isinstance(data, dict) and derived == "highlight"
+                    if isinstance(data, dict) and kind == "highlight"
                     else None
                 )
                 if isinstance(text, str) and len(text) > _MAX_TEXT:
@@ -480,6 +502,9 @@ def observe_annotations(
         observations=tuple(observations),
         text_truncated=text_truncated,
         scope=scope,
+        include_text=include_text,
+        user_type=user_type,
+        user=user,
     )
 
 
@@ -491,18 +516,24 @@ def compare_observations(
     The comparison key is the identity PLUS the annotation kind (#362):
     a highlight and a bookmark sharing one native id are two records,
     not one colliding pair. Removals from an incomplete ``after`` set --
-    or one whose book scope differs from the before set's -- are
-    ``removed_partial``: absence on a partial snapshot, or outside the
-    compared scope, is not deletion (#362). A changed representation
-    digest is reported separately; the record survives but describes
-    different bytes. Changed notes, styles, locators, and tombstones are
-    per-identity change kinds; a side that captured no text at all
-    against a side that did reports ``capture_scope`` instead of a
-    phantom note edit (#362).
+    one whose book scope, capture filters, or text mode differs from the
+    before set's -- are ``removed_partial``: absence on a partial
+    snapshot, outside the compared scope, or outside the compared filter
+    is not deletion (#362, #385). A changed representation digest is
+    reported separately; the record survives but describes different
+    bytes. Changed notes, styles, locators, and tombstones are
+    per-identity change kinds; a metadata-only set against a
+    text-capturing set reports ``capture_scope`` instead of a phantom
+    note edit (#362) -- the mode is each set's recorded ``include_text``,
+    not an inference from what was captured.
     """
     before_map = {(o.identity.key, o.kind): o for o in before.observations}
     after_map = {(o.identity.key, o.kind): o for o in after.observations}
     same_scope = set(before.scope) == set(after.scope)
+    # The capture shape is recorded on each set (#385): a user-filtered
+    # after set is a partial view of the before scope, so out-of-filter
+    # rows are removed_partial, never fabricated deletions.
+    same_capture = before.user_type == after.user_type and before.user == after.user
 
     def order(key: tuple[Any, ...]) -> tuple[str, ...]:
         # Identities carry None-valued scope parts; sort on text forms.
@@ -513,23 +544,21 @@ def compare_observations(
     )
     removed_keys = [k for k in sorted(before_map, key=order) if k not in after_map]
     removed_partial = tuple(
-        before_map[k] for k in removed_keys if not after.complete or not same_scope
+        before_map[k]
+        for k in removed_keys
+        if not after.complete or not same_scope or not same_capture
     )
     removed = tuple(
-        before_map[k] for k in removed_keys if after.complete and same_scope
+        before_map[k]
+        for k in removed_keys
+        if after.complete and same_scope and same_capture
     )
-    # Capture mode is a set-level fact: a set that captured no text
-    # anywhere cannot be compared at text level with a set that captured
-    # some, and the honest per-record report is capture_scope, not a
-    # phantom note edit (#362). An observation with no text inside a
-    # text-capturing set (a bookmark without a note) compares normally.
-    before_captures_text = any(
-        o.note is not None or o.excerpt is not None for o in before.observations
-    )
-    after_captures_text = any(
-        o.note is not None or o.excerpt is not None for o in after.observations
-    )
-    capture_mode_differs = before_captures_text != after_captures_text
+    # Capture mode is a recorded set-level fact (#385), not an inference
+    # from what happened to be captured: two include_text=True sets stay
+    # comparable when the last note or excerpt is cleared (the honest
+    # report is "note"/"excerpt"), and only a real mode change between a
+    # metadata-only and a text-capturing set reports capture_scope (#362).
+    capture_mode_differs = before.include_text != after.include_text
     changed: list[ObservationChange] = []
     digest_changed: list[tuple[tuple[Any, ...], str | None, str | None]] = []
     for key in sorted(set(before_map) & set(after_map), key=order):

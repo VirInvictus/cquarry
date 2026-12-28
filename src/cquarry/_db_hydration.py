@@ -546,7 +546,23 @@ class _HydrationMixin:
         only ``include_comments=True`` touches SQLite, for its one lazy
         comment read. The cold single-book SQL path is unchanged, so a
         one-book fetch on a cold handle still never hydrates the library.
+
+        Since #386 the id check is one gate over both paths: ``bool`` is
+        refused (True aliasing book 1), and digit strings coerce exactly
+        like the cold path's INTEGER affinity always did, so a warm cache
+        answers the same row instead of None.
         """
+        if isinstance(book_id, bool) or not isinstance(book_id, (int, str)):
+            raise TypeError(f"book_id must be an integer, got {type(book_id).__name__}")
+        if isinstance(book_id, str):
+            # SQLite's INTEGER affinity answered digit strings on the cold
+            # path while the warm id map answered None; coerce once, on
+            # both paths (#386). A string that is not a number finds no
+            # row on either path, like the cold comparison always did.
+            try:
+                book_id = int(book_id)
+            except ValueError:
+                return None
         if self._books_cache is not None:
             if self._books_by_id is None:
                 self._books_by_id = {b["id"]: b for b in self._books_cache}
@@ -1903,6 +1919,16 @@ class _HydrationMixin:
         requires ``ids``) replaces the sort with the caller's id sequence.
         Unknown keys raise ValueError.
         """
+        if ids is not None:
+            # Materialize once: ids may be any iterable, including a
+            # generator the listing reads below (#362's rule).
+            ids = list(ids)
+            for bid in ids:
+                # True is an int in Python and aliased book 1 in the id
+                # filter (#386); the guard matches get_book's and
+                # observe_annotations' (#362) refusal.
+                if isinstance(bid, bool) or not isinstance(bid, int):
+                    raise TypeError("ids must be integers")
         keys = (sort,) if isinstance(sort, str) else tuple(sort)
         if not keys:
             raise ValueError("sort must name at least one key")
@@ -2236,8 +2262,10 @@ class _HydrationMixin:
         whose members have held it longer than a grace period. ``now``
         overrides the comparison instant (epoch seconds; default the
         current time). Timestamps parse via ``datetime.fromisoformat``
-        (Calibre's storage form); unparseable rows skip. Empty set when
-        the tag names no books.
+        (Calibre's storage form); unparseable rows skip, as do the
+        sentinel timestamps every other date consumer skips (#386) --
+        ``0101-01-01`` parsed as year 101 AD and matched as ancient.
+        Empty set when the tag names no books.
         """
         import time as _time
 
@@ -2248,7 +2276,7 @@ class _HydrationMixin:
             if tag not in (b.get("tags") or []):
                 continue
             ts = b.get("timestamp")
-            if not ts:
+            if not ts or str(ts).startswith(SENTINEL_DATE_PREFIXES):
                 continue
             try:
                 parsed = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))

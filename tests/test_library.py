@@ -493,3 +493,20 @@ class TestLibraryLifecycleGuards(unittest.TestCase):
             Path(second, "metadata_db_prefs_backup.json").read_text(encoding="utf-8")
         )
         self.assertFalse(backup["field_metadata"]["#ro"]["is_editable"])
+
+    def test_create_library_refuses_dangling_symlink_as_valueerror(self):
+        # A dangling symlink made exists() False and mkdir() raise a raw
+        # FileExistsError before the symlink guard could run; the live
+        # directory symlink already raised ValueError (#384).
+        import os as _os
+
+        from cquarry.write import create_library as create
+
+        dangling = _os.path.join(self.temp_dir, "dangling")
+        _os.symlink(_os.path.join(self.temp_dir, "missing"), dangling)
+        with self.assertRaises(ValueError):
+            create(dangling)
+        live = _os.path.join(self.temp_dir, "live")
+        _os.symlink(self.lib, live)
+        with self.assertRaises(ValueError):
+            create(live)

@@ -149,3 +149,38 @@ class TestSchemaVersion(unittest.TestCase):
             self.assertIsNone(db.schema_version())
         finally:
             db.close()
+
+
+class TestAudit386CoreGuards(unittest.TestCase):
+    """Issue #386: a NaN backup leash must refuse instead of silently
+    disabling its own deadline, and a connection view closes cleanly."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.temp_dir, True)
+        from cquarry.write import create_library
+
+        self.db_path = create_library(os.path.join(self.temp_dir, "lib"))
+
+    def test_backup_to_rejects_nan_and_bool_leash(self):
+        dest = os.path.join(self.temp_dir, "copy.db")
+        db = CalibreDB(self.db_path)
+        try:
+            for bad in (float("nan"), True, -1.0, "10"):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    db.backup_to(dest, leash=bad)
+            # The valid shapes still answer.
+            out = db.backup_to(dest, leash=5.0)
+            self.assertEqual(out, dest)
+            self.assertTrue(os.path.exists(dest))
+        finally:
+            db.close()
+
+    def test_connection_view_close_does_not_raise(self):
+        db = CalibreDB(self.db_path)
+        try:
+            db.get_all_books()
+            view = db._connection_view(db.db_path, db.conn)
+            view.close()  # used to hit a missing _snapshot_finalizer (#386)
+        finally:
+            db.close()

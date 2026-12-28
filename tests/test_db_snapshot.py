@@ -545,3 +545,37 @@ class TestSidecarSnapshotGcFinalizer(unittest.TestCase):
         self.assertNotEqual(first, second)
         db.close()
         self.assertFalse(os.path.exists(second))
+
+
+class TestCorruptSidecarDegradation386(unittest.TestCase):
+    """Issue #386: a truncated or non-SQLite optional sidecar file
+    degrades to the missing-sidecar answer instead of a raw
+    sqlite3.DatabaseError crash."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.temp_dir, True)
+        from cquarry.write import create_library
+
+        create_library(self.temp_dir)
+
+    def test_corrupt_fts_sidecar_reads_degrade(self):
+        sidecar = os.path.join(self.temp_dir, "full-text-search.db")
+        with open(sidecar, "wb") as handle:
+            handle.write(b"NOT A SQLITE DB")
+        db = CalibreDB(os.path.join(self.temp_dir, "metadata.db"))
+        try:
+            self.assertIsNone(db.get_book_text(1, "EPUB"))
+        finally:
+            db.close()
+
+    def test_corrupt_notes_sidecar_reads_degrade(self):
+        notes_dir = os.path.join(self.temp_dir, ".calnotes")
+        os.makedirs(notes_dir)
+        with open(os.path.join(notes_dir, "notes.db"), "wb") as handle:
+            handle.write(b"ALSO NOT A DATABASE")
+        db = CalibreDB(os.path.join(self.temp_dir, "metadata.db"))
+        try:
+            self.assertEqual(db.get_entity_notes(1, "tags"), [])
+        finally:
+            db.close()
