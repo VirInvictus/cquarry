@@ -58,7 +58,7 @@ def _require_uuid(value: str, where: str) -> str:
 
 def _require_evidence(evidence: Any, where: str) -> str:
     if not isinstance(evidence, dict):
-        raise ValueError(f"{where}.evidence must be a mapping")
+        raise ValueError(f"{where}.evidence must be a mapping")  # noqa: TRY004
     try:
         text = canonical_json(evidence)
     except (TypeError, ValueError) as e:
