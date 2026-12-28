@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 3.11.0
+**Version:** 3.12.0
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -859,6 +859,34 @@ and `citation_losses()` the explicit missing/uncertain list. Sentinels
 never fabricated, comments/abstracts are never copied, and no page
 number is inferred from an EPUB position. The CLI's catalog-parity
 bibtex output is a separate, untouched surface.
+### 3.23 The version repository (`versionrepo.py`, cquarry ≥ 3.12)
+
+The opt-in, separately rooted store for retained representations
+(#389): immutable masters (as accepted or acquired, never a claim of
+publisher authenticity), accepted reading copies, derived
+alternatives, and held/rejected candidates. The root is explicitly
+configured and never inside a Calibre library; objects are
+content-addressed by their own SHA-256 and deduplicated by identical
+bytes ONLY within one repository root, and only after the stored
+bytes are re-read and verified -- a manifest's word is never proof.
+The live library file is never hardlinked; every acquisition copies
+bytes, and objects land read-only. Versions are immutable manifests
+(role moves append to an in-manifest `role_history`; `master` and
+`rejected` are terminal), name their predecessor (never across
+books), their library and book UUIDs as recorded provenance, and
+optionally the #304 receipt digests that witnessed them. The read
+side reports a missing or foreign root as recorded coverage
+(`available is False`), never an empty answer; storage failure and
+mid-copy source changes record NOTHING (no manifest, no partial
+object), and an interrupted publish leaves an unreferenced object
+that `verify()` reports as a prune candidate, not a defect.
+`retention_plan()` is a DRY RUN ONLY -- this release never deletes;
+prune execution is separately authorized consumer work. `restore()`
+writes digest-verified NEW files into an empty caller-named target
+and never touches the library; a live representation switch is a
+separate gated decision. The layout is deliberately minimal; an OCFL
+1.1 adapter is an explicit future evaluation, not a silent format.
+
 ## 4. Field location table
 
 Canonical locations, their datatypes, and recognized aliases. Custom columns are registered dynamically from the `custom_columns` table and use `#label` as their location token; series custom columns additionally register `#<label>_index` (cquarry ≥ 1.18), a float fed by the link table's `extra` column (a real column literally labeled `<x>_index` keeps the token).
