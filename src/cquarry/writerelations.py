@@ -272,7 +272,7 @@ class WritableRelationStore:
         if not isinstance(provenance, str) or not provenance.strip():
             raise ValueError("relate.provenance must be a non-empty string")
         if not isinstance(uncertain, bool):
-            raise ValueError("relate.uncertain must be a boolean")
+            raise ValueError("relate.uncertain must be a boolean")  # noqa: TRY004
         conn = self._require()
         for entity_id in (source_id, target_id):
             if (
