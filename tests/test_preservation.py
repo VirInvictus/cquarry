@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -693,10 +694,6 @@ class TestImportEventsSinglePass(unittest.TestCase):
             self.assertFalse(os.path.exists(path))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestLedgerVerification(unittest.TestCase):
     """#364 Option A: verify() collects every defect in one pass with
     stable codes, and optional fixity consults the live library
@@ -704,6 +701,7 @@ class TestLedgerVerification(unittest.TestCase):
 
     def setUp(self):
         self.root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
         self.path = os.path.join(self.root, "ledger.jsonl")
         self.store = PreservationStore(self.path)
 
@@ -826,3 +824,155 @@ class TestLedgerVerification(unittest.TestCase):
         self.assertEqual(payload["valid"], True)
         self.assertEqual(payload["receipt_count"], 1)
         self.assertIsInstance(payload["findings"], list)
+
+    # -- #379: the six verify() defects -----------------------------------
+
+    def test_multi_predecessor_cycle_is_found(self):
+        # B -> (A, C), C -> B: the cycle hides behind B's second edge;
+        # the old preds[0]-only walk settled B on A and saw nothing.
+        self._append(_receipt(event_id="e1", idempotency_key="k1"))
+        self._append(
+            _receipt(event_id="e2", idempotency_key="k2", predecessors=["e1", "e3"])
+        )
+        self._append(_receipt(event_id="e3", idempotency_key="k3", predecessors=["e2"]))
+        result = self.store.verify(library_uuid=LIB)
+        self.assertFalse(result.valid)
+        self.assertIn("LEDGER-PREDECESSOR-CYCLE", [f.code for f in result.findings])
+
+    def test_self_loop_through_a_second_edge_is_found(self):
+        self._append(_receipt(event_id="e1", idempotency_key="k1"))
+        self._append(
+            _receipt(event_id="e2", idempotency_key="k2", predecessors=["e1", "e2"])
+        )
+        result = self.store.verify(library_uuid=LIB)
+        self.assertFalse(result.valid)
+        self.assertIn("LEDGER-PREDECESSOR-CYCLE", [f.code for f in result.findings])
+
+    def test_clean_multi_edge_chains_stay_valid(self):
+        # diamond: C -> (A, B), B -> A -- acyclic, must not false-positive
+        self._append(_receipt(event_id="e1", idempotency_key="k1"))
+        self._append(_receipt(event_id="e2", idempotency_key="k2", predecessors=["e1"]))
+        self._append(
+            _receipt(event_id="e3", idempotency_key="k3", predecessors=["e1", "e2"])
+        )
+        result = self.store.verify(library_uuid=LIB)
+        self.assertTrue(result.valid, [f.code for f in result.findings])
+
+    def test_forward_predecessor_reference_is_a_finding(self):
+        # line 1 names line 2: append() refuses it, so must verify()
+        self._append(_receipt(event_id="e1", idempotency_key="k1", predecessors=["e2"]))
+        self._append(_receipt(event_id="e2", idempotency_key="k2"))
+        result = self.store.verify(library_uuid=LIB)
+        self.assertFalse(result.valid)
+        self.assertIn("LEDGER-FORWARD-REF", [f.code for f in result.findings])
+
+    def test_double_supersede_is_a_finding(self):
+        self._append(_receipt(event_id="e1", idempotency_key="k1"))
+        self._append(_receipt(event_id="e2", idempotency_key="k2", superseded_by="e1"))
+        self._append(_receipt(event_id="e3", idempotency_key="k3", superseded_by="e1"))
+        result = self.store.verify(library_uuid=LIB)
+        self.assertFalse(result.valid)
+        self.assertIn("LEDGER-SUPERSEDE-DUPLICATE", [f.code for f in result.findings])
+
+    def test_forward_supersede_reference_is_a_finding(self):
+        self._append(_receipt(event_id="e1", idempotency_key="k1", superseded_by="e2"))
+        self._append(_receipt(event_id="e2", idempotency_key="k2"))
+        result = self.store.verify(library_uuid=LIB)
+        self.assertFalse(result.valid)
+        self.assertIn("LEDGER-FORWARD-REF", [f.code for f in result.findings])
+
+    def test_fixity_refuses_symlink_escapes(self):
+        from cquarry.preservation import EventObject
+
+        secret = os.path.join(self.root, "outside.txt")
+        with open(secret, "wb") as handle:
+            handle.write(b"EXTERNAL")
+        escape = os.path.join(self.root, "library", "escape.epub")
+        os.makedirs(os.path.dirname(escape))
+        os.symlink(secret, escape)
+        digest = hashlib.sha256(b"EXTERNAL").hexdigest()
+        receipt = _receipt(
+            event_id="e1",
+            idempotency_key="k1",
+            objects=[
+                EventObject(
+                    object_id="fmt-EPUB-record-uuid-1",
+                    digest=digest,
+                    size=8,
+                    storage_ref="escape.epub",
+                    provenance="verified",
+                )
+            ],
+        )
+        self._append(receipt)
+
+        class _FakeDB:
+            db_path = os.path.join(self.root, "library", "metadata.db")
+
+        Path(_FakeDB.db_path).parent.mkdir(parents=True, exist_ok=True)
+        Path(_FakeDB.db_path).write_bytes(b"x")
+        result = self.store.verify(library_uuid=LIB, db=_FakeDB())
+        self.assertFalse(result.valid)
+        self.assertIn("FIXITY-UNSAFE-REF", [f.code for f in result.findings])
+
+    def test_fixity_reports_unreadable_bytes_not_a_crash(self):
+        from cquarry.preservation import EventObject
+
+        stored = os.path.join(self.root, "book.epub")
+        digest = hashlib.sha256(b"locked bytes").hexdigest()
+        with open(stored, "wb") as handle:
+            handle.write(b"locked bytes")
+        relpath = os.path.relpath(stored, self.root)
+        receipt = _receipt(
+            event_id="e1",
+            idempotency_key="k1",
+            objects=[
+                EventObject(
+                    object_id="fmt-EPUB-record-uuid-1",
+                    digest=digest,
+                    size=12,
+                    storage_ref=relpath,
+                    provenance="verified",
+                )
+            ],
+        )
+        self._append(receipt)
+
+        class _FakeDB:
+            db_path = os.path.join(self.root, "metadata.db")
+
+        Path(_FakeDB.db_path).write_bytes(b"x")
+        os.chmod(stored, 0o000)
+        try:
+            if os.geteuid() == 0:
+                self.skipTest("root reads anything; the unreadable state is untestable")
+            result = self.store.verify(library_uuid=LIB, db=_FakeDB())
+            self.assertFalse(result.valid)
+            self.assertIn("FIXITY-UNREADABLE", [f.code for f in result.findings])
+        finally:
+            os.chmod(stored, 0o644)
+
+    def test_null_invariants_is_a_schema_finding(self):
+        self._append(_receipt(event_id="e1", idempotency_key="k1"), invariants=None)
+        result = self.store.verify(library_uuid=LIB)
+        self.assertFalse(result.valid)
+        self.assertIn("LEDGER-SCHEMA", [f.code for f in result.findings])
+
+    def test_whitespace_storage_ref_is_refused_at_construction(self):
+        with self.assertRaises(ValueError):
+            _receipt(
+                event_id="e1",
+                idempotency_key="k1",
+                objects=[
+                    EventObject(
+                        object_id="o",
+                        digest="a" * 64,
+                        storage_ref="   ",
+                        provenance="verified",
+                    )
+                ],
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

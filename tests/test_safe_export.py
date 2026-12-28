@@ -466,3 +466,60 @@ class TestMarkdown353Regressions(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestMarkdown380Regressions(unittest.TestCase):
+    def test_inline_asterisk_emphasis_loses_power(self):
+        # #380: `hello *italic* and **bold**` rendered as active Markdown
+        for text in ("hello *italic* tail", "**bold** start", "a * b * c"):
+            escaped = escape_markdown_literal(text)
+            self.assertNotIn("*", escaped.replace("\\*", ""), text)
+
+    def test_line_start_asterisk_stays_escaped(self):
+        escaped = escape_markdown_literal("* bullet")
+        self.assertIn("\\* bullet", escaped)
+
+    def test_pruned_line_start_entries_still_safe(self):
+        # | > ` * are inline-escaped (or entity-escaped) before the
+        # line-start pass; pruning them from _LINE_START must not leave
+        # the RAW construct at a line start (the escaped form is the
+        # point).
+        for text in ("| table |", "> quote", "` code", "* bullet"):
+            escaped = escape_markdown_literal(text)
+            self.assertFalse(escaped.startswith(text[0]), (text, escaped))
+
+
+class TestNoteHtml380Regressions(TestSafeNoteHtml):
+    def test_svg_data_uri_is_not_inlined(self):
+        svg = "data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9YWxlcnQoMSk+PC9zdmc+"
+        self._note_doc(f'<p><img src="{svg}"></p>')
+        export = self._render()
+        self.assertEqual(export.inline_bytes, 0)
+        self.assertNotIn("svg", export.html)
+        kinds = {c.kind for c in export.coverage}
+        self.assertIn("attachment_not_image", kinds)
+
+    def test_uppercase_data_scheme_still_parks_the_payload(self):
+        payload = "DATA:image/png;base64,AAAA"
+        self._note_doc(f'<p><img src="{payload}"></p>')
+        export = self._render()
+        # The uppercase scheme must take the data: path (parsed
+        # case-insensitively), not fall through to the calres lookup.
+        self.assertNotIn("attachment_malformed", [c.kind for c in export.coverage])
+
+    def test_duplicate_src_is_first_wins_and_charged_once(self):
+        first = "data:image/png;base64,AAAA"
+        second = "data:image/png;base64,BBBB"
+        self._note_doc(f'<p><img src="{first}" src="{second}"></p>')
+        export = self._render()
+        self.assertEqual(export.html.count("src="), 1)
+        self.assertNotIn("BBBB", export.html)
+        self.assertEqual(export.inline_bytes, len(first))
+
+    def test_remote_then_data_src_takes_the_data_branch(self):
+        data = "data:image/png;base64,AAAA"
+        self._note_doc(f'<p><img src="https://evil.example/x" src="{data}"></p>')
+        export = self._render()
+        # First attribute wins per HTML5: the remote src drops, the
+        # duplicate is dropped as a duplicate, and no data inline runs.
+        self.assertEqual(export.inline_bytes, 0)

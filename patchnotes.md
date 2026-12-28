@@ -1,3 +1,41 @@
+## v3.13.0 (2026-12-28): The preservation-verify and safe-export audit fixes (#379-#381)
+
+Three audit-lane defect fixes, each regression-tested:
+
+`PreservationStore.verify()` (#379): the fixity pass now refuses
+link-refusing containment instead of following a symlinked ref outside
+the library (`FIXITY-UNSAFE-REF`) and reports an unreadable object as
+`FIXITY-UNREADABLE` instead of crashing; the cycle walk follows every
+predecessor edge (predecessors are many-to-many -- the old walk
+followed only the first), and the graph pass mirrors what `append()`
+and `import_events()` refuse: forward references
+(`LEDGER-FORWARD-REF`) and double supersedes
+(`LEDGER-SUPERSEDE-DUPLICATE`) are defects. `_validated_payload()`
+rejects a null/scalar `invariants` field and falsy non-mapping
+`tool`/`facts`/`claims` as schema errors instead of crashing at
+iteration; `_storage_ref_ok()` rejects whitespace-only refs, aligning
+construction with `verify()`; `LedgerFinding`/`LedgerVerification`
+join `__all__`.
+
+`safe_export` (#380): author `data:` URIs parse their MIME type
+case-insensitively against the inline image allowlist -- SVG and every
+non-image payload drops with `attachment_not_image` instead of passing
+through; duplicate img attributes are first-wins (no malformed double
+`src`, no double byte charge); `escape_markdown_literal` escapes
+inline asterisk emphasis (`*` joins `_MD_ESCAPE`; the dead `_LINE_START`
+entries `>`, `|`, backtick, `*` are pruned).
+
+Annotations FTS search (#381): the inverted degradation guard in
+`search_annotations()`/`annotation_search_count()` is replaced by a
+precise `_is_missing_fts_table()` predicate -- a schema predating the
+FTS tables degrades to `[]`/`0` exactly as documented, while FTS5
+query-syntax errors and BUSY/IOERR failures propagate again.
+
+#382-#386 (write-path containment, replay durability, entity parity,
+observation/locator scopes) continue as the next point releases: the
+audited files are byte-identical to v3.9.0, so those findings are live
+and verified, not stale.
+
 ## v3.12.0 (2026-12-28): The version repository (#389 engine)
 
 `cquarry.versionrepo`: the opt-in, separately rooted store for
