@@ -19,7 +19,7 @@ catalog-parity bibtex exporter is a separate surface and is untouched;
 the CQ research-export verb that consumes this module is consumer
 work.
 
-Suite: 1852 tests (14 new: key stability, sentinel/loss honesty, the
+Suite: 1838 tests (14 new: key stability, sentinel/loss honesty, the
 CSL shape, and the BibTeX escaping).
 
 ## v3.10.0 (2026-12-28): The opt-in bibliographic relationship catalogue (#388)
