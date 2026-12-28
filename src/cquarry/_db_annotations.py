@@ -414,7 +414,7 @@ class _AnnotationsMixin:
         if conn is None:
             return {}
         exists = self.conn.execute(
-            "SELECT 1 FROM books WHERE id = ?", (book_id,)
+            "SELECT 1 FROM books WHERE id = ?", (int(book_id),)
         ).fetchone()
         if exists is None:
             return {}
@@ -464,7 +464,7 @@ class _AnnotationsMixin:
             if not ids_with_notes:
                 continue
             try:
-                rows = self.conn.execute(sql, (book_id,)).fetchall()
+                rows = self.conn.execute(sql, (int(book_id),)).fetchall()
             except sqlite3.OperationalError as exc:
                 if not _is_schema_error(exc):
                     raise
@@ -497,7 +497,7 @@ class _AnnotationsMixin:
                     f"SELECT c.id, c.value FROM books_custom_column_{cid}_link l "
                     f"JOIN custom_column_{cid} c ON c.id = l.value "
                     f"WHERE l.book = ? ORDER BY c.value",
-                    (book_id,),
+                    (int(book_id),),
                 ).fetchall()
             except sqlite3.OperationalError as exc:
                 if not _is_schema_error(exc):

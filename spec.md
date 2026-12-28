@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 3.13.3
+**Version:** 3.13.4
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -117,7 +117,9 @@ hydrated rows raw). Since 3.13.1 (#386) `get_book()` applies one id gate over bo
 paths: `bool` ids are refused (`True` used to alias book 1), digit strings coerce
 exactly like the cold path's INTEGER affinity always did (the warm id map used to
 answer None for the same string), and `list_books(ids=...)` and
-`items_with_notes_in_book()` refuse booleans the same way.
+`items_with_notes_in_book()` refuse booleans the same way. Scoped evidence
+readers validate each plain integer ID before deduplicating (3.13.4, PR #399),
+so a boolean or float cannot hide behind an equal integer.
 
 **Custom column dispatch.** `load_custom_column()` checks `sqlite_master` for the
 existence of `books_custom_column_N_link` to decide between the normalized path (text,
@@ -979,7 +981,7 @@ These are permanent, dependency- or GUI-bound limitations, not bugs.
    change would recase the shared source row. A whole-library rename can
    change that spelling.
 
-13. **`annotations:` matching** (dated 2026-09-09, updated 2026-12-12). A grammar query such as `annotations:notes` matches the concatenated annotation text. Use `search_annotations()` for FTS5 stemming and ranked annotation rows or `annotation_search_count()` for the count. The corresponding indexes are `annotations_fts` and `annotations_fts_stemmed`. The opt-in writer can rebuild both with `reindex_annotations()`; since 2.17.0 (issue #160) its `book_ids` scopes the rebuild itself through the `*_docsize` shadows (library-wide when they are absent).
+13. **`annotations:` matching** (dated 2026-09-09, updated 2026-12-12). A grammar query such as `annotations:notes` matches the concatenated annotation text. Use `search_annotations()` for FTS5 stemming and ranked annotation rows or `annotation_search_count()` for the count. The corresponding indexes are `annotations_fts` and `annotations_fts_stemmed`. From 3.13.4 (PR #396), genuinely absent required columns also degrade to empty results or zero; an invalid FTS query or a lock/I/O error propagates. A prepare-only EXPLAIN probe distinguishes absent SQL columns from identically worded FTS column failures. The opt-in writer can rebuild both with `reindex_annotations()`; since 2.17.0 (issue #160) its `book_ids` scopes the rebuild itself through the `*_docsize` shadows (library-wide when they are absent).
 14. **Count-operator scope on custom columns** (dated 2026-10-02, from the search audit). Upstream gates the multi-valued count operator (`#>N`/`#<N`/`#=N`) on the field metadata's `is_multiple`, so it works on every multi-valued field, including multi-valued enumeration columns. cquarry gates it on its own multi-valued datatypes (text-multi, hierarchical tags, identifiers); an enum custom column registers as plain text even when `is_multiple`, so `#enumcol:#>2` matches as literal text here. Multi-valued enum columns are rare; recorded rather than silently widened.
 15. **Relative-date vocabulary** (dated 2026-10-02, from the search audit; extended 2026-11-05, the 9.18 audit). Three vocabulary edges, mirrored: upstream accepts a negative count (`-3daysago` feeds `timedelta(-3)` and moves the boundary into the future; cquarry's `\d+` regex raises `ParseException`, the same rule the 9.18 `Nmonthsago`/`Nyearsago` words follow), cquarry accepts the singular `1dayago` spelling that upstream's `daysago`-only pattern rejects (upstream's 9.18 `monthsago`/`yearsago` are plural-only and cquarry mirrors them exactly, so no new singular edge), and upstream's translated date words (the `_()`-localized `today`/`daysago` vocabularies, extended in 9.18) have no equivalent here. English only, like the ICU declines in §5.2. Dependency- and translation-bound; none change day-precision English queries. Upstream's 9.18 date-precision fix (dotted and month-name spellings such as `15.01.2020` or `January 2020` used to compare by year only) stays outside this contract: cquarry's explicit-format parser rejects those spellings instead of parsing them (§5.7), so the mis-compare cannot occur here.
 16. **`loc:="X"` exact-vs-contains** (dated 2026-10-02, from the search audit; the result-set side of §5.10). For a text location with no exact-match machinery, upstream drops a leading `=` from the query and runs a CONTAINS match; cquarry honors `=` as an exact match, so the same query can return different result sets on the two engines. §5.10 records the parse shape (upstream mis-lexes the quoted form); this records what the mis-lex does to results. The 2026-12-01 lexer extension (issue #30) widens the gap in the other direction: `~`/`^`/`=./`relational prefixes now produce operator-faithful results here where upstream drops them and contains-matches, so multi-word regex, accent, hierarchical-exact, and quoted relational queries diverge from upstream by being *more* correct, not less.
