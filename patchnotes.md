@@ -1,3 +1,21 @@
+## v3.13.5 (2026-12-29): Shared write-side preference reads and journal UUID lookup (#394, PR #418)
+
+Consolidate preference reads on the active write connection behind one
+helper. Validation and decoded reads use Calibre's tagged JSON hook
+consistently, while stored-payload comparisons retain exact no-op
+semantics. Read/modify/write operations keep tagged JSON intact so
+unrelated preference values are not rewritten as decoded sets or
+timestamps. Missing and malformed preferences retain their distinct
+fallbacks.
+
+The two recovery journal openers now share the same library UUID
+lookup. The opt-in write boundary, transaction behavior, and public API
+are unchanged.
+
+Thanks to @Pybsama for the contribution and cross-platform testing.
+
+Suite: 1985 tests + 488 subtests.
+
 ## v3.13.4 (2026-12-29): Read-side ID validation and annotation-schema handling (#399, #396)
 
 Scoped evidence reads now validate IDs before deduplicating: a boolean
