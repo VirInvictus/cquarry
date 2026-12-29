@@ -1,3 +1,21 @@
+## v3.13.8 (2026-12-29): Strengthen regression coverage and read-only import fences (#414, PR #428)
+
+Direct execution of the analytics and safe-export tests now runs every
+regression class, matching module discovery. Relationship tests close
+readers on assertion failures and verify nonempty UTC decision timestamps.
+Bulk citation tests cover mapped and unmapped book UUIDs and row order.
+An AST-based test guards read-only modules against runtime imports of
+opt-in writers, including imports nested inside functions; the existing
+recovery exception and type-checking-only imports remain permitted.
+
+No production behavior or public API changes beyond version metadata.
+
+Special thanks to @Pybsama for today's excellent series of contributions,
+careful regression tests and cross-platform verification. The attention
+to edge cases, performance and test integrity is much appreciated.
+
+Suite: 2000 tests + 539 subtests.
+
 ## v3.13.7 (2026-12-29): Batch full-text format lookups and reuse scoped work (#388, PR #426)
 
 Full-text coverage and passage search query the selected books' format
