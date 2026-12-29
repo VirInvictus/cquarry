@@ -2,9 +2,12 @@
 declares __all__, star-importing it yields exactly that set, and no
 declared name starts with an underscore."""
 
+import ast
 import importlib
 import pkgutil
 import unittest
+from importlib.util import resolve_name
+from pathlib import Path
 
 import cquarry
 import cquarry.analytics
@@ -19,6 +22,59 @@ _MODULES = [
         if not info.name.startswith("_")
     ),
 ]
+
+
+def _write_module(name):
+    return name.startswith("_write_") or name in {
+        "write",
+        "writenotes",
+        "_writenotes_runner",
+        "writerelations",
+        "versionrepo",
+    }
+
+
+def _runtime_imports(node):
+    """Yield (line, sibling module) for imports, including those inside functions."""
+    if isinstance(node, (ast.Import, ast.ImportFrom)):
+        prefix = ""
+        if isinstance(node, ast.ImportFrom):
+            base = "." * node.level + (node.module or "")
+            prefix = resolve_name(base, "cquarry") + "."
+        for alias in node.names:
+            name = prefix + alias.name
+            if name.startswith("cquarry."):
+                yield node.lineno, name.split(".", 2)[1]
+        return
+
+    # An else branch still executes when the type checker is absent.
+    if (
+        isinstance(node, ast.If)
+        and isinstance(node.test, (ast.Name, ast.Attribute))
+        and ast.unparse(node.test) in {"TYPE_CHECKING", "typing.TYPE_CHECKING"}
+    ):
+        children = node.orelse
+    else:
+        children = ast.iter_child_nodes(node)
+    for child in children:
+        yield from _runtime_imports(child)
+
+
+class TestReadOnlyImports(unittest.TestCase):
+    def test_readers_do_not_import_writers(self):
+        root = Path(cquarry.__file__).parent
+        for path in sorted(root.glob("*.py")):
+            if _write_module(path.stem):
+                continue
+            with self.subTest(module=path.stem):
+                tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+                for line, name in _runtime_imports(tree):
+                    if (path.stem, name) == ("recovery", "_write_recovery"):
+                        continue
+                    self.assertFalse(
+                        _write_module(name),
+                        f"{path.name}:{line} imports cquarry.{name}",
+                    )
 
 
 class TestModuleExports(unittest.TestCase):

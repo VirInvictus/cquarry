@@ -6,6 +6,7 @@ sidecars only; metadata.db is never touched."""
 import sqlite3
 import tempfile
 import unittest
+from datetime import UTC, datetime
 from pathlib import Path
 
 from cquarry.relations import (
@@ -25,15 +26,13 @@ DIGEST_TWO = "b" * 64
 
 class TestRecordedCoverage(unittest.TestCase):
     def test_missing_sidecar_is_coverage_not_an_empty_catalogue(self):
-        with tempfile.TemporaryDirectory() as td:
-            store = RelationStore(td)
+        with tempfile.TemporaryDirectory() as td, RelationStore(td) as store:
             self.assertFalse(store.available)
             self.assertFalse(store.store_identity()["available"])
             with self.assertRaises(ValueError):
                 store.dossier(BOOK_A)
             with self.assertRaises(ValueError):
                 store.entities()
-            store.close()
 
     def test_sidecar_path_is_separately_rooted(self):
         with tempfile.TemporaryDirectory() as td:
@@ -94,18 +93,17 @@ class TestWriteFlow(unittest.TestCase):
                 )
                 self.assertTrue(rel)
 
-            reader = RelationStore(td)
-            self.assertTrue(reader.available)
-            dossier = reader.dossier(BOOK_A)
-            self.assertEqual(dossier["coverage"]["entities_bound"], 1)
-            self.assertEqual(len(dossier["relationships"]), 1)
-            self.assertEqual(dossier["relationships"][0].kind, "translation-of")
-            self.assertEqual(dossier["relationships"][0].uncertain, False)
-            graph = reader.graph()
-            self.assertEqual(graph["counts"]["entities"], 3)
-            self.assertEqual(graph["counts"]["bindings"], 2)
-            self.assertFalse(graph["truncated"])
-            reader.close()
+            with RelationStore(td) as reader:
+                self.assertTrue(reader.available)
+                dossier = reader.dossier(BOOK_A)
+                self.assertEqual(dossier["coverage"]["entities_bound"], 1)
+                self.assertEqual(len(dossier["relationships"]), 1)
+                self.assertEqual(dossier["relationships"][0].kind, "translation-of")
+                self.assertEqual(dossier["relationships"][0].uncertain, False)
+                graph = reader.graph()
+                self.assertEqual(graph["counts"]["entities"], 3)
+                self.assertEqual(graph["counts"]["bindings"], 2)
+                self.assertFalse(graph["truncated"])
 
     def test_mutations_outside_batch_are_refused(self):
         with tempfile.TemporaryDirectory() as td:
@@ -125,9 +123,8 @@ class TestWriteFlow(unittest.TestCase):
                     raise RuntimeError("boom")
             except RuntimeError:
                 pass
-            reader = RelationStore(td)
-            self.assertEqual(reader.entities(), [])
-            reader.close()
+            with RelationStore(td) as reader:
+                self.assertEqual(reader.entities(), [])
 
     def test_strict_vocabulary_refusals(self):
         with tempfile.TemporaryDirectory() as td:
@@ -183,12 +180,14 @@ class TestWriteFlow(unittest.TestCase):
                     note="checked the copyright page",
                 )
                 self.assertTrue(rel)
-            reader = RelationStore(td)
-            decided = reader.candidates("confirmed")
-            self.assertEqual(len(decided), 1)
-            self.assertEqual(decided[0].decided, decided[0].decided)  # stamped
-            self.assertEqual(len(reader.relationships_for_entity(a)), 1)
-            reader.close()
+            with RelationStore(td) as reader:
+                decided = reader.candidates("confirmed")
+                self.assertEqual(len(decided), 1)
+                stamp = decided[0].decided
+                self.assertIsInstance(stamp, str)
+                self.assertTrue(stamp)
+                self.assertEqual(datetime.fromisoformat(stamp).tzinfo, UTC)
+                self.assertEqual(len(reader.relationships_for_entity(a)), 1)
 
     def test_candidate_rejection_is_recorded_never_deleted(self):
         with tempfile.TemporaryDirectory() as td:
@@ -201,11 +200,10 @@ class TestWriteFlow(unittest.TestCase):
                 )
                 rel = w.decide_candidate(cid, "rejected", provenance="reviewer:bdkl")
                 self.assertIsNone(rel)
-            reader = RelationStore(td)
-            rejected = reader.candidates("rejected")
-            self.assertEqual(len(rejected), 1)
-            self.assertEqual(reader.relationships_for_entity(a), [])
-            reader.close()
+            with RelationStore(td) as reader:
+                rejected = reader.candidates("rejected")
+                self.assertEqual(len(rejected), 1)
+                self.assertEqual(reader.relationships_for_entity(a), [])
 
     def test_decided_candidates_never_flip(self):
         with tempfile.TemporaryDirectory() as td:
@@ -237,12 +235,11 @@ class TestWriteFlow(unittest.TestCase):
                     provenance="reviewer:bdkl",
                     evidence={"basis": "copyright page"},
                 )
-            reader = RelationStore(td)
-            self.assertEqual(
-                reader.candidates("confirmed")[0].evidence,
-                {"from": "census", "basis": "copyright page"},
-            )
-            reader.close()
+            with RelationStore(td) as reader:
+                self.assertEqual(
+                    reader.candidates("confirmed")[0].evidence,
+                    {"from": "census", "basis": "copyright page"},
+                )
 
     def test_byte_alias_requires_lowercase_sha256(self):
         with tempfile.TemporaryDirectory() as td:
@@ -256,9 +253,8 @@ class TestWriteFlow(unittest.TestCase):
                     w.record_byte_alias(DIGEST_ONE, DIGEST_ONE, provenance="p")
                 alias = w.record_byte_alias(DIGEST_ONE, DIGEST_TWO, provenance="p")
                 self.assertTrue(alias)
-            reader = RelationStore(td)
-            self.assertEqual(len(reader.aliases_for_digest(DIGEST_ONE)), 1)
-            reader.close()
+            with RelationStore(td) as reader:
+                self.assertEqual(len(reader.aliases_for_digest(DIGEST_ONE)), 1)
 
 
 class TestReaderDiscipline(unittest.TestCase):
@@ -268,13 +264,14 @@ class TestReaderDiscipline(unittest.TestCase):
             store.initialize()
             with store.batch() as w:
                 w.mint_entity("work", evidence={}, provenance="p")
-            reader = RelationStore(td)
-            with self.assertRaises(sqlite3.OperationalError):
+            with (
+                RelationStore(td) as reader,
+                self.assertRaises(sqlite3.OperationalError),
+            ):
                 reader._require().execute(
                     "INSERT INTO entities (entity_id, level, evidence, provenance,"
                     " created) VALUES ('x', 'work', '{}', 'p', 'now')"
                 )
-            reader.close()
 
     def test_strict_reader_filters(self):
         with tempfile.TemporaryDirectory() as td:
@@ -282,14 +279,13 @@ class TestReaderDiscipline(unittest.TestCase):
             store.initialize()
             with store.batch() as w:
                 w.mint_entity("work", evidence={}, provenance="p")
-            reader = RelationStore(td)
-            with self.assertRaises(ValueError):
-                reader.entities(level="edition")
-            with self.assertRaises(ValueError):
-                reader.candidates(status="maybe")
-            with self.assertRaises(ValueError):
-                reader.relationships_for_entity("x", direction="sideways")
-            reader.close()
+            with RelationStore(td) as reader:
+                with self.assertRaises(ValueError):
+                    reader.entities(level="edition")
+                with self.assertRaises(ValueError):
+                    reader.candidates(status="maybe")
+                with self.assertRaises(ValueError):
+                    reader.relationships_for_entity("x", direction="sideways")
 
     def test_evidence_digest_is_stable_and_content_sensitive(self):
         # Independently built stores mint different entity UUIDs, so
@@ -306,19 +302,16 @@ class TestReaderDiscipline(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             build(td)
-            r1, r2 = RelationStore(td), RelationStore(td)
-            d1, d2 = r1.evidence_digest(), r2.evidence_digest()
-            r1.close()
-            r2.close()
+            with RelationStore(td) as r1, RelationStore(td) as r2:
+                d1, d2 = r1.evidence_digest(), r2.evidence_digest()
             self.assertEqual(d1, d2)
         with tempfile.TemporaryDirectory() as td:
             store = WritableRelationStore(td)
             store.initialize()
             with store.batch() as w:
                 w.mint_entity("work", evidence={"t": 1}, provenance="p")
-            r = RelationStore(td)
-            other = r.evidence_digest()
-            r.close()
+            with RelationStore(td) as r:
+                other = r.evidence_digest()
         self.assertNotEqual(d1, other)
 
 
