@@ -374,6 +374,13 @@ class _TxMixin:
                 # the files are still half-installed (#303).
                 self._abort_recovery_journals()
 
+    def _library_uuid(self) -> str | None:
+        try:
+            row = self.conn.execute("SELECT uuid FROM library_id").fetchone()
+        except sqlite3.Error:
+            return None
+        return row[0] if row else None
+
     def _open_recovery_journals(self) -> dict[int, Any]:
         """One durable intent per pre-commit file change (issue #303)."""
         from cquarry._write_books import _FormatSwap
@@ -391,12 +398,7 @@ class _TxMixin:
         journals: dict[int, Any] = {}
         if not hasattr(self, "_recovery_journals"):
             self._recovery_journals = []
-        library_uuid = None
-        try:
-            row = self.conn.execute("SELECT uuid FROM library_id").fetchone()
-            library_uuid = row[0] if row else None
-        except sqlite3.Error:
-            library_uuid = None
+        library_uuid = self._library_uuid()
         root = Path(self.db_path).parent
         for index, change in enumerate(self._pending_file_changes):
             op = None
@@ -528,12 +530,7 @@ class _TxMixin:
             return
         if not hasattr(self, "_recovery_journals"):
             self._recovery_journals = []
-        library_uuid = None
-        try:
-            row = self.conn.execute("SELECT uuid FROM library_id").fetchone()
-            library_uuid = row[0] if row else None
-        except sqlite3.Error:
-            library_uuid = None
+        library_uuid = self._library_uuid()
         root = os.fspath(Path(self.db_path).parent)
         try:
             # Only entries queued SINCE the last journal pass open a
