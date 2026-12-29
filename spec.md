@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 3.13.5
+**Version:** 3.13.6
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -900,6 +900,15 @@ and `citation_losses()` the explicit missing/uncertain list. Sentinels
 never fabricated, comments/abstracts are never copied, and no page
 number is inferred from an EPUB position. The CLI's catalog-parity
 bibtex output is a separate, untouched surface.
+
+Since 3.13.6 (#411), publication dates from hydrated ISO date/timestamp
+strings and datetime objects normalize to calendar dates; Calibre's
+undefined dates (year <= 101) are missing. Bare text authors are one
+name, binary author inputs refuse, boolean/non-finite series indices are
+omitted with a loss, and malformed citation key components refuse.
+BibTeX escapes each field in one pass without escaping its generated
+TeX braces; CSL-JSON retains literal field values.
+
 ### 3.23 The version repository (`versionrepo.py`, cquarry ≥ 3.12)
 
 The opt-in, separately rooted store for retained representations
