@@ -256,11 +256,16 @@ def _duplicate_title_key(title: str) -> str:
     return re.sub(r"\s+", " ", text)
 
 
+def _require_book_id(book_id: int) -> int:
+    """Check before SQLite can coerce strings or a dict can alias True to 1."""
+    if type(book_id) is not int:
+        raise TypeError("Book IDs must be integers")
+    return book_id
+
+
 def _known_book_ids(db: Any, book_ids: Iterable[int]) -> tuple[int, ...]:
     """Sorted distinct IDs, refusing any that this library does not hold."""
-    selected = set(book_ids)
-    if any(type(book_id) is not int for book_id in selected):
-        raise TypeError("Book IDs must be integers")
+    selected = {_require_book_id(book_id) for book_id in book_ids}
     missing = selected - set(db._get_all_book_ids())
     if missing:
         shown = ", ".join(map(str, sorted(missing)[:10]))

@@ -667,6 +667,62 @@ class TestAnnotationsFts(unittest.TestCase):
             with self.assertRaises(ValueError):
                 writer.reindex_annotations()
 
+    def test_missing_fts_tables_give_empty_results(self):
+        with contextlib.closing(sqlite3.connect(self.db_path)) as conn:
+            conn.executescript("""
+                DROP TABLE annotations_fts;
+                DROP TABLE annotations_fts_stemmed;
+            """)
+        with CalibreDB(self.db_path) as db:
+            for stemmed in (True, False):
+                with self.subTest(stemmed=stemmed):
+                    self.assertEqual(
+                        db.search_annotations("heaven", stemmed=stemmed), []
+                    )
+                    self.assertEqual(
+                        db.annotation_search_count("heaven", stemmed=stemmed), 0
+                    )
+
+    def test_missing_annotation_column_gives_empty_results(self):
+        with contextlib.closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute("ALTER TABLE annotations RENAME COLUMN annot_data TO old_data")
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(db.search_annotations("heaven"), [])
+            self.assertEqual(db.annotation_search_count("heaven"), 0)
+
+    def test_search_propagates_lock_and_io_errors(self):
+        from unittest.mock import patch
+
+        with CalibreDB(self.db_path) as db, patch.object(db, "conn") as conn:
+            for code, message in (
+                (sqlite3.SQLITE_BUSY, "database is locked"),
+                (sqlite3.SQLITE_IOERR, "disk I/O error"),
+            ):
+                error = sqlite3.OperationalError(message)
+                error.sqlite_errorcode = code
+                conn.execute.side_effect = error
+                for method in (db.search_annotations, db.annotation_search_count):
+                    with self.subTest(code=code, method=method.__name__):
+                        with self.assertRaises(sqlite3.OperationalError) as raised:
+                            method("heaven")
+                        self.assertIs(raised.exception, error)
+
+    def test_search_propagates_invalid_fts_queries(self):
+        with CalibreDB(self.db_path) as db:
+            for query in (
+                "AND",
+                '"unclosed',
+                "unknown:heaven",
+                '"a.annot_data":heaven',
+                '"no such table":heaven',
+            ):
+                for method in (db.search_annotations, db.annotation_search_count):
+                    with (
+                        self.subTest(query=query, method=method.__name__),
+                        self.assertRaises(sqlite3.OperationalError),
+                    ):
+                        method(query)
+
     def test_count_and_empty_query(self):
         db = CalibreDB(self.db_path)
         try:

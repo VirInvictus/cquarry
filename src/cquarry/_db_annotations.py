@@ -14,16 +14,6 @@ from collections.abc import Iterable
 from typing import Any
 
 from cquarry._db_hydration import _is_schema_error
-
-
-def _is_missing_fts_table(exc: sqlite3.OperationalError) -> bool:
-    """#381: True only for the documented degrade shape -- a schema
-    predating annotations_fts. An FTS5 query-syntax error carries the
-    same SQLITE_ERROR code, so the message is checked directly; BUSY,
-    IOERR, and every other failure stay False and propagate."""
-    return "no such table" in str(exc).lower()
-
-
 from cquarry._db_snapshot import _open_ro_with_snapshot
 from cquarry.annotations import (
     _COLLECTION_TYPE,
@@ -63,6 +53,29 @@ def _annotation_scope(
         conditions.append(f"{column} IN (SELECT value FROM json_each(?))")
         params.append(json.dumps([int(value) for value in book_ids]))
     return conditions, params
+
+
+def _missing_annotation_schema(
+    exc: sqlite3.OperationalError,
+    conn: sqlite3.Connection,
+    sql: str,
+    params: list[Any],
+) -> bool:
+    if not _is_schema_error(exc):
+        return False
+    message = str(exc).lower()
+    if not message.startswith("no such column:"):
+        return message.startswith("no such table:")
+
+    # An unknown FTS5 field and a missing SQL column can produce identical
+    # errors. EXPLAIN resolves the SQL columns without evaluating MATCH.
+    try:
+        conn.execute("EXPLAIN " + sql, params)
+    except sqlite3.OperationalError as probe:
+        if _is_schema_error(probe) and str(probe) == str(exc):
+            return True
+        raise
+    return False
 
 
 def _annotation_match_filter(
@@ -1240,8 +1253,9 @@ class _AnnotationsMixin:
         ``annot_data`` holds the raw JSON text and ``rank`` is the FTS5
         bm25 rank, best first. ``book_id`` scopes to one book,
         ``stemmed=False`` searches the unstemmed table, ``limit`` caps the
-        rows. Empty list on schemas without the FTS tables (they arrived
-        with Calibre 6) or on an empty query.
+        rows. Empty list on schemas without the required FTS tables or
+        annotation columns (the indexes arrived with Calibre 6), or on
+        an empty query.
         """
         if not (query or "").strip():
             return []
@@ -1278,14 +1292,9 @@ class _AnnotationsMixin:
         try:
             rows = self.conn.execute(sql, params).fetchall()
         except sqlite3.OperationalError as e:
-            # #381: only a MISSING FTS TABLE degrades to []; a plain
-            # SQLITE_ERROR also covers FTS5 query-syntax errors (which
-            # this contract raises, see below) and BUSY/IOERR must
-            # propagate -- the inverted guard swallowed all three into
-            # one arm.
-            if _is_missing_fts_table(e):
-                return []  # schema predates the FTS tables
-            raise
+            if not _missing_annotation_schema(e, self.conn, sql, params):
+                raise
+            return []
         results = [dict(row) for row in rows]
         if include_snippets:
             for row in results:
@@ -1310,8 +1319,8 @@ class _AnnotationsMixin:
         search (``book_ids``/``user_type``/``user``/``annotation_type``/
         ``ignore_removed`` added in 2.18.0, issue #212) and share its
         filter construction, so a scoped count and an unbounded scoped
-        row search answer the same request. 0 on schemas without the FTS
-        tables or on an empty query.
+        row search answer the same request. 0 on schemas without the
+        required FTS tables or annotation columns, or on an empty query.
         """
         if not (query or "").strip():
             return 0
@@ -1332,9 +1341,9 @@ class _AnnotationsMixin:
         try:
             return self.conn.execute(sql, params).fetchone()[0]
         except sqlite3.OperationalError as e:
-            if _is_missing_fts_table(e):
-                return 0  # schema predates the FTS tables
-            raise
+            if not _missing_annotation_schema(e, self.conn, sql, params):
+                raise
+            return 0
 
     def get_annotations_decoded(
         self, book_id: int | None = None

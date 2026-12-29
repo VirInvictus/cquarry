@@ -3836,6 +3836,39 @@ class TestWarmCacheBookReads(unittest.TestCase):
             self.db.conn.set_trace_callback(None)
         return result, statements
 
+    def test_get_book_id_contract_before_and_after_hydration(self):
+        for warm in (False, True):
+            if warm:
+                self.db.get_all_books()
+            self.assertEqual(self.db.get_book("1")["id"], 1)
+            self.assertIsNone(self.db.get_book("unknown"))
+            for bad_id in (True, False, 1.0):
+                with (
+                    self.subTest(warm=warm, book_id=bad_id),
+                    self.assertRaises(TypeError),
+                ):
+                    self.db.get_book(bad_id)
+
+    def test_list_books_checks_ids_before_deduplicating(self):
+        for sort in ("title", "ids"):
+            for ids in ([True], [1, True], [1, 1.0], ["1"]):
+                with self.subTest(sort=sort, ids=ids), self.assertRaises(TypeError):
+                    self.db.list_books(ids=iter(ids), sort=sort)
+
+    def test_known_book_ids_validates_before_deduplicating(self):
+        from cquarry._db_hydration import _known_book_ids
+
+        for ids in ([1, True], [True, 1], [1, 1.0], [1, "1"]):
+            with self.subTest(ids=ids), self.assertRaises(TypeError):
+                _known_book_ids(self.db, iter(ids))
+        self.assertEqual(_known_book_ids(self.db, iter([1, 1])), (1,))
+        with self.assertRaises(ValueError):
+            _known_book_ids(self.db, [99999])
+
+    def test_notes_reject_a_boolean_id_even_without_a_notes_database(self):
+        with self.assertRaises(TypeError):
+            self.db.items_with_notes_in_book(True)
+
     def test_warm_get_book_issues_no_queries(self):
         cold_row = self.db.get_book(1)
         self.db.get_all_books()  # warm the cache

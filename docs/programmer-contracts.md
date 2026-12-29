@@ -17,6 +17,11 @@ for release history.
   (1.16): `field()` and `load_custom_column()` return `list[str]`, and `set_custom_column`
   treats a bare string as ONE value rather than comma-splitting it, so `Doe, John` survives as
   a single value.
+- **Book IDs.** `get_book()` preserves numeric-string compatibility on cold and warm
+  handles; booleans and floats raise `TypeError`. `list_books(ids=...)` and
+  `items_with_notes_in_book()` require integer IDs (not booleans). Scoped evidence
+  APIs using `_known_book_ids()` validate each plain integer before deduplication;
+  `[1, True]` cannot silently become book 1.
 - **Rows include `size`, `uuid`, `identifiers`.** `get_book()` and `get_all_books()` rows are
   shape-identical: both carry `size` = SUM(data.uncompressed_size) (may be None on odd
   schemas), per-book `uuid` ("" on schemas predating the column), and the `identifiers` EAV

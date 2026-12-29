@@ -1,3 +1,24 @@
+## v3.13.4 (2026-12-29): Read-side ID validation and annotation-schema handling (#399, #396)
+
+Scoped evidence reads now validate IDs before deduplicating: a boolean
+or float equal to a book ID can no longer disappear into the set.
+The v3.13.1 single-book numeric-string compatibility stays intact;
+both list sort paths retain their existing integer-ID check.
+
+Annotation FTS searches and counts distinguish missing SQL columns
+from identically worded invalid FTS query fields via a prepare-only
+EXPLAIN probe. Truly missing required schema degrades to empty results
+or zero; malformed FTS queries, locks, and I/O errors still propagate.
+Successful queries do not incur an extra probe. Regression tests
+cover both index variants, schema gaps, arbitrary invalid field
+names (including names containing "no such table"), cache state,
+and mixed integer/boolean/float scopes.
+
+Thanks to @Pybsama (PR #399) and @KrysT4L75 (PR #396) for the
+contributions and cross-platform verification.
+
+Suite: 1982 tests + 488 subtests.
+
 ## v3.13.3 (2026-12-29): Revert the v3.13.2 same-batch relayout refusal (#383)
 
 v3.13.2's #383 work added a refusal for a pending format swap sharing
