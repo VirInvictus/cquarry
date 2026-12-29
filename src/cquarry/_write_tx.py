@@ -523,9 +523,21 @@ class _TxMixin:
             abort_journals,
         )
 
-        journals: dict[int, Any] = {}
-        self._queue_recovery_journals = journals
-        if not self._pending_post_commit:
+        pending = self._pending_post_commit
+        # One persistent binding map, pruned to the live entries at
+        # every open: rebuilding it empty on every pass orphaned a
+        # retry tail's bindings, whose note_installed() then never ran
+        # and left already-installed ops at intent for a double replay
+        # (#412).
+        journals = getattr(self, "_queue_recovery_journals", None)
+        if journals is None:
+            journals = {}
+            self._queue_recovery_journals = journals
+        live = {id(item) for item in pending}
+        for key in list(journals):
+            if key not in live:
+                del journals[key]
+        if not pending:
             self._queue_journaled_upto = 0
             return
         if not hasattr(self, "_recovery_journals"):
@@ -540,7 +552,6 @@ class _TxMixin:
             # the entry's identity, not its list index, so a trimmed
             # retry tail keeps its own record through every retry.
             upto = getattr(self, "_queue_journaled_upto", 0)
-            pending = self._pending_post_commit
             for index in range(upto, len(pending)):
                 # The binding key is the QUEUED TUPLE's identity (what
                 # the flush iterates), not the unpacked inner op.
@@ -559,8 +570,10 @@ class _TxMixin:
         except BaseException:
             # Same rule as the file-change intents: no half-recorded
             # queues -- the records would block their books forever.
+            # The map itself keeps the surviving tail's bindings rather
+            # than wiping them (#412); dead bindings die with the next
+            # live-set prune.
             abort_journals(self)
-            self._queue_recovery_journals = {}
             raise
 
     def _commit_with_queue_intents(self) -> None:

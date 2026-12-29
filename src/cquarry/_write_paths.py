@@ -695,6 +695,16 @@ def _replay_queue_op(root: str, db: Any, op: Any) -> None:
             resume=True,
         )
         return
+    if op.kind in ("cover_write", "cover_remove"):
+        row = db.conn.execute(
+            "SELECT path FROM books WHERE id = ?", (op.book_id,)
+        ).fetchone()
+        if row is None or not row["path"]:
+            # a same-batch remove_book took the committed path (#412):
+            # there is no after-state to place or clear bytes against,
+            # and the replay must not write for a book the catalog no
+            # longer has
+            return
     if op.kind == "cover_write":
         _CoverWrite(op.book_id, _replay_payload(root, op))(
             _book_directory(root, _replay_book_path(db, op))

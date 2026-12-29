@@ -1290,6 +1290,10 @@ class _BooksMixin:
             raise TypeError("formats must be an iterable of file paths, not a string")
         cleaned_authors: list[str] = []
         for name in authors or []:
+            # Element types refuse like set_authors' own adapter (#413):
+            # a non-string element raised raw AttributeError at .strip.
+            if not isinstance(name, str):
+                raise TypeError(f"Author must be a string, got {type(name).__name__}")
             # Display-normalized like set_authors (1.27, upstream's
             # authors-only write adapter): pipes become commas before any
             # resolution, dedupe, or path construction.
@@ -1362,6 +1366,13 @@ class _BooksMixin:
 
         if language is not None and languages is not None:
             raise ValueError("Provide language or languages")
+        if languages is not None:
+            # Element types refuse like set_languages does (#413).
+            for code in languages:
+                if not isinstance(code, str):
+                    raise TypeError(
+                        f"Language must be a string, got {type(code).__name__}"
+                    )
         clean_languages = (
             list(
                 dict.fromkeys(
@@ -1462,7 +1473,12 @@ class _BooksMixin:
         # Cleaned BEFORE the split (issue #177, review pass): the plan and
         # the apply must carry the same list -- set_tags refuses blanks,
         # so a raw list that the plan showed cleaned would fail only at
-        # apply time.
+        # apply time. Element types refuse like set_tags does (#413):
+        # a non-string element raised raw AttributeError at .strip.
+        if tags is not None:
+            for tag in tags:
+                if not isinstance(tag, str):
+                    raise TypeError(f"Tag must be a string, got {type(tag).__name__}")
         tags = (
             [tag for tag in (_normalize_ws(tag) for tag in tags) if tag]
             if tags is not None

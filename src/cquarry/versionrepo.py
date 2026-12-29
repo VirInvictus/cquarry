@@ -43,6 +43,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from cquarry.helpers import is_safe_file_name
+
 VERSIONS_SCHEMA_VERSION = 1
 REPOSITORY_SCHEMA_VERSION = 1
 
@@ -83,6 +85,42 @@ def _canonical(payload: Any) -> str:
     return json.dumps(payload, sort_keys=True, ensure_ascii=False, indent=1)
 
 
+def _schema_version_is(value: Any, expected: int) -> bool:
+    # ``True == 1`` in Python, so a boolean schema version would pass a
+    # bare equality check; versions are integers, never bools.
+    return type(value) is int and value == expected
+
+
+def _contained_object_path(root: Path, storage_ref: Any) -> Path:
+    """Resolve a manifest ``storage_ref`` under the repository's
+    objects/ tree, refusing separators, escapes, and links: a
+    manifest's word is never proof, so every join is validated against
+    the real tree."""
+    parts = storage_ref.split("/") if isinstance(storage_ref, str) else None
+    if (
+        not parts
+        or len(parts) < 2
+        or parts[0] != "objects"
+        or any(p in ("", ".", "..") for p in parts)
+    ):
+        raise VersionRepoError(
+            f"storage_ref {storage_ref!r} is not a contained objects/ path"
+        )
+    base = root / "objects"
+    child = base
+    for part in parts[1:]:
+        child /= part
+        if child.is_symlink() or child.is_junction():
+            raise VersionRepoError(
+                f"storage_ref {storage_ref!r} traverses a link inside the repository"
+            )
+    if not child.resolve().is_relative_to(base.resolve()):
+        raise VersionRepoError(
+            f"storage_ref {storage_ref!r} escapes the repository's objects/ tree"
+        )
+    return child
+
+
 def manifest_digest(manifest: dict[str, Any]) -> str:
     """SHA-256 over the manifest's canonical form minus the wall-clock
     ``created`` field -- two manifests that agree on everything but
@@ -113,15 +151,21 @@ def _atomic_write(path: Path, text: str, *, readonly: bool = False) -> None:
 
 
 def initialize_repository(root: str | Path) -> Path:
-    """Create the repository root. Refuses a non-empty directory, a
-    directory that IS a Calibre library (metadata.db present), and a
-    directory directly inside one."""
+    """Create the repository root. Refuses a non-directory, a non-empty
+    directory, a directory that IS a Calibre library (metadata.db
+    present), and a directory inside one at any depth (symlinks are
+    resolved before the walk, so a link into a library is caught too)."""
     root = Path(root)
+    if root.exists() and not root.is_dir():
+        raise VersionRepoError(
+            f"refusing to initialize: {root} exists and is not a directory"
+        )
     if root.exists() and any(root.iterdir()):
         raise VersionRepoError(
             f"refusing to initialize inside the non-empty directory {root}"
         )
-    for candidate in (root, root.parent):
+    resolved = root.resolve()
+    for candidate in (resolved, *resolved.parents):
         if (candidate / "metadata.db").is_file():
             raise VersionRepoError(
                 f"refusing a repository inside a Calibre library "
@@ -162,7 +206,9 @@ class VersionRepo:
         if not isinstance(record, dict):
             self.unusable_reason = "repository.json is not an object"
             return
-        if record.get("repository_schema_version") != REPOSITORY_SCHEMA_VERSION:
+        if not _schema_version_is(
+            record.get("repository_schema_version"), REPOSITORY_SCHEMA_VERSION
+        ):
             self.unusable_reason = (
                 f"repository schema {record.get('repository_schema_version')!r} "
                 f"is not {REPOSITORY_SCHEMA_VERSION}"
@@ -202,8 +248,8 @@ class VersionRepo:
             raise VersionRepoError(
                 f"the manifest for {version_id!r} is unreadable ({type(e).__name__})"
             ) from e
-        if not isinstance(manifest, dict) or (
-            manifest.get("manifest_schema_version") != VERSIONS_SCHEMA_VERSION
+        if not isinstance(manifest, dict) or not _schema_version_is(
+            manifest.get("manifest_schema_version"), VERSIONS_SCHEMA_VERSION
         ):
             raise VersionRepoError(
                 f"the manifest for {version_id!r} is foreign or malformed"
@@ -216,6 +262,11 @@ class VersionRepo:
         live source file is only ever READ; the stored object is a new
         private copy (never a hardlink)."""
         object_path = self._object_path(digest)
+        if object_path.is_symlink():
+            raise VersionRepoError(
+                f"the stored object {digest[:12]} is a symlink, not a "
+                "repository object; the repository is corrupted"
+            )
         if object_path.is_file():
             self._verify_object_bytes(object_path, digest)
             return object_path.stat().st_size
@@ -290,6 +341,29 @@ class VersionRepo:
             raise VersionRepoError(
                 f"provenance {provenance!r} is not one of {', '.join(PROVENANCES)}"
             )
+        if not isinstance(book_uuid, str) or not book_uuid.strip():
+            raise VersionRepoError("book_uuid must be a non-empty string")
+        if not is_safe_file_name(fmt):
+            raise VersionRepoError(
+                f"format {fmt!r} is not a safe single format token (no "
+                "separators, '..' or absolute spellings); restore names "
+                "its output file from the manifest's format"
+            )
+        if isinstance(receipt_digests, (str, bytes)):
+            raise VersionRepoError(
+                "receipt_digests must be a sequence of 64-character hex "
+                "digest strings, not a bare string"
+            )
+        import re
+
+        for receipt in receipt_digests:
+            if not isinstance(receipt, str) or not re.fullmatch(
+                r"[0-9a-f]{64}", receipt
+            ):
+                raise VersionRepoError(
+                    f"receipt digest {receipt!r} is not a 64-character "
+                    "lowercase hex digest"
+                )
         if predecessor is not None:
             prior = self._read_manifest(predecessor)
             if prior.get("book_uuid") != book_uuid:
@@ -365,6 +439,16 @@ class VersionRepo:
             raise VersionRepoError(f"role {role!r} is not one of {', '.join(ROLES)}")
         manifest = self._read_manifest(version_id)
         current = manifest.get("role")
+        if current not in _ROLE_TRANSITIONS:
+            raise VersionRepoError(
+                f"the version {version_id!r} carries unknown role {current!r}; "
+                "the manifest is malformed"
+            )
+        history = manifest.get("role_history")
+        if not isinstance(history, list):
+            raise VersionRepoError(
+                f"the version {version_id!r} carries a malformed role_history"
+            )
         if role == current:
             return manifest
         if role not in _ROLE_TRANSITIONS[current]:
@@ -373,9 +457,7 @@ class VersionRepo:
                 + (", ".join(sorted(_ROLE_TRANSITIONS[current])) or "nothing")
             )
         manifest["role"] = role
-        manifest["role_history"].append(
-            {"from": current, "to": role, "at": _now(), "note": note}
-        )
+        history.append({"from": current, "to": role, "at": _now(), "note": note})
         _atomic_write(self._version_path(version_id), _canonical(manifest))
         return manifest
 
@@ -398,8 +480,10 @@ class VersionRepo:
                 continue  # unreadable manifests are verify()'s finding
             if isinstance(manifest, dict) and manifest.get("book_uuid") == book_uuid:
                 out.append(manifest)
-        out.sort(key=lambda m: (m.get("created") or "", m.get("version_id") or ""))
-        out.reverse()
+        # created descending with version_id ascending as the tie-break:
+        # two stable passes, so a later reverse() cannot flip the tie.
+        out.sort(key=lambda m: m.get("version_id") or "")
+        out.sort(key=lambda m: m.get("created") or "", reverse=True)
         return out
 
     def verify(self, *, book_uuid: str | None = None) -> dict[str, Any]:
@@ -410,7 +494,12 @@ class VersionRepo:
         defects."""
         self._require()
         findings: list[dict[str, Any]] = []
-        referenced: dict[str, str] = {}
+        # Every valid manifest contributes to ``referenced`` (the
+        # whole-repo stray scan and the digest-conflict check); only
+        # in-scope manifests contribute to ``scoped``, whose objects
+        # get their bytes verified here.
+        referenced: dict[str, set[str]] = {}
+        scoped: dict[str, set[str]] = {}
         versions = 0
         for path in (self.root / "versions").glob("*.json"):
             try:
@@ -418,39 +507,53 @@ class VersionRepo:
             except json.JSONDecodeError, OSError:
                 findings.append({"code": "MANIFEST-UNREADABLE", "path": path.name})
                 continue
-            if not isinstance(manifest, dict) or (
-                manifest.get("manifest_schema_version") != VERSIONS_SCHEMA_VERSION
+            if not isinstance(manifest, dict) or not _schema_version_is(
+                manifest.get("manifest_schema_version"), VERSIONS_SCHEMA_VERSION
             ):
                 findings.append({"code": "MANIFEST-FOREIGN", "path": path.name})
                 continue
-            if book_uuid and manifest.get("book_uuid") != book_uuid:
-                continue
-            versions += 1
+            in_scope = not book_uuid or manifest.get("book_uuid") == book_uuid
             for obj in manifest.get("objects") or []:
-                referenced[obj.get("storage_ref") or ""] = obj.get("digest") or ""
-        for storage_ref, digest in sorted(referenced.items()):
-            object_path = self.root / storage_ref
-            if not object_path.is_file():
-                findings.append({"code": "OBJECT-MISSING", "storage_ref": storage_ref})
-                continue
+                ref = obj.get("storage_ref") or ""
+                referenced.setdefault(ref, set()).add(obj.get("digest") or "")
+                if in_scope:
+                    scoped.setdefault(ref, set()).add(obj.get("digest") or "")
+            if in_scope:
+                versions += 1
+        for storage_ref, digests in sorted(scoped.items()):
             try:
-                self._verify_object_bytes(object_path, digest)
+                object_path = _contained_object_path(self.root, storage_ref)
             except VersionRepoError as e:
                 findings.append(
                     {
-                        "code": "OBJECT-CORRUPT",
+                        "code": "OBJECT-UNSAFE-REF",
                         "storage_ref": storage_ref,
                         "reason": str(e),
                     }
                 )
-            except OSError as e:
-                findings.append(
-                    {
-                        "code": "OBJECT-UNREADABLE",
-                        "storage_ref": storage_ref,
-                        "reason": type(e).__name__,
-                    }
-                )
+                continue
+            if not object_path.is_file():
+                findings.append({"code": "OBJECT-MISSING", "storage_ref": storage_ref})
+                continue
+            for digest in sorted(digests):
+                try:
+                    self._verify_object_bytes(object_path, digest)
+                except VersionRepoError as e:
+                    findings.append(
+                        {
+                            "code": "OBJECT-CORRUPT",
+                            "storage_ref": storage_ref,
+                            "reason": str(e),
+                        }
+                    )
+                except OSError as e:
+                    findings.append(
+                        {
+                            "code": "OBJECT-UNREADABLE",
+                            "storage_ref": storage_ref,
+                            "reason": type(e).__name__,
+                        }
+                    )
         stray = [
             p.relative_to(self.root).as_posix()
             for p in (self.root / "objects").rglob("*")
@@ -464,6 +567,7 @@ class VersionRepo:
             "OBJECT-MISSING",
             "OBJECT-CORRUPT",
             "OBJECT-UNREADABLE",
+            "OBJECT-UNSAFE-REF",
             "MANIFEST-UNREADABLE",
             "MANIFEST-FOREIGN",
         }
@@ -558,37 +662,61 @@ class VersionRepo:
                 manifest = json.loads(path.read_text(encoding="utf-8"))
             except json.JSONDecodeError, OSError:
                 continue
-            if not isinstance(manifest, dict):
+            # foreign and malformed manifests are verify()'s finding,
+            # not this plan's crash
+            if not isinstance(manifest, dict) or not _schema_version_is(
+                manifest.get("manifest_schema_version"), VERSIONS_SCHEMA_VERSION
+            ):
+                continue
+            version_id = manifest.get("version_id")
+            if not isinstance(version_id, str):
                 continue
             in_scope = not book_uuid or manifest.get("book_uuid") == book_uuid
-            refs = {o.get("storage_ref") for o in manifest.get("objects") or []}
+            refs = {
+                o.get("storage_ref")
+                for o in manifest.get("objects") or []
+                if o.get("storage_ref")
+            }
             for ref in refs:
-                share_index.setdefault(ref, set()).add(manifest["version_id"])
+                share_index.setdefault(ref, set()).add(version_id)
             if in_scope:
                 versions.append(manifest)
         rows = []
         reclaimable_bytes = 0
         for manifest in sorted(
-            versions, key=lambda m: (m.get("created") or "", m["version_id"])
+            versions, key=lambda m: (m.get("created") or "", m.get("version_id") or "")
         ):
-            refs = sorted({o.get("storage_ref") for o in manifest.get("objects") or []})
+            vid = manifest["version_id"]
+            refs = sorted(
+                {
+                    o.get("storage_ref")
+                    for o in manifest.get("objects") or []
+                    if o.get("storage_ref")
+                }
+            )
             shared = sorted(
                 other
                 for ref in refs
                 for other in share_index.get(ref, set())
-                if other != manifest["version_id"]
+                if other != vid
             )
             # An object is reclaimable only when NO other version
-            # references it -- in scope or out. Shared storage is
-            # protected by any referencing version, wherever it sits.
-            reclaimable = [ref for ref in refs if not shared]
+            # references IT -- in scope or out, per object and not per
+            # manifest. Shared storage is protected by any referencing
+            # version, wherever it sits.
+            reclaimable = [
+                ref for ref in refs if not (share_index.get(ref, set()) - {vid})
+            ]
             for ref in reclaimable:
-                object_path = self.root / ref
+                try:
+                    object_path = _contained_object_path(self.root, ref)
+                except VersionRepoError:
+                    continue  # an uncontainable ref holds no plan bytes
                 if object_path.is_file():
                     reclaimable_bytes += object_path.stat().st_size
             rows.append(
                 {
-                    "version_id": manifest["version_id"],
+                    "version_id": vid,
                     "book_uuid": manifest.get("book_uuid"),
                     "role": manifest.get("role"),
                     "created": manifest.get("created"),
@@ -617,6 +745,10 @@ class VersionRepo:
         self._require()
         manifest = self._read_manifest(version_id)
         target = Path(target_dir)
+        if target.exists() and not target.is_dir():
+            raise VersionRepoError(
+                f"the restore target {target} exists and is not a directory"
+            )
         if target.exists() and any(target.iterdir()):
             raise VersionRepoError(
                 f"the restore target {target} exists and is not empty; "
@@ -624,19 +756,28 @@ class VersionRepo:
             )
         rows = []
         for obj in manifest.get("objects") or []:
-            object_path = self.root / (obj.get("storage_ref") or "")
+            fmt_name = obj.get("format")
+            digest = obj.get("digest")
+            # the manifest's format names a file restore() will write;
+            # a traversal spelling must not leave the target
+            if not is_safe_file_name(fmt_name) or not isinstance(digest, str):
+                raise VersionRepoError(
+                    f"the manifest names format {fmt_name!r} or a non-string "
+                    "digest, which restore cannot turn into a safe "
+                    "filename; restore refused"
+                )
+            object_path = _contained_object_path(self.root, obj.get("storage_ref"))
+            available = object_path.is_file()
             rows.append(
                 {
-                    "format": obj.get("format"),
-                    "digest": obj.get("digest"),
+                    "format": fmt_name,
+                    "digest": digest,
                     "size": obj.get("size"),
                     "from": obj.get("storage_ref"),
-                    "to": (
-                        target / f"{obj.get('format')}.{obj.get('digest')[:12]}"
-                    ).as_posix()
-                    if object_path.is_file()
+                    "to": (target / f"{fmt_name}.{digest[:12]}").as_posix()
+                    if available
                     else None,
-                    "available": object_path.is_file(),
+                    "available": available,
                 }
             )
         return {
@@ -656,32 +797,51 @@ class VersionRepo:
         touched; making the restored copy the live representation is a
         separate, gated decision."""
         plan = self.restore_plan(version_id, target_dir)
+        missing = [row for row in plan["objects"] if not row["available"]]
+        if missing:
+            raise VersionRepoError(
+                f"the object {missing[0]['digest'][:12]} is missing from the "
+                "repository; restore refused"
+            )
         target = Path(plan["target"])
+        # remember what existed before the mkdir so a mid-copy failure
+        # can remove exactly what this restore created
+        pre_existing = {p for p in (target, *target.parents) if p.exists()}
         target.mkdir(parents=True, exist_ok=True)
         written: list[Path] = []
         import hashlib
 
-        for row in plan["objects"]:
-            if not row["available"]:
-                raise VersionRepoError(
-                    f"the object {row['digest'][:12]} is missing from the "
-                    "repository; restore refused"
-                )
-            destination = Path(row["to"])
-            with (
-                (self.root / row["from"]).open("rb") as src,
-                destination.open("wb") as dst,
-            ):
-                shutil.copyfileobj(src, dst, _CHUNK)
-            hasher = hashlib.sha256()
-            with destination.open("rb") as f:
-                for chunk in iter(lambda: f.read(_CHUNK), b""):
-                    hasher.update(chunk)
-            if hasher.hexdigest() != row["digest"]:
-                destination.unlink(missing_ok=True)
-                raise VersionRepoError(
-                    f"the restored copy of {row['digest'][:12]} did not "
-                    "verify; the partial file was removed"
-                )
-            written.append(destination)
+        try:
+            for row in plan["objects"]:
+                destination = Path(row["to"])
+                source = _contained_object_path(self.root, row["from"])
+                with source.open("rb") as src, destination.open("wb") as dst:
+                    shutil.copyfileobj(src, dst, _CHUNK)
+                hasher = hashlib.sha256()
+                with destination.open("rb") as f:
+                    for chunk in iter(lambda: f.read(_CHUNK), b""):
+                        hasher.update(chunk)
+                if hasher.hexdigest() != row["digest"]:
+                    destination.unlink(missing_ok=True)
+                    raise VersionRepoError(
+                        f"the restored copy of {row['digest'][:12]} did not "
+                        "verify; the partial file was removed"
+                    )
+                written.append(destination)
+        except BaseException:
+            # a multi-object restore that fails partway leaves nothing
+            # behind: every file it wrote goes, then its own directories
+            for p in written:
+                p.unlink(missing_ok=True)
+            created = sorted(
+                (p for p in (target, *target.parents) if p not in pre_existing),
+                key=lambda p: len(p.parts),
+                reverse=True,
+            )
+            for d in created:
+                try:
+                    d.rmdir()
+                except OSError:
+                    break  # something external landed inside; stop pruning
+            raise
         return written

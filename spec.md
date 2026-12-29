@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 3.13.8
+**Version:** 3.13.9
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -931,10 +931,15 @@ mid-copy source changes record NOTHING (no manifest, no partial
 object), and an interrupted publish leaves an unreferenced object
 that `verify()` reports as a prune candidate, not a defect.
 `retention_plan()` is a DRY RUN ONLY -- this release never deletes;
-prune execution is separately authorized consumer work. `restore()`
-writes digest-verified NEW files into an empty caller-named target
-and never touches the library; a live representation switch is a
-separate gated decision. The layout is deliberately minimal; an OCFL
+prune execution is separately authorized consumer work. Since 3.13.9
+(#407) containment is enforced, not asserted: `fmt` and every
+`storage_ref` are validated against the objects/ tree with links
+refused (`OBJECT-UNSAFE-REF` is a verify() defect), the library
+ancestor check resolves symlinks and walks every level, and a failed
+multi-object restore leaves nothing behind. `restore()` writes
+digest-verified NEW files into an empty caller-named target and never
+touches the library; a live representation switch is a separate gated
+decision. The layout is deliberately minimal; an OCFL
 1.1 adapter is an explicit future evaluation, not a silent format.
 
 ## 4. Field location table

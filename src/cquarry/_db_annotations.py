@@ -46,12 +46,23 @@ def _annotation_scope(
 ) -> tuple[list[str], list[Any]]:
     conditions: list[str] = []
     params: list[Any] = []
+    # True is an int in Python and aliased book 1 (#386, #413); the
+    # guards match get_book's refusal.
     if book_id is not None:
+        if isinstance(book_id, bool) or not isinstance(book_id, int):
+            raise TypeError(f"book_id must be an integer, got {type(book_id).__name__}")
         conditions.append(f"{column} = ?")
         params.append(book_id)
     if book_ids is not None:
+        ids: list[int] = []
+        for value in book_ids:
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise TypeError(
+                    f"book_ids must hold integers, got {type(value).__name__}"
+                )
+            ids.append(value)
         conditions.append(f"{column} IN (SELECT value FROM json_each(?))")
-        params.append(json.dumps([int(value) for value in book_ids]))
+        params.append(json.dumps(ids))
     return conditions, params
 
 
@@ -229,6 +240,10 @@ class _AnnotationsMixin:
         ``cquarry.write`` because ``notes_fts`` triggers invoke Calibre's
         compiled C ``calibre`` FTS5 tokenizer.
         """
+        # True is an int in Python and aliased item 1 (#386, #413); the
+        # guard matches get_book's refusal.
+        if item is not None and (isinstance(item, bool) or not isinstance(item, int)):
+            raise TypeError(f"item must be an integer, got {type(item).__name__}")
         conn = self._notes_connect()
         if conn is None:
             return []
@@ -275,6 +290,9 @@ class _AnnotationsMixin:
         file gives a None path. A missing sidecar, note, or resource table
         gives an empty list.
         """
+        # True is an int in Python and aliased item 1 (#386, #413).
+        if isinstance(item, bool) or not isinstance(item, int):
+            raise TypeError(f"item must be an integer, got {type(item).__name__}")
         conn = self._notes_connect()
         if conn is None:
             return []
@@ -516,7 +534,10 @@ class _AnnotationsMixin:
         """Return ``(filename_or_None, mime_type)`` for one resolved note resource."""
         filename: str | None = None
         meta_path = resource_path + ".metadata"
-        if os.path.isfile(meta_path):
+        # A symlinked .metadata sidecar is refused like the resource
+        # files themselves (#413): the name it carries must come from
+        # inside .calnotes/resources/, never from a link's target.
+        if not os.path.islink(meta_path) and os.path.isfile(meta_path):
             try:
                 with open(meta_path, encoding="utf-8") as f:
                     meta = json.load(f)
@@ -562,6 +583,9 @@ class _AnnotationsMixin:
         out-of-root/linked resource paths raise ``ValueError`` via
         :meth:`get_note_resource_path`. Returns None when the note is absent.
         """
+        # True is an int in Python and aliased item 1 (#386, #413).
+        if isinstance(item_id, bool) or not isinstance(item_id, int):
+            raise TypeError(f"item_id must be an integer, got {type(item_id).__name__}")
         notes = self.get_entity_notes(item=int(item_id), colname=str(colname))
         if not notes:
             return None
@@ -617,6 +641,9 @@ class _AnnotationsMixin:
 
     def export_note_text(self, colname: str, item_id: int) -> str | None:
         """Export one entity note as plain text via :func:`helpers.strip_html`."""
+        # True is an int in Python and aliased item 1 (#386, #413).
+        if isinstance(item_id, bool) or not isinstance(item_id, int):
+            raise TypeError(f"item_id must be an integer, got {type(item_id).__name__}")
         notes = self.get_entity_notes(item=int(item_id), colname=str(colname))
         if not notes:
             return None
@@ -886,6 +913,11 @@ class _AnnotationsMixin:
         conds: list[str] = []
         params: list[Any] = []
         if book_id is not None:
+            # True is an int in Python and aliased book 1 (#386, #413).
+            if isinstance(book_id, bool) or not isinstance(book_id, int):
+                raise TypeError(
+                    f"book_id must be an integer, got {type(book_id).__name__}"
+                )
             conds.append("book = ?")
             params.append(book_id)
         if fmt:

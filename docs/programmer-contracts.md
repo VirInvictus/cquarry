@@ -604,8 +604,17 @@ for release history.
   digests CLAIM content, not wall clock. Independently built stores
   mint different UUIDs and digest differently BY DESIGN -- the digest's
   promise is stability for one store across opens and sensitivity to
-  claim changes, not cross-store equality.
+  claim changes, not cross-store equality. Since v3.13.9 (#410) the
+  stripped rows are re-ordered by claim identity before hashing, so
+  identical claim sets reviewed at different moments digest identically.
 - `batch()` returns a transaction gate (never the store): mutations
   outside a `with store.batch() as writer:` block raise, the gate
   refuses missing or foreign-schema catalogues before the body runs,
-  and nested batches commit only at the outermost exit.
+  and nested batches commit only at the outermost exit. Since
+  v3.13.9 (#409) a nested batch isolates through a savepoint: a failed
+  inner body rolls back its own writes, and the outer batch commits
+  what it wrote after catching the failure.
+- A corrupt or foreign `.calrelations/relations.db` is recorded
+  coverage (`available is False`), never a crash, on both the read
+  store and the write gate (#409); a symlinked catalogue path is
+  refused outright on `initialize()`.

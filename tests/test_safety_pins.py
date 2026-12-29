@@ -154,5 +154,36 @@ class TestCategoriesNodeContract(unittest.TestCase):
         self.assertEqual(sorted(db.search(nodes[0]["search_expression"])), [1, 2])
 
 
+class TestNoStrandedTestClasses(unittest.TestCase):
+    """#387's recurring regression, guarded structurally: a mid-file
+    ``unittest.main()`` calls sys.exit() at import time, so every test
+    class defined below it is silently skipped on direct runs (#282,
+    #359, #379, #387). Direct runs must execute the same classes
+    discovery does."""
+
+    def test_no_test_class_below_a_main_block(self):
+        import ast
+        from pathlib import Path
+
+        tests_dir = Path(__file__).parent
+        offenders = []
+        for path in sorted(tests_dir.glob("test_*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            seen_main = False
+            for node in tree.body:
+                if isinstance(node, ast.If):
+                    text = ast.unparse(node.test)
+                    if "__name__" in text and "main" in text:
+                        seen_main = True
+                        continue
+                if (
+                    seen_main
+                    and isinstance(node, (ast.ClassDef, ast.FunctionDef))
+                    and node.name.startswith("Test")
+                ):
+                    offenders.append(f"{path.name}:{node.lineno} ({node.name})")
+        self.assertEqual(offenders, [])
+
+
 if __name__ == "__main__":
     unittest.main()

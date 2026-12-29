@@ -1,6 +1,7 @@
 """CalibreDB db_annotations tests (split from tests/test_db.py, issue #166; method names kept)."""
 
 import contextlib
+import json
 import os
 import shutil
 import sqlite3
@@ -1010,3 +1011,60 @@ class TestEntityNotes(unittest.TestCase):
             self.assertEqual(db.get_entity_notes(), [])
         finally:
             db.close()
+
+
+class TestNoteResourceMetadata413(unittest.TestCase):
+    """#413: a symlinked .metadata sidecar is refused like the resource
+    files themselves, and the remaining readers refuse bool ids."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.db_path = os.path.join(self.temp_dir, "metadata.db")
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT)")
+        conn.commit()
+        conn.close()
+        res_dir = os.path.join(self.temp_dir, ".calnotes", "resources", "ab")
+        os.makedirs(res_dir)
+        self.res_file = os.path.join(res_dir, "ab1234")
+        with open(self.res_file, "wb") as f:
+            f.write(b"img")
+        self.secret = os.path.join(self.temp_dir, "secret.json")
+        with open(self.secret, "w", encoding="utf-8") as f:
+            json.dump({"name": "leaked.png"}, f)
+
+    def test_symlinked_metadata_sidecar_is_refused(self):
+        os.symlink(self.secret, self.res_file + ".metadata")
+        with CalibreDB(self.db_path) as db:
+            filename, _mime = db._note_resource_metadata(
+                self.res_file, "sha256", "ab1234"
+            )
+        self.assertIsNone(filename)
+        with open(self.secret, encoding="utf-8") as f:
+            self.assertEqual(json.load(f), {"name": "leaked.png"})
+
+    def test_plain_metadata_sidecar_still_answers(self):
+        with open(self.res_file + ".metadata", "w", encoding="utf-8") as f:
+            json.dump({"name": "cover.png"}, f)
+        with CalibreDB(self.db_path) as db:
+            filename, _mime = db._note_resource_metadata(
+                self.res_file, "sha256", "ab1234"
+            )
+        self.assertEqual(filename, "cover.png")
+
+    def test_bool_ids_are_refused_by_the_annotation_readers(self):
+        with CalibreDB(self.db_path) as db:
+            with self.assertRaises(TypeError):
+                db.get_annotations(book_id=True)
+            with self.assertRaises(TypeError):
+                db.export_annotations_markdown(book_id=True)
+            with self.assertRaises(TypeError):
+                db.get_last_read_positions(book_id=True)
+            with self.assertRaises(TypeError):
+                db.get_entity_notes(item=True)
+            with self.assertRaises(TypeError):
+                db.get_entity_note_resources(True, "authors")
+            with self.assertRaises(TypeError):
+                db.export_note_html("authors", item_id=True)
+            with self.assertRaises(TypeError):
+                db.export_note_text("authors", item_id=True)
