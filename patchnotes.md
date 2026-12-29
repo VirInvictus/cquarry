@@ -1,3 +1,27 @@
+## v3.13.10 (2026-12-29): Internal hygiene cuts and shared-helper reuse (#395, #421, #422)
+
+Zero-behavior internal work. The dead _swap closure, the unused
+_read_trash_opf re-export (its test imports the source module now), the
+unread foreign counter, and _classify_relayout's shadowed committed
+locals are gone (#395); STAGES, _atomic_write's dead readonly
+parameter, _observation's unused db argument, preservation's one-line
+_canonical wrapper, and RelationStore's redundant else branch join
+them (#422) -- CitationRecord.edition stays, wired by the citations
+proposal in v3.14.0. versionrepo stages manifests through the shared
+_atomic_output and object copies through tempfile staging instead of
+PID-suffixed temp names, delegates file hashing to
+_internal.file_sha256 (as does _write_paths._sha256_path), adds
+allow_nan=False to its manifest canonical form without moving any
+valid digest, and reads versions/*.json through one _iter_manifests()
+scan (#421). writerelations consolidates its provenance and
+entity-existence guards into private helpers, and the relations
+record dataclasses expose to_dict() for graph() instead of __dict__.
+
+One recorded non-change: observations' unknown-field renderer keeps
+its own json.dumps -- its separators ride ObservationSet.digest(),
+which #421's own invariant pins byte-identical. No public behavior or
+digest changes; suite 2060 tests + 539 subtests.
+
 ## v3.13.9 (2026-12-29): Containment, recovery, and read-side audit fixes (#387, #407-#410, #412-#413)
 
 versionrepo: containment is enforced, not asserted (#407). acquire()

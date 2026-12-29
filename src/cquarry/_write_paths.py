@@ -13,6 +13,7 @@ from typing import Any
 
 from cquarry._atomic_files import _atomic_output
 from cquarry._db_hydration import _TRASH_DIR_NAME
+from cquarry._internal import file_sha256
 from cquarry._write_preview import FileOperation
 from cquarry._write_recovery import (
     RecoveryOp,
@@ -548,11 +549,7 @@ def _replay_payload(root: str, op: Any) -> bytes:
 
 def _sha256_path(path: str) -> str | None:
     try:
-        digest = hashlib.sha256()
-        with open(path, "rb") as stream:
-            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                digest.update(chunk)
-        return digest.hexdigest()
+        return file_sha256(path)
     except OSError:
         return None
 

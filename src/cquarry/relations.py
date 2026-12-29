@@ -35,7 +35,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
@@ -160,6 +160,9 @@ class EntityRecord:
     created: str
     effective_date: str | None
 
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
 
 @dataclass(frozen=True)
 class BindingRecord:
@@ -168,6 +171,9 @@ class BindingRecord:
     evidence: dict[str, Any]
     provenance: str
     created: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
 
 
 @dataclass(frozen=True)
@@ -181,6 +187,9 @@ class RelationshipRecord:
     provenance: str
     created: str
     effective_date: str | None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
 
 
 @dataclass(frozen=True)
@@ -196,6 +205,9 @@ class CandidateRecord:
     created: str
     decided: str | None
 
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
 
 @dataclass(frozen=True)
 class ByteAliasRecord:
@@ -204,6 +216,9 @@ class ByteAliasRecord:
     digest_b: str
     provenance: str
     created: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
 
 
 def _row_entity(row: sqlite3.Row) -> EntityRecord:
@@ -303,9 +318,7 @@ class RelationStore:
                     version = int(stored["value"])
                 except TypeError, ValueError:
                     version = None
-            if version == SCHEMA_VERSION:
-                self.unusable_version = None
-            else:
+            if version != SCHEMA_VERSION:
                 self._conn.close()
                 self._conn = None
                 self.available = False
@@ -524,15 +537,15 @@ class RelationStore:
             or len(alias_rows) > max_nodes
         )
         return {
-            "entities": [_row_entity(r).__dict__ for r in entity_rows[:max_nodes]],
-            "bindings": [_row_binding(r).__dict__ for r in binding_rows[:max_nodes]],
+            "entities": [_row_entity(r).to_dict() for r in entity_rows[:max_nodes]],
+            "bindings": [_row_binding(r).to_dict() for r in binding_rows[:max_nodes]],
             "relationships": [
-                _row_relationship(r).__dict__ for r in relationship_rows[:max_nodes]
+                _row_relationship(r).to_dict() for r in relationship_rows[:max_nodes]
             ],
             "candidates": [
-                _row_candidate(r).__dict__ for r in candidate_rows[:max_nodes]
+                _row_candidate(r).to_dict() for r in candidate_rows[:max_nodes]
             ],
-            "byte_aliases": [_row_alias(r).__dict__ for r in alias_rows[:max_nodes]],
+            "byte_aliases": [_row_alias(r).to_dict() for r in alias_rows[:max_nodes]],
             "counts": {
                 "entities": len(entity_rows),
                 "bindings": len(binding_rows),

@@ -38,11 +38,15 @@ import json
 import os
 import shutil
 import stat
+import tempfile
 import uuid
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from cquarry._atomic_files import _atomic_output
+from cquarry._internal import file_sha256
 from cquarry.helpers import is_safe_file_name
 
 VERSIONS_SCHEMA_VERSION = 1
@@ -82,7 +86,12 @@ class VersionRepoError(ValueError):
 
 
 def _canonical(payload: Any) -> str:
-    return json.dumps(payload, sort_keys=True, ensure_ascii=False, indent=1)
+    # indent=1 is the manifest digest form (#421 keeps it byte-stable);
+    # allow_nan=False refuses NaN/Infinity instead of emitting invalid
+    # JSON that later parsers would choke on.
+    return json.dumps(
+        payload, sort_keys=True, ensure_ascii=False, indent=1, allow_nan=False
+    )
 
 
 def _schema_version_is(value: Any, expected: int) -> bool:
@@ -135,19 +144,10 @@ def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 
-def _atomic_write(path: Path, text: str, *, readonly: bool = False) -> None:
-    tmp = path.with_name(path.name + f".tmp-{os.getpid()}")
-    try:
-        with tmp.open("w", encoding="utf-8") as f:
-            f.write(text)
-            f.flush()
-            os.fsync(f.fileno())
-        if readonly:
-            os.chmod(tmp, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
-        os.replace(tmp, path)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
+def _atomic_write(path: Path, text: str) -> None:
+    """Atomically place one UTF-8 text file, fsynced before the replace."""
+    with _atomic_output(path) as payload, open(payload, "w", encoding="utf-8") as f:
+        f.write(text)
 
 
 def initialize_repository(root: str | Path) -> Path:
@@ -256,6 +256,21 @@ class VersionRepo:
             )
         return manifest
 
+    def _iter_manifests(self) -> Iterator[tuple[Path, Any, str | None]]:
+        """Every versions/*.json parsed once (#421): the shared scan the
+        read verbs used to hand-roll three times. Yields
+        ``(path, payload, error)`` where error is ``None``, or one of
+        ``"unreadable"`` (could not parse) / ``"foreign"`` (parsed but
+        not an object). Schema checking stays with the caller, whose
+        findings differ."""
+        for path in (self.root / "versions").glob("*.json"):
+            try:
+                manifest = json.loads(path.read_text(encoding="utf-8"))
+            except json.JSONDecodeError, OSError:
+                yield path, None, "unreadable"
+                continue
+            yield path, manifest, None if isinstance(manifest, dict) else "foreign"
+
     def _write_staged_object(self, source: Path, digest: str) -> int:
         """Copy the source through a staging file while hashing, then
         place it under its content address. Returns the byte size. The
@@ -271,13 +286,18 @@ class VersionRepo:
             self._verify_object_bytes(object_path, digest)
             return object_path.stat().st_size
         object_path.parent.mkdir(parents=True, exist_ok=True)
-        staged = object_path.with_name(object_path.name + f".tmp-{os.getpid()}")
         import hashlib
 
         hasher = hashlib.sha256()
         size = 0
-        try:
-            with source.open("rb") as src, staged.open("wb") as dst:
+        # The staging directory gives every acquisition a unique temp
+        # name instead of a PID-only one (#421); the directory dies with
+        # the copy, so a failed write leaves no staging file behind.
+        with tempfile.TemporaryDirectory(
+            dir=object_path.parent, prefix=".cquarry-"
+        ) as staging:
+            staged = os.path.join(staging, "object")
+            with source.open("rb") as src, open(staged, "wb") as dst:
                 while True:
                     chunk = src.read(_CHUNK)
                     if not chunk:
@@ -294,19 +314,10 @@ class VersionRepo:
                 )
             os.chmod(staged, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
             os.replace(staged, object_path)
-        except BaseException:
-            staged.unlink(missing_ok=True)
-            raise
         return size
 
     def _verify_object_bytes(self, object_path: Path, digest: str) -> None:
-        import hashlib
-
-        hasher = hashlib.sha256()
-        with object_path.open("rb") as f:
-            for chunk in iter(lambda: f.read(_CHUNK), b""):
-                hasher.update(chunk)
-        found = hasher.hexdigest()
+        found = file_sha256(os.fspath(object_path))
         if found != digest:
             raise VersionRepoError(
                 f"the stored object {digest[:12]} does not match its own "
@@ -473,12 +484,10 @@ class VersionRepo:
         answer: this repository holds no versions of that book."""
         self._require()
         out = []
-        for path in (self.root / "versions").glob("*.json"):
-            try:
-                manifest = json.loads(path.read_text(encoding="utf-8"))
-            except json.JSONDecodeError, OSError:
+        for _path, manifest, error in self._iter_manifests():
+            if error is not None:
                 continue  # unreadable manifests are verify()'s finding
-            if isinstance(manifest, dict) and manifest.get("book_uuid") == book_uuid:
+            if manifest.get("book_uuid") == book_uuid:
                 out.append(manifest)
         # created descending with version_id ascending as the tie-break:
         # two stable passes, so a later reverse() cannot flip the tie.
@@ -501,13 +510,11 @@ class VersionRepo:
         referenced: dict[str, set[str]] = {}
         scoped: dict[str, set[str]] = {}
         versions = 0
-        for path in (self.root / "versions").glob("*.json"):
-            try:
-                manifest = json.loads(path.read_text(encoding="utf-8"))
-            except json.JSONDecodeError, OSError:
+        for path, manifest, error in self._iter_manifests():
+            if error == "unreadable":
                 findings.append({"code": "MANIFEST-UNREADABLE", "path": path.name})
                 continue
-            if not isinstance(manifest, dict) or not _schema_version_is(
+            if error == "foreign" or not _schema_version_is(
                 manifest.get("manifest_schema_version"), VERSIONS_SCHEMA_VERSION
             ):
                 findings.append({"code": "MANIFEST-FOREIGN", "path": path.name})
@@ -657,14 +664,10 @@ class VersionRepo:
         self._require()
         versions: list[dict[str, Any]] = []
         share_index: dict[str, set[str]] = {}
-        for path in (self.root / "versions").glob("*.json"):
-            try:
-                manifest = json.loads(path.read_text(encoding="utf-8"))
-            except json.JSONDecodeError, OSError:
-                continue
+        for _path, manifest, error in self._iter_manifests():
             # foreign and malformed manifests are verify()'s finding,
             # not this plan's crash
-            if not isinstance(manifest, dict) or not _schema_version_is(
+            if error is not None or not _schema_version_is(
                 manifest.get("manifest_schema_version"), VERSIONS_SCHEMA_VERSION
             ):
                 continue
@@ -809,7 +812,6 @@ class VersionRepo:
         pre_existing = {p for p in (target, *target.parents) if p.exists()}
         target.mkdir(parents=True, exist_ok=True)
         written: list[Path] = []
-        import hashlib
 
         try:
             for row in plan["objects"]:
@@ -817,11 +819,7 @@ class VersionRepo:
                 source = _contained_object_path(self.root, row["from"])
                 with source.open("rb") as src, destination.open("wb") as dst:
                     shutil.copyfileobj(src, dst, _CHUNK)
-                hasher = hashlib.sha256()
-                with destination.open("rb") as f:
-                    for chunk in iter(lambda: f.read(_CHUNK), b""):
-                        hasher.update(chunk)
-                if hasher.hexdigest() != row["digest"]:
+                if file_sha256(os.fspath(destination)) != row["digest"]:
                     destination.unlink(missing_ok=True)
                     raise VersionRepoError(
                         f"the restored copy of {row['digest'][:12]} did not "

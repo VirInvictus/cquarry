@@ -330,7 +330,6 @@ def _annotation_kind(row: dict[str, Any]) -> str:
 
 
 def _observation(
-    db: CalibreDB,
     row: dict[str, Any],
     uuids: dict[int, str],
     digests: dict[tuple[int, str], str | None],
@@ -484,7 +483,7 @@ def observe_annotations(
                 note_text = data.get("notes") if isinstance(data, dict) else None
                 if isinstance(note_text, str) and len(note_text) > _MAX_TEXT:
                     text_truncated += 1
-            observed = _observation(db, row, uuids, digests, include_text)
+            observed = _observation(row, uuids, digests, include_text)
             if observed is not None:
                 observations.append(observed)
     # Coherence: a source the count probe can read but the row reader

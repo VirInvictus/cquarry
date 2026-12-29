@@ -1187,15 +1187,6 @@ class _BooksMixin:
             self._mark_fts_dirty(book_id, fmt)
             dest = _format_file_path(book_dir, dest_stem, fmt)
 
-            def _swap(dest=dest, orig_path=orig_path):
-                # Streaming placement (issue #254): the ORIGINAL file is
-                # the source and its unlink runs only after this copy
-                # (same closure, queue order preserved), so nothing
-                # buffers whole-file bytes.
-                _place_stream(orig_path, dest)
-                with contextlib.suppress(OSError):
-                    os.unlink(orig_path)
-
             # Clear the original's row before queueing this operation, which
             # reserves both formats until the batch has flushed.
             self.remove_format(book_id, nfmt)

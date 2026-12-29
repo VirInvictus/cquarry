@@ -96,18 +96,13 @@ OUTCOMES = ("completed", "failed", "held", "unknown")
 _FORBIDDEN_KEY_PARTS = ("password", "token", "secret", "credential", "key")
 
 
-def _canonical(payload: Any) -> str:
-    """Deterministic JSON: sorted keys, no whitespace variance, UTF-8."""
-    return canonical_json(payload)
-
-
 def receipt_digest(payload: dict[str, Any]) -> str:
     """The SHA-256 of a receipt's canonical serialization.
 
     Tamper evidence only: whoever holds the file can recompute it, so
     this is not authorship and not non-repudiation (#304).
     """
-    return hashlib.sha256(_canonical(payload).encode("utf-8")).hexdigest()
+    return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -370,11 +365,11 @@ def _validated_payload(payload: dict[str, Any]) -> EventReceipt | str:
         if problem:
             return problem
         try:
-            _canonical(section)
+            canonical_json(section)
         except TypeError, ValueError:
             return f"{name} must be deterministically serializable"
     try:
-        _canonical(tool)
+        canonical_json(tool)
     except TypeError, ValueError:
         return "tool must be deterministically serializable"
     return EventReceipt(
@@ -663,7 +658,7 @@ class PreservationStore:
                     # starts on its own line and the tear stays reportable.
                     lead = "\n"
         with open(self.path, "a", encoding="utf-8") as stream:
-            stream.write(lead + _canonical(payload) + "\n")
+            stream.write(lead + canonical_json(payload) + "\n")
             stream.flush()
             os.fsync(stream.fileno())
         return digest
@@ -752,7 +747,7 @@ class PreservationStore:
         rolling = hashlib.sha256()
         coverage = self.read(library_uuid=library_uuid)
         for payload in coverage.receipts:
-            rolling.update(_canonical(payload).encode("utf-8"))
+            rolling.update(canonical_json(payload).encode("utf-8"))
         return rolling.hexdigest()
 
     def verify(
@@ -772,7 +767,6 @@ class PreservationStore:
         runtime."""
         findings: list[LedgerFinding] = []
         receipts: list[dict[str, Any]] = []
-        foreign = 0
         receipt_count = 0
         rolling = hashlib.sha256()
         seen_events: set[str] = set()
@@ -820,7 +814,6 @@ class PreservationStore:
                         # and excluded from the digest. A line with NO
                         # library uuid falls through to the schema check,
                         # which owns that rejection.
-                        foreign += 1
                         findings.append(
                             LedgerFinding(
                                 "LEDGER-FOREIGN",
@@ -876,7 +869,7 @@ class PreservationStore:
                         for p in payload.get("predecessors", [])
                         if isinstance(p, str) and p.strip()
                     )
-                    rolling.update(_canonical(payload).encode("utf-8"))
+                    rolling.update(canonical_json(payload).encode("utf-8"))
                     receipt_count += 1
         except FileNotFoundError:
             pass
@@ -1108,7 +1101,7 @@ class PreservationStore:
         elsewhere validates and appends without executing anything.
         """
         coverage = self.read(library_uuid=library_uuid)
-        return "".join(_canonical(r) + "\n" for r in coverage.receipts)
+        return "".join(canonical_json(r) + "\n" for r in coverage.receipts)
 
     def import_events(self, blob: str, *, library_uuid: str) -> tuple[str, ...]:
         """Validate and append exported receipts; returns their digests.
@@ -1203,7 +1196,7 @@ class PreservationStore:
             for receipt in staged:
                 payload = receipt.to_payload()
                 digests.append(receipt_digest(payload))
-                lines.append(_canonical(payload) + "\n")
+                lines.append(canonical_json(payload) + "\n")
             with open(self.path, "a", encoding="utf-8") as stream:
                 stream.write(lead + "".join(lines))
                 stream.flush()

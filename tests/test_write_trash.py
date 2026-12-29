@@ -17,9 +17,9 @@ from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
 
+from cquarry._write_trash import _read_trash_opf
 from cquarry.write import (
     WritableCalibreDB,
-    _read_trash_opf,
     create_library,
     register_udfs,
 )
