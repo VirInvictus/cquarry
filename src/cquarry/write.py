@@ -63,10 +63,7 @@ from cquarry._write_recovery import (
     RecoveryPendingError,
     RecoveryReport,
 )
-from cquarry._write_trash import (  # noqa: F401 -- explicit-import surface (issue #165)
-    _read_trash_opf,
-    _TrashMixin,
-)
+from cquarry._write_trash import _TrashMixin
 from cquarry._write_tx import _TxMixin, register_udfs, uuid4
 from cquarry.helpers import title_sort
 

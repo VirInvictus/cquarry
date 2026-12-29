@@ -67,6 +67,23 @@ def _require_evidence(evidence: Any, where: str) -> str:
     return text
 
 
+def _require_provenance(provenance: Any, where: str) -> str:
+    if not isinstance(provenance, str) or not provenance.strip():
+        raise ValueError(f"{where}.provenance must be a non-empty string")
+    return provenance
+
+
+def _require_entities(conn: sqlite3.Connection, *entity_ids: str) -> None:
+    for entity_id in entity_ids:
+        if (
+            conn.execute(
+                "SELECT 1 FROM entities WHERE entity_id = ?", (entity_id,)
+            ).fetchone()
+            is None
+        ):
+            raise ValueError(f"unknown entity {entity_id}")
+
+
 class _RelationBatch:
     """The transaction gate `batch()` returns: opening (with the schema
     check), savepoint nesting so a failed inner body's writes roll back
@@ -237,8 +254,7 @@ class WritableRelationStore:
         if level not in LEVELS:
             raise ValueError(f"unknown level {level!r}; levels are {', '.join(LEVELS)}")
         evidence_text = _require_evidence(evidence, "mint_entity")
-        if not isinstance(provenance, str) or not provenance.strip():
-            raise ValueError("mint_entity.provenance must be a non-empty string")
+        _require_provenance(provenance, "mint_entity")
         entity_id = str(uuid.uuid4())
         self._require().execute(
             "INSERT INTO entities (entity_id, level, evidence, provenance,"
@@ -269,16 +285,9 @@ class WritableRelationStore:
         book_uuid = _require_uuid(book_uuid, "bind.book_uuid")
         entity_id = _require_uuid(entity_id, "bind.entity_id")
         evidence_text = _require_evidence(evidence, "bind")
-        if not isinstance(provenance, str) or not provenance.strip():
-            raise ValueError("bind.provenance must be a non-empty string")
+        _require_provenance(provenance, "bind")
         conn = self._require()
-        if (
-            conn.execute(
-                "SELECT 1 FROM entities WHERE entity_id = ?", (entity_id,)
-            ).fetchone()
-            is None
-        ):
-            raise ValueError(f"unknown entity {entity_id}")
+        _require_entities(conn, entity_id)
         conn.execute(
             "INSERT OR REPLACE INTO bindings (book_uuid, entity_id, evidence,"
             " provenance, created) VALUES (?, ?, ?, ?, ?)",
@@ -310,19 +319,11 @@ class WritableRelationStore:
         if source_id == target_id:
             raise ValueError("a relationship needs two distinct entities")
         evidence_text = _require_evidence(evidence, "relate")
-        if not isinstance(provenance, str) or not provenance.strip():
-            raise ValueError("relate.provenance must be a non-empty string")
+        _require_provenance(provenance, "relate")
         if not isinstance(uncertain, bool):
             raise ValueError("relate.uncertain must be a boolean")  # noqa: TRY004
         conn = self._require()
-        for entity_id in (source_id, target_id):
-            if (
-                conn.execute(
-                    "SELECT 1 FROM entities WHERE entity_id = ?", (entity_id,)
-                ).fetchone()
-                is None
-            ):
-                raise ValueError(f"unknown entity {entity_id}")
+        _require_entities(conn, source_id, target_id)
         relationship_id = str(uuid.uuid4())
         conn.execute(
             "INSERT INTO relationships (relationship_id, kind, source_id,"
@@ -365,17 +366,9 @@ class WritableRelationStore:
         if subject_id == object_id:
             raise ValueError("a candidate needs two distinct entities")
         evidence_text = _require_evidence(evidence, "propose_candidate")
-        if not isinstance(provenance, str) or not provenance.strip():
-            raise ValueError("propose_candidate.provenance must be a non-empty string")
+        _require_provenance(provenance, "propose_candidate")
         conn = self._require()
-        for entity_id in (subject_id, object_id):
-            if (
-                conn.execute(
-                    "SELECT 1 FROM entities WHERE entity_id = ?", (entity_id,)
-                ).fetchone()
-                is None
-            ):
-                raise ValueError(f"unknown entity {entity_id}")
+        _require_entities(conn, subject_id, object_id)
         candidate_id = str(uuid.uuid4())
         conn.execute(
             "INSERT INTO candidates (candidate_id, kind, subject_id, object_id,"
@@ -412,8 +405,7 @@ class WritableRelationStore:
             raise ValueError(
                 f"decision must be 'confirmed' or 'rejected', not {decision!r}"
             )
-        if not isinstance(provenance, str) or not provenance.strip():
-            raise ValueError("decide_candidate.provenance must be a non-empty string")
+        _require_provenance(provenance, "decide_candidate")
         evidence_text = (
             _require_evidence(evidence, "decide_candidate")
             if evidence is not None
@@ -482,8 +474,7 @@ class WritableRelationStore:
                 )
         if digest_a == digest_b:
             raise ValueError("a byte alias needs two distinct digests")
-        if not isinstance(provenance, str) or not provenance.strip():
-            raise ValueError("record_byte_alias.provenance must be a non-empty string")
+        _require_provenance(provenance, "record_byte_alias")
         alias_id = str(uuid.uuid4())
         self._require().execute(
             "INSERT INTO byte_aliases (alias_id, digest_a, digest_b,"

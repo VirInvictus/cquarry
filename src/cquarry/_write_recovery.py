@@ -83,7 +83,6 @@ __all__ = [
 
 JOURNAL_DIR = ".cquarry-journal"
 SCHEMA_VERSION = 1
-STAGES = ("intent", "noted", "installed")
 
 
 class RecoveryPendingError(RuntimeError):
@@ -925,20 +924,20 @@ def _classify_relayout(db: Any, op: RecoveryOp, committed: bool) -> tuple[str, s
         if path == (op.old_rel_dir or ""):
             return "converged_before", ""
         return "held", "rows point at neither recorded path"
-    committed = rolled = False
+    saw_committed = saw_rolled = False
     for fmt, old_name in op.renames or []:
         row = _data_row(db, op.book_id, fmt)
         if row is None or row["name"] is None:
             return "held", f"the {fmt} rename row is missing"
         if row["name"] == op.new_stem:
-            committed = True
+            saw_committed = True
         elif row["name"] == old_name:
-            rolled = True
+            saw_rolled = True
         else:
             return "held", "the rename rows match neither recorded stem"
-    if committed and rolled:
+    if saw_committed and saw_rolled:
         return "held", "the rename rows disagree"
-    return ("converged_after", "") if committed else ("converged_before", "")
+    return ("converged_after", "") if saw_committed else ("converged_before", "")
 
 
 def _classify_cover(
