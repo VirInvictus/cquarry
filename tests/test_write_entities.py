@@ -303,6 +303,28 @@ class TestEntityRename(_WriteSideFixture, unittest.TestCase):
         )
         self.assertEqual(self._dirtied(), [2])
 
+    def test_series_merge_ignores_all_incoming_indices(self):
+        with self._wdb() as wdb:
+            wdb.set_series(1, "Source", 10.0)
+            wdb.set_series(2, "Source", 20.0)
+            survivor = wdb.add_book("Third", ["Alice"])
+            wdb.set_series(survivor, "Target", 1.0)
+            self.assertEqual(wdb.rename_entity("series", "Source", "Target"), 2)
+        self.assertEqual(
+            self._sql2("SELECT series_index FROM books ORDER BY id"),
+            [(2.0,), (3.0,), (1.0,)],
+        )
+
+    def test_series_merge_into_empty_target_starts_at_one(self):
+        with self._wdb() as wdb, wdb.batch():
+            wdb.set_series(1, "Source", 10.0)
+            wdb.set_series(2, "Source", 20.0)
+            wdb.conn.execute("INSERT INTO series (name) VALUES ('Target')")
+            wdb.rename_entity("series", "Source", "Target")
+        self.assertEqual(
+            self._sql2("SELECT series_index FROM books ORDER BY id"), [(1.0,), (2.0,)]
+        )
+
     def test_remove_entity_everywhere_author_relays_and_recomputes(self):
         self._exec("UPDATE books SET path = 'Zed A. Writer/Old Title (1)' WHERE id = 1")
         book_dir = os.path.join(self.temp_dir, "Zed A. Writer", "Old Title (1)")
