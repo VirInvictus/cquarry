@@ -1,9 +1,11 @@
 """Tests for the stable edition-bound citations (#392 foundation):
 key stability across ids, sentinel and loss honesty, CSL-JSON shape,
-and the BibTeX projection's escaping. Pure module tests: no database."""
+and the BibTeX projection's escaping, including hydrated Calibre rows."""
 
+import tempfile
 import unittest
-from datetime import date
+from datetime import UTC, date, datetime
+from pathlib import Path
 
 from cquarry.citations import (
     build_citation_record,
@@ -11,6 +13,8 @@ from cquarry.citations import (
     to_bibtex,
     to_csl_json,
 )
+from cquarry.db import CalibreDB
+from cquarry.write import WritableCalibreDB, create_library
 
 UUID_ONE = "abcdef12-3456-4789-8abc-def012345678"
 UUID_TWO = "ffff1111-2222-4333-8444-555566667777"
@@ -54,6 +58,63 @@ class TestKeys(unittest.TestCase):
         with self.assertRaises(ValueError):
             build_citation_record(_row(uuid=""))
 
+    def test_invalid_identifiers_cannot_break_the_bibtex_key(self):
+        for bad in ("bad,id", "a b", "a}b", "---"):
+            with self.subTest(value=bad):
+                with self.assertRaises(ValueError):
+                    build_citation_record(_row(uuid=bad))
+                with self.assertRaises(ValueError):
+                    build_citation_record(_row(), edition_entity_id=bad)
+
+
+class TestPublicationDate(unittest.TestCase):
+    def test_single_and_bulk_rows_keep_the_publication_date(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = create_library(Path(tmp) / "Library")
+            with WritableCalibreDB(path) as writer:
+                book_id = writer.add_book("A title", ["Jane Doe"])
+                writer.set_pubdate(book_id, date(2020, 5, 12))
+            with CalibreDB(path) as db:
+                for row in (db.get_book(book_id), db.get_all_books()[0]):
+                    self.assertIsInstance(row["pubdate"], str)
+                    record = build_citation_record(row)
+                    self.assertEqual(record.issued, date(2020, 5, 12))
+                    self.assertEqual(
+                        to_csl_json(record)["issued"]["date-parts"], [[2020, 5, 12]]
+                    )
+                    self.assertIn("year = {2020},", to_bibtex(record))
+
+    def test_iso_dates_and_datetimes_normalize_to_calendar_dates(self):
+        for value in (
+            "2020-05-12",
+            "2020-05-12T23:30:00-08:00",
+            datetime(2020, 5, 12, 8, tzinfo=UTC),
+        ):
+            with self.subTest(value=value):
+                record = build_citation_record(_row(pubdate=value))
+                self.assertIs(type(record.issued), date)
+                self.assertEqual(record.issued, date(2020, 5, 12))
+                self.assertEqual(citation_losses(record), ())
+
+    def test_undefined_dates_are_missing_and_invalid_dates_are_reported(self):
+        for value in (
+            "0100-01-01",
+            "0101-01-01 00:00:00+00:00",
+            date(101, 1, 1),
+            datetime(101, 1, 1, tzinfo=UTC),
+        ):
+            with self.subTest(value=value):
+                record = build_citation_record(_row(pubdate=value))
+                self.assertIn("no publication date", citation_losses(record))
+                self.assertNotIn("issued", to_csl_json(record))
+                self.assertNotIn("year =", to_bibtex(record))
+        malformed = build_citation_record(_row(pubdate="2020-02-31"))
+        self.assertIsNone(malformed.issued)
+        self.assertIn(
+            "the pubdate was not a date value and was dropped",
+            citation_losses(malformed),
+        )
+
 
 class TestSentinelsAndLosses(unittest.TestCase):
     def test_unknown_sentinel_publisher_is_missing_not_cited(self):
@@ -82,8 +143,25 @@ class TestSentinelsAndLosses(unittest.TestCase):
         self.assertIn("language", losses)
         self.assertIn("title alone", losses)
 
+    def test_unusable_series_index_is_logged_and_omitted_from_both_exports(self):
+        for value in (True, False, float("nan"), float("inf"), float("-inf"), "NaN"):
+            with self.subTest(value=value):
+                record = build_citation_record(_row(series_index=value))
+                self.assertIsNone(record.series_index)
+                self.assertTrue(
+                    any("series" in loss for loss in citation_losses(record))
+                )
+                self.assertNotIn("collection-number", to_csl_json(record))
+                self.assertNotIn("number =", to_bibtex(record))
+
 
 class TestCslJson(unittest.TestCase):
+    def test_a_bare_name_is_one_author_and_bytes_are_rejected(self):
+        out = to_csl_json(build_citation_record(_row(authors="Jane Doe")))
+        self.assertEqual(out["author"], [{"literal": "Jane Doe"}])
+        with self.assertRaises(TypeError):
+            build_citation_record(_row(authors=b"Jane Doe"))
+
     def test_absent_facts_are_absent_keys(self):
         out = to_csl_json(build_citation_record(_row(publisher=None, pubdate=None)))
         self.assertNotIn("publisher", out)
@@ -112,6 +190,24 @@ class TestCslJson(unittest.TestCase):
 
 
 class TestBibtex(unittest.TestCase):
+    def test_escape_input_once_and_keep_csl_values_literal(self):
+        record = build_citation_record(
+            _row(
+                title=r"a\b{c}~^",
+                authors=["AT&T Labs", "O'Reilly {Press}"],
+                identifiers={"doi": "10.1/a_b#c", "isbn": "a&b%"},
+            )
+        )
+        text = to_bibtex(record)
+        self.assertIn(
+            r"title = {a{\textbackslash}b\{c\}{\textasciitilde}{\textasciicircum}},",
+            text,
+        )
+        self.assertIn(r"author = {{AT\&T Labs} and {O'Reilly \{Press\}}},", text)
+        self.assertIn(r"doi = {10.1/a\_b\#c},", text)
+        self.assertIn(r"isbn = {a\&b\%},", text)
+        self.assertEqual(to_csl_json(record)["DOI"], "10.1/a_b#c")
+
     def test_projection_wraps_values_and_escapes(self):
         record = build_citation_record(
             _row(title="T & T: 100% #1 _stuff_", series_index=3.5)

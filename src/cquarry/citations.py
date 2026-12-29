@@ -30,10 +30,11 @@ numbers are inferred from EPUB positions anywhere.
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 from typing import Any
 
 from cquarry.helpers import unpipe_author
@@ -53,6 +54,14 @@ SENTINEL_VALUES = frozenset({"unknown"})
 
 _NAME_SPLIT = re.compile(r",\s*")
 _BIBTEX_UNSAFE = re.compile(r"[^A-Za-z0-9]")
+_BIBTEX_ESCAPES = str.maketrans(
+    {
+        **{char: "\\" + char for char in "{}%&#_$"},
+        "\\": r"{\textbackslash}",
+        "~": r"{\textasciitilde}",
+        "^": r"{\textasciicircum}",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -97,6 +106,15 @@ def _name(raw: str) -> CitationName:
     return CitationName(family=text, given=None, literal=True)
 
 
+def _key_part(identifier: str) -> str:
+    compact = identifier.replace("-", "")
+    if not compact or _BIBTEX_UNSAFE.search(compact):
+        raise ValueError(
+            "expected a nonempty alphanumeric citation ID after removing hyphens"
+        )
+    return compact[:8].lower()
+
+
 def build_citation_record(
     row: Mapping[str, Any],
     *,
@@ -104,20 +122,28 @@ def build_citation_record(
 ) -> CitationRecord:
     """Normalize one hydrated book row (a ``get_all_books()`` dict) into
     a citation record. The row's numeric id is read for nothing; the
-    UUID (and the optional bound entity) are the identity."""
+    UUID (and the optional bound entity) are the identity. A single text
+    author counts as one name. Binary names and malformed key components
+    raise TypeError and ValueError respectively."""
     uuid_value = str(row.get("uuid") or "").strip()
     if not uuid_value:
         raise ValueError(
             "the row carries no book UUID; a citation key cannot be "
             "minted from a numeric id"
         )
-    if edition_entity_id is not None and not str(edition_entity_id).strip():
-        edition_entity_id = None
+    if edition_entity_id is not None:
+        edition_entity_id = str(edition_entity_id).strip() or None
+    entity8 = _key_part(edition_entity_id) if edition_entity_id else "unbound"
+    key = f"cit-{_key_part(uuid_value)}-{entity8}"
     losses: list[str] = []
 
-    authors_raw = row.get("authors") or []
+    authors_raw = row.get("authors")
+    if isinstance(authors_raw, (bytes, bytearray)):
+        raise TypeError("authors must contain text names")
+    if isinstance(authors_raw, str):
+        authors_raw = [authors_raw]
     names: list[CitationName] = []
-    for raw in authors_raw:
+    for raw in authors_raw or []:
         name = _name(str(raw))
         if not name.family:
             losses.append("an empty author name was dropped")
@@ -140,6 +166,15 @@ def build_citation_record(
 
     issued: date | None = None
     pubdate = row.get("pubdate")
+    if isinstance(pubdate, str) and pubdate:
+        try:
+            pubdate = datetime.fromisoformat(pubdate.strip())
+        except ValueError:
+            pass  # Preserve the malformed value for the loss report below.
+    if isinstance(pubdate, datetime):
+        pubdate = pubdate.date()
+    if isinstance(pubdate, date) and pubdate.year <= 101:
+        pubdate = None  # Calibre's undefined publication date.
     if isinstance(pubdate, date):
         issued = pubdate
     elif pubdate:
@@ -160,21 +195,19 @@ def build_citation_record(
 
     series = row.get("series") or None
     series_text = str(series).strip() or None if series else None
-    series_index = row.get("series_index")
-    if series_text is None:
-        series_index = None
-
-    entity8 = (
-        str(edition_entity_id).replace("-", "")[:8].lower()
-        if edition_entity_id
-        else "unbound"
-    )
-    key = f"cit-{uuid_value.replace('-', '')[:8].lower()}-{entity8}"
+    series_index = None
+    raw_index = row.get("series_index")
+    if series_text and raw_index is not None:
+        index = float(raw_index)
+        if isinstance(raw_index, bool) or not math.isfinite(index):
+            losses.append("the series index was not a finite number and was dropped")
+        else:
+            series_index = index
 
     return CitationRecord(
         key=key,
         book_uuid=uuid_value,
-        edition_entity_id=str(edition_entity_id) if edition_entity_id else None,
+        edition_entity_id=edition_entity_id,
         title=str(row.get("title") or "").strip(),
         authors=tuple(names),
         publisher=publisher_text,
@@ -183,7 +216,7 @@ def build_citation_record(
         isbn=isbn,
         doi=doi,
         series=series_text,
-        series_index=float(series_index) if series_index is not None else None,
+        series_index=series_index,
         edition=None,
         losses=tuple(losses),
     )
@@ -232,18 +265,13 @@ def to_csl_json(record: CitationRecord) -> dict[str, Any]:
 
 
 def _bibtex_escape(value: str) -> str:
-    """Conservative field escaping: braces and backslashes first, then
-    the characters BibTeX treats specially."""
-    text = value.replace("\\", "{\\textbackslash}")
-    text = text.replace("{", "\\{").replace("}", "\\}")
-    for char in ("%", "&", "#", "_", "$"):
-        text = text.replace(char, f"\\{char}")
-    return text
+    """Escape each input character once so generated TeX braces stay intact."""
+    return value.translate(_BIBTEX_ESCAPES)
 
 
 def _bibtex_name(name: CitationName) -> str:
     if name.literal or not name.given:
-        return f"{{{name.family}}}"
+        return f"{{{_bibtex_escape(name.family)}}}"
     return f"{_bibtex_escape(name.family)}, {_bibtex_escape(name.given)}"
 
 
@@ -263,9 +291,9 @@ def to_bibtex(record: CitationRecord) -> str:
     if record.language:
         lines.append("  language = {" + _bibtex_escape(record.language) + "},")
     if record.isbn:
-        lines.append(f"  isbn = {{{record.isbn}}},")
+        lines.append(f"  isbn = {{{_bibtex_escape(record.isbn)}}},")
     if record.doi:
-        lines.append(f"  doi = {{{record.doi}}},")
+        lines.append(f"  doi = {{{_bibtex_escape(record.doi)}}},")
     if record.series:
         lines.append("  series = {" + _bibtex_escape(record.series) + "},")
         if record.series_index is not None:
