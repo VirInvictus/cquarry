@@ -334,9 +334,7 @@ class TestNestedBatchIntegrity(unittest.TestCase):
             with store.batch():
                 store.mint_entity("work", evidence={"ok": True}, provenance="p")
                 with self.assertRaises(RuntimeError), store.batch():
-                    store.mint_entity(
-                        "work", evidence={"bad": True}, provenance="p"
-                    )
+                    store.mint_entity("work", evidence={"bad": True}, provenance="p")
                     raise RuntimeError("inner failed")
                 # the outer batch keeps working after the catch
                 store.mint_entity("work", evidence={"later": True}, provenance="p")
@@ -353,9 +351,7 @@ class TestNestedBatchIntegrity(unittest.TestCase):
             with self.assertRaises(RuntimeError), store.batch():
                 store.mint_entity("work", evidence={"outer": True}, provenance="p")
                 with store.batch():
-                    store.mint_entity(
-                        "work", evidence={"inner": True}, provenance="p"
-                    )
+                    store.mint_entity("work", evidence={"inner": True}, provenance="p")
                     raise RuntimeError("inner failed")
             # poisoned: the whole outer batch rolled back, nothing committed
             with RelationStore(td) as reader:
