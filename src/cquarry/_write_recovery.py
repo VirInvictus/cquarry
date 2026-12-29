@@ -404,6 +404,11 @@ def _validated_op(raw: Any) -> RecoveryOp | str:
             isinstance(value, bool) or not isinstance(value, int)
         ):
             return f"{name} is not an integer"
+    # created_dirs must type-check before it is unpacked: a forged
+    # non-iterable record crashed recovery with TypeError instead of
+    # holding (#412).
+    if op.created_dirs is not None and not isinstance(op.created_dirs, list):
+        return "recorded created_dirs are not a list"
     # Every recorded relative path: cross-platform component checks, not
     # just the POSIX ones (a backslash or drive spelling escapes on
     # Windows and means a forged record anywhere) (#355).
@@ -420,7 +425,7 @@ def _validated_op(raw: Any) -> RecoveryOp | str:
         op.entry_rel,
         op.consumed_rel,
         op.stage_rel,
-        *(op.created_dirs or ()),
+        *op.created_dirs,
     )
     for path in recorded:
         if path is None:
@@ -446,8 +451,6 @@ def _validated_op(raw: Any) -> RecoveryOp | str:
                 or not entry[2]
             ):
                 return "recorded files are malformed"
-    if op.created_dirs is not None and not isinstance(op.created_dirs, list):
-        return "recorded created_dirs are not a list"
     if not isinstance(op.renames, list):
         return "recorded renames are not a list"
     for pair in op.renames:
@@ -716,22 +719,46 @@ def _classify_repair(
         # move idempotently if the disk still needs it.
         return "converged_after", ""
     if op.old_rel_dir == op.new_rel_dir:
-        # Rename-only repair: one path, so the row witness cannot
-        # decide and the two-directory shape check saw the same
-        # directory twice (#383). The stems decide: every recorded
-        # rename sits at the old or the new name on disk, or the
-        # directory holds foreign bytes.
+        # Rename-only repair: one path, so the path row cannot decide
+        # and the two-directory shape check saw the same directory
+        # twice (#383). The stems decide: every recorded rename sits at
+        # the old or the new name on disk, or the directory holds
+        # foreign bytes -- and the data rows witness the commit window,
+        # because a crash after the commit must never rename committed
+        # files back to their stale stems (#412).
+        committed_rows = rolled_rows = False
         for fmt, name in op.renames or []:
             source = _format_file_path(old_dir, name, fmt)
             target = _format_file_path(old_dir, op.new_stem or "", fmt)
-            if os.path.isfile(source):
+            if not os.path.isfile(source) and not os.path.isfile(target):
+                return (
+                    "held",
+                    f"a renamed format sits at neither recorded stem: {name}",
+                )
+            row = _data_row(db, op.book_id, fmt)
+            if row is None or row["name"] is None:
+                # a same-batch removal may have taken the row: the
+                # marker decides below (#383's committed-removal rule)
                 continue
-            if os.path.isfile(target):
-                continue
-            return (
-                "held",
-                f"a renamed format sits at neither recorded stem: {name}",
-            )
+            if row["name"] == op.new_stem:
+                committed_rows = True
+            elif row["name"] == name:
+                rolled_rows = True
+            else:
+                return "held", "the rename rows match neither recorded stem"
+        if committed_rows and rolled_rows:
+            return "held", "the rename rows disagree"
+        if committed:
+            if rolled_rows and not committed_rows:
+                return (
+                    "held",
+                    "the marker says committed but the rename rows show the old stems",
+                )
+            # committed: the after-state is the truth, with or without
+            # rows (a same-batch removal may have taken them, #383)
+            return "converged_after", ""
+        if committed_rows:
+            return "converged_after", ""
         return "converged_before", ""
     if rows == op.new_rel_dir:
         if new_exists and not old_exists:
@@ -926,6 +953,12 @@ def _classify_cover(
     name the external edit."""
     row = _books_row(db, op.book_id)
     if row is None:
+        if committed:
+            # the durable marker says the commit landed and a same-batch
+            # remove_book() took the books row: the after-state is the
+            # truth (#383's committed-removal rule, missed here in
+            # v3.13.2, #412)
+            return "converged_after", ""
         return "held", "the book row is missing"
     digest = None
     if row["path"]:
@@ -1223,21 +1256,24 @@ def _restore_stage(root: str, op: RecoveryOp) -> str | None:
     # not name exactly -- a subdirectory, a symlink, an unrecorded or
     # moved file -- holds instead of letting the rmtree eat it (#382:
     # the old walk compared leaf basenames at any depth, so an
-    # unrecorded subdirectory silently died with the directory).
-    for entry in os.scandir(directory):
-        if entry.name not in recorded:
-            return (
-                "unrecorded bytes sit in the staged directory; "
-                "resolve them by hand from the report"
-            )
-        if entry.is_symlink() or entry.is_dir():
-            return (
-                f"the staged directory holds a subdirectory or symlink "
-                f"the record does not describe: {entry.name}"
-            )
-        expected = recorded[entry.name]
-        if expected is not None and _sha256(entry.path) != expected:
-            return f"the staged bytes changed after the record: {entry.name}"
+    # unrecorded subdirectory silently died with the directory). The
+    # walk closes its descriptor: the early returns used to leak it
+    # (#412).
+    with os.scandir(directory) as walk:
+        for entry in walk:
+            if entry.name not in recorded:
+                return (
+                    "unrecorded bytes sit in the staged directory; "
+                    "resolve them by hand from the report"
+                )
+            if entry.is_symlink() or entry.is_dir():
+                return (
+                    f"the staged directory holds a subdirectory or symlink "
+                    f"the record does not describe: {entry.name}"
+                )
+            expected = recorded[entry.name]
+            if expected is not None and _sha256(entry.path) != expected:
+                return f"the staged bytes changed after the record: {entry.name}"
     shutil.rmtree(directory)
     _fsync_dir(os.path.dirname(directory))
     return None

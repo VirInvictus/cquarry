@@ -1,3 +1,54 @@
+## v3.13.9 (2026-12-29): Containment, recovery, and read-side audit fixes (#387, #407-#410, #412-#413)
+
+versionrepo: containment is enforced, not asserted (#407). acquire()
+validates the format token, the book UUID, and receipt digests; every
+manifest storage_ref resolves through a link-refusing contained path
+across verify(), retention_plan(), restore_plan(), and restore(),
+reporting OBJECT-UNSAFE-REF instead of following a forged or symlinked
+ref; the library-nesting check resolves symlinks and walks every
+ancestor; book-scoped verify() no longer flags other books' live
+objects as prune candidates; and a failed multi-object restore leaves
+nothing behind. Correctness (#408): schema versions reject booleans,
+history()'s tie-break matches its documented order, set_role() refuses
+malformed manifests, retention_plan() skips foreign manifests and
+computes sharing per object, and bare-string receipt digests are
+refused.
+
+relations: a failed nested batch() rolls back its own savepoint only,
+so caught inner failures no longer commit half-written rows while the
+outer batch keeps its own work (#409); initialize() refuses symlinked
+catalogue paths instead of creating a database outside the library;
+catalogue URIs survive #/%/? library paths via helpers.db_uri_ro; and
+corrupt or foreign sidecars are recorded coverage (available False)
+on the read store and the write gate, never a crash with a leaked
+connection. evidence_digest() re-orders stripped rows by claim
+identity so identical claim sets digest identically regardless of
+creation order, and graph() counts bindings and byte aliases in its
+truncation flag while refusing negative or boolean max_nodes (#410).
+
+recovery: a rename-only update_path repair witnesses the commit window
+on the data rows, so a post-commit crash converges AFTER and never
+renames committed files back to their stale stems (#412); forged
+non-list created_dirs hold instead of crashing recovery; the queue
+journal map keeps a retry tail's bindings so executed ops are noted
+installed instead of sitting at intent for a double replay; a
+committed cover write whose book row a same-batch removal took
+converges after (the replay is a no-op for a gone book); and the
+staged-directory walk closes its scandir descriptor.
+
+read side (#413): a symlinked note .metadata sidecar is refused like
+the resource files themselves; lone surrogates in stored annotation
+text surface as the contract ValueError from the witness and
+ObservationSet.digest() instead of a raw UnicodeEncodeError; the seven
+remaining annotation and note readers refuse bool ids like get_book
+(#386); and add_book() refuses non-string authors/tags/languages
+elements with set_tags' TypeError instead of dying at .strip().
+
+tests: the two mid-file unittest.main() blocks in test_recovery.py are
+gone, so direct execution runs all 83 tests, and an AST guard in
+test_safety_pins.py pins no test class below a main block anywhere in
+the suite (#387). Suite: 2060 tests + 539 subtests.
+
 ## v3.13.8 (2026-12-29): Strengthen regression coverage and read-only import fences (#414, PR #428)
 
 Direct execution of the analytics and safe-export tests now runs every

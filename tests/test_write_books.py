@@ -391,6 +391,20 @@ class TestAddBook(_WriteSideFixture, unittest.TestCase):
         with CalibreDB(self.db_path) as db:
             self.assertEqual(len(db.get_all_books()), 2)  # nothing was written
 
+    def test_add_book_refuses_non_string_list_elements(self):
+        # The #358 guards caught bare strings; the element guards (#413)
+        # catch [None]-shaped lists that died with raw AttributeError at
+        # .strip(). The refusals match set_tags/set_languages' messages.
+        with self._wdb() as wdb:
+            with self.assertRaisesRegex(TypeError, "Author must be a string"):
+                wdb.add_book("T", [None])
+            with self.assertRaisesRegex(TypeError, "Tag must be a string"):
+                wdb.add_book("T", ["A"], tags=[None])
+            with self.assertRaisesRegex(TypeError, "Language must be a string"):
+                wdb.add_book("T", ["A"], languages=[None])
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(len(db.get_all_books()), 2)  # nothing was written
+
     def test_catalogued_format_path_on_write_handle(self):
         source = self._epub(b"first")
         with self._wdb() as wdb:

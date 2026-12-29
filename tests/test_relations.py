@@ -323,5 +323,153 @@ class TestVocabularies(unittest.TestCase):
         self.assertIn("contains-part", RELATIONSHIPS)
 
 
+class TestNestedBatchIntegrity(unittest.TestCase):
+    """#409: a failed inner batch must not commit its writes, and must
+    not drag the outer batch's earlier writes down with it either."""
+
+    def test_failed_inner_writes_never_commit(self):
+        with tempfile.TemporaryDirectory() as td:
+            store = WritableRelationStore(td)
+            store.initialize()
+            with store.batch():
+                store.mint_entity("work", evidence={"ok": True}, provenance="p")
+                with self.assertRaises(RuntimeError), store.batch():
+                    store.mint_entity(
+                        "work", evidence={"bad": True}, provenance="p"
+                    )
+                    raise RuntimeError("inner failed")
+                # the outer batch keeps working after the catch
+                store.mint_entity("work", evidence={"later": True}, provenance="p")
+            with RelationStore(td) as reader:
+                claims = sorted(
+                    next(iter(e["evidence"])) for e in reader.graph()["entities"]
+                )
+                self.assertEqual(claims, ["later", "ok"])
+
+    def test_inner_failure_poisons_the_outer_batch(self):
+        with tempfile.TemporaryDirectory() as td:
+            store = WritableRelationStore(td)
+            store.initialize()
+            with self.assertRaises(RuntimeError), store.batch():
+                store.mint_entity("work", evidence={"outer": True}, provenance="p")
+                with store.batch():
+                    store.mint_entity(
+                        "work", evidence={"inner": True}, provenance="p"
+                    )
+                    raise RuntimeError("inner failed")
+            # poisoned: the whole outer batch rolled back, nothing committed
+            with RelationStore(td) as reader:
+                self.assertEqual(reader.graph()["counts"]["entities"], 0)
+
+
+class TestCatalogueResilience(unittest.TestCase):
+    """#409: corrupt and foreign sidecars are recorded coverage, URIs
+    survive every library path, and links never escape the library."""
+
+    def test_corrupt_sidecar_is_coverage_not_a_crash(self):
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / ".calrelations").mkdir()
+            (Path(td) / ".calrelations" / "relations.db").write_bytes(b"not sqlite")
+            with RelationStore(td) as store:
+                self.assertFalse(store.available)
+                self.assertIsNone(store.unusable_version)
+
+    def test_foreign_schema_sidecar_is_coverage_not_a_crash(self):
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / ".calrelations").mkdir()
+            conn = sqlite3.connect(Path(td) / ".calrelations" / "relations.db")
+            conn.execute("CREATE TABLE other (x)")
+            conn.commit()
+            conn.close()
+            with RelationStore(td) as store:
+                self.assertFalse(store.available)
+
+    def test_hash_question_percent_paths_open_cleanly(self):
+        with tempfile.TemporaryDirectory() as td:
+            tricky = Path(td) / "Library #1 100%?"
+            store = WritableRelationStore(tricky)
+            store.initialize()
+            store.initialize(exist_ok=True)  # re-entry must also work
+            with RelationStore(tricky) as reader:
+                self.assertTrue(reader.available)
+
+    def test_initialize_refuses_symlinked_catalogue_paths(self):
+        with tempfile.TemporaryDirectory() as td:
+            outside = Path(td) / "outside.db"
+            lib = Path(td) / "lib"
+            (lib / ".calrelations").mkdir(parents=True)
+            (lib / ".calrelations" / "relations.db").symlink_to(outside)
+            with self.assertRaises(ValueError):
+                WritableRelationStore(lib).initialize()
+            self.assertFalse(outside.exists())
+
+    def test_initialize_refuses_a_symlinked_catalogue_directory(self):
+        with tempfile.TemporaryDirectory() as td:
+            elsewhere = Path(td) / "elsewhere"
+            elsewhere.mkdir()
+            lib = Path(td) / "lib"
+            lib.mkdir()
+            (lib / ".calrelations").symlink_to(elsewhere)
+            with self.assertRaises(ValueError):
+                WritableRelationStore(lib).initialize()
+            self.assertEqual(list(elsewhere.iterdir()), [])
+
+
+class TestGraphAndDigest(unittest.TestCase):
+    """#410: claim-content digests ignore creation order, and graph()
+    truncation and validation cover every section."""
+
+    def test_evidence_digest_ignores_creation_order(self):
+        e1 = "11111111-1111-4111-8111-111111111111"
+        e2 = "22222222-2222-4222-8222-222222222222"
+        with tempfile.TemporaryDirectory() as td:
+            digests = []
+            for index, order in enumerate(((e1, e2), (e2, e1))):
+                lib = Path(td) / f"lib{index}"
+                WritableRelationStore(lib).initialize()
+                conn = sqlite3.connect(lib / ".calrelations" / "relations.db")
+                # identical claims, opposite creation moments: minted ids
+                # are store-local, so the fixed-id rows go in directly
+                for slot, entity_id in enumerate(order):
+                    conn.execute(
+                        "INSERT INTO entities (entity_id, level, evidence,"
+                        " provenance, created, effective_date)"
+                        " VALUES (?, 'work', '{}', 'p', ?, NULL)",
+                        (entity_id, f"2026-01-0{slot + 1}T00:00:00Z"),
+                    )
+                conn.commit()
+                conn.close()
+                with RelationStore(lib) as reader:
+                    digests.append(reader.evidence_digest())
+            self.assertEqual(digests[0], digests[1])
+
+    def test_graph_truncation_covers_bindings_and_aliases(self):
+        with tempfile.TemporaryDirectory() as td:
+            store = WritableRelationStore(td)
+            store.initialize()
+            with store.batch() as writer:
+                entity = writer.mint_entity("work", evidence={}, provenance="p")
+                for i in range(3):
+                    writer.bind(
+                        f"3333333{i}-3333-4333-8333-33333333333{i}",
+                        entity,
+                        evidence={},
+                        provenance="p",
+                    )
+            with RelationStore(td) as reader:
+                graph = reader.graph(max_nodes=2)
+                self.assertTrue(graph["truncated"])
+                self.assertEqual(len(graph["bindings"]), 2)
+                self.assertEqual(graph["counts"]["bindings"], 3)
+
+    def test_graph_refuses_bad_max_nodes(self):
+        with tempfile.TemporaryDirectory() as td:
+            WritableRelationStore(td).initialize()
+            with RelationStore(td) as reader:
+                for bad in (-1, True, "500", 1.5):
+                    with self.assertRaises(ValueError):
+                        reader.graph(max_nodes=bad)
+
+
 if __name__ == "__main__":
     unittest.main()

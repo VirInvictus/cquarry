@@ -40,6 +40,7 @@ from pathlib import Path
 from typing import Any
 
 from cquarry._internal import canonical_json
+from cquarry.helpers import db_uri_ro
 
 SCHEMA_VERSION = 1
 SIDECAR_DIR = ".calrelations"
@@ -280,20 +281,35 @@ class RelationStore:
         self._conn: sqlite3.Connection | None = None
         self.unusable_version: int | None = None
         if self.available:
-            self._conn = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True)
-            self._conn.row_factory = sqlite3.Row
-            stored = self._conn.execute(
-                "SELECT value FROM meta WHERE key = 'schema_version'"
-            ).fetchone()
-            if stored is None or int(stored["value"]) != SCHEMA_VERSION:
+            try:
+                self._conn = sqlite3.connect(db_uri_ro(str(self.path)), uri=True)
+                self._conn.row_factory = sqlite3.Row
+                stored = self._conn.execute(
+                    "SELECT value FROM meta WHERE key = 'schema_version'"
+                ).fetchone()
+            except sqlite3.Error, ValueError:
+                # a corrupt or foreign sidecar is recorded coverage, not
+                # a crash; the connection is never left open
+                if self._conn is not None:
+                    self._conn.close()
+                    self._conn = None
+                self.available = False
+                self.unusable_version = None
+                return
+            if stored is None:
+                version = None
+            else:
+                try:
+                    version = int(stored["value"])
+                except TypeError, ValueError:
+                    version = None
+            if version == SCHEMA_VERSION:
+                self.unusable_version = None
+            else:
                 self._conn.close()
                 self._conn = None
                 self.available = False
-                self.unusable_version = None if stored is None else int(stored["value"])
-            else:
-                self.unusable_version = (
-                    None  # set twice is harmless; explicit beats implicit
-                )
+                self.unusable_version = version
 
     def close(self) -> None:
         if self._conn is not None:
@@ -480,6 +496,10 @@ class RelationStore:
         relationships and candidates with an explicit truncation flag.
         Ordering is deterministic (created, then id) so two stores with
         the same content project identically."""
+        if type(max_nodes) is not int or max_nodes < 0:
+            raise ValueError(
+                f"max_nodes must be a non-negative integer, not {max_nodes!r}"
+            )
         conn = self._require()
         entity_rows = conn.execute(
             "SELECT * FROM entities ORDER BY created, entity_id"
@@ -498,8 +518,10 @@ class RelationStore:
         ).fetchall()
         truncated = (
             len(entity_rows) > max_nodes
+            or len(binding_rows) > max_nodes
             or len(relationship_rows) > max_nodes
             or len(candidate_rows) > max_nodes
+            or len(alias_rows) > max_nodes
         )
         return {
             "entities": [_row_entity(r).__dict__ for r in entity_rows[:max_nodes]],
@@ -532,15 +554,23 @@ class RelationStore:
         import hashlib
 
         graph = self.graph(max_nodes=10**9)
-        for section in (
-            "entities",
-            "bindings",
-            "relationships",
-            "candidates",
-            "byte_aliases",
-        ):
-            for row in graph[section]:
+        # graph() projects in SQL (created, id) order, but identical
+        # claim sets created at different moments order differently
+        # there -- so the digest re-orders every stripped section by
+        # its claim identity before hashing. Bindings have no minted
+        # id; (book_uuid, entity_id) is their identity.
+        order_keys = {
+            "entities": ("entity_id",),
+            "bindings": ("book_uuid", "entity_id"),
+            "relationships": ("relationship_id",),
+            "candidates": ("candidate_id",),
+            "byte_aliases": ("alias_id",),
+        }
+        for section, keys in order_keys.items():
+            rows = graph[section]
+            for row in rows:
                 row.pop("created", None)
                 row.pop("decided", None)
+            rows.sort(key=lambda r, k=keys: tuple(r[key] for key in k))
         payload = canonical_json(graph)
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()

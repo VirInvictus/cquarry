@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any
 
 from cquarry._internal import canonical_json
+from cquarry.helpers import db_uri_ro
 from cquarry.relations import (
     LEVELS,
     RELATIONSHIPS,
@@ -68,7 +69,9 @@ def _require_evidence(evidence: Any, where: str) -> str:
 
 class _RelationBatch:
     """The transaction gate `batch()` returns: opening (with the schema
-    check), depth counting, and the commit/rollback/close on exit."""
+    check), savepoint nesting so a failed inner body's writes roll back
+    without committing or poisoning the enclosing batch, and the
+    commit/rollback/close on exit."""
 
     def __init__(self, store: WritableRelationStore):
         self._store = store
@@ -78,12 +81,32 @@ class _RelationBatch:
         if store._conn is None:
             if not store.path.is_file():
                 raise ValueError(f"no catalogue at {store.path}; initialize() first")
-            store._conn = sqlite3.connect(store.path)
-            store._conn.row_factory = sqlite3.Row
-            stored = store._conn.execute(
-                "SELECT value FROM meta WHERE key = 'schema_version'"
-            ).fetchone()
-            if stored is None or int(stored["value"]) != SCHEMA_VERSION:
+            try:
+                store._conn = sqlite3.connect(store.path)
+                store._conn.row_factory = sqlite3.Row
+                stored = store._conn.execute(
+                    "SELECT value FROM meta WHERE key = 'schema_version'"
+                ).fetchone()
+            except (sqlite3.Error, ValueError) as e:
+                if store._conn is not None:
+                    store._conn.close()
+                    store._conn = None
+                raise ValueError(
+                    f"the catalogue at {store.path} is corrupt or foreign "
+                    f"({type(e).__name__}); refusing to write across versions"
+                ) from None
+            if stored is None:
+                store._conn.close()
+                store._conn = None
+                raise ValueError(
+                    "the catalogue's schema version does not match this "
+                    "writer; refusing to write across versions"
+                )
+            try:
+                version = int(stored["value"])
+            except TypeError, ValueError:
+                version = None
+            if version != SCHEMA_VERSION:
                 store._conn.close()
                 store._conn = None
                 raise ValueError(
@@ -91,12 +114,23 @@ class _RelationBatch:
                     "writer; refusing to write across versions"
                 )
         store._batch_depth += 1
+        if store._batch_depth > 1:
+            # nested batches isolate through savepoints: a failed inner
+            # body rolls back its own writes only, and the outer batch
+            # commits what it wrote after catching the failure
+            store._conn.execute(f"SAVEPOINT cquarry_batch_{store._batch_depth}")
         return store
 
     def __exit__(self, exc_type, _exc, _tb) -> None:
         store = self._store
+        depth = store._batch_depth
         store._batch_depth -= 1
         if store._batch_depth > 0:
+            if exc_type is None:
+                store._conn.execute(f"RELEASE SAVEPOINT cquarry_batch_{depth}")
+            else:
+                store._conn.execute(f"ROLLBACK TO SAVEPOINT cquarry_batch_{depth}")
+                store._conn.execute(f"RELEASE SAVEPOINT cquarry_batch_{depth}")
             return
         conn = store._conn
         store._conn = None
@@ -131,7 +165,14 @@ class WritableRelationStore:
     def initialize(self, *, exist_ok: bool = False) -> None:
         """Create the sidecar with the v1 schema. Refuses an existing
         file unless `exist_ok` is set AND that file is a catalogue with
-        the current schema version."""
+        the current schema version. Links are refused outright: a
+        dangling or real symlink must never place the catalogue
+        outside the library."""
+        if self.path.parent.is_symlink() or self.path.is_symlink():
+            raise ValueError(
+                f"refusing to initialize through a link at {self.path}; "
+                "the catalogue must live inside its library"
+            )
         if self.path.exists():
             if exist_ok and self._is_current_catalogue():
                 return
@@ -153,7 +194,7 @@ class WritableRelationStore:
 
     def _is_current_catalogue(self) -> bool:
         try:
-            conn = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True)
+            conn = sqlite3.connect(db_uri_ro(str(self.path)), uri=True)
         except sqlite3.Error:
             return False
         try:
@@ -161,7 +202,7 @@ class WritableRelationStore:
                 "SELECT value FROM meta WHERE key = 'schema_version'"
             ).fetchone()
             return row is not None and int(row[0]) == SCHEMA_VERSION
-        except sqlite3.Error:
+        except sqlite3.Error, TypeError, ValueError:
             return False
         finally:
             conn.close()

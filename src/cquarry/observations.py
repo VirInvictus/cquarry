@@ -178,7 +178,15 @@ class ObservationSet:
                 "observations": [o.to_dict() for o in self.observations],
             },
         )
-        return hashlib.sha256(body.encode("utf-8")).hexdigest()
+        try:
+            return hashlib.sha256(body.encode("utf-8")).hexdigest()
+        except UnicodeEncodeError as error:
+            # Stored text should be clean UTF-8; a lone surrogate in a
+            # stored annotation surfaces here as the contract error, not
+            # a raw codec traceback (#385's rule, #413's missed sites).
+            raise ValueError(
+                f"the observed annotations are not encodable as UTF-8: {error}"
+            ) from error
 
     def to_dict(self) -> dict[str, Any]:
         """Return the set as JSON-compatible data."""
@@ -261,7 +269,14 @@ _KNOWN_FIELDS = {
 
 
 def _witness(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+    try:
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+    except UnicodeEncodeError as error:
+        # Stored text should be clean UTF-8; a lone surrogate surfaces
+        # as the contract error, not a raw codec traceback (#413).
+        raise ValueError(
+            f"annotation text is not encodable as UTF-8: {error}"
+        ) from error
 
 
 def _locator_cfis(kind: str, data: dict[str, Any]) -> tuple[str, ...]:

@@ -19,6 +19,7 @@ from cquarry._write_recovery import (
     RecoveryJournal,
     RecoveryOp,
     RecoveryPendingError,
+    load_journal,
     scan_journals,
 )
 from cquarry.db import CalibreDB
@@ -531,10 +532,6 @@ class TestRecoveryReviewRegressions(TestRecoveryBase):
             Path(os.path.dirname(self.path), JOURNAL_DIR).glob("*.acknowledged")
         )
         self.assertEqual(len(acknowledged), 1)
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 _PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 24
@@ -1426,8 +1423,121 @@ class TestClassificationRegressions(TestRecoveryBase):
             )
 
 
-if __name__ == "__main__":
-    unittest.main()
+class TestAudit412Regressions(TestRecoveryBase):
+    """#412: the v3.13.2 recovery regressions -- a rename-only repair's
+    commit window, forged created_dirs, and the retry tail's bindings."""
+
+    def _drift_stem(self):
+        # rename-only drift: the format file and its data row move to a
+        # wrong stem inside the same directory, so update_path's repair
+        # is a rename-only relayout
+        with CalibreDB(self.path) as db:
+            fmt_path = Path(db.get_format_path(self.book, "EPUB"))
+        os.rename(fmt_path, fmt_path.with_name("Wrong Stem.epub"))
+        import sqlite3
+        from contextlib import closing
+
+        with closing(sqlite3.connect(self.path)) as conn, conn:
+            conn.execute(
+                "UPDATE data SET name = 'Wrong Stem'"
+                " WHERE book = ? AND format = 'EPUB'",
+                (self.book,),
+            )
+        return fmt_path.stem
+
+    def test_rename_only_post_commit_crash_converges_after(self):
+        stem = self._drift_stem()
+        result = _child(
+            self.src,
+            self.path,
+            f"        wdb.update_path({self.book})",
+            "post_commit",
+        )
+        self.assertEqual(result.returncode, 97, result.stderr)
+        report = self._recover()
+        self.assertEqual([r.verdict for r in report], ["recovered"])
+        with CalibreDB(self.path) as db:
+            repaired = Path(db.get_format_path(self.book, "EPUB"))
+        self.assertTrue(repaired.is_file())
+        self.assertEqual(repaired.stem, stem)
+        self.assertEqual(self._journals(), [])
+
+    def test_forged_created_dirs_hold_instead_of_crashing(self):
+        self._swap("journal_intent")  # a real journal record to forge
+        _path, journal = self._journals()[0]
+        journal.payload["ops"][0]["created_dirs"] = 123
+        journal._write()
+        with WritableCalibreDB(self.path) as wdb:
+            report = wdb.recovery_status()
+        self.assertEqual([r.verdict for r in report], ["held"])
+        self.assertIn("created_dirs", report[0].reasons[0])
+
+    def test_committed_cover_write_with_a_gone_book_converges_after(self):
+        # set_cover and remove_book commit in one batch; the crash lands
+        # after the commit and before the flush, so the books row the
+        # cover witness needs is gone (#383's committed-removal rule)
+        png = repr(_PNG)
+        work = (
+            f"        wdb.set_cover({self.book}, {png})\n"
+            f"        wdb.remove_book({self.book})"
+        )
+        result = _child(self.src, self.path, work, "post_commit")
+        self.assertEqual(result.returncode, 97, result.stderr)
+        with CalibreDB(self.path) as db:
+            count = db.conn.execute(
+                "SELECT COUNT(*) FROM books WHERE id = ?", (self.book,)
+            ).fetchone()[0]
+        self.assertEqual(count, 0)
+        with WritableCalibreDB(self.path) as wdb:
+            report = wdb.recover_interrupted()
+        self.assertEqual([r.verdict for r in report], ["recovered"])
+        self.assertEqual(self._journals(), [])
+
+    def test_retry_tail_notes_its_installs_across_passes(self):
+        # A flush that fails partway leaves a committed retry tail; the
+        # next journal pass must keep the tail's bindings so executed
+        # ops are noted installed -- a stale intent stage would replay
+        # an already-executed op after a later crash. The failure is
+        # injected at the flush's crash checkpoint so the queued
+        # destinations pass their queue-time collision checks.
+        import cquarry._write_paths as paths_mod
+
+        original = paths_mod._maybe_crash
+
+        def explode(point):
+            if point == "queue_relayout_0":
+                raise RuntimeError("injected flush failure")
+
+        paths_mod._maybe_crash = explode
+        try:
+            wdb = self.enterContext(WritableCalibreDB(self.path))
+            with self.assertRaises(RuntimeError), wdb.batch():
+                wdb.update_title(self.book, "Renamed One")
+                wdb.update_title(self.book, "Renamed Two")
+        finally:
+            paths_mod._maybe_crash = original
+        self.assertEqual(len(wdb._pending_post_commit), 2)
+        # pass 2: the first relayout executes and notes its install;
+        # the second still fails on its occupied destination
+        (Path(self.path).parent / "A" / "Renamed Two (1)").mkdir()
+        with self.assertRaises(ValueError), wdb.batch():
+            pass
+        self.assertEqual(sorted(self._journal_stages()), ["installed", "intent"])
+        # pass 3: the second destination frees; the tail completes
+        (Path(self.path).parent / "A" / "Renamed Two (1)").rmdir()
+        with wdb.batch():
+            pass
+        self.assertEqual(self._journals(), [])
+        with CalibreDB(self.path) as db:
+            self.assertTrue(Path(db.get_format_path(self.book, "EPUB")).is_file())
+
+    def _journal_stages(self):
+        stages = []
+        for path, journal in self._journals():
+            loaded = load_journal(self.path, path)
+            self.assertNotIsInstance(loaded, str)
+            stages.append(loaded.payload["ops"][0]["stage"])
+        return stages
 
 
 class TestAudit382Containment(TestRecoveryBase):
@@ -1760,3 +1870,7 @@ class TestAudit383Ordering(TestRecoveryBase):
             )
         self.assertEqual(verdict, "held")
         self.assertIn("neither recorded digest", reason)
+
+
+if __name__ == "__main__":
+    unittest.main()

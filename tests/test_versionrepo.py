@@ -368,5 +368,345 @@ class TestRestore(_RepoCase):
         self.assertEqual(ROLES, ("master", "accepted", "derived", "held", "rejected"))
 
 
+def _write_manifest(repo_dir: Path, manifest: dict) -> str:
+    """Hand-place a manifest file, for forgery cases. Returns the id."""
+    version_id = manifest["version_id"]
+    (repo_dir / "versions" / f"{version_id}.json").write_text(
+        json.dumps(manifest), encoding="utf-8"
+    )
+    return version_id
+
+
+class TestContainment(_RepoCase):
+    """#407: a manifest's word is never proof, and the repository root
+    never sits inside a Calibre library at any depth."""
+
+    def test_init_refuses_two_levels_inside_a_library(self):
+        lib = self.td / "CalibreLib"
+        lib.mkdir()
+        (lib / "metadata.db").write_bytes(b"SQLite format 3\x00")
+        with self.assertRaises(VersionRepoError):
+            initialize_repository(lib / "Author" / "Book (1)" / "repo")
+
+    def test_init_refuses_a_symlink_resolving_into_a_library(self):
+        lib = self.td / "CalibreLib"
+        (lib / "Author").mkdir(parents=True)
+        (lib / "metadata.db").write_bytes(b"SQLite format 3\x00")
+        link = self.td / "link"
+        link.symlink_to(lib / "Author")
+        with self.assertRaises(VersionRepoError):
+            initialize_repository(link / "deeper" / "repo")
+
+    def test_init_refuses_an_existing_regular_file(self):
+        somefile = _file(self.td / "somefile", b"x")
+        with self.assertRaises(VersionRepoError):
+            initialize_repository(somefile)
+
+    def test_acquire_refuses_traversal_formats(self):
+        for bad in ("../escaped", "/abs/path", "a/b", "", "."):
+            with self.assertRaises(VersionRepoError):
+                self.repo.acquire(
+                    book_uuid="b1", fmt=bad, source_path=self.source, role="held"
+                )
+
+    def test_acquire_still_accepts_plain_format_names(self):
+        self.repo.acquire(
+            book_uuid="b1", fmt="EPUB", source_path=self.source, role="held"
+        )
+        self.assertTrue(self.repo.verify()["valid"])
+
+    def test_forged_storage_ref_is_an_unsafe_finding_not_a_read(self):
+        secret = _file(self.td / "secret.txt", b"outside bytes")
+        manifest = json.loads(
+            json.dumps(
+                self.repo.acquire(
+                    book_uuid="b1", fmt="EPUB", source_path=self.source, role="held"
+                )
+            )
+        )
+        forged = {
+            **manifest,
+            "version_id": "f" * 32,
+            "objects": [
+                {
+                    "format": "EPUB",
+                    "algorithm": "sha256",
+                    "digest": "a" * 64,
+                    "size": 13,
+                    "storage_ref": "../secret.txt",
+                    "provenance": "verified",
+                }
+            ],
+        }
+        _write_manifest(self.root, forged)
+        report = self.repo.verify()
+        codes = [f["code"] for f in report["findings"]]
+        self.assertIn("OBJECT-UNSAFE-REF", codes)
+        self.assertFalse(report["valid"])
+        # the outside file was never hashed or copied anywhere
+        self.assertEqual(secret.read_bytes(), b"outside bytes")
+
+    def test_conflicting_digests_are_both_checked_not_overwritten(self):
+        self.repo.acquire(
+            book_uuid="b1", fmt="EPUB", source_path=self.source, role="held"
+        )
+        (ref_row,) = self.repo.history("b1")[0]["objects"]
+        forged = {
+            "manifest_schema_version": 1,
+            "version_id": "e" * 32,
+            "book_uuid": "b1",
+            "library_uuid": None,
+            "role": "held",
+            "created": "2026-01-01T00:00:00+00:00",
+            "predecessor": None,
+            "objects": [{**ref_row, "digest": "b" * 64}],
+            "receipt_digests": [],
+            "note": "",
+            "role_history": [],
+        }
+        _write_manifest(self.root, forged)
+        report = self.repo.verify()
+        corrupt = [f for f in report["findings"] if f["code"] == "OBJECT-CORRUPT"]
+        self.assertEqual(
+            len(corrupt), 1
+        )  # the forged digest fails; the real one passes
+
+    def test_scoped_verify_never_flags_other_books_objects(self):
+        other_source = _file(self.td / "other.epub", b"other bytes")
+        self.repo.acquire(
+            book_uuid="b1", fmt="EPUB", source_path=self.source, role="master"
+        )
+        self.repo.acquire(
+            book_uuid="b2", fmt="EPUB", source_path=other_source, role="master"
+        )
+        report = self.repo.verify(book_uuid="b1")
+        unreferenced = [
+            f for f in report["findings"] if f["code"] == "OBJECT-UNREFERENCED"
+        ]
+        self.assertEqual(unreferenced, [])
+        self.assertEqual(report["versions_scanned"], 1)
+        self.assertTrue(report["valid"])
+
+    def test_write_staged_object_refuses_a_symlinked_object_slot(self):
+        manifest = self.repo.acquire(
+            book_uuid="b1", fmt="EPUB", source_path=self.source, role="held"
+        )
+        digest = manifest["objects"][0]["digest"]
+        object_path = self.root / "objects" / digest[:2] / digest
+        outside = _file(self.td / "impostor", b"impostor bytes")
+        object_path.unlink()
+        object_path.symlink_to(outside)
+        with self.assertRaises(VersionRepoError):
+            self.repo.acquire(
+                book_uuid="b2", fmt="EPUB", source_path=self.source, role="held"
+            )
+        self.assertEqual(outside.read_bytes(), b"impostor bytes")
+
+    def test_restore_plan_refuses_a_regular_file_target(self):
+        manifest = self.repo.acquire(
+            book_uuid="b1", fmt="EPUB", source_path=self.source, role="held"
+        )
+        occupied = _file(self.td / "occupied_target", b"x")
+        with self.assertRaises(VersionRepoError):
+            self.repo.restore_plan(manifest["version_id"], occupied)
+
+    def test_forged_manifest_format_cannot_traverse_the_restore_target(self):
+        self.repo.acquire(
+            book_uuid="b1", fmt="EPUB", source_path=self.source, role="held"
+        )
+        (row,) = self.repo.history("b1")[0]["objects"]
+        forged = {
+            "manifest_schema_version": 1,
+            "version_id": "d" * 32,
+            "book_uuid": "b1",
+            "library_uuid": None,
+            "role": "held",
+            "created": "2026-01-01T00:00:00+00:00",
+            "predecessor": None,
+            "objects": [{**row, "format": "../escaped"}],
+            "receipt_digests": [],
+            "note": "",
+            "role_history": [],
+        }
+        _write_manifest(self.root, forged)
+        target = self.td / "restore_target"
+        with self.assertRaises(VersionRepoError):
+            self.repo.restore("d" * 32, target)
+        self.assertFalse(target.exists())
+
+    def test_multi_object_restore_failure_leaves_nothing_behind(self):
+        self.repo.acquire(
+            book_uuid="b1", fmt="EPUB", source_path=self.source, role="held"
+        )
+        (good_row,) = self.repo.history("b1")[0]["objects"]
+        other_source = _file(self.td / "other.epub", b"other bytes")
+        second = self.repo.acquire(
+            book_uuid="b1", fmt="EPUB", source_path=other_source, role="held"
+        )
+        second["objects"][0]["digest"] = "c" * 64  # stored bytes now mismatch
+        manifest = {
+            "manifest_schema_version": 1,
+            "version_id": "9" * 32,
+            "book_uuid": "b1",
+            "library_uuid": None,
+            "role": "held",
+            "created": "2026-01-01T00:00:00+00:00",
+            "predecessor": None,
+            "objects": [good_row, second["objects"][0]],
+            "receipt_digests": [],
+            "note": "",
+            "role_history": [],
+        }
+        _write_manifest(self.root, manifest)
+        target = self.td / "restore_target"
+        with self.assertRaises(VersionRepoError):
+            self.repo.restore("9" * 32, target)
+        self.assertFalse(target.exists())
+        self.assertEqual(
+            (
+                self.root / "objects" / good_row["digest"][:2] / good_row["digest"]
+            ).read_bytes(),
+            b"original bytes",
+        )
+
+
+class TestValidation(_RepoCase):
+    """#408: schema-version strictness, input validation, and
+    deterministic ordering."""
+
+    def test_bool_schema_version_is_unavailable(self):
+        bool_root = self.td / "bool_repo"
+        bool_root.mkdir()
+        (bool_root / "repository.json").write_text(
+            json.dumps(
+                {
+                    "repository_schema_version": True,
+                    "repository_uuid": "x" * 32,
+                    "created": "2026-01-01T00:00:00+00:00",
+                }
+            )
+        )
+        repo = VersionRepo(bool_root)
+        self.assertFalse(repo.available)
+        self.assertIn("schema", repo.unusable_reason)
+
+    def test_bool_manifest_schema_version_is_foreign(self):
+        forged = {
+            "manifest_schema_version": True,
+            "version_id": "c" * 32,
+            "book_uuid": "b1",
+            "objects": [],
+        }
+        _write_manifest(self.root, forged)
+        with self.assertRaises(VersionRepoError):
+            self.repo.manifest("c" * 32)
+
+    def test_acquire_rejects_bare_string_and_malformed_receipt_digests(self):
+        with self.assertRaises(VersionRepoError):
+            self.repo.acquire(
+                book_uuid="b1",
+                fmt="EPUB",
+                source_path=self.source,
+                role="held",
+                receipt_digests="abcdef",
+            )
+        with self.assertRaises(VersionRepoError):
+            self.repo.acquire(
+                book_uuid="b1",
+                fmt="EPUB",
+                source_path=self.source,
+                role="held",
+                receipt_digests=("not-a-digest",),
+            )
+        ok = self.repo.acquire(
+            book_uuid="b1",
+            fmt="EPUB",
+            source_path=self.source,
+            role="held",
+            receipt_digests=("a" * 64,),
+        )
+        self.assertEqual(ok["receipt_digests"], ["a" * 64])
+
+    def test_acquire_rejects_blank_book_uuids(self):
+        for bad in ("", "   ", None, 123):
+            with self.assertRaises(VersionRepoError):
+                self.repo.acquire(
+                    book_uuid=bad, fmt="EPUB", source_path=self.source, role="held"
+                )
+
+    def test_history_tie_breaks_version_id_ascending(self):
+        for version_id in (
+            "22222222222222222222222222222222",
+            "11111111111111111111111111111111",
+        ):
+            _write_manifest(
+                self.root,
+                {
+                    "manifest_schema_version": 1,
+                    "version_id": version_id,
+                    "book_uuid": "b1",
+                    "library_uuid": None,
+                    "role": "held",
+                    "created": "2026-01-01T00:00:00+00:00",
+                    "predecessor": None,
+                    "objects": [],
+                    "receipt_digests": [],
+                    "note": "",
+                    "role_history": [],
+                },
+            )
+        ids = [m["version_id"] for m in self.repo.history("b1")]
+        self.assertEqual(
+            ids,
+            ["11111111111111111111111111111111", "22222222222222222222222222222222"],
+        )
+
+    def test_set_role_refuses_malformed_manifests(self):
+        self.repo.acquire(
+            book_uuid="b1", fmt="EPUB", source_path=self.source, role="held"
+        )
+        manifest = self.repo.history("b1")[0]
+        no_role = {**manifest, "version_id": "b" * 32}
+        del no_role["role"]
+        _write_manifest(self.root, no_role)
+        with self.assertRaises(VersionRepoError):
+            self.repo.set_role("b" * 32, "accepted")
+
+        bad_history = {**manifest, "version_id": "a" * 32, "role_history": 5}
+        _write_manifest(self.root, bad_history)
+        with self.assertRaises(VersionRepoError):
+            self.repo.set_role("a" * 32, "accepted")
+
+    def test_retention_plan_skips_foreign_manifests(self):
+        self.repo.acquire(
+            book_uuid="b1", fmt="EPUB", source_path=self.source, role="held"
+        )
+        (self.root / "versions" / "88888888888888888888888888888888.json").write_text(
+            json.dumps({"not": "a manifest"})
+        )
+        plan = self.repo.retention_plan()
+        self.assertEqual(len(plan["versions"]), 1)
+
+    def test_retention_plan_counts_sharing_per_object(self):
+        self.repo.acquire(
+            book_uuid="b1", fmt="EPUB", source_path=self.source, role="held"
+        )
+        first = self.repo.history("b1")[0]
+        other = _file(self.td / "other.epub", b"other bytes")
+        self.repo.acquire(book_uuid="b2", fmt="EPUB", source_path=other, role="held")
+        second = self.repo.history("b2")[0]
+        # book2's manifest now shares book1's object AND carries its own
+        (self.root / "versions" / f"{second['version_id']}.json").write_text(
+            json.dumps({**second, "objects": first["objects"] + second["objects"]}),
+            encoding="utf-8",
+        )
+        plan = self.repo.retention_plan(book_uuid="b2")
+        (row,) = plan["versions"]
+        self.assertEqual(row["shared_with_versions"], [first["version_id"]])
+        # only the unique object is reclaimable, not the shared one
+        unique_size = second["objects"][0]["size"]
+        self.assertEqual(plan["reclaimable_bytes_if_pruned"], unique_size)
+
+
 if __name__ == "__main__":
     unittest.main()
