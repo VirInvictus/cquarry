@@ -1,3 +1,22 @@
+## v3.13.7 (2026-12-29): Batch full-text format lookups and reuse scoped work (#388, PR #426)
+
+Full-text coverage and passage search query the selected books' format
+names and paths in one batch instead of two SQL lookups per format.
+Filesystem containment checks and actual content hashing still run at
+the point of reading. Empty annotation exports skip title queries;
+warm exports look up only the grouped book IDs. Inverse user-category
+lookups share the cached search engine until refresh.
+
+Preservation verification hashes each readable file once per invocation
+and evaluates that digest against each receipt independently; a later
+verification reads current bytes again. No persistent digest cache,
+change to receipt lifecycle semantics, or new write behavior.
+
+Thanks to @Pybsama for the contribution, query-count regressions and
+cross-platform verification.
+
+Suite: 1997 tests + 507 subtests.
+
 ## v3.13.6 (2026-12-29): Preserve publication dates and escape citation fields once (#411, PR #424)
 
 Edition-bound citations now retain publication dates from real Calibre
