@@ -96,8 +96,8 @@ class RecoveryOp:
     kind: str  # "format_swap" | "path_repair" (phase 1); phase 2 adds:
     # "opf_write" | "format_create" | "book_stage" (pre-commit changes), and
     # the post-commit queue: "relayout" | "cover_write" | "cover_remove" |
-    # "format_remove" | "format_restore" | "trash_cleanup" | "book_restore" |
-    # "original_save" | "original_restore" | "book_removal"
+    # "format_remove" | "format_sweep" | "format_restore" | "trash_cleanup" |
+    # "book_restore" | "original_save" | "original_restore" | "book_removal"
     book_id: int
     # format_swap
     fmt: str | None = None

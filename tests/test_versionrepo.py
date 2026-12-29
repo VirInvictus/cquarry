@@ -170,11 +170,11 @@ class TestAcquisition(_RepoCase):
 
 class TestFailureHonesty(_RepoCase):
     def test_storage_failure_records_nothing(self):
-        def blow_up(source, digest):
-            raise OSError(28, "No space left on device")
-
         with (
-            mock.patch.object(VersionRepo, "_write_staged_object", side_effect=blow_up),
+            mock.patch(
+                "cquarry.versionrepo.os.replace",
+                side_effect=OSError(28, "No space left on device"),
+            ),
             self.assertRaises(VersionRepoError),
         ):
             self.repo.acquire(
@@ -487,7 +487,7 @@ class TestContainment(_RepoCase):
         self.assertEqual(report["versions_scanned"], 1)
         self.assertTrue(report["valid"])
 
-    def test_write_staged_object_refuses_a_symlinked_object_slot(self):
+    def test_acquire_refuses_a_symlinked_object_slot(self):
         manifest = self.repo.acquire(
             book_uuid="b1", fmt="EPUB", source_path=self.source, role="held"
         )
@@ -501,6 +501,40 @@ class TestContainment(_RepoCase):
                 book_uuid="b2", fmt="EPUB", source_path=self.source, role="held"
             )
         self.assertEqual(outside.read_bytes(), b"impostor bytes")
+
+    def test_acquire_reads_the_source_once(self):
+        # #415: the source is streamed into staging while it is hashed;
+        # a new object reads the file exactly once.
+        real_open = Path.open
+        calls = []
+
+        def counting_open(path_self, mode="r", *args, **kwargs):
+            if path_self == self.source:
+                calls.append(mode)
+            return real_open(path_self, mode, *args, **kwargs)
+
+        with mock.patch.object(Path, "open", counting_open):
+            self.repo.acquire(
+                book_uuid="b1", fmt="EPUB", source_path=self.source, role="held"
+            )
+        self.assertEqual(calls, ["rb"])
+
+    def test_deduplication_verifies_the_stored_object_not_the_source(self):
+        self.repo.acquire(
+            book_uuid="b1", fmt="EPUB", source_path=self.source, role="held"
+        )
+        manifest = self.repo.history("b1")[0]
+        digest = manifest["objects"][0]["digest"]
+        object_path = self.root / "objects" / digest[:2] / digest
+        # the stored object is corrupted AFTER the first acquisition: a
+        # second identical acquisition must refuse, not re-store bytes
+        # from the (clean) source over the tampered object silently
+        object_path.chmod(0o644)
+        object_path.write_bytes(b"tampered bytes")
+        with self.assertRaises(VersionRepoError):
+            self.repo.acquire(
+                book_uuid="b2", fmt="EPUB", source_path=self.source, role="held"
+            )
 
     def test_restore_plan_refuses_a_regular_file_target(self):
         manifest = self.repo.acquire(
@@ -706,6 +740,69 @@ class TestValidation(_RepoCase):
         # only the unique object is reclaimable, not the shared one
         unique_size = second["objects"][0]["size"]
         self.assertEqual(plan["reclaimable_bytes_if_pruned"], unique_size)
+
+
+class TestManifestSidecars(_RepoCase):
+    """#419: acquire() and set_role() write OCFL-style digest sidecars
+    as their final atomic step; silent manifest editing fails verify()
+    as a defect, and legacy sidecar-less manifests are informational."""
+
+    def test_sidecars_detect_tampering_and_tolerate_legacy_manifests(self):
+        manifest = self.repo.acquire(
+            book_uuid="b1", fmt="EPUB", source_path=self.source, role="held"
+        )
+        version_id = manifest["version_id"]
+        sidecar = self.root / "versions" / f"{version_id}.json.sha256"
+        expected_digest, _, recorded_name = (
+            sidecar.read_text(encoding="utf-8").strip().partition(" ")
+        )
+        self.assertEqual(recorded_name, f"{version_id}.json")
+        self.assertRegex(expected_digest, r"^[0-9a-f]{64}$")
+        report = self.repo.verify()
+        self.assertEqual(
+            [f["code"] for f in report["findings"] if "DIGEST" in f["code"]], []
+        )
+        self.assertTrue(report["valid"])
+
+        # silent editing: the manifest is rewritten in place
+        manifest_path = self.root / "versions" / f"{version_id}.json"
+        forged = json.loads(manifest_path.read_text(encoding="utf-8"))
+        forged["note"] = "tampered"
+        manifest_path.write_text(json.dumps(forged), encoding="utf-8")
+        report = self.repo.verify()
+        self.assertIn(
+            "MANIFEST-DIGEST-MISMATCH", [f["code"] for f in report["findings"]]
+        )
+        self.assertFalse(report["valid"])
+
+        # remove the tampered version before the legacy check so the
+        # two shapes are observed separately
+        manifest_path.unlink()
+        (self.root / "versions" / f"{version_id}.json.sha256").unlink()
+
+        # a legacy manifest without a sidecar is coverage, not a defect
+        legacy = self.repo.acquire(
+            book_uuid="b1", fmt="EPUB", source_path=self.source, role="held"
+        )
+        (self.root / "versions" / f"{legacy['version_id']}.json.sha256").unlink()
+        report = self.repo.verify()
+        self.assertIn(
+            "MANIFEST-DIGEST-MISSING", [f["code"] for f in report["findings"]]
+        )
+        self.assertTrue(report["valid"])
+
+        # a role move refreshes the sidecar to the rewritten bytes
+        self.repo.set_role(legacy["version_id"], "accepted")
+        report = self.repo.verify()
+        self.assertEqual(
+            [
+                f["code"]
+                for f in report["findings"]
+                if f["code"].startswith("MANIFEST-DIGEST")
+            ],
+            [],
+        )
+        self.assertTrue(report["valid"])
 
 
 if __name__ == "__main__":

@@ -22,6 +22,7 @@ from cquarry.locators import (
     href_key,
     locators_from_snapshot,
     make_locator,
+    to_readium_locator,
     utf16_units,
     verify_locator,
 )
@@ -694,6 +695,105 @@ class TestLocators385Regressions(TestVerify):
             f"INSERT INTO dirtied_formats (book, format) VALUES ({self.book}, 'epub')"
         )
         self.assertEqual(self._verify(locator).text_index, "dirty")
+
+
+class TestLocators392Regressions(unittest.TestCase):
+    """Issue #392: bounded surrounding context on BoundedQuote, digest
+    stability for context-free locators, and the advisory Readium
+    Locator projection."""
+
+    def _quote(self, before=None, after=None):
+        return BoundedQuote(
+            "highlighted words",
+            "code_points",
+            hashlib.sha256(b"highlighted words").hexdigest(),
+            before=before,
+            after=after,
+        )
+
+    def _locator(self, quote, anchor=None):
+        return make_locator(
+            book_uuid="11111111-1111-4111-8111-111111111111",
+            format="EPUB",
+            representation_digest="a" * 64,
+            anchor=anchor or EpubCfi("epubcfi(/6/4!/4/2:0)"),
+            quote=quote,
+        )
+
+    def test_context_rides_only_when_recorded(self):
+        plain = self._locator(self._quote())
+        recorded = self._locator(self._quote(before="before words ", after=" after"))
+        plain_quote = plain.to_dict()["quote"]
+        self.assertNotIn("before", plain_quote)
+        self.assertNotIn("after", plain_quote)
+        self.assertEqual(
+            sorted(plain_quote),
+            ["offset_convention", "text", "witness_digest"],
+        )
+        self.assertEqual(recorded.to_dict()["quote"]["before"], "before words ")
+        # context is locator identity: different digests
+        self.assertNotEqual(plain.digest(), recorded.digest())
+
+    def test_context_validation(self):
+        with self.assertRaises(TypeError):
+            self._locator(self._quote(before=5))
+        with self.assertRaises(ValueError):
+            self._locator(self._quote(before="bad \ud800"))
+        with self.assertRaises(ValueError):
+            self._locator(self._quote(after="x" * 201))
+        # the context cap is a per-call bound, not a constant
+        with self.assertRaises(ValueError):
+            make_locator(
+                book_uuid="11111111-1111-4111-8111-111111111111",
+                format="EPUB",
+                representation_digest="a" * 64,
+                anchor=EpubCfi("epubcfi(/6/4)"),
+                quote=self._quote(before="x" * 6),
+                max_context_chars=5,
+            )
+        with self.assertRaises(TypeError):
+            make_locator(
+                book_uuid="11111111-1111-4111-8111-111111111111",
+                format="EPUB",
+                representation_digest="a" * 64,
+                anchor=EpubCfi("epubcfi(/6/4)"),
+                quote=self._quote(),
+                max_context_chars=True,
+            )
+
+    def test_readium_projection(self):
+        projected = to_readium_locator(
+            self._locator(self._quote(before="prior ", after="next"))
+        )
+        self.assertEqual(
+            projected["href"], "urn:uuid:11111111-1111-4111-8111-111111111111"
+        )
+        self.assertEqual(projected["locations"]["fragments"], ["epubcfi(/6/4!/4/2:0)"])
+        self.assertEqual(
+            projected["text"],
+            {
+                "highlight": "highlighted words",
+                "before": "prior ",
+                "after": "next",
+            },
+        )
+        self.assertEqual(projected["cquarry"]["representation_digest"], "a" * 64)
+        # a text-offset anchor with a known href uses it as the fragment
+        offset = to_readium_locator(
+            self._locator(
+                self._quote(),
+                anchor=EpubTextOffset(4, 12, "code_points", href="chapter1.xhtml"),
+            )
+        )
+        self.assertEqual(offset["locations"]["fragments"], ["chapter1.xhtml"])
+        self.assertEqual(offset["cquarry"]["text_anchor"]["offset"], 12)
+        # pages keep their printed number in the extension
+        page = to_readium_locator(
+            self._locator(self._quote(), anchor=PdfPage(7, printed_label="vii"))
+        )
+        self.assertNotIn("locations", page)
+        self.assertEqual(page["cquarry"]["page"], 7)
+        self.assertEqual(page["cquarry"]["printed_label"], "vii")
 
 
 if __name__ == "__main__":

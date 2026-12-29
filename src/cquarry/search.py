@@ -2006,6 +2006,10 @@ class SearchEngine:
         int_locs = {"pages", *(loc for loc, dt in self._custom.items() if dt == DT_INT)}
         numeric_locs = (*self._ALL_NUMERIC_FIELDS, *numeric_custom)
         out = set()
+        # The hierarchy separators are fixed for the whole call: resolve
+        # them once per field instead of once per (candidate, field)
+        # inner-loop dictionary lookup (#415).
+        field_seps = {loc: self.hierarchy_separator(loc) for loc in fields}
         for b in candidates:
             for loc in fields:
                 if loc == "languages":
@@ -2024,7 +2028,7 @@ class SearchEngine:
                     vals,
                     kind,
                     folded_query=q_folded,
-                    sep=self.hierarchy_separator(loc),
+                    sep=field_seps[loc],
                 ):
                     out.add(b)
                     break

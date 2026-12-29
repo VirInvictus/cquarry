@@ -561,7 +561,13 @@ class LedgerFinding:
 class LedgerVerification:
     """The whole pass's result: valid means no defect-class findings
     (LEDGER-FOREIGN notes do not count), and ``fixity_checked`` says
-    whether a live library was consulted for byte identity."""
+    whether a live library was consulted for byte identity.
+    ``fixity_mode`` names the consulted level ("none" without a db,
+    "stat" for presence-and-size-only checks, "full" for SHA-256
+    hashing), so a stat-only pass is never mistaken for cryptographic
+    fixity (#393); ``fixity_objects_skipped`` counts the historical
+    representations the active-representation rule left unchecked
+    (#389)."""
 
     path: str
     library_uuid: str
@@ -570,6 +576,8 @@ class LedgerVerification:
     chain_digest: str
     findings: tuple[LedgerFinding, ...]
     fixity_checked: bool
+    fixity_mode: str = "none"
+    fixity_objects_skipped: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -580,6 +588,8 @@ class LedgerVerification:
             "chain_digest": self.chain_digest,
             "findings": [f.to_dict() for f in self.findings],
             "fixity_checked": self.fixity_checked,
+            "fixity_mode": self.fixity_mode,
+            "fixity_objects_skipped": self.fixity_objects_skipped,
         }
 
 
@@ -755,16 +765,29 @@ class PreservationStore:
         *,
         library_uuid: str,
         db: CalibreDB | None = None,
+        fixity_mode: str = "full",
     ) -> LedgerVerification:
         """One structured pass over the ledger (#364, Option A): every
         torn line, schema rejection, duplicate id, reused idempotency
         key, missing predecessor, predecessor cycle, and supersede
         violation collected as code-keyed findings without stopping at
-        the first problem. With ``db`` given, each installed object's
-        current bytes are hashed against the receipt digest (read-only
-        fixity; the ledger and the database are never modified). The
-        ``db`` annotation is quoted, so no import cycle exists at
-        runtime."""
+        the first problem. With ``db`` given, each ACTIVE object's
+        bytes are checked against its receipt (read-only fixity; the
+        ledger and the database are never modified): since v3.14.0
+        (#389) only the latest non-superseded verified receipt per
+        object is consulted, so a replaced format or a superseded
+        correction no longer fails fixity against history the disk can
+        no longer carry; the skipped count rides
+        ``fixity_objects_skipped``. ``fixity_mode`` (issue #393) picks
+        the consulted level: "full" streams SHA-256 over every active
+        object, "stat" verifies containment, presence, and recorded
+        byte size via lstat alone (sub-second audits of large
+        libraries; never a cryptographic answer). The ``db`` annotation
+        is quoted, so no import cycle exists at runtime."""
+        if fixity_mode not in ("full", "stat"):
+            raise ValueError(
+                f"fixity_mode must be 'full' or 'stat', not {fixity_mode!r}"
+            )
         findings: list[LedgerFinding] = []
         receipts: list[dict[str, Any]] = []
         receipt_count = 0
@@ -1002,16 +1025,36 @@ class PreservationStore:
                         trail.pop()
                         position.pop(node, None)
 
-        # Optional live-library fixity: hash the current bytes of each
-        # verified-provenance object against the receipt digest.
+        # Optional live-library fixity: check the current bytes of each
+        # ACTIVE verified-provenance object against its receipt (#389).
+        # The ledger is append-only, so a format replacement or a
+        # superseding correction leaves historical receipts whose
+        # digests the disk can no longer carry; hashing those would
+        # fail every real library permanently. receipts is in line
+        # order, so the LAST verified sighting of an object_id names
+        # its active representation; a superseded event's objects are
+        # history by definition (superseded_by_targets maps the
+        # superseded event to its correction).
         fixity_checked = False
+        fixity_objects_skipped = 0
         if db is not None:
             fixity_checked = True
             library_root = os.path.dirname(os.path.abspath(db.db_path))
+            superseded_events = set(superseded_by_targets)
+            latest_verified_line: dict[str, int] = {}
+            for payload in receipts:
+                line = line_of.get(payload.get("event_id"), 0)
+                for obj in payload.get("objects", []):
+                    if obj.get("provenance") == "verified" and obj.get("object_id"):
+                        latest_verified_line[obj["object_id"]] = max(
+                            latest_verified_line.get(obj["object_id"], 0), line
+                        )
             # Receipts can share a file but carry different expected digests.
             # Re-read it on the next verification, even on the same store.
             current_digests: dict[str, str] = {}
             for payload in receipts:
+                event_line = line_of.get(payload.get("event_id"), 0)
+                superseded_here = payload.get("event_id") in superseded_events
                 for obj in payload.get("objects", []):
                     digest_value = obj.get("digest")
                     storage_ref = obj.get("storage_ref")
@@ -1020,6 +1063,13 @@ class PreservationStore:
                         or not digest_value
                         or not storage_ref
                     ):
+                        continue
+                    object_id = obj.get("object_id")
+                    if superseded_here or (
+                        object_id is not None
+                        and latest_verified_line.get(object_id, event_line) > event_line
+                    ):
+                        fixity_objects_skipped += 1
                         continue
                     parts = safe_data_relpath(storage_ref)
                     if parts is None:
@@ -1059,6 +1109,27 @@ class PreservationStore:
                             )
                         )
                         continue
+                    if fixity_mode == "stat":
+                        # Presence, containment, and the recorded byte
+                        # size only (#393): no payload byte is ever read,
+                        # so this is a structural audit, never a
+                        # cryptographic one (the returned fixity_mode
+                        # says so).
+                        recorded_size = obj.get("size")
+                        if recorded_size is not None:
+                            actual_size = os.lstat(current_path).st_size
+                            if actual_size != recorded_size:
+                                findings.append(
+                                    LedgerFinding(
+                                        "FIXITY-SIZE-MISMATCH",
+                                        None,
+                                        payload["event_id"],
+                                        f"{obj.get('object_id')}: the file "
+                                        f"holds {actual_size} bytes, the "
+                                        f"receipt recorded {recorded_size}",
+                                    )
+                                )
+                        continue
                     try:
                         if current_path not in current_digests:
                             current_digests[current_path] = file_sha256(current_path)
@@ -1092,6 +1163,8 @@ class PreservationStore:
             chain_digest=digest,
             findings=tuple(findings),
             fixity_checked=fixity_checked,
+            fixity_mode="none" if db is None else fixity_mode,
+            fixity_objects_skipped=fixity_objects_skipped,
         )
 
     def export_events(self, *, library_uuid: str) -> str:

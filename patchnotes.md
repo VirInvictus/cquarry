@@ -1,3 +1,53 @@
+## v3.14.0 (2026-12-29): Integrity, interop, and the docs reconciliation (#389, #390-#393, #415-#417, #419-#420, #422)
+
+preservation: live fixity consults only the latest non-superseded
+verified receipt per object (#389), so a replaced format or a superseded
+correction no longer fails verification permanently on the libraries
+that legitimately replaced files; the skipped historical count rides
+`fixity_objects_skipped`. The new `fixity_mode="stat"` tier (#393)
+verifies containment, presence, and recorded byte size via lstat alone,
+never reading a payload byte, and records its level on the result so a
+structural pass is never mistaken for cryptographic fixity.
+
+versionrepo: manifest integrity via OCFL-style digest sidecars (#419).
+`acquire()` and `set_role()` write `<version_id>.json.sha256` as the
+final atomic step; `verify()` reports `MANIFEST-DIGEST-MISMATCH` as a
+defect and a missing sidecar as informational on repositories that
+predate it. `acquire()` streams the source once into a private staging
+file while it is hashed (#415), halving disk I/O on large acquisitions.
+
+relations and export: `dossier()` answers from one batched read per
+table instead of 1 + 3*K queries (#415); `plan_export()` pre-resolves
+format paths in bulk over multi-book exports; `writenotes`' resource GC
+verifies its hashes in one query; and `_match_all()` resolves hierarchy
+separators once per field instead of once per candidate.
+
+citations: `build_citation_record()` accepts the caller's OPF
+contributor evidence and an edition (#420). MARC relators trl/edt/ill/
+nrt map to translators/editors/illustrators/narrators (CSL-JSON role
+arrays, BibTeX editor/translator), `citation-key` joins the CSL shape,
+and BibTeX months render as the standard unenclosed macros
+(`month = jun`). locators: `BoundedQuote` carries optional bounded
+`before`/`after` context omitted from serialization when absent (every
+existing locator digest is byte-identical), and the advisory
+`to_readium_locator()` projection mirrors `to_web_annotation()` (#392).
+
+docs (#390, #391, #416, #417): API.md documents the four v3.10-v3.12
+modules (relations, writerelations, citations, versionrepo) plus the
+v3.13.2 recovery guards, the preservation verify row moved beside its
+receipts, the curation heading demoted, and the missing types, fields,
+and caveats filled (text_index states, capture_scope, immutable=,
+warm-cache reads, cover's boolean caveat, AnchorResolver/Representation,
+the notes op fields, opf.DC). README's table and opt-in wording cover
+the four modules; spec and AGENTS state the full four-module write
+boundary; the roadmap ledger carries v3.8.0-v3.14.0; programmer
+contracts and integration.md index the new tiers; the v3.5.0+ prose
+dashes are recast; the v3.13.2/v3.13.3 dates match their tags; and the
+#422 cuts ship here (STAGES, the dead readonly parameter, _observation's
+db argument, preservation's wrapper, the redundant else), with
+CitationRecord.edition now wired and #422 closing with this release.
+Suite: 2074 tests + 539 subtests.
+
 ## v3.13.10 (2026-12-29): Internal hygiene cuts and shared-helper reuse (#395, #421, #422)
 
 Zero-behavior internal work. The dead _swap closure, the unused
@@ -6,7 +56,7 @@ unread foreign counter, and _classify_relayout's shadowed committed
 locals are gone (#395); STAGES, _atomic_write's dead readonly
 parameter, _observation's unused db argument, preservation's one-line
 _canonical wrapper, and RelationStore's redundant else branch join
-them (#422) -- CitationRecord.edition stays, wired by the citations
+them (#422); CitationRecord.edition stays, wired by the citations
 proposal in v3.14.0. versionrepo stages manifests through the shared
 _atomic_output and object copies through tempfile staging instead of
 PID-suffixed temp names, delegates file hashing to
@@ -18,7 +68,7 @@ entity-existence guards into private helpers, and the relations
 record dataclasses expose to_dict() for graph() instead of __dict__.
 
 One recorded non-change: observations' unknown-field renderer keeps
-its own json.dumps -- its separators ride ObservationSet.digest(),
+its own json.dumps: its separators ride ObservationSet.digest(),
 which #421's own invariant pins byte-identical. No public behavior or
 digest changes; suite 2060 tests + 539 subtests.
 
@@ -167,13 +217,13 @@ contributions and cross-platform verification.
 
 Suite: 1982 tests + 488 subtests.
 
-## v3.13.3 (2026-12-29): Revert the v3.13.2 same-batch relayout refusal (#383)
+## v3.13.3 (2026-12-28): Revert the v3.13.2 same-batch relayout refusal (#383)
 
 v3.13.2's #383 work added a refusal for a pending format swap sharing
 a batch with a rename relayout. The audited shape was wrong: a swap
 installs PRE-commit (its journal restore path is valid then), a
 relayout runs POST-commit, and a crash in either window classifies
-held instead of losing bytes -- and refusing the combination broke
+held instead of losing bytes, and refusing the combination broke
 the engine's own add-format-then-rename flow (find_duplicates'
 merge, caught by that plugin's CI against the new release). The
 refusal is reverted; this note is the record. Every other v3.13.2
@@ -181,7 +231,7 @@ fix is unchanged.
 
 Suite: 1974 tests + 454 subtests.
 
-## v3.13.2 (2026-12-29): The write-recovery containment and ordering fixes (#382-#383)
+## v3.13.2 (2026-12-28): The write-recovery containment and ordering fixes (#382-#383)
 
 Ten data-loss-class defect fixes in the crash-durable recovery layer,
 each with its crash window or forged-record repro as acceptance:
@@ -243,7 +293,7 @@ comma-separated string stays supported).
 
 `_write_opf` (#384): `set_metadata_from_opf()` skips custom-column
 slots whose `#value#` is null, so applying a sparse OPF no longer wipes
-the destination book's populated columns -- the same rule the standard
+the destination book's populated columns, the same rule the standard
 fields always followed.
 
 `_write_library` / `_write_extras` (#384): `create_library()` checks
@@ -256,7 +306,7 @@ directory target with `ValueError` instead of surfacing
 `observations` (#385): `observe_annotations()` materializes `book_ids`
 once (generator inputs used to exhaust themselves in the validation
 loop and silently answer an empty scope), `ObservationSet` records its
-capture shape (`include_text`, `user_type`, `user` -- carried in the
+capture shape (`include_text`, `user_type`, `user`, carried in the
 digest and `to_dict()`), `compare_observations()` classifies
 out-of-filter absences as `removed_partial` instead of fabricated
 deletions and reports `note`/`excerpt` when the last text is cleared
@@ -297,11 +347,11 @@ Suite: 1961 tests + 454 subtests.
 
 Three audit-lane defect fixes, each regression-tested:
 
-`PreservationStore.verify()` (#379): the fixity pass now refuses
+`PreservationStore.verify()` (#379): the fixity pass now enforces
 link-refusing containment instead of following a symlinked ref outside
 the library (`FIXITY-UNSAFE-REF`) and reports an unreadable object as
 `FIXITY-UNREADABLE` instead of crashing; the cycle walk follows every
-predecessor edge (predecessors are many-to-many -- the old walk
+predecessor edge (predecessors are many-to-many; the old walk
 followed only the first), and the graph pass mirrors what `append()`
 and `import_events()` refuse: forward references
 (`LEDGER-FORWARD-REF`) and double supersedes
@@ -313,7 +363,7 @@ construction with `verify()`; `LedgerFinding`/`LedgerVerification`
 join `__all__`.
 
 `safe_export` (#380): author `data:` URIs parse their MIME type
-case-insensitively against the inline image allowlist -- SVG and every
+case-insensitively against the inline image allowlist; SVG and every
 non-image payload drops with `attachment_not_image` instead of passing
 through; duplicate img attributes are first-wins (no malformed double
 `src`, no double byte charge); `escape_markdown_literal` escapes
@@ -322,7 +372,7 @@ entries `>`, `|`, backtick, `*` are pruned).
 
 Annotations FTS search (#381): the inverted degradation guard in
 `search_annotations()`/`annotation_search_count()` is replaced by a
-precise `_is_missing_fts_table()` predicate -- a schema predating the
+precise `_is_missing_fts_table()` predicate: a schema predating the
 FTS tables degrades to `[]`/`0` exactly as documented, while FTS5
 query-syntax errors and BUSY/IOERR failures propagate again.
 
@@ -331,15 +381,17 @@ observation/locator scopes) continue as the next point releases: the
 audited files are byte-identical to v3.9.0, so those findings are live
 and verified, not stale.
 
+Suite: 1897 tests + 446 subtests.
+
 ## v3.12.0 (2026-12-28): The version repository (#389 engine)
 
 `cquarry.versionrepo`: the opt-in, separately rooted store for
-retained representations -- immutable masters, accepted reading
+retained representations: immutable masters, accepted reading
 copies, derived alternatives, held/rejected candidates. Objects are
 content-addressed by their own SHA-256; identical bytes deduplicate
 ONLY within one repository root and only after the stored bytes are
 re-read and verified (a manifest's word is never proof); the live
-library file is never hardlinked -- every acquisition copies bytes,
+library file is never hardlinked; every acquisition copies bytes,
 and objects land read-only. Versions are immutable manifests: role
 moves append to an in-manifest `role_history` (`master` and
 `rejected` are terminal), predecessors never cross books, and #304
@@ -348,17 +400,19 @@ missing or foreign root as recorded coverage (`available is False`);
 storage failure and mid-copy source changes record nothing; an
 interrupted publish leaves an unreferenced object that `verify()`
 reports as a prune candidate, never a defect. `retention_plan()` is
-a dry run only -- this release never deletes -- and `restore()`
+a dry run only: this release never deletes, and `restore()`
 writes digest-verified new files into an empty caller-named target;
 the library is never touched. Surface wiring (CalibreQuarry's CLI)
 is consumer work; an OCFL 1.1 adapter stays an explicit future
 evaluation.
 
+Suite: 1868 tests + 446 subtests.
+
 ## v3.11.0 (2026-12-28): Stable edition-bound citations (#392 foundation)
 
 `cquarry.citations`: the research-citation foundation over the #388
 identity layer. `build_citation_record()` normalizes a hydrated book
-row into a record keyed `cit-<uuid8>-<entity8>` -- book UUID plus the
+row into a record keyed `cit-<uuid8>-<entity8>`: book UUID plus the
 bound #388 manifestation entity, so numeric ids never appear and two
 editions of one work never share a key. `to_csl_json()` emits the
 book-shaped CSL-JSON with absent facts as ABSENT KEYS;
@@ -400,7 +454,7 @@ metadata.db and never replaces Calibre's schema:
   evidence, and provenance strictly. Candidates are UNREVIEWED pair
   proposals; `decide_candidate()` confirms (minting the reviewed
   relationship with the candidate's merged evidence) or rejects, and a
-  decided candidate never flips -- corrections are new candidates.
+  decided candidate never flips; corrections are new candidates.
   Byte aliases record exact SHA-256 identity apart from semantic
   equivalence. Similarity is never merging authority.
 
@@ -414,7 +468,7 @@ read-only discipline, digest stability).
 - **Code-keyed findings.** A frozen `LedgerFinding(code, line, event_id, detail)` per problem, collected all in one pass: `LEDGER-TORN`, `LEDGER-SCHEMA` (construction-time validation as the import-time gate, reason in the detail), `LEDGER-DUPLICATE-EVENT`, `LEDGER-IDEMPOTENCY-REUSE`, `LEDGER-MISSING-PREDECESSOR`, `LEDGER-PREDECESSOR-CYCLE` (once per cycle), `LEDGER-SUPERSEDE-SELF`, `LEDGER-SUPERSEDE-DANGLING`, plus fixity codes `FIXITY-UNSAFE-REF`/`FIXITY-MISSING`/`FIXITY-MISMATCH`. `LEDGER-FOREIGN` (another library sharing the file) is informational and never breaks validity; a line with no library uuid falls through to the schema check, which owns that rejection. Consumers branch on codes, never prose.
 - **Optional read-only fixity.** With a live `CalibreDB` given, every verified-provenance object's current bytes hash against its receipt digest through a safe relpath under the library root; nothing in the ledger or database is modified, and `fixity_checked` records whether the check ran.
 - **Result shape.** `LedgerVerification(path, library_uuid, valid, receipt_count, chain_digest, findings, fixity_checked)` with `.to_dict()`; `valid` means no defect-class findings, and `chain_digest` matches `chain_digest()` byte for byte on a clean ledger.
-- **Tests:** suite grew from 1805 to 1811: the clean ledger, the seven-defect single pass, the foreign-informational line, the predecessor cycle reported once, supersede-self, the fixity match/missing/mismatch triad over a fake db root, and the dict round trip.
+- **Tests:** suite grew from 1800 to 1807: the clean ledger, the seven-defect single pass, the foreign-informational line, the predecessor cycle reported once, supersede-self, the fixity pass over a fake db root (present bytes verify, tampered bytes report FIXITY-MISMATCH), and the dict round trip.
 
 ## v3.8.0 (2026-12-27): Warm-cache book reads, one-pass ledger imports and shared internal helpers
 

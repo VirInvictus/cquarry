@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 3.13.10
+**Version:** 3.14.0
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -11,7 +11,7 @@ The contract. Read this before changing semantics.
 
 ## 1. Mission
 
-Provide a single, canonical Calibre database and search evaluation engine for the Python ecosystem: every read path is strictly read-only, and the sanctioned write paths live in explicitly opt-in modules (§3.6: `cquarry.write` for `metadata.db`; §3.1's notes paragraph: `cquarry.writenotes` for the notes sidecar, delegated through Calibre's own interpreter). By centralizing the parsing of Calibre's search grammar, cquarry ensures that all consumers (CLI, web, GTK4) agree exactly on which books match a given query or virtual library definition.
+Provide a single, canonical Calibre database and search evaluation engine for the Python ecosystem: every read path is strictly read-only, and the sanctioned write paths live in explicitly opt-in modules (§3.6: `cquarry.write` for `metadata.db`; §3.1's notes paragraph: `cquarry.writenotes` for the notes sidecar, delegated through Calibre's own interpreter; §3.20: `cquarry.writerelations` for the relationship catalogue; §3.23: `cquarry.versionrepo` for the separately rooted repository). By centralizing the parsing of Calibre's search grammar, cquarry ensures that all consumers (CLI, web, GTK4) agree exactly on which books match a given query or virtual library definition.
 
 ## 2. Hard constraints
 
@@ -24,9 +24,11 @@ These are invariants. Violating any of them is a spec breach.
   opens the database with `?mode=ro` and issues only `SELECT` statements. The
   lock-escape path snapshots the database to a temp file through sqlite's backup API
   rather than attempting a write lock. Write access exists only in separate, explicitly
-  opt-in modules. `cquarry.write` (§3.6) for `metadata.db` and `cquarry.writenotes`
-  (§3.1, since 2.15.0) for the notes sidecar, neither of which is ever reachable through
-  the read-only `CalibreDB` class; each must be imported on purpose.
+  opt-in modules: `cquarry.write` (§3.6) for `metadata.db`, `cquarry.writenotes`
+  (§3.1, since 2.15.0) for the notes sidecar, `cquarry.writerelations` (§3.20, since
+  3.10.0) for the relationship catalogue, and `cquarry.versionrepo` (§3.23, since
+  3.12.0) for the separately rooted repository; none is ever reachable through the
+  read-only `CalibreDB` class, and each must be imported on purpose.
 - **Search parity.** `SearchEngine` must behave like Calibre's native search bar. This
   includes implicit AND evaluation, hierarchical tag anchoring, identifier keypair
   routing, date math with precision levels, custom column type dispatch, saved-search
@@ -780,8 +782,8 @@ not a raw codec traceback (#385).
 The additive observation schema sits beside the Calibre-parity annotation reads, which
 are unchanged. Identity is the native annotation id plus its scope (book UUID, format,
 reader); the representation digest is recorded per observation but is not identity, so
-an edition change is a reported digest change, not a different annotation. Text --
-excerpt and authored note alike -- appears only with `include_text=True`; the default
+an edition change is a reported digest change, not a different annotation. Text (excerpt
+and authored note alike) appears only with `include_text=True`; the default
 answer is metadata and locators. Comparison keys on identity, never on text: absence
 from an incomplete snapshot is never deletion, and a locator change is a reanchor
 candidate until a verified map proves otherwise (#310). Each set records its own
@@ -805,22 +807,22 @@ and link targets never survive; `calres://` attachments inline only as bounded
 Every deferred file mutation records a fsynced intent in `<library>/.cquarry-journal/`
 before any destructive step: transaction id, library UUID, exact old/new paths, and
 SHA-256 digests or row-state manifests. Phase 1 (3.3.0) covered the two pre-commit
-file changes -- format swaps and `update_path()` repairs. Phase 2 (3.5.0) covers the
+file changes: format swaps and `update_path()` repairs. Phase 2 (3.5.0) covers the
 rest of the deferred surface under the same schema: OPF sidecar writes (old sidecar
 backed up into the journal), untracked-format creation (created parent dirs recorded),
 `add_book` staging (every staged file and digest recorded before bytes land), and the
-whole post-commit queue -- relayouts, cover writes and removals, format trash moves
+whole post-commit queue: relayouts, cover writes and removals, format trash moves
 and removals, trash restores, original-format saves/sweeps/restores, and whole-book
-removals -- whose producers append typed serializable records instead of closures, so
+removals, whose producers append typed serializable records instead of closures, so
 the journal can serialize them and recovery can replay them. Queue intents go durable
 before the commit on every commit path, and the flush notes each install so recovery
 replays only what a crash left undone.
 
 Recovery is explicit (`WritableCalibreDB.recovery_status()` / `recover_interrupted()`):
-classification compares the record with the real files and the committed rows -- the
+classification compares the record with the real files and the committed rows; the
 rows each batch itself writes witness the commit window (`books.path` for repairs and
 relayouts, `data` rows for format work, the `books` row for staging and removals, a
-pre-update `books.last_modified` stamp for cover ops) -- so the window between the
+pre-update `books.last_modified` stamp for cover ops), so the window between the
 commit and the durable marker cannot misclassify. Converged-before transactions are
 restored to their recorded prior state (a staged directory is removed only after every
 recorded digest verifies; unrecorded or changed bytes hold instead of being deleted).
@@ -831,7 +833,7 @@ resumed (the recorded stem renames finish against the moved directory). Held rec
 states no witness can decide (an OPF sidecar showing new bytes without a committed
 marker; any marker-absent cover journal, because a multi-verb batch moves the stamps
 a lone-verb cover witness would read and replaying from a misread deletes or places
-covers against rolled-back rows) -- are never touched, the affected write verbs refuse to run while an
+covers against rolled-back rows) are never touched, the affected write verbs refuse to run while an
 unresolved journal names their book (`RecoveryPendingError`; a writer's own mid-batch
 records never block its own verbs), forged records and symlinked journal paths hold
 instead of steering recovery I/O (#355), a multi-op journal always takes the
@@ -852,14 +854,14 @@ The evidence interchange contract: an explicitly located append-only JSONL ledge
 canonical receipts, never a database and never a Calibre table. Identity is UUIDs;
 object identity is separate from the (relative, in-library) storage reference; facts
 are separate from claims; corrections supersede, never rewrite. Construction is
-total -- unknown versions, bad digests, escaping paths, credential-shaped fields, and
-unserializable payloads raise -- and the store duplicates none of it silently:
+total: unknown versions, bad digests, escaping paths, credential-shaped fields, and
+unserializable payloads raise, and the store duplicates none of it silently:
 duplicate ids, missing predecessors, and foreign events are refused on append and
 import, imports execute nothing, torn appends are reported coverage, and chain
 digests give tamper evidence only (never authorship). Recording receipts from the
 write path is consumer work; the shipped synthetic vectors pin the schema (#304).
 
-Verification (#364, Option A): `PreservationStore.verify(*, library_uuid, db=None)` makes the ledger auditable in one structured pass -- code-keyed findings (`LEDGER-TORN`, `LEDGER-SCHEMA`, `LEDGER-DUPLICATE-EVENT`, `LEDGER-IDEMPOTENCY-REUSE`, `LEDGER-MISSING-PREDECESSOR`, `LEDGER-FORWARD-REF`, `LEDGER-PREDECESSOR-CYCLE`, `LEDGER-SUPERSEDE-SELF`, `LEDGER-SUPERSEDE-DANGLING`, `LEDGER-SUPERSEDE-DUPLICATE`, `FIXITY-UNSAFE-REF`, `FIXITY-MISSING`, `FIXITY-MISMATCH`, `FIXITY-UNREADABLE`, with `LEDGER-FOREIGN` informational), never first-error, reusing the construction-time validation as the import-time gate. With a live handle given, byte fixity is checked read-only against each verified object's receipt digest through link-refusing containment (a symlinked ref reports `FIXITY-UNSAFE-REF` instead of being followed) and an unreadable object reports `FIXITY-UNREADABLE` instead of crashing; nothing in the ledger or database is modified, and `valid` means no defect-class findings. The graph pass mirrors what `append()` and `import_events()` refuse: forward references (`LEDGER-FORWARD-REF`) and double supersedes (`LEDGER-SUPERSEDE-DUPLICATE`) are defects, and the cycle walk follows every predecessor edge, not just the first (#379).
+Verification: `PreservationStore.verify(*, library_uuid, db=None, fixity_mode="full")` makes the ledger auditable in one structured pass: code-keyed findings (`LEDGER-TORN`, `LEDGER-SCHEMA`, `LEDGER-DUPLICATE-EVENT`, `LEDGER-IDEMPOTENCY-REUSE`, `LEDGER-MISSING-PREDECESSOR`, `LEDGER-FORWARD-REF`, `LEDGER-PREDECESSOR-CYCLE`, `LEDGER-SUPERSEDE-SELF`, `LEDGER-SUPERSEDE-DANGLING`, `LEDGER-SUPERSEDE-DUPLICATE`, `FIXITY-UNSAFE-REF`, `FIXITY-MISSING`, `FIXITY-MISMATCH`, `FIXITY-UNREADABLE`, with `LEDGER-FOREIGN` informational), never first-error, reusing the construction-time validation as the import-time gate. With a live handle given, byte fixity is checked read-only against each verified object's receipt digest through link-refusing containment (a symlinked ref reports `FIXITY-UNSAFE-REF` instead of being followed) and an unreadable object reports `FIXITY-UNREADABLE` instead of crashing. Since 3.14.0 (#389) live fixity consults only the latest non-superseded verified receipt per object, so a replaced format or superseded correction no longer fails against history the disk can no longer carry, and the skipped count rides `fixity_objects_skipped`; `fixity_mode="stat"` (#393) verifies containment, presence, and recorded byte size via lstat alone and is recorded on the result. Nothing in the ledger or database is modified, and `valid` means no defect-class findings. The graph pass mirrors what `append()` and `import_events()` refuse: forward references (`LEDGER-FORWARD-REF`) and double supersedes (`LEDGER-SUPERSEDE-DUPLICATE`) are defects, and the cycle walk follows every predecessor edge, not just the first (#379).
 
 ### 3.21 The bibliographic relationship catalogue (`relations.py` + `writerelations.py`, cquarry ≥ 3.10)
 
@@ -890,7 +892,7 @@ never writes metadata.db. Surface wiring is consumer work.
 
 The research-citation foundation (#392): `build_citation_record()`
 normalizes one hydrated book row into a record whose key is
-`cit-<uuid8>-<entity8>` -- book UUID plus, when supplied, the #388
+`cit-<uuid8>-<entity8>`: book UUID plus, when supplied, the #388
 manifestation entity (numeric ids never appear; translations, scans and
 omnibus constituents carry different keys by construction).
 `to_csl_json()` emits the book-shaped CSL-JSON with absent facts as
@@ -918,7 +920,7 @@ alternatives, and held/rejected candidates. The root is explicitly
 configured and never inside a Calibre library; objects are
 content-addressed by their own SHA-256 and deduplicated by identical
 bytes ONLY within one repository root, and only after the stored
-bytes are re-read and verified -- a manifest's word is never proof.
+bytes are re-read and verified; a manifest's word is never proof.
 The live library file is never hardlinked; every acquisition copies
 bytes, and objects land read-only. Versions are immutable manifests
 (role moves append to an in-manifest `role_history`; `master` and
@@ -930,7 +932,7 @@ side reports a missing or foreign root as recorded coverage
 mid-copy source changes record NOTHING (no manifest, no partial
 object), and an interrupted publish leaves an unreferenced object
 that `verify()` reports as a prune candidate, not a defect.
-`retention_plan()` is a DRY RUN ONLY -- this release never deletes;
+`retention_plan()` is a DRY RUN ONLY: this release never deletes;
 prune execution is separately authorized consumer work. Since 3.13.9
 (#407) containment is enforced, not asserted: `fmt` and every
 `storage_ref` are validated against the objects/ tree with links
