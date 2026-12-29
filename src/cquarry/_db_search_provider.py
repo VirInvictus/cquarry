@@ -794,7 +794,7 @@ class _SearchProviderMixin:
         output = {book_id: {name: [] for name in categories} for book_id in ids}
         if not categories:
             return output
-        engine = SearchEngine(self)
+        engine = self._engine()
         matches_by_member: dict[tuple[str, str], set[int]] = {}
         for name, members in categories.items():
             if not isinstance(members, list):

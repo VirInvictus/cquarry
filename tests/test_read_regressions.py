@@ -117,6 +117,50 @@ class TestCatalogueReadRegressions(unittest.TestCase):
             )
             self.assertEqual(membership[self.second]["Chosen"], [])
 
+    def test_user_categories_share_the_engine_until_refresh(self):
+        with (
+            CalibreDB(self.db_path) as db,
+            patch(
+                "cquarry._db_search_provider.SearchEngine", wraps=SearchEngine
+            ) as make,
+        ):
+            first = db.user_categories_for_books([self.first])
+            self.assertTrue(first[self.first]["Chosen"])
+            other = db.user_categories_for_books([self.second])
+            self.assertEqual(other[self.second]["Chosen"], [])
+            self.assertEqual(make.call_count, 1)
+            db.refresh()
+            self.assertEqual(db.user_categories_for_books([self.first]), first)
+            self.assertEqual(make.call_count, 2)
+
+    def test_empty_annotation_export_skips_titles(self):
+        with CalibreDB(self.db_path) as db:
+            queries = []
+            db.conn.set_trace_callback(queries.append)
+            self.assertEqual(db.export_annotations_markdown(), "")
+            self.assertFalse(any("from books" in q.lower() for q in queries), queries)
+
+    def test_warm_annotation_export_uses_the_book_index(self):
+        note = {
+            "type": "highlight",
+            "uuid": "warm",
+            "timestamp": "2026-01-01T00:00:00+00:00",
+            "highlighted_text": "A quotation",
+        }
+        with WritableCalibreDB(self.db_path) as writer:
+            writer.merge_annotations(self.first, "EPUB", [note])
+        with CalibreDB(self.db_path) as db:
+            expected = db.export_annotations_markdown(book_ids=[self.first])
+            self.assertIn("# First", expected)
+            db.get_all_books()
+            queries = []
+            db.conn.set_trace_callback(queries.append)
+            with patch.object(db, "_books_cache") as books:
+                actual = db.export_annotations_markdown(book_ids=[self.first])
+                books.__iter__.assert_not_called()
+            self.assertEqual(actual, expected)
+            self.assertFalse(any("from books" in q.lower() for q in queries), queries)
+
     def test_scoped_identifier_node_counts_spelling_outside_scope(self):
         with WritableCalibreDB(self.db_path) as writer:
             writer.conn.execute(

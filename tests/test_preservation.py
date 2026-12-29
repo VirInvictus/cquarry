@@ -7,6 +7,7 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from cquarry.preservation import (
     EventObject,
@@ -776,6 +777,31 @@ class TestLedgerVerification(unittest.TestCase):
         codes = [f.code for f in result.findings]
         self.assertIn("LEDGER-SUPERSEDE-SELF", codes)
         self.assertFalse(result.valid)
+
+    def test_fixity_reads_each_file_once_per_verification(self):
+        class _FakeDB:
+            db_path = os.path.join(self.root, "metadata.db")
+
+        stored = Path(self.root, "book.epub")
+        for event, data in (("e1", b"old"), ("e2", b"new")):
+            obj = EventObject(
+                object_id="fmt-EPUB",
+                digest=hashlib.sha256(data).hexdigest(),
+                storage_ref=stored.name,
+                provenance="verified",
+                size=len(data),
+            )
+            self._append(_receipt(event_id=event, idempotency_key=event, objects=[obj]))
+        for data, mismatch in ((b"old", "e2"), (b"new", "e1")):
+            stored.write_bytes(data)
+            with patch("builtins.open", wraps=open) as opened:
+                result = self.store.verify(library_uuid=LIB, db=_FakeDB())
+            self.assertEqual(
+                [f.event_id for f in result.findings if f.code == "FIXITY-MISMATCH"],
+                [mismatch],
+            )
+            reads = [c for c in opened.call_args_list if c.args[0] == str(stored)]
+            self.assertEqual(len(reads), 1)
 
     def test_fixity_reports_missing_and_matching_bytes(self):
         from cquarry.preservation import EventObject

@@ -90,6 +90,26 @@ class TestFullText(unittest.TestCase):
         self.assertEqual(entry.source_size, os.path.getsize(path))
         self.assertEqual(self._search("absent phrase", [book]).outcome, "no_matches")
 
+    def test_format_lookup_is_batched_for_coverage_and_search(self):
+        books = [self._book(f"Book {i}", "quartz")[0] for i in range(5)]
+        for search in (False, True):
+            with self.subTest(search=search), CalibreDB(self.path) as db:
+                db.get_all_books()
+                db._get_all_book_ids()
+                queries = []
+                db.conn.set_trace_callback(queries.append)
+                if search:
+                    report = search_text_evidence(db, "quartz", book_ids=books)
+                    self.assertEqual(report.verified_matches, len(books))
+                    coverage = report.coverage
+                else:
+                    coverage = text_coverage(db, book_ids=books)
+                self.assertEqual(
+                    [e.status for e in coverage.entries], ["verified"] * len(books)
+                )
+                # One format lookup and the library UUID, independent of scope size.
+                self.assertLessEqual(len(queries), 2, queries)
+
     def test_phrases_match_across_line_breaks(self):
         book, _ = self._book("One", "a quick\n\n  brown fox")
         report = self._search(" quick  brown ", [book])
