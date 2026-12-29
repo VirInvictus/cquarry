@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any, Literal, get_args
 from cquarry._db_annotations import _extract_folded_snippet
 from cquarry._db_hydration import _known_book_ids
 from cquarry._db_snapshot import _close_ro_handle, _open_ro_with_snapshot
+from cquarry.helpers import _book_directory, _format_file_path
 from cquarry.search import _fold
 
 if TYPE_CHECKING:
@@ -187,7 +188,11 @@ def _digests(path: str) -> tuple[str, str, int]:
 
 
 def _assess(
-    db: CalibreDB, entry: FormatTextEvidence, row: sqlite3.Row | None, dirty: bool
+    entry: FormatTextEvidence,
+    row: sqlite3.Row | None,
+    dirty: bool,
+    root: str,
+    sources: dict[tuple[int, str], tuple[str, str]],
 ) -> FormatTextEvidence:
     if row is not None:
         entry = replace(
@@ -208,8 +213,10 @@ def _assess(
     if (row["err_msg"] or "").strip():
         return replace(entry, status="failed", reason="Calibre recorded an error")
     try:
-        sha1, sha256, size = _digests(db.get_format_path(entry.book_id, entry.format))
-    except OSError, ValueError:
+        directory, name = sources[entry.book_id, entry.format]
+        path = _format_file_path(_book_directory(root, directory), name, entry.format)
+        sha1, sha256, size = _digests(path)
+    except KeyError, OSError, ValueError:
         return replace(
             entry, status="unreadable", reason="the format file could not be read"
         )
@@ -305,8 +312,8 @@ def _scan(
     with _sidecar(db) as (conn, state):
         rows: dict[tuple[int, str], sqlite3.Row] = {}
         dirty: set[tuple[int, str]] = set()
+        ids = json.dumps(scope)
         if conn is not None:
-            ids = json.dumps(scope)
             try:
                 for row in conn.execute(
                     "SELECT book, format, format_hash, format_size, text_hash, "
@@ -325,6 +332,18 @@ def _scan(
                 }
             except sqlite3.DatabaseError:
                 state = "unreadable"
+        root = os.path.dirname(os.path.abspath(db.db_path))
+        sources: dict[tuple[int, str], tuple[str, str]] = {}
+        if state == "available" and rows and pending:
+            # Fetch only this scope. Keep raw components so _assess still
+            # checks the current path just before reading each indexed file.
+            for book, fmt, directory, name in db.conn.execute(
+                "SELECT d.book, upper(d.format), b.path, d.name "
+                "FROM data d JOIN books b ON b.id = d.book "
+                "WHERE d.book IN (SELECT value FROM json_each(?))",
+                (ids,),
+            ):
+                sources.setdefault((book, fmt), (directory, name))
         for entry in pending:
             key = (entry.book_id, entry.format)
             if state == "unreadable":
@@ -335,7 +354,7 @@ def _scan(
                     replace(entry, status="absent", reason="the library has no index")
                 )
                 continue
-            entry = _assess(db, entry, rows.get(key), key in dirty)
+            entry = _assess(entry, rows.get(key), key in dirty, root, sources)
             if key in rows and entry.status in (
                 "verified",
                 "dirty",

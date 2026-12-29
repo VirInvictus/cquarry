@@ -774,12 +774,17 @@ class _AnnotationsMixin:
                 sort_by_cfi=False,
                 include_removed=include_removed,
             )
+        if not rows:
+            return ""
         grouped = {}
         for row in rows:
             grouped.setdefault(row["book"], []).append(row)
-        if self._books_cache is not None:
-            # Warm-cache fast path (#365): the titles are already hydrated.
-            titles = {b["id"]: b["title"] for b in self._books_cache}
+        if self._books_by_id is not None:
+            titles = {
+                book: self._books_by_id[book]["title"]
+                for book in grouped
+                if book in self._books_by_id
+            }
         else:
             titles = dict(
                 self.conn.execute(

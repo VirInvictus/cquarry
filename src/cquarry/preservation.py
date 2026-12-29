@@ -49,7 +49,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from cquarry.db import CalibreDB
 
-from cquarry._internal import canonical_json
+from cquarry._internal import canonical_json, file_sha256
 from cquarry.helpers import _contained_path, is_safe_book_path, safe_data_relpath
 
 SCHEMA_VERSION = 1
@@ -1015,6 +1015,9 @@ class PreservationStore:
         if db is not None:
             fixity_checked = True
             library_root = os.path.dirname(os.path.abspath(db.db_path))
+            # Receipts can share a file but carry different expected digests.
+            # Re-read it on the next verification, even on the same store.
+            current_digests: dict[str, str] = {}
             for payload in receipts:
                 for obj in payload.get("objects", []):
                     digest_value = obj.get("digest")
@@ -1063,11 +1066,9 @@ class PreservationStore:
                             )
                         )
                         continue
-                    hasher = hashlib.sha256()
                     try:
-                        with open(current_path, "rb") as file_stream:
-                            for chunk in iter(lambda: file_stream.read(1 << 20), b""):
-                                hasher.update(chunk)
+                        if current_path not in current_digests:
+                            current_digests[current_path] = file_sha256(current_path)
                     except OSError as exc:
                         findings.append(
                             LedgerFinding(
@@ -1079,7 +1080,7 @@ class PreservationStore:
                             )
                         )
                         continue
-                    if hasher.hexdigest() != digest_value:
+                    if current_digests[current_path] != digest_value:
                         findings.append(
                             LedgerFinding(
                                 "FIXITY-MISMATCH",
