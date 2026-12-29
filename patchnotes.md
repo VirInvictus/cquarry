@@ -1,3 +1,21 @@
+## v3.13.6 (2026-12-29): Preserve publication dates and escape citation fields once (#411, PR #424)
+
+Edition-bound citations now retain publication dates from real Calibre
+rows, normalize ISO date/timestamp and datetime inputs to calendar dates,
+and report undefined sentinel dates as missing. Bare text authors are
+one name; binary author inputs refuse. Boolean and non-finite series
+indices are omitted with an explicit loss, and malformed citation key
+components refuse without changing the stable format of valid keys.
+
+BibTeX escapes each input character once, including literal author names,
+DOI and ISBN fields; generated TeX braces remain intact. CSL-JSON retains
+literal values. The independent catalogue-parity exporter is unchanged.
+
+Thanks to @Pybsama for the contribution, real-library fixture and
+cross-platform testing.
+
+Suite: 1992 tests + 505 subtests.
+
 ## v3.13.5 (2026-12-29): Shared write-side preference reads and journal UUID lookup (#394, PR #418)
 
 Consolidate preference reads on the active write connection behind one
