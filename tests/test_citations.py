@@ -10,6 +10,7 @@ from pathlib import Path
 from cquarry.citations import (
     build_citation_record,
     citation_losses,
+    records_for_books,
     to_bibtex,
     to_csl_json,
 )
@@ -53,6 +54,20 @@ class TestKeys(unittest.TestCase):
         a = build_citation_record(_row(uuid=UUID_ONE), edition_entity_id=ENTITY)
         b = build_citation_record(_row(uuid=UUID_TWO), edition_entity_id=ENTITY)
         self.assertNotEqual(a.key, b.key)
+
+    def test_bulk_records_bind_by_uuid_and_keep_row_order(self):
+        rows = [_row(uuid=UUID_TWO), _row(uuid=UUID_ONE)]
+        records = records_for_books(iter(rows), entity_for_uuid={UUID_ONE: ENTITY})
+        self.assertEqual(
+            [(r.book_uuid, r.edition_entity_id, r.key) for r in records],
+            [
+                (UUID_TWO, None, "cit-ffff1111-unbound"),
+                (UUID_ONE, ENTITY, "cit-abcdef12-01234567"),
+            ],
+        )
+
+    def test_bulk_records_without_a_mapping_are_unbound(self):
+        self.assertEqual(records_for_books([_row()]), [build_citation_record(_row())])
 
     def test_no_uuid_is_a_refusal_not_a_numeric_key(self):
         with self.assertRaises(ValueError):

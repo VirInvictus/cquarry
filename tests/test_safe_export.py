@@ -464,10 +464,6 @@ class TestMarkdown353Regressions(unittest.TestCase):
         self.assertIn("\\u2028", escaped)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestMarkdown380Regressions(unittest.TestCase):
     def test_inline_asterisk_emphasis_loses_power(self):
         # #380: `hello *italic* and **bold**` rendered as active Markdown
@@ -523,3 +519,7 @@ class TestNoteHtml380Regressions(TestSafeNoteHtml):
         # First attribute wins per HTML5: the remote src drops, the
         # duplicate is dropped as a duplicate, and no data inline runs.
         self.assertEqual(export.inline_bytes, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -452,10 +452,6 @@ class TestGenreDistributionHierarchySurvivors(unittest.TestCase):
             self.assertAlmostEqual(dist["Valid.Sub.Deep"], 1 / 4)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestVlOverlapArityGuard386(unittest.TestCase):
     """Issue #386: max_arity values that can never overlap refuse instead
     of silently answering an empty dict."""
