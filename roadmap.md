@@ -16,7 +16,7 @@ Standing rules for any lane, unchanged by the reopen:
 - **Parity claims name their lanes.** No roadmap in the ecosystem claims bare "1:1 parity";
   claims count native (N), owned native gaps (G), and orchestrated (O) coverage, and name
   the excluded process-bound (P) and declined (D) surface. Definitions below.
-- **Version sync.** The test suite checks seven files. The publish workflow
+- **Version sync.** The test suite checks seven files (plus the release tag). The publish workflow
   checks the release tag against the package version.
 - **Hermitage Flatpak pin.** The manifest pins cquarry `v1.28.3+py313.1` on `compat-py313`. Update it when a new compatible tag ships. The Python 3.14+ installation path uses Hermitage's PyPI floor.
 
@@ -115,6 +115,13 @@ Standing rules for any lane, unchanged by the reopen:
 | Recovery for every deferred write | Phase 2 of the crash-durable journal: OPF writes, untracked creation, add-book staging, and the whole typed post-commit queue with replay and resume (#303) | 2026-12-27 | v3.5.0 |
 | Recovery containment and export hardening | The audit wave: forged-journal containment (#355), strictest-verdict classification with same-size and preserve_original witnesses (#356), the missed write-verb and recovery-verb guards with public recovery types (#354), safe-export structure and amplification defense (#353), atomic preservation imports and crash-proof reads (#357), and the disk-walk journal ignore (#352) | 2026-12-27 | v3.6.0 |
 | Correctness audit closure | The second wave: add_book/search/OPF parity and edges (#358), reading-state snapshot and diff hardening (#360), whole-string locators with honest witness states (#361), identity-plus-kind observation comparison (#362), the input-validation family across graph/curation/expected_series/fulltext/integrity (#363), and the docs truth pass (#369, #370) | 2026-12-27 | v3.7.0 |
+| Hygiene and performance wave | Warm-cache book reads with defensive copies (#365), one-pass preservation imports (#365), the shared `_internal` helpers (#366), and the dead private re-export cuts (#367) | 2026-12-27 | v3.8.0 |
+| Preservation verification | The structured one-pass ledger verifier: code-keyed findings, predecessor cycles across every edge, and read-only link-refusing fixity (#364) | 2026-12-28 | v3.9.0 |
+| The relationship catalogue | The opt-in `.calrelations` store: typed edges with evidence, candidates that never flip, byte aliases, and the strict batch gate (#388) | 2026-12-28 | v3.10.0 |
+| Edition-bound citations | Stable `cit-` keys over the identity layer, CSL-JSON with absent facts as absent keys, and the conservative BibTeX projection (#392 foundation) | 2026-12-28 | v3.11.0 |
+| The version repository | The opt-in, separately rooted store: content-addressed objects, immutable manifests with role history, digest-verified restore, and the dry-run-only retention plan (#389 engine) | 2026-12-28 | v3.12.0 |
+| The 2026-12-28 audit waves | Preservation-verify containment and safe-export fixes (#379-#381), the read/write audit fixes (#384-#386), the recovery containment fixes (#382-#383, #383 reverted same day), and the read-side contributor reconciliations (#396, #399, #411, #414, #424, #426) | 2026-12-28 | v3.13.0-v3.13.8 |
+| The 2026-12-29 issue sweep | The containment/recovery/read-side audit fixes (#387, #407-#410, #412-#413), the internal hygiene cuts and shared-helper reuse (#395, #421, #422), and the integrity, interop, and docs pass: preservation fixity scoping (#389), the stat tier (#393), manifest digest sidecars (#419), citation contributor roles (#420), locator context and the Readium projection (#392), the single-pass acquire and batched SQL (#415), and the v3.5-v3.13 docs reconciliation (#390-#391, #416-#417) | 2026-12-29 | v3.13.9-v3.14.0 |
 
 ## The parity program (defined 2026-09-29)
 

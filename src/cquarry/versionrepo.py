@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import stat
 import tempfile
@@ -98,6 +99,12 @@ def _schema_version_is(value: Any, expected: int) -> bool:
     # ``True == 1`` in Python, so a boolean schema version would pass a
     # bare equality check; versions are integers, never bools.
     return type(value) is int and value == expected
+
+
+def _manifest_sidecar_digest(text: str) -> str:
+    import hashlib
+
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def _contained_object_path(root: Path, storage_ref: Any) -> Path:
@@ -229,8 +236,6 @@ class VersionRepo:
         return self.root / "objects" / digest[:2] / digest
 
     def _version_path(self, version_id: str) -> Path:
-        import re
-
         if not re.fullmatch(r"[0-9a-f]{32}", version_id or ""):
             raise VersionRepoError(
                 f"{version_id!r} is not a version id (32 lowercase hex "
@@ -270,51 +275,6 @@ class VersionRepo:
                 yield path, None, "unreadable"
                 continue
             yield path, manifest, None if isinstance(manifest, dict) else "foreign"
-
-    def _write_staged_object(self, source: Path, digest: str) -> int:
-        """Copy the source through a staging file while hashing, then
-        place it under its content address. Returns the byte size. The
-        live source file is only ever READ; the stored object is a new
-        private copy (never a hardlink)."""
-        object_path = self._object_path(digest)
-        if object_path.is_symlink():
-            raise VersionRepoError(
-                f"the stored object {digest[:12]} is a symlink, not a "
-                "repository object; the repository is corrupted"
-            )
-        if object_path.is_file():
-            self._verify_object_bytes(object_path, digest)
-            return object_path.stat().st_size
-        object_path.parent.mkdir(parents=True, exist_ok=True)
-        import hashlib
-
-        hasher = hashlib.sha256()
-        size = 0
-        # The staging directory gives every acquisition a unique temp
-        # name instead of a PID-only one (#421); the directory dies with
-        # the copy, so a failed write leaves no staging file behind.
-        with tempfile.TemporaryDirectory(
-            dir=object_path.parent, prefix=".cquarry-"
-        ) as staging:
-            staged = os.path.join(staging, "object")
-            with source.open("rb") as src, open(staged, "wb") as dst:
-                while True:
-                    chunk = src.read(_CHUNK)
-                    if not chunk:
-                        break
-                    hasher.update(chunk)
-                    dst.write(chunk)
-                    size += len(chunk)
-                dst.flush()
-                os.fsync(dst.fileno())
-            if hasher.hexdigest() != digest:
-                raise VersionRepoError(
-                    "the source's bytes changed while the copy was being "
-                    "taken; nothing was recorded -- re-run the acquisition"
-                )
-            os.chmod(staged, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
-            os.replace(staged, object_path)
-        return size
 
     def _verify_object_bytes(self, object_path: Path, digest: str) -> None:
         found = file_sha256(os.fspath(object_path))
@@ -365,8 +325,6 @@ class VersionRepo:
                 "receipt_digests must be a sequence of 64-character hex "
                 "digest strings, not a bare string"
             )
-        import re
-
         for receipt in receipt_digests:
             if not isinstance(receipt, str) or not re.fullmatch(
                 r"[0-9a-f]{64}", receipt
@@ -388,22 +346,59 @@ class VersionRepo:
 
         import hashlib
 
-        # Hash the source first; the staged copy re-hashes what it
-        # actually wrote and refuses on any divergence.
-        hasher = hashlib.sha256()
-        size = 0
+        # One pass (#415): the source is streamed into a private staging
+        # file while it is hashed, so a large acquisition reads the file
+        # once instead of hashing it and reading it again. The digest is
+        # taken over the bytes actually staged, so the recorded claim and
+        # the stored object cannot disagree; on deduplication the staged
+        # copy is discarded and the stored object's bytes are verified
+        # against it instead.
+        object_root = self.root / "objects"
         try:
-            with source.open("rb") as f:
-                for chunk in iter(lambda: f.read(_CHUNK), b""):
-                    hasher.update(chunk)
-                    size += len(chunk)
+            object_root.mkdir(parents=True, exist_ok=True)
         except OSError as e:
             raise VersionRepoError(
-                f"the source file could not be read ({type(e).__name__})"
+                f"the object could not be stored ({type(e).__name__}: {e}); "
+                "nothing was recorded -- free space and retry the "
+                "acquisition"
             ) from e
-        digest = hasher.hexdigest()
         try:
-            self._write_staged_object(source, digest)
+            with tempfile.TemporaryDirectory(
+                dir=object_root, prefix=".cquarry-"
+            ) as staging:
+                staged = os.path.join(staging, "object")
+                hasher = hashlib.sha256()
+                size = 0
+                try:
+                    with source.open("rb") as src, open(staged, "wb") as dst:
+                        while True:
+                            chunk = src.read(_CHUNK)
+                            if not chunk:
+                                break
+                            hasher.update(chunk)
+                            dst.write(chunk)
+                            size += len(chunk)
+                        dst.flush()
+                        os.fsync(dst.fileno())
+                except OSError as e:
+                    raise VersionRepoError(
+                        f"the source file could not be read ({type(e).__name__})"
+                    ) from e
+                digest = hasher.hexdigest()
+                object_path = self._object_path(digest)
+                if object_path.is_symlink():
+                    raise VersionRepoError(
+                        f"the stored object {digest[:12]} is a symlink, not "
+                        "a repository object; the repository is corrupted"
+                    )
+                if object_path.is_file():
+                    # identical bytes already stored: verify the STORED
+                    # object against the staged digest and share it
+                    self._verify_object_bytes(object_path, digest)
+                else:
+                    object_path.parent.mkdir(parents=True, exist_ok=True)
+                    os.chmod(staged, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+                    os.replace(staged, object_path)
         except VersionRepoError:
             raise
         except OSError as e:
@@ -438,8 +433,24 @@ class VersionRepo:
             "note": note,
             "role_history": [],
         }
-        _atomic_write(self._version_path(version_id), _canonical(manifest))
+        self._write_manifest_and_sidecar(version_id, manifest)
         return manifest
+
+    def _write_manifest_and_sidecar(
+        self, version_id: str, manifest: dict[str, Any]
+    ) -> None:
+        """Place one manifest, then its digest sidecar as the final
+        commit step (#419, OCFL 1.1 E058-E062): an interrupted write or
+        a silently edited manifest is caught by verify() instead of
+        passing while the payload hashes still match."""
+        text = _canonical(manifest)
+        path = self._version_path(version_id)
+        _atomic_write(path, text)
+        sidecar = path.with_name(path.name + ".sha256")
+        _atomic_write(
+            sidecar,
+            f"{_manifest_sidecar_digest(text)} {path.name}\n",
+        )
 
     def set_role(self, version_id: str, role: str, *, note: str = "") -> dict[str, Any]:
         """Move a version to a new role. Every move is recorded in the
@@ -469,7 +480,7 @@ class VersionRepo:
             )
         manifest["role"] = role
         history.append({"from": current, "to": role, "at": _now(), "note": note})
-        _atomic_write(self._version_path(version_id), _canonical(manifest))
+        self._write_manifest_and_sidecar(version_id, manifest)
         return manifest
 
     # -- read side -----------------------------------------------------------
@@ -500,7 +511,10 @@ class VersionRepo:
         and report missing, corrupted, unreadable-manifest, and
         unreferenced (prune-candidate) objects. ``valid`` means no
         defect-class findings; unreferenced objects are coverage, not
-        defects."""
+        defects. Since v3.14.0 (#419) each manifest's OCFL-style digest
+        sidecar is checked too: MANIFEST-DIGEST-MISMATCH is a defect
+        (silent editing or bit-rot), MANIFEST-DIGEST-MISSING is
+        informational on repositories that predate the sidecar."""
         self._require()
         findings: list[dict[str, Any]] = []
         # Every valid manifest contributes to ``referenced`` (the
@@ -527,6 +541,36 @@ class VersionRepo:
                     scoped.setdefault(ref, set()).add(obj.get("digest") or "")
             if in_scope:
                 versions += 1
+            # Manifest integrity (#419, OCFL 1.1 E058-E062): the digest
+            # sidecar is the manifest's own fixity. A mismatch is a
+            # defect (silent editing or bit-rot the payload hashes
+            # cannot see); a missing sidecar is informational on v1
+            # repositories, which predate the sidecar convention.
+            sidecar_path = path.with_name(path.name + ".sha256")
+            try:
+                sidecar = sidecar_path.read_text(encoding="utf-8").strip()
+                manifest_text = path.read_text(encoding="utf-8")
+            except OSError:
+                # the manifest vanished between the scan and this read;
+                # nothing else here can classify it
+                sidecar = None
+                manifest_text = None
+            if sidecar is None or manifest_text is None:
+                findings.append({"code": "MANIFEST-DIGEST-MISSING", "path": path.name})
+            else:
+                expected_digest, _, rest = sidecar.partition(" ")
+                recorded_name = rest.strip()
+                if (
+                    not re.fullmatch(r"[0-9a-f]{64}", expected_digest)
+                    or recorded_name != path.name
+                    or _manifest_sidecar_digest(manifest_text) != expected_digest
+                ):
+                    findings.append(
+                        {
+                            "code": "MANIFEST-DIGEST-MISMATCH",
+                            "path": path.name,
+                        }
+                    )
         for storage_ref, digests in sorted(scoped.items()):
             try:
                 object_path = _contained_object_path(self.root, storage_ref)
@@ -577,6 +621,7 @@ class VersionRepo:
             "OBJECT-UNSAFE-REF",
             "MANIFEST-UNREADABLE",
             "MANIFEST-FOREIGN",
+            "MANIFEST-DIGEST-MISMATCH",
         }
         return {
             "scope": book_uuid or "whole repository",

@@ -220,6 +220,22 @@ def plan_export(
         for col in columns
         if col["datatype"] == "series" and f"{col['label'].lower()}_index" not in labels
     )
+    # One bulk format read (#415): a multi-book export used to run one
+    # get_format_path query per book and format; the bulk map answers
+    # every book from one cached read. Books absent from the map (no
+    # resolvable rows) fall back to the per-book reader, which raises
+    # for its own invalid row exactly as before.
+    format_paths: dict[int, dict[str, str]] = {}
+    if len(book_ids) > 1:
+        bulk = db.get_formats_bulk(list(dict.fromkeys(book_ids)))
+        for book_id, per_fmt in bulk.items():
+            resolved: dict[str, str] = {}
+            for fmt, row in per_fmt.items():
+                if wanted is None or fmt.upper() in wanted:
+                    path = row.get("path")
+                    if path:
+                        resolved[fmt.upper()] = str(path)
+            format_paths[book_id] = resolved
     for book_id in dict.fromkeys(book_ids):
         book = db.get_book(book_id)
         if book is None:
@@ -267,9 +283,13 @@ def plan_export(
             )
         )
         base = Path(*(parts[-1:] if single_dir else parts))
+        bulk_paths = format_paths.get(book_id)
         for fmt in book["formats"]:
             if wanted is None or fmt.upper() in wanted:
-                source = db.get_format_path(book_id, fmt)
+                if bulk_paths is not None:
+                    source = bulk_paths.get(fmt.upper())
+                else:
+                    source = db.get_format_path(book_id, fmt)
                 if source:
                     add(book_id, base.parent / f"{base.name}.{fmt.lower()}", source)
         cover_name = f"{base.name}.jpg"

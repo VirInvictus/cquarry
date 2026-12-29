@@ -15,6 +15,7 @@ from cquarry.citations import (
     to_csl_json,
 )
 from cquarry.db import CalibreDB
+from cquarry.opf import OPFContributor
 from cquarry.write import WritableCalibreDB, create_library
 
 UUID_ONE = "abcdef12-3456-4789-8abc-def012345678"
@@ -244,6 +245,117 @@ class TestBibtex(unittest.TestCase):
         self.assertNotIn("doi", to_bibtex(build_citation_record(_row())))
         text = to_bibtex(build_citation_record(_row(identifiers={"doi": "10.1/x"})))
         self.assertIn("doi = {10.1/x},", text)
+
+
+def _contributor(name, role=None, effective_role=None):
+    return OPFContributor(
+        name=name,
+        element="dc:contributor",
+        namespace=None,
+        locator="metadata.opf",
+        role=role,
+        effective_role=effective_role,
+        role_defaulted=effective_role is None,
+        file_as=None,
+        element_id=None,
+        attributes=(),
+        issues=(),
+    )
+
+
+class TestContributors420(unittest.TestCase):
+    """Issue #420: OPF contributor roles, edition, citation-key, and
+    standard BibTeX month macros on the edition-bound surface."""
+
+    def _record(self, **kwargs):
+        return build_citation_record(
+            _row(),
+            contributors=kwargs.pop("contributors", None),
+            edition=kwargs.pop("edition", None),
+            **kwargs,
+        )
+
+    def test_roles_map_into_typed_fields_and_csl(self):
+        record = self._record(
+            contributors=[
+                _contributor("Miyaxè, Amélie", role="aut", effective_role="trl"),
+                _contributor("Editor, Ed", role="edt"),
+                _contributor("Draws, Dee", effective_role="ill"),
+                _contributor("Voiced, Val", effective_role="nrt"),
+            ],
+            edition="2nd revised",
+        )
+        self.assertEqual([n.family for n in record.translators], ["Miyaxè"])
+        self.assertEqual([n.family for n in record.editors], ["Editor"])
+        self.assertEqual([n.family for n in record.illustrators], ["Draws"])
+        self.assertEqual([n.family for n in record.narrators], ["Voiced"])
+        self.assertEqual(record.edition, "2nd revised")
+        csl = to_csl_json(record)
+        self.assertEqual(csl["translator"][0]["family"], "Miyaxè")
+        self.assertEqual(
+            csl["editor"][0]["literal"]
+            if csl["editor"][0].get("literal")
+            else csl["editor"][0]["family"],
+            "Editor",
+        )
+        self.assertEqual(csl["illustrator"][0]["family"], "Draws")
+        self.assertEqual(csl["narrator"][0]["family"], "Voiced")
+        self.assertEqual(csl["edition"], "2nd revised")
+        self.assertEqual(csl["citation-key"], record.key)
+
+    def test_absent_roles_stay_absent_keys(self):
+        csl = to_csl_json(self._record())
+        for absent in ("translator", "editor", "illustrator", "narrator", "edition"):
+            self.assertNotIn(absent, csl)
+
+    def test_sentinel_names_and_unmapped_roles_drop_with_losses(self):
+        record = self._record(
+            contributors=[
+                _contributor("Unknown", effective_role="trl"),
+                _contributor("Someone", effective_role="bkr"),
+                _contributor("   ", effective_role="edt"),
+            ]
+        )
+        self.assertEqual(record.translators, ())
+        self.assertEqual(record.editors, ())
+        losses = citation_losses(record)
+        self.assertTrue(any("sentinel" in line for line in losses))
+        self.assertTrue(any("no citation slot" in line for line in losses))
+        self.assertTrue(any("empty editor name" in line for line in losses))
+
+    def test_contributors_type_check(self):
+        with self.assertRaises(TypeError):
+            self._record(contributors=["Not A Contributor"])
+
+    def test_sentinel_edition_exports_as_missing(self):
+        record = self._record(edition="Unknown")
+        self.assertIsNone(record.edition)
+        self.assertTrue(
+            any(
+                "edition exports as missing" in line for line in citation_losses(record)
+            )
+        )
+        self.assertNotIn("edition", to_csl_json(record))
+
+    def test_bibtex_carries_roles_edition_and_month_macros(self):
+        text = to_bibtex(
+            self._record(
+                contributors=[
+                    _contributor("Translator, Tia", effective_role="trl"),
+                    _contributor("Editor, Ed", effective_role="edt"),
+                    _contributor("Draws, Dee", effective_role="ill"),
+                ],
+                edition="2nd",
+            )
+        )
+        self.assertIn("  editor = {Editor, Ed},", text)
+        self.assertIn("  translator = {Translator, Tia},", text)
+        self.assertIn("  edition = {2nd},", text)
+        # June renders as the standard unenclosed macro
+        self.assertIn("  month = jun,", text)
+        self.assertNotIn("month = {6}", text)
+        # illustrators ride the CSL-JSON projection only
+        self.assertNotIn("illustrator", text)
 
 
 if __name__ == "__main__":

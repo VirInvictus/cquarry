@@ -783,9 +783,15 @@ class TestLedgerVerification(unittest.TestCase):
             db_path = os.path.join(self.root, "metadata.db")
 
         stored = Path(self.root, "book.epub")
-        for event, data in (("e1", b"old"), ("e2", b"new")):
+        # Two DISTINCT active objects sharing one file: both are checked
+        # (in receipt order, so the mismatch names its own event) and
+        # the digest cache reads the file once per verification (#388).
+        for event, obj_id, data in (
+            ("e1", "fmt-EPUB-1", b"old"),
+            ("e2", "fmt-EPUB-2", b"new"),
+        ):
             obj = EventObject(
-                object_id="fmt-EPUB",
+                object_id=obj_id,
                 digest=hashlib.sha256(data).hexdigest(),
                 storage_ref=stored.name,
                 provenance="verified",
@@ -800,8 +806,120 @@ class TestLedgerVerification(unittest.TestCase):
                 [f.event_id for f in result.findings if f.code == "FIXITY-MISMATCH"],
                 [mismatch],
             )
+            self.assertEqual(result.fixity_objects_skipped, 0)
             reads = [c for c in opened.call_args_list if c.args[0] == str(stored)]
             self.assertEqual(len(reads), 1)
+
+    def test_fixity_checks_only_the_active_representation(self):
+        # #389: a format replacement chain (same object_id with a later
+        # verified receipt) and a superseded receipt are history; live
+        # fixity consults the active receipt alone instead of failing
+        # permanently on every library that ever replaced a format.
+        class _FakeDB:
+            db_path = os.path.join(self.root, "metadata.db")
+
+        stored = Path(self.root, "book.epub")
+        receipts = []
+        for event, data in (("e1", b"old"), ("e2", b"new")):
+            obj = EventObject(
+                object_id="fmt-EPUB",
+                digest=hashlib.sha256(data).hexdigest(),
+                storage_ref=stored.name,
+                provenance="verified",
+                size=len(data),
+            )
+            receipts.append(
+                _receipt(event_id=event, idempotency_key=event, objects=[obj])
+            )
+            self._append(receipts[-1])
+        stored.write_bytes(b"new")
+        result = self.store.verify(library_uuid=LIB, db=_FakeDB())
+        self.assertEqual(
+            [f.code for f in result.findings if f.code.startswith("FIXITY-")], []
+        )
+        self.assertEqual(result.fixity_objects_skipped, 1)
+        self.assertTrue(result.valid)
+        # A superseding correction moves the active representation to
+        # itself: the superseded event's objects are skipped too.
+        self._append(
+            supersedes(
+                receipts[1],
+                correction={"reason": "the replacement receipt, corrected"},
+                event_id="e3",
+                idempotency_key="e3",
+                objects=[
+                    EventObject(
+                        object_id="fmt-EPUB",
+                        digest=hashlib.sha256(b"repaired").hexdigest(),
+                        storage_ref=stored.name,
+                        provenance="verified",
+                        size=8,
+                    )
+                ],
+            )
+        )
+        stored.write_bytes(b"repaired")
+        result = self.store.verify(library_uuid=LIB, db=_FakeDB())
+        self.assertEqual(
+            [f.code for f in result.findings if f.code.startswith("FIXITY-")], []
+        )
+        self.assertEqual(result.fixity_objects_skipped, 2)
+        self.assertTrue(result.valid)
+
+    def test_stat_fixity_never_reads_payload_bytes(self):
+        # #393 Option A: stat mode verifies containment, presence, and
+        # the recorded byte size via lstat alone -- a size drift and a
+        # missing file are found, no payload byte is ever read, and the
+        # returned mode says so, so a structural pass is never mistaken
+        # for cryptographic fixity.
+        class _FakeDB:
+            db_path = os.path.join(self.root, "metadata.db")
+
+        stored = Path(self.root, "book.epub")
+        obj = EventObject(
+            object_id="fmt-EPUB",
+            digest=hashlib.sha256(b"payload").hexdigest(),
+            storage_ref=stored.name,
+            provenance="verified",
+            size=7,
+        )
+        self._append(_receipt(event_id="e1", idempotency_key="e1", objects=[obj]))
+        stored.write_bytes(b"drifted")  # 7 bytes: same size, different bytes
+        with patch("builtins.open", wraps=open) as opened:
+            result = self.store.verify(
+                library_uuid=LIB, db=_FakeDB(), fixity_mode="stat"
+            )
+        self.assertEqual(result.fixity_mode, "stat")
+        self.assertTrue(result.fixity_checked)
+        self.assertEqual(
+            [f.code for f in result.findings if f.code.startswith("FIXITY-")], []
+        )
+        reads = [c for c in opened.call_args_list if c.args[0] == str(stored)]
+        self.assertEqual(reads, [])
+        stored.write_bytes(b"drifted!")
+        result = self.store.verify(library_uuid=LIB, db=_FakeDB(), fixity_mode="stat")
+        self.assertEqual(
+            [f.code for f in result.findings if f.code.startswith("FIXITY-")],
+            ["FIXITY-SIZE-MISMATCH"],
+        )
+        self.assertFalse(result.valid)
+        # a missing file is still found in stat mode
+        stored.unlink()
+        result = self.store.verify(library_uuid=LIB, db=_FakeDB(), fixity_mode="stat")
+        self.assertEqual(
+            [f.code for f in result.findings if f.code.startswith("FIXITY-")],
+            ["FIXITY-MISSING"],
+        )
+        # full mode still hashes: the same-size drift IS a mismatch there
+        stored.write_bytes(b"drifted")
+        result = self.store.verify(library_uuid=LIB, db=_FakeDB())
+        self.assertEqual(
+            [f.code for f in result.findings if f.code.startswith("FIXITY-")],
+            ["FIXITY-MISMATCH"],
+        )
+        self.assertEqual(result.fixity_mode, "full")
+        with self.assertRaises(ValueError):
+            self.store.verify(library_uuid=LIB, db=_FakeDB(), fixity_mode="fast")
 
     def test_fixity_reports_missing_and_matching_bytes(self):
         from cquarry.preservation import EventObject

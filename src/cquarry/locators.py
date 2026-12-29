@@ -53,6 +53,7 @@ __all__ = [
     "href_key",
     "locators_from_snapshot",
     "make_locator",
+    "to_readium_locator",
     "utf16_units",
     "verify_locator",
 ]
@@ -136,16 +137,26 @@ class BoundedQuote:
 
     ``witness_digest`` is the SHA-256 of the text's UTF-8 encoding. It is
     the quote's identity: a later resolution matches only on this digest,
-    never on similarity.
+    never on similarity. ``before``/``after`` carry optional bounded
+    surrounding context (#392, Readium's TextLocator shape): they ride
+    serialization only when recorded, so a context-free locator's digest
+    stays byte-identical to its pre-#392 form.
     """
 
     text: str
     offset_convention: OffsetConvention
     witness_digest: str
+    before: str | None = None
+    after: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return the quote as JSON-compatible data."""
-        return asdict(self)
+        data = asdict(self)
+        if self.before is None:
+            del data["before"]
+        if self.after is None:
+            del data["after"]
+        return data
 
 
 def _witness(text: str) -> str:
@@ -194,14 +205,22 @@ class PassageLocator:
     extraction_version: str | None = None
     quote: BoundedQuote | None = None
 
+    def _digest_body(self) -> dict[str, Any]:
+        # The quote serializes through its own to_dict, so the optional
+        # context fields stay out of the body when absent (#392).
+        data = asdict(self)
+        if self.quote is not None:
+            data["quote"] = self.quote.to_dict()
+        return data
+
     def digest(self) -> str:
         """A deterministic SHA-256 over the locator's recorded facts."""
-        body = canonical_json(asdict(self))
+        body = canonical_json(self._digest_body())
         return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
     def to_dict(self) -> dict[str, Any]:
         """Return the locator as JSON-compatible data, with its digest."""
-        return {**asdict(self), "locator_digest": self.digest()}
+        return {**self._digest_body(), "locator_digest": self.digest()}
 
 
 @dataclass(frozen=True)
@@ -346,15 +365,17 @@ def make_locator(
     extraction_version: str | None = None,
     quote: BoundedQuote | None = None,
     max_quote_chars: int = _DEFAULT_QUOTE_CHARS,
+    max_context_chars: int = 200,
 ) -> PassageLocator:
     """Build a locator, refusing anything malformed or unbounded.
 
     The digest must be a SHA-256 hex string; the quote must fit in
     ``max_quote_chars``, use a stated offset convention, and its
-    ``witness_digest`` must match its text. Malformed input raises
-    ``ValueError`` (wrong types raise ``TypeError``): a locator never
-    exists half-made (#306: return a status, never a guess -- construction
-    is stricter still).
+    ``witness_digest`` must match its text; the quote's optional
+    ``before``/``after`` context (#392) must be UTF-8 strings within
+    ``max_context_chars``. Malformed input raises ``ValueError`` (wrong
+    types raise ``TypeError``): a locator never exists half-made (#306:
+    return a status, never a guess -- construction is stricter still).
     """
     if not isinstance(book_uuid, str):
         raise TypeError("book_uuid must be a string")
@@ -378,6 +399,10 @@ def make_locator(
         raise TypeError("max_quote_chars must be an integer")
     if max_quote_chars <= 0:
         raise ValueError("max_quote_chars must be a positive integer")
+    if isinstance(max_context_chars, bool) or type(max_context_chars) is not int:
+        raise TypeError("max_context_chars must be an integer")
+    if max_context_chars <= 0:
+        raise ValueError("max_context_chars must be a positive integer")
     anchor = _validated_anchor(anchor)
     if quote is not None:
         if not isinstance(quote, BoundedQuote):
@@ -404,6 +429,23 @@ def make_locator(
             )
         if quote.witness_digest != _witness(quote.text):
             raise ValueError("quote witness_digest does not match its text")
+        for side in ("before", "after"):
+            context = getattr(quote, side)
+            if context is None:
+                continue
+            if not isinstance(context, str):
+                raise TypeError(f"quote {side} must be a string or None")
+            try:
+                context.encode("utf-8")
+            except UnicodeEncodeError as error:
+                raise ValueError(
+                    f"quote {side} must be encodable UTF-8 (no lone surrogates)"
+                ) from error
+            if len(context) > max_context_chars:
+                raise ValueError(
+                    f"quote {side} is {len(context)} characters, more than "
+                    f"max_context_chars={max_context_chars}"
+                )
     return PassageLocator(
         book_uuid=book_uuid.strip(),
         format=fmt,
@@ -413,6 +455,60 @@ def make_locator(
         extraction_version=extraction_version,
         quote=quote,
     )
+
+
+def to_readium_locator(locator: PassageLocator) -> dict[str, Any]:
+    """A conservative Readium Locator-shaped projection (advisory only,
+    mirroring observations.to_web_annotation()).
+
+    Only semantics with proven meaning are mapped: an EPUB CFI rides
+    ``locations.fragments``; a text-offset anchor with a known spine
+    href uses it as the fragment and keeps its offset facts in a
+    ``cquarry`` extension; pages keep their printed number in the same
+    extension; the quote's text/before/after become Readium's
+    ``text`` object (#392, TextLocator). cquarry records passages, not
+    publication resources, so ``href`` names the book by URN and
+    ``type`` stays out rather than guessed; no conformance with the
+    Readium packaging models is claimed.
+    """
+    out: dict[str, Any] = {"href": f"urn:uuid:{locator.book_uuid}"}
+    locations: dict[str, Any] = {}
+    extension: dict[str, Any] = {
+        "format": locator.format,
+        "representation_digest": locator.representation_digest,
+    }
+    if locator.library_uuid is not None:
+        extension["library_uuid"] = locator.library_uuid
+    if locator.extraction_version is not None:
+        extension["extraction_version"] = locator.extraction_version
+    anchor = locator.anchor
+    if isinstance(anchor, EpubCfi):
+        locations["fragments"] = [anchor.cfi]
+    elif isinstance(anchor, EpubTextOffset):
+        if anchor.href:
+            locations["fragments"] = [anchor.href]
+        extension["text_anchor"] = {
+            "spine_index": anchor.spine_index,
+            "offset": anchor.offset,
+            "offset_convention": anchor.offset_convention,
+        }
+    else:
+        page = anchor.page
+        extension["page"] = page
+        printed = getattr(anchor, "printed_label", None)
+        if printed is not None:
+            extension["printed_label"] = printed
+    if locations:
+        out["locations"] = locations
+    if locator.quote is not None:
+        text: dict[str, Any] = {"highlight": locator.quote.text}
+        if locator.quote.before is not None:
+            text["before"] = locator.quote.before
+        if locator.quote.after is not None:
+            text["after"] = locator.quote.after
+        out["text"] = text
+    out["cquarry"] = extension
+    return out
 
 
 def anchor_identity(anchor: Anchor) -> str:

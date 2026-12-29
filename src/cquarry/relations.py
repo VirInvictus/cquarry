@@ -463,34 +463,76 @@ class RelationStore:
     def dossier(self, book_uuid: str) -> dict[str, Any]:
         """Everything the catalogue claims about one Calibre book UUID:
         its bindings, each bound entity's record, the typed edges within
-        one bounded hop, the candidates touching those entities, and
-        the byte aliases of the book's evidence digests when callers
-        recorded them. Absence from a dossier means the catalogue has
-        no claim -- it never means the books are unrelated."""
+        one bounded hop, and the candidates touching those entities.
+        Byte aliases are a whole-catalogue projection (aliases_for_digest
+        and graph()); a dossier does not carry them. Absence from a
+        dossier means the catalogue has no claim; it never means the
+        books are unrelated."""
         conn = self._require()
         bindings = self.bindings_for_book(book_uuid)
         entity_ids = sorted({b.entity_id for b in bindings})
-        entities = [self.entity(e) for e in entity_ids]
-        entities = [e for e in entities if e is not None]
-        relationships: list[RelationshipRecord] = []
-        seen: set[str] = set()
-        for entity_id in entity_ids:
-            for rel in self.relationships_for_entity(entity_id):
-                if rel.relationship_id not in seen:
-                    seen.add(rel.relationship_id)
-                    relationships.append(rel)
-        candidate_ids: set[str] = set()
-        candidates: list[CandidateRecord] = []
-        for entity_id in entity_ids:
-            rows = conn.execute(
-                "SELECT * FROM candidates WHERE subject_id = ? OR object_id = ?"
-                " ORDER BY created, candidate_id",
-                (entity_id, entity_id),
+        # One batched read per table (#415): the per-entity loops were
+        # 1 + 3*K queries. The ordering rules below reproduce them
+        # exactly -- entities by id, then edges and candidates walked
+        # per bound entity in (created, id) order with first-owner dedup.
+        if entity_ids:
+            ids_json = json.dumps(entity_ids)
+            bound = set(entity_ids)
+            entity_rows = conn.execute(
+                "SELECT * FROM entities WHERE entity_id IN"
+                " (SELECT value FROM json_each(?))",
+                (ids_json,),
             ).fetchall()
-            for row in rows:
-                if row["candidate_id"] not in candidate_ids:
-                    candidate_ids.add(row["candidate_id"])
-                    candidates.append(_row_candidate(row))
+            entities = sorted(
+                (_row_entity(r) for r in entity_rows),
+                key=lambda e: e.entity_id,
+            )
+            rels_by_entity: dict[str, list[RelationshipRecord]] = {}
+            rel_rows = conn.execute(
+                "SELECT * FROM relationships WHERE source_id IN"
+                " (SELECT value FROM json_each(?)) OR target_id IN"
+                " (SELECT value FROM json_each(?))",
+                (ids_json, ids_json),
+            ).fetchall()
+            for row in sorted(
+                rel_rows, key=lambda r: (r["created"], r["relationship_id"])
+            ):
+                rec = _row_relationship(row)
+                for owner in (row["source_id"], row["target_id"]):
+                    if owner in bound:
+                        rels_by_entity.setdefault(owner, []).append(rec)
+            relationships: list[RelationshipRecord] = []
+            seen: set[str] = set()
+            for entity_id in entity_ids:
+                for rec in rels_by_entity.get(entity_id, []):
+                    if rec.relationship_id not in seen:
+                        seen.add(rec.relationship_id)
+                        relationships.append(rec)
+            cands_by_entity: dict[str, list[CandidateRecord]] = {}
+            cand_rows = conn.execute(
+                "SELECT * FROM candidates WHERE subject_id IN"
+                " (SELECT value FROM json_each(?)) OR object_id IN"
+                " (SELECT value FROM json_each(?))",
+                (ids_json, ids_json),
+            ).fetchall()
+            for row in sorted(
+                cand_rows, key=lambda r: (r["created"], r["candidate_id"])
+            ):
+                rec = _row_candidate(row)
+                for owner in (row["subject_id"], row["object_id"]):
+                    if owner in bound:
+                        cands_by_entity.setdefault(owner, []).append(rec)
+            candidate_ids: set[str] = set()
+            candidates: list[CandidateRecord] = []
+            for entity_id in entity_ids:
+                for rec in cands_by_entity.get(entity_id, []):
+                    if rec.candidate_id not in candidate_ids:
+                        candidate_ids.add(rec.candidate_id)
+                        candidates.append(rec)
+        else:
+            entities = []
+            relationships = []
+            candidates = []
         return {
             "book_uuid": book_uuid,
             "bindings": bindings,

@@ -32,12 +32,13 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Any
 
 from cquarry.helpers import unpipe_author
+from cquarry.opf import OPFContributor
 
 __all__ = [
     "SENTINEL_VALUES",
@@ -86,6 +87,10 @@ class CitationRecord:
     series: str | None
     series_index: float | None
     edition: str | None
+    translators: tuple[CitationName, ...] = ()
+    editors: tuple[CitationName, ...] = ()
+    illustrators: tuple[CitationName, ...] = ()
+    narrators: tuple[CitationName, ...] = ()
     losses: tuple[str, ...] = field(default_factory=tuple)
 
 
@@ -119,12 +124,19 @@ def build_citation_record(
     row: Mapping[str, Any],
     *,
     edition_entity_id: str | None = None,
+    contributors: Sequence[OPFContributor] | None = None,
+    edition: str | None = None,
 ) -> CitationRecord:
     """Normalize one hydrated book row (a ``get_all_books()`` dict) into
     a citation record. The row's numeric id is read for nothing; the
     UUID (and the optional bound entity) are the identity. A single text
-    author counts as one name. Binary names and malformed key components
-    raise TypeError and ValueError respectively."""
+    author counts as one name. ``contributors`` carries the caller's
+    :class:`cquarry.opf.OPFContributor` evidence (#420): MARC relators
+    trl/edt/ill/nrt map to translators/editors/illustrators/narrators,
+    sentinel names drop with a loss entry, and unmapped roles stay
+    unrepresented. ``edition`` is the caller's edition text for this
+    representation. Binary names and malformed key components raise
+    TypeError and ValueError respectively."""
     uuid_value = str(row.get("uuid") or "").strip()
     if not uuid_value:
         raise ValueError(
@@ -204,6 +216,54 @@ def build_citation_record(
         else:
             series_index = index
 
+    edition_text: str | None = None
+    if edition is not None:
+        text = str(edition).strip()
+        if not text:
+            losses.append("an empty edition text was dropped")
+        elif _sentinel(text):
+            losses.append('the sentinel "Unknown" edition exports as missing')
+        else:
+            edition_text = text
+
+    # Role-typed contributors (#420): the caller's OPF evidence maps by
+    # MARC relator; every other role stays unrepresented rather than
+    # guessed into author.
+    roles: dict[str, list[CitationName]] = {
+        "translators": [],
+        "editors": [],
+        "illustrators": [],
+        "narrators": [],
+    }
+    role_losses = {
+        "trl": ("translators", "translator"),
+        "edt": ("editors", "editor"),
+        "ill": ("illustrators", "illustrator"),
+        "nrt": ("narrators", "narrator"),
+    }
+    if contributors is not None:
+        for contributor in contributors:
+            if not isinstance(contributor, OPFContributor):
+                raise TypeError(
+                    "contributors must hold OPFContributor records, got "
+                    f"{type(contributor).__name__}"
+                )
+            role = (contributor.effective_role or contributor.role or "").strip()
+            bucket = role_losses.get(role)
+            if bucket is None:
+                losses.append(
+                    f"contributor role {role!r} has no citation slot and was dropped"
+                )
+                continue
+            name = _name(str(contributor.name))
+            if not name.family:
+                losses.append(f"an empty {bucket[1]} name was dropped")
+                continue
+            if _sentinel(name.family):
+                losses.append(f'the sentinel "Unknown" {bucket[1]} exports as missing')
+                continue
+            roles[bucket[0]].append(name)
+
     return CitationRecord(
         key=key,
         book_uuid=uuid_value,
@@ -217,7 +277,11 @@ def build_citation_record(
         doi=doi,
         series=series_text,
         series_index=series_index,
-        edition=None,
+        edition=edition_text,
+        translators=tuple(roles["translators"]),
+        editors=tuple(roles["editors"]),
+        illustrators=tuple(roles["illustrators"]),
+        narrators=tuple(roles["narrators"]),
         losses=tuple(losses),
     )
 
@@ -241,6 +305,25 @@ def to_csl_json(record: CitationRecord) -> dict[str, Any]:
             else {"literal": name.family}
             for name in record.authors
         ]
+    for field_name, names in (
+        ("translator", record.translators),
+        ("editor", record.editors),
+        ("illustrator", record.illustrators),
+        ("narrator", record.narrators),
+    ):
+        if names:
+            out[field_name] = [
+                {
+                    "family": name.family,
+                    **({"given": name.given} if name.given else {}),
+                }
+                if not name.literal
+                else {"literal": name.family}
+                for name in names
+            ]
+    if record.edition:
+        out["edition"] = record.edition
+    out["citation-key"] = record.key
     if record.publisher:
         out["publisher"] = record.publisher
     if record.issued:
@@ -275,19 +358,47 @@ def _bibtex_name(name: CitationName) -> str:
     return f"{_bibtex_escape(name.family)}, {_bibtex_escape(name.given)}"
 
 
+_BIBTEX_MONTHS = (
+    "jan",
+    "feb",
+    "mar",
+    "apr",
+    "may",
+    "jun",
+    "jul",
+    "aug",
+    "sep",
+    "oct",
+    "nov",
+    "dec",
+)
+
+
 def to_bibtex(record: CitationRecord) -> str:
     """The BibTeX projection. The key is the record's stable key; the
-    entry is @book with the role-aware name lists."""
+    entry is @book with the role-aware name lists: editor and
+    translator carry the standard BibTeX fields, while illustrators and
+    narrators ride the CSL-JSON projection only (no standard @book
+    field exists). Months render as the standard unenclosed
+    three-letter macros so styles localize them (#420)."""
     lines = ["@book{" + record.key + ","]
     lines.append("  title = {" + _bibtex_escape(record.title) + "},")
     if record.authors:
         joined = " and ".join(_bibtex_name(name) for name in record.authors)
         lines.append("  author = {" + joined + "},")
+    if record.editors:
+        joined = " and ".join(_bibtex_name(name) for name in record.editors)
+        lines.append("  editor = {" + joined + "},")
+    if record.translators:
+        joined = " and ".join(_bibtex_name(name) for name in record.translators)
+        lines.append("  translator = {" + joined + "},")
     if record.publisher:
         lines.append("  publisher = {" + _bibtex_escape(record.publisher) + "},")
     if record.issued:
         lines.append(f"  year = {{{record.issued.year}}},")
-        lines.append(f"  month = {{{record.issued.month}}},")
+        lines.append(f"  month = {_BIBTEX_MONTHS[record.issued.month - 1]},")
+    if record.edition:
+        lines.append("  edition = {" + _bibtex_escape(record.edition) + "},")
     if record.language:
         lines.append("  language = {" + _bibtex_escape(record.language) + "},")
     if record.isbn:

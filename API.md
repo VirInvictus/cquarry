@@ -3,7 +3,7 @@
 The full per-method reference. The [README](README.md) keeps the hero, the
 quick-starts, and the search grammar; everything callable lives here.
 
-**Version:** 3.13.10
+**Version:** 3.14.0
 
 ## Public API
 
@@ -37,7 +37,7 @@ with CalibreDB("/path/to/metadata.db") as db:
 |--------|---------|-------------|
 | `get_all_books()` | `list[dict[str, Any]]` | Every book in the library, pre-hydrated with `id`, `title`, `authors`, `author_sorts`, `author_links` (parallel arrays), `tags`, `series`, `rating`, `publisher`, `languages`, `formats`, `title_sort`, `author_sort`, `timestamp`, `pubdate`, `last_modified`, `has_cover`, `series_index`, `size`, `pages`, `uuid`, `identifiers`, and `path`. `authors`, `tags`, `languages`, and `formats` are exposed natively as `list[str]` arrays. Results are cached after the first call. Since 2.10.1 (issue #143) the cached values are guarded against library-folder escape: a `books.path` that would resolve outside the library is blanked (`""`, upstream's 9.21 table-load shape) and a `data.format` row that is not a single safe path component is skipped, so poisoned metadata.db rows never reach integrity, export, or copy consumers. |
 | `schema_version()` | `int \| None` | Read SQLite's library schema version. Returns None if the library has no assigned version. |
-| `get_book(book_id, include_comments=False)` | `dict[str, Any] \| None` | Fetch one hydrated record (same shape as a `get_all_books()` row, including `size`, `uuid`, and `identifiers`) without scanning the library. Since 2.10.1 (issue #143) an unsafe `path` reads as `""`, the same guard as `get_all_books()`. `include_comments=True` adds the raw stored HTML under `comments` via the lazy single-book read (since 1.29.3 it never triggers the bulk comments load the search sweep uses). Since 3.13.1 (issue #386) one id gate covers both paths: `bool` ids raise `TypeError` (`True` aliased book 1), digit strings coerce like the cold path's INTEGER affinity always did (a warm cache used to answer None for the same string), and a non-numeric string finds no row on either path. |
+| `get_book(book_id, include_comments=False)` | `dict[str, Any] \| None` | Fetch one hydrated record (same shape as a `get_all_books()` row, including `size`, `uuid`, and `identifiers`) without scanning the library. Since 2.10.1 (issue #143) an unsafe `path` reads as `""`, the same guard as `get_all_books()`. `include_comments=True` adds the raw stored HTML under `comments` via the lazy single-book read (since 1.29.3 it never triggers the bulk comments load the search sweep uses). Since 3.13.1 (issue #386) one id gate covers both paths: `bool` ids raise `TypeError` (`True` aliased book 1), digit strings coerce like the cold path's INTEGER affinity always did (a warm cache used to answer None for the same string), and a non-numeric string finds no row on either path. Since 3.8.0 (issue #365) a warm cache answers with zero SQLite queries and a two-level defensive copy (mutating a returned row's lists or dict payloads cannot reach the cache); the cold single-book path is unchanged. |
 | `get_book_by_uuid(uuid)` | `dict[str, Any] \| None` | One hydrated book by its per-book uuid (since 1.24.0, the Calibre-Companion endpoint shape; upstream `lookup_by_uuid`): case-insensitive match, `None` on miss. Since 1.30.0 (issue #36) the lookup rides a lazy `{uuid.lower(): id}` map off the cached rows (Calibre's schema has no uuid index; the old per-call SQL scanned `books`). |
 | `get_all_formats()` | `dict[int, list[str]]` | Copy of the cached per-book format map. Format codes are uppercase, and changing the returned map or lists leaves the cache intact. |
 | `get_entity_book_ids(kind, name)` | `set[int]` | The id-set half of `get_entities` (since 1.24.0): books carrying one entity value, case-insensitive. Tags follow the engine's anchored rule (`Foo` includes `Foo.*`); kinds are authors/series/publishers/tags/languages (ratings have no name; a rating slice is `search("rating:...")`). Unknown names are an empty set. Author names resolve in either storage spelling since 1.29.3 (issue #23): the display comma form and Calibre's piped create shape both answer, while the hydrated rows stay raw. |
@@ -273,7 +273,7 @@ Utility functions used across the ecosystem. All are importable from `cquarry.he
 | `find_db(explicit=None)` | `str` | Locate `metadata.db` in order from the explicit argument, saved config (`~/.config/cquarry/config.json`), default paths (`./metadata.db`, `~/Calibre Library/metadata.db`, `~/calibre/metadata.db`), or an interactive TTY prompt. Raises `FileNotFoundError` if nothing is found. An explicit argument applies only to the current invocation. Default and prompted paths are saved when possible. Since 1.33.1, a save that raises `OSError` produces a note on stderr and discovery still returns the resolved path. |
 | `construct_book_path(title, authors, book_id)` | `str` | Return the relative directory the writer uses for a new book, including author display normalization and filename sanitization. |
 | `title_sort(title, order=None, lang=None, *, articles=None)` | `str` | Generate Calibre's title sort key by moving leading articles to the end (language-aware since 1.32.0, issue #35, using `PER_LANGUAGE_TITLE_SORT_ARTICLES` or an explicit `per_language_title_sort_articles` mapping; `order="strictly_alphabetic"` skips article movement). Quote-opening titles keep both quotes or the lone quote in place (spec section 5 item 24 records the deliberate corner where upstream's own output is malformed). Companion exports: `PER_LANGUAGE_TITLE_SORT_ARTICLES`, `get_title_sort_pat(lang=None, articles=None)`. |
-| `db_uri_ro(path)` | `str` | Build a percent-encoded read-only SQLite `file:` URI. Handles paths containing `?` or `#` that would otherwise be parsed as URI syntax. |
+| `db_uri_ro(path, *, immutable=False)` | `str` | Build a percent-encoded read-only SQLite `file:` URI. Handles paths containing `?` or `#` that would otherwise be parsed as URI syntax; `immutable=True` adds SQLite's `immutable=1` (a never-written snapshot read). |
 
 #### Rating and display
 
@@ -549,11 +549,7 @@ for result in report.results:
     print(result.check, len(result.findings))
 ```
 
-### Preservation verification (`PreservationStore.verify()`, #364 Option A)
-
-- **`verify(*, library_uuid, db=None)`**: one structured pass over the ledger returning a frozen `LedgerVerification` (`path`, `library_uuid`, `valid`, `receipt_count`, `chain_digest`, `findings`, `fixity_checked`, `.to_dict()`). Every defect is collected, never first-error: `LEDGER-TORN` (undecodable/unparsable/non-object lines), `LEDGER-SCHEMA` (a `_validated_payload` rejection, detail = the reason), `LEDGER-DUPLICATE-EVENT`, `LEDGER-IDEMPOTENCY-REUSE`, `LEDGER-MISSING-PREDECESSOR`, `LEDGER-FORWARD-REF` (a predecessor or superseded_by naming a later line), `LEDGER-PREDECESSOR-CYCLE` (reported once per cycle, across every predecessor edge), `LEDGER-SUPERSEDE-SELF`, `LEDGER-SUPERSEDE-DANGLING`, `LEDGER-SUPERSEDE-DUPLICATE` (a second receipt superseding the same target), `FIXITY-UNSAFE-REF` (lexically unsafe OR escaping the library through a link), `FIXITY-MISSING`, `FIXITY-MISMATCH`, `FIXITY-UNREADABLE` (permission or I/O failure reported instead of raised). `LEDGER-FOREIGN` is informational (another library sharing the file) and never breaks validity; a line with no library uuid falls through to the schema check, which owns that rejection. Each finding is a frozen `LedgerFinding(code, line, event_id, detail)` with `.to_dict()`. With `db` given, every verified-provenance object's current bytes hash against the receipt digest through the library root via link-refusing containment (read-only; nothing in the ledger or database is touched) and `fixity_checked` records that the check ran. `valid` means no defect-class findings. Findings branch on codes, never prose.
-
-## Curation evidence (from `cquarry.curation`)
+### Curation evidence (from `cquarry.curation`)
 
 Read-only evidence for curating a batch. Records cite the books they came from,
 and nothing here chooses a tag, an edition, or a value.
@@ -718,6 +714,8 @@ Resolution is injected: cquarry never parses book markup.
 | Member | Returns | Description |
 |--------|---------|-------------|
 | `make_locator(*, book_uuid, format, representation_digest, anchor, library_uuid=None, extraction_version=None, quote=None, max_quote_chars=1000)` | `PassageLocator` | Total construction: malformed digests, unparseable CFIs, oversize quotes, unstated quote conventions, non-finite coordinates, and witness mismatches raise (`TypeError` for wrong types, `ValueError` otherwise). |
+| `Representation(book_id, format, digest, path)` | frozen type | The exact representation a locator pins: the book's numeric id, the format code, the file's SHA-256, and its path. |
+| `AnchorResolver` | protocol | The caller-injected resolver `verify_locator()` calls for each anchor: `resolver(anchor, representation, locator)` returns a `ResolverAnswer(outcome, passages, detail)` with `"resolved"`/`"unresolved"`/`"ambiguous"`/`"unsupported"`. |
 | `verify_locator(db, locator, resolvers=None, *, check_text_index=True)` | `LocatorVerification` | Reads the file once: SHA-256 must match (`"stale"` otherwise), the extraction index's freshness is checked, then a registered resolver must resolve uniquely and the quote witness must match. Since 3.13.1 (issue #385) a format queued in `dirtied_formats` before its first extraction reports `text_index="dirty"` (not `"absent"`, matched case-insensitively). |
 | `locators_from_snapshot(db, snapshot, *, extraction_version=None, max_quote_chars=1000)` | `tuple[PassageLocator, ...]` | One locator per live payload anchor whose CFI parses as EPUB CFI; requires payloads and a verified format digest. Since 3.13.1 (issue #385) lone surrogates in stored `highlighted_text` raise `ValueError` instead of a raw `UnicodeEncodeError`. |
 | `utf16_units(text, index)` / `codepoint_index(text, units)` | `int` | Offset-convention conversions between code points and UTF-16 units; a mid-surrogate offset raises `ValueError`. |
@@ -731,7 +729,7 @@ Resolution is injected: cquarry never parses book markup.
 | `BoundedQuote` | `text`, `offset_convention` (`"code_points"` or `"utf16_units"`), `witness_digest` (SHA-256 of the text) |
 | `ResolverAnswer` | `outcome` (`"resolved"`/`"unresolved"`/`"ambiguous"`/`"unsupported"`), `passages`, `detail` |
 | `ResolvedPassage` | `text`, `offset_convention`, `offset=None` |
-| `LocatorVerification` | `locator`, `status` (`"verified"`/`"stale"`/`"ambiguous"`/`"unresolved"`/`"unsupported"`/`"unknown"`), `reason`, `representation_state`, `text_index` (`"aligned"`/`"stale"`/`"absent"`/`"unreadable"`/`"not_checked"`), `resolved`; `to_dict()` |
+| `LocatorVerification` | `locator`, `status` (`"verified"`/`"stale"`/`"ambiguous"`/`"unresolved"`/`"unsupported"`/`"unknown"`), `reason`, `representation_state`, `text_index` (`"aligned"`/`"stale"`/`"absent"`/`"dirty"`/`"failed"`/`"unreadable"`/`"not_checked"`), `resolved`; `to_dict()` |
 
 Printed page labels are recorded, never inferred. `resolvers` is one callable for
 every anchor kind or a mapping by anchor type; without a resolver the status is
@@ -755,7 +753,7 @@ annotation reads.
 | `ObservationIdentity` | `book_uuid`, `format`, `representation_digest`, `user_type`, `user`, `native_id`, `row_id` (local alias, never identity); `key`, `to_dict()` |
 | `CapturedExcerpt` | `text`, `witness_digest` (SHA-256 of the exact text), `start_cfi`, `end_cfi`; `to_dict()` |
 | `ObservationDiff` | `added`, `removed`, `removed_partial`, `changed`, `digest_changed` (each entry carries its identity key); `to_dict()` |
-| `ObservationChange` | `key`, `kinds` (subset of `note`/`style`/`locator`/`tombstone`/`created`/`excerpt`), `before`, `after` |
+| `ObservationChange` | `key`, `kinds` (subset of `note`/`style`/`locator`/`tombstone`/`created`/`excerpt`/`capture_scope`), `before`, `after` |
 
 ### Safe evidence projection (from `cquarry.safe_export`, since 3.2.0)
 
@@ -772,7 +770,7 @@ The separate, explicitly safe profile; the Calibre-parity exports stay verbatim.
 | `SafeNoteExport` | `html`, `inline_bytes` (emitted data-URI characters, charged per reference since 3.6.0), `coverage`; `to_dict()` |
 | `NoteCoverage` | `kind` (`"active_content_dropped"`, `"remote_resource_dropped"`, `"attachment_oversize"`, `"attachment_missing"`, `"attachment_malformed"`, `"attachment_unreadable"`, `"attachment_not_image"`, `"total_budget_exceeded"`, `"unknown_tag_flattened"`, `"attribute_dropped"`, `"markup_dropped"`), `detail`; `to_dict()` |
 
-### Write recovery (from `cquarry._write_recovery`, surfaced on `WritableCalibreDB`, since 3.3.0; every deferred write since 3.5.0)
+### Write recovery (from `cquarry.write` and `cquarry.recovery`, since 3.3.0; every deferred write since 3.5.0)
 
 | Member | Returns | Description |
 |--------|---------|-------------|
@@ -784,7 +782,7 @@ The separate, explicitly safe profile; the Calibre-parity exports stay verbatim.
 | --- | --- |
 | `RecoveryReport` | `tx_id`, `library_uuid`, `created`, `ops`, `verdict` (`"converged_before"`/`"converged_after"`/`"held"`/`"recovered"`), `reasons`, `foreign`; `to_dict()` |
 | `RecoveryOp` | `kind` (`"format_swap"`, `"path_repair"`, `"opf_write"`, `"format_create"`, `"book_stage"`, or the queue kinds `"relayout"`, `"cover_write"`, `"cover_remove"`, `"format_remove"`, `"format_sweep"`, `"format_restore"`, `"trash_cleanup"`, `"book_restore"`, `"original_save"`, `"original_restore"`, `"book_removal"`), `book_id`, per-kind path/digest/witness fields (swaps carry `old_size`, `original_rel`, and `stage_dir_rel` since 3.6.0), `stage`; `to_dict()` |
-| `RecoveryPendingError` | Raised when a write names a book an unresolved journal covers (a writer's own mid-batch staging records never block its own verbs), or any journal is unreadable |
+| `RecoveryPendingError` | Raised when a write names a book an unresolved journal covers (a writer's own mid-batch staging records never block its own verbs), or any journal is unreadable. Since 3.13.2 the guard also covers `refresh_format_sizes()`, the trash verbs, the data-file verbs, and `restore_database()`'s real `scan_journals()` gate; `acknowledge_held()` refuses a symlinked journal path, journal ids carry a monotonic creation sequence, and a rename-only `update_path()` journals its renames like any other repair |
 
 ### Interrupted-transaction inspection (from `cquarry.recovery`, since 3.3.0)
 
@@ -799,10 +797,73 @@ The separate, explicitly safe profile; the Calibre-parity exports stay verbatim.
 | `make_receipt(**fields)` | `EventReceipt` | Total construction: unknown actions/outcomes/algorithms, bad digests, escaping or credential-shaped fields (at any depth, since 3.6.0), non-ISO timestamps, malformed invariants, non-receipt object entries, and unserializable payloads raise; an idempotency key and event id are minted when absent. |
 | `supersedes(original, *, correction, **overrides)` | `EventReceipt` | A correction receipt naming the event it supersedes; identity and action inherit, overrides win. History is append-only. |
 | `PreservationStore(path)` | store | The append-only JSONL ledger at the caller-configured path. `append()` refuses duplicates, missing predecessors, foreign events, self- or dangling-superseding receipts, and unknown schema versions; `read()` reports torn lines (torn UTF-8, NaN constants, and unhashable ids included since 3.6.0), foreign lines, and duplicates as coverage; `chain_digest()` gives tamper evidence; `export_events()`/`import_events()` move canonical JSONL without executing anything, and `import_events()` checks predecessor and supersede order before the first append, so a refusal anywhere leaves the ledger untouched (3.6.0). |
+| `verify(*, library_uuid, db=None, fixity_mode="full")` | `LedgerVerification` | One structured pass over the ledger returning a frozen `LedgerVerification` (`path`, `library_uuid`, `valid`, `receipt_count`, `chain_digest`, `findings`, `fixity_checked`, `fixity_mode`, `fixity_objects_skipped`, `.to_dict()`). Every defect is collected, never first-error: `LEDGER-TORN`, `LEDGER-SCHEMA`, `LEDGER-DUPLICATE-EVENT`, `LEDGER-IDEMPOTENCY-REUSE`, `LEDGER-MISSING-PREDECESSOR`, `LEDGER-FORWARD-REF`, `LEDGER-PREDECESSOR-CYCLE` (once per cycle, across every predecessor edge), `LEDGER-SUPERSEDE-SELF`, `LEDGER-SUPERSEDE-DANGLING`, `LEDGER-SUPERSEDE-DUPLICATE`, `FIXITY-UNSAFE-REF` (lexically unsafe OR escaping the library through a link), `FIXITY-MISSING`, `FIXITY-MISMATCH`, `FIXITY-SIZE-MISMATCH` (stat mode), `FIXITY-UNREADABLE`. `LEDGER-FOREIGN` is informational and never breaks validity. Each finding is a frozen `LedgerFinding(code, line, event_id, detail)`. With `db` given, each ACTIVE object's bytes are checked through link-refusing containment (read-only; the ledger and database untouched): since 3.14.0 only the latest non-superseded verified receipt per object is consulted, so a replaced format or superseded correction no longer fails fixity against history, and the skipped count rides `fixity_objects_skipped`; `fixity_mode="stat"` (issue #393) verifies containment, presence, and recorded byte size via lstat alone with no payload byte read, recorded on `fixity_mode` so a structural pass is never mistaken for cryptographic fixity. `valid` means no defect-class findings; findings branch on codes, never prose. |
 | `check_plan(receipt, plan_digest)` | `str` or None | None when the receipt carries this plan's approval; otherwise the stale-plan or missing-approval reason. |
 | `synthetic_vectors()` | `list[dict]` | The six-receipt acceptance chain (import, stamp, repair, replace, rejected repair, restoration) with pinned digests for consumer schema-drift detection. |
 | `to_premis_summary(payload)` | `dict` | A PREMIS-aligned structural view; advisory, no conformance claim. |
+
+| Type | Attributes |
+| --- | --- |
+| `EventReceipt` | `schema_version`, `event_id`, `idempotency_key`, `library_uuid`, `record_uuid`, `action`, `outcome`, `completed`, `tool`, `invariants`, `claims`, `facts`, `predecessors`, `superseded_by`, `objects`, `note`; `to_payload()`; `digest()` |
+| `EventObject` | `object_id`, `digest`, `algorithm`, `storage_ref`, `provenance`, `size`, `characteristics` |
+| `LedgerCoverage` | `path`, `lines`, `torn_lines`, `foreign_lines`, `duplicate_events`, `receipts`; `to_dict()` |
+| `ACTIONS` / `OUTCOMES` / `OBJECT_ALGORITHMS` / `SCHEMA_VERSION` | The receipt vocabulary constants |
 | `receipt_digest(payload)` | `str` | SHA-256 over the canonical serialization; tamper evidence only. |
+
+### The relationship catalogue (from `cquarry.relations` and `cquarry.writerelations`, since 3.10.0)
+
+The opt-in bibliographic relationship catalogue in `.calrelations/relations.db`.
+Read-only code never imports the writer; the writer never touches
+`metadata.db`. A missing or foreign-schema sidecar is recorded coverage
+(`available is False`), never an empty answer, and every read that needs the
+store raises a `ValueError` that says so. Since 3.13.9 (issue #409) a corrupt
+or foreign sidecar is recorded coverage too, catalogue URIs survive `#`/`%`/`?`
+library paths, `initialize()` refuses symlinked catalogue paths, and nested
+`batch()` calls isolate through savepoints: a failed inner body rolls back its
+own writes and the outer batch commits what it wrote after catching the
+failure.
+
+| Member | Returns | Description |
+|--------|---------|-------------|
+| `sidecar_path(library_path)` | `Path` | The catalogue file under the library's `.calrelations/` directory. |
+| `schema_sql()` | `str` | The v1 schema DDL. |
+| `RelationStore(library_path)` | store | The read surface: `entity()`, `entities(level=None)`, `relationships_for_entity()`, `candidates(status=None)`, `aliases_for_digest()`, `bindings_for_book()`, `dossier(book_uuid)` (one batched read per table since 3.14.0), `graph(*, max_nodes=500)` (bounded projection with a truncation flag covering every section; negative or boolean `max_nodes` raises), and `evidence_digest()` (claim content only: `created`/`decided` stripped and the rows re-ordered by claim identity, so identical claim sets digest identically regardless of creation order, #410). |
+| `WritableRelationStore(library_path)` | writer | `initialize(*, exist_ok=False)` creates the v1 sidecar (refusing a foreign file; links refused outright). Every mutation runs inside `with store.batch() as writer:`; the gate refuses missing or foreign-schema catalogues before the body runs, commits on a clean exit, and rolls back on any exception. Vocabulary is enforced with strict `ValueError`s. |
+| writer verbs | ids | `mint_entity(level, *, evidence, provenance, effective_date=None)` (minted UUID4 ids only), `bind(book_uuid, entity_id, *, evidence, provenance)`, `relate(kind, source_id, target_id, *, evidence, provenance, uncertain=False, effective_date=None)`, `propose_candidate(kind, subject_id, object_id, *, evidence, provenance)`, `decide_candidate(candidate_id, decision, *, provenance, note=None, evidence=None)` (a decided candidate never flips), `record_byte_alias(digest_a, digest_b, *, provenance)`. |
+| `LEVELS` / `RELATIONSHIPS` / `CANDIDATE_STATUSES` / `SCHEMA_VERSION` / `SIDECAR_DIR` / `SIDECAR_NAME` | constants | The vocabularies and layout facts. |
+| record dataclasses | frozen | `EntityRecord`, `BindingRecord`, `RelationshipRecord`, `CandidateRecord`, `ByteAliasRecord`, each with `.to_dict()`. |
+
+### Edition-bound citations (from `cquarry.citations`, since 3.11.0)
+
+| Member | Returns | Description |
+|--------|---------|-------------|
+| `build_citation_record(row, *, edition_entity_id=None, contributors=None, edition=None)` | `CitationRecord` | Normalize one hydrated book row into a citation record keyed `cit-<uuid8>-<entity8>` (or `-unbound`). `contributors` carries the caller's `cquarry.opf.OPFContributor` evidence (since 3.14.0, issue #420): MARC relators trl/edt/ill/nrt map to translators/editors/illustrators/narrators, sentinel names drop with a loss entry, and unmapped roles stay unrepresented rather than guessed into author. `edition` is the caller's edition text; a sentinel exports as missing. Binary names and malformed key components raise `TypeError` and `ValueError`. |
+| `to_csl_json(record)` | `dict` | CSL-JSON with absent facts as ABSENT KEYS; role arrays, `edition`, and `citation-key` ride only when populated (the key always exists). |
+| `to_bibtex(record)` | `str` | The conservative BibTeX projection: `editor`/`translator` carry the standard fields (illustrators and narrators ride the CSL-JSON projection only), `edition` when present, and months render as the standard unenclosed three-letter macros (`month = jun`, #420). |
+| `citation_losses(record)` | `tuple[str, ...]` | The explicit missing/uncertain list accumulated at build time. |
+| `records_for_books(rows, *, entity_for_uuid=None)` | `list[CitationRecord]` | One record per row, with the #388 manifestation entity ids supplied as a uuid -> entity-id mapping. |
+| `CitationName` / `CitationRecord` / `SENTINEL_VALUES` | types | `CitationName(family, given, literal)`; `CitationRecord` carries the authors plus the four typed role tuples and `edition`; `SENTINEL_VALUES` names the suppressed placeholder strings. |
+
+### The version repository (from `cquarry.versionrepo`, since 3.12.0)
+
+The opt-in, separately rooted store for retained representations. The root is
+refused inside a Calibre library at any depth (symlinks resolved before the
+ancestor walk, #407); objects are content-addressed by their own SHA-256,
+deduplicated only within one root, and only after the stored bytes are
+re-read and verified. A manifest's word is never proof: every `storage_ref`
+resolves through link-refusing containment (#407), and since 3.14.0 (#419)
+each manifest carries an OCFL-style `<id>.json.sha256` digest sidecar written
+as the final atomic step of `acquire()` and `set_role()`; `verify()` reports
+`MANIFEST-DIGEST-MISMATCH` as a defect and a missing sidecar as informational
+on repositories that predate it.
+
+| Member | Returns | Description |
+|--------|---------|-------------|
+| `initialize_repository(root)` | `Path` | Create the root, refusing a non-directory, a non-empty directory, and any directory inside a Calibre library. |
+| `VersionRepo(root)` | repo | `acquire(*, book_uuid, fmt, source_path, role, provenance="verified", ...)` (single-pass: the source streams into staging while it is hashed, #415; the format token, book UUID, and receipt digests are validated, #407/#408), `set_role(version_id, role, *, note="")` (terminal `master`/`rejected`; malformed manifests raise), `manifest(version_id)`, `history(book_uuid)` (newest first, `version_id` ascending on ties, #408), `verify(*, book_uuid=None)` (every active object byte-checked; book-scoped runs never flag other books' objects as prune candidates, #407), `diff(a, b)`, `retention_plan(*, book_uuid=None)` (DRY RUN ONLY, per-object sharing, #408), `restore_plan(version_id, target_dir)`, `restore(version_id, target_dir)` (digest-verified new files; a mid-copy failure leaves nothing behind, #407/#408). |
+| `manifest_digest(manifest)` | `str` | SHA-256 over the canonical form minus `created`. |
+| `VersionRepoError` | error | Every refusal carries its reason. |
+| `ROLES` / `PROVENANCES` / `VERSIONS_SCHEMA_VERSION` / `REPOSITORY_SCHEMA_VERSION` | constants | The vocabularies. |
 
 ### Analytics (from `cquarry.analytics`)
 
@@ -860,7 +921,8 @@ dry-run default, exit codes, gate wiring) exactly as it does for
 | `NotesWriter.dry_run(plan)` | `list[dict]` | Preview rows (`kind`, `target`, `effect`). Nothing is written or dispatched. |
 | `NotesWriter.apply(plan)` | `ApplyResult` | Snapshot `.calnotes/` in a unique backup directory, dispatch the runner, and verify by fresh read-back. An empty plan is a no-op. A missing executable discovered before dispatch raises `CalibreUnavailable` before taking a snapshot. Startup errors, timeouts, invalid UTF-8, and nonzero runner exits after snapshotting trigger restoration and raise `CalibreUnavailable` or `NotesDispatchError`. For resource GC, invalid hashes or unsafe resource paths raise `NotesPlanError` before dispatch. A verification mismatch raises `NotesVerifyError` and retains the snapshot for manual recovery. |
 | `NotesWriter.restore(snapshot_dir)` | `None` | Replace the live `.calnotes/` with a snapshot. Snapshot and restore refuse symlinks and junctions in the notes trees. Restore validates a staged copy containing `notes.db` before moving the live tree aside. If installation fails and the previous sidecar cannot be put back, `NotesSnapshotError` reports its recovery path. |
-| `NotesWritePlan` | `dataclass` | Ordered ops (`RenameColname`, `SetNote`, `RepointNote`, `GcResources`) plus `drifted_colnames` / `orphaned_notes` reports. |
+| `NotesWritePlan` | `dataclass` | Ordered ops plus `drifted_colnames` / `orphaned_notes` reports. The ops: `RenameColname(old, new)`, `SetNote(colname, item, doc)`, `RepointNote(colname, from_item, to_item)`, `GcResources(unreferenced)` (a tuple of resource hashes). |
+| `opf.DC` | `str` | The Dublin Core element namespace (`http://purl.org/dc/elements/1.1/`) the OPF render and contributor parse share. |
 | `ApplyResult` | `dataclass` | `snapshot_dir` (the retained backup) and the runner's per-op `results`. |
 | `NotesWriteError` | `Exception` | Base class of the tier's typed errors; `NotesPlanError` (itself a `ValueError`), `CalibreUnavailable`, `NotesDispatchError`, `NotesSnapshotError`, and `NotesVerifyError` all derive from it, so one except clause can catch every notes-write failure. |
 
@@ -1105,7 +1167,7 @@ cquarry implements a three-stage pipeline (lexer, recursive-descent parser, cand
 | `last_modified` | | date | |
 | `identifiers` | `identifier`, `ids` | identifiers | Keypair search; see below |
 | `isbn` | | identifiers | Shorthand for `identifiers:=isbn:<value>` |
-| `cover` | | bool | |
+| `cover` | | bool | Boolean-location words do NOT apply: only `true`/`false` (and numeric spells) are accepted, like the numeric presence rule. |
 | `id` | | int | |
 | `uuid` | | text | |
 | `#<label>` | | *(per column)* | Custom columns by label |

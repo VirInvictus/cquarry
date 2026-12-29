@@ -98,7 +98,7 @@ for release history.
     caller's contract violation) makes the next `_begin` reopen the transaction, so a
     savepoint release cannot auto-commit the pass.
   - Deferred filesystem work (1.29.5, issue #16) lives on ONE causal-ordered FIFO queue
-    `_pending_post_commit` (entries `("removal", ...)` / `("relayout", op)` / `("fs_op",
+    `_pending_post_commit` (entries `("removal", ...)` / `("relayout", op)` / `("cover", ...)` / `("book_fs_op", ...)` / `("fs_op",
     callable)`) flushed in list order after the outermost commit; causal order is the contract
     (a cover queued before a same-batch rename must ride the rename's move, a rename followed
     by `remove_book` must trash the renamed directory). Since 1.29.7 (issues #24, #28) the
@@ -602,7 +602,7 @@ for release history.
   inherits the candidate's merged evidence.
 - `evidence_digest()` strips `created`/`decided` before hashing: it
   digests CLAIM content, not wall clock. Independently built stores
-  mint different UUIDs and digest differently BY DESIGN -- the digest's
+  mint different UUIDs and digest differently BY DESIGN; the digest's
   promise is stability for one store across opens and sensitivity to
   claim changes, not cross-store equality. Since v3.13.9 (#410) the
   stripped rows are re-ordered by claim identity before hashing, so
@@ -618,3 +618,56 @@ for release history.
   coverage (`available is False`), never a crash, on both the read
   store and the write gate (#409); a symlinked catalogue path is
   refused outright on `initialize()`.
+
+
+## Edition-bound citations (v3.11.0)
+
+- Keys bind to identity, never numeric ids: `cit-<uuid8>-<entity8>` over the
+  book UUID and the #388 manifestation entity. An unbound record is `unbound`,
+  not a different key shape.
+- CSL-JSON carries absent facts as ABSENT keys; a null a consumer can mistake
+  for an empty value never appears. Sentinel names (the "Unknown" family) drop
+  with a loss entry, and `citation_losses()` is the explicit remainder.
+- The BibTeX projection is conservative: only fields with standard @book
+  meaning render (editor/translator since 3.14.0's #420; illustrators and
+  narrators ride the CSL-JSON projection only), and months render as the
+  standard unenclosed macros. Since 3.14.0 the caller's OPF contributor
+  evidence maps by MARC relator; unmapped roles stay unrepresented rather
+  than guessed into author.
+
+## The version repository (v3.12.0)
+
+- The root is caller-configured and refused inside a Calibre library at any
+  depth; symlinks resolve before the ancestor walk (#407). Nothing here
+  touches metadata.db, a book file, or a library directory.
+- A manifest's word is never proof: objects are verified after the stored
+  bytes are re-read, every storage_ref resolves through link-refusing
+  containment, and since 3.14.0 (#419) each manifest carries an OCFL-style
+  digest sidecar written as the final atomic step; a mismatch is a defect and
+  a missing sidecar is informational on v1 repositories.
+- Retention is a DRY RUN ONLY; restore writes digest-verified NEW files into
+  an empty target and rolls back cleanly on a mid-copy failure (#407/#408).
+- Since 3.14.0 (#415) `acquire()` streams the source once into a private
+  staging file while hashing: the recorded digest is taken over the bytes
+  actually staged, so the manifest's claim and the stored object cannot
+  disagree.
+
+
+## Shared internals and the preservation contract (v3.8.0-v3.9.0)
+
+- `cquarry._internal.canonical_json()` is the package's only canonical
+  serializer: sorted keys, tight separators, no NaN/Infinity. The
+  catalogue's v1 snapshot digest predates it and speaks the ASCII-escaped
+  form, which rides the explicit `ensure_ascii=True` parameter; every
+  digest added since speaks the UTF-8 form.
+- `PreservationStore.import_events()` validates the whole staged batch
+  (schema, identity, duplicates against one initial read, predecessor and
+  supersede order) before the first append, and writes it in one buffered
+  append with one fsync: a refusal anywhere leaves the ledger untouched,
+  and a completed import is one durable line group.
+- `PreservationStore.verify()` classifies in one pass, never first-error,
+  and its live fixity consults only the ACTIVE representation of each
+  object (#389): the ledger is append-only, so a replaced format or a
+  superseded correction leaves historical receipts whose digests the disk
+  can no longer carry. The stat tier (#393) never reads payload bytes and
+  records its level on the result.

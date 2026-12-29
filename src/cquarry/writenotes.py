@@ -1034,14 +1034,19 @@ class NotesWriter:
         if isinstance(op, GcResources):
             # Calibre deletes the resource FILE when a note is rewritten
             # without it; the GC's own job is the orphaned TABLE rows.
-            still_rows = [
-                h
-                for h in op.unreferenced
-                if conn.execute(
-                    "SELECT 1 FROM resources WHERE hash = ?", (h,)
-                ).fetchone()
-                is not None
-            ]
+            # One batched query (#415): a large GC used to run one
+            # SELECT per hash.
+            known_rows: set[str] = set()
+            if op.unreferenced:
+                known_rows = {
+                    row[0]
+                    for row in conn.execute(
+                        "SELECT hash FROM resources WHERE hash IN"
+                        " (SELECT value FROM json_each(?))",
+                        (json.dumps(list(op.unreferenced)),),
+                    ).fetchall()
+                }
+            still_rows = [h for h in op.unreferenced if h in known_rows]
             try:
                 still_files = [
                     h
