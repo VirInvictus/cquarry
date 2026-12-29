@@ -13,6 +13,7 @@ import shutil
 import sqlite3
 import tempfile
 import unittest
+from datetime import UTC, datetime
 
 from cquarry.db import CalibreDB
 from cquarry.write import (
@@ -117,6 +118,63 @@ class TestTypedPreferences(unittest.TestCase):
             self.assertFalse(
                 wdb.set_preference("virtual_libraries", {"Wing": "tags:Wing"})
             )
+
+    def test_preference_readers_decode_calibre_values(self):
+        from cquarry._write_prefs import _WriteValidationProvider
+
+        encoded = {
+            "names": {"__class__": "set", "__value__": ["tags", "tags"]},
+            "date": {
+                "__class__": "datetime.datetime",
+                "__value__": "2026-01-02T00:00:00Z",
+            },
+            "data": {"__class__": "bytearray", "__value__": "YWJj"},
+        }
+        expected = {
+            "names": {"tags"},
+            "date": datetime(2026, 1, 2, tzinfo=UTC),
+            "data": bytearray(b"abc"),
+        }
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.conn.execute(
+                "INSERT INTO preferences(key, val) VALUES ('sample', ?)",
+                (json.dumps(encoded),),
+            )
+            provider = _WriteValidationProvider(wdb.conn)
+            self.assertEqual(provider._pref("sample"), expected)
+            self.assertEqual(wdb._read_pref_map("sample"), expected)
+            self.assertEqual(wdb._read_pref_raw("sample"), (True, expected))
+
+    def test_preference_readers_keep_missing_and_malformed_values_distinct(self):
+        from cquarry._write_prefs import _WriteValidationProvider
+
+        with WritableCalibreDB(self.db_path) as wdb:
+            provider = _WriteValidationProvider(wdb.conn)
+            self.assertEqual(wdb._read_pref_raw("missing"), (False, None))
+            for raw in ("not JSON", "  "):
+                wdb.conn.execute(
+                    "INSERT OR REPLACE INTO preferences(key, val) VALUES ('bad', ?)",
+                    (raw,),
+                )
+                self.assertIsNone(provider._pref("bad"))
+                self.assertEqual(wdb._read_pref_map("bad"), {})
+                self.assertEqual(wdb._read_pref_raw("bad"), (True, raw))
+
+    def test_renames_preserve_unrelated_tagged_values(self):
+        tag = {"__class__": "set", "__value__": ["B", "A", "B"]}
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.set_preference("virtual_libraries", {"Old": "tags:Wing"})
+            wdb._write_pref_json("saved_searches", {"Old": "tags:Wing", "Other": tag})
+            wdb._write_pref_json("virt_libs_order", {"Old": 1, "Other": tag})
+            wdb._write_pref_json("virt_libs_hidden", ["Old", tag])
+            wdb.conn.commit()
+            wdb.virtual_library_rename("Old", "New")
+            wdb.saved_search_rename("Old", "New")
+        self.assertEqual(
+            self._pref("saved_searches"), {"New": "tags:Wing", "Other": tag}
+        )
+        self.assertEqual(self._pref("virt_libs_order"), {"New": 1, "Other": tag})
+        self.assertEqual(self._pref("virt_libs_hidden"), ["New", tag])
 
     def test_saved_search_add_delete_rename(self):
         with WritableCalibreDB(self.db_path) as wdb:

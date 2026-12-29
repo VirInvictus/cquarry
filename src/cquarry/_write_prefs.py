@@ -32,6 +32,33 @@ from cquarry.virtual_libraries import (
 )
 
 
+def _read_preference_value(
+    conn: sqlite3.Connection,
+    key: str,
+    *,
+    mode: Literal["decoded", "raw", "edit", "stored"] = "decoded",
+) -> tuple[bool, Any]:
+    """Return presence and value from the active transaction.
+
+    Raw and edit reads retain undecodable values. Edits also keep tagged
+    objects as JSON so untouched entries can be written back losslessly.
+    Stored reads compare the original text with set_preference's payload.
+    """
+    row = conn.execute("SELECT val FROM preferences WHERE key = ?", (key,)).fetchone()
+    if row is None:
+        return False, None
+    raw = row[0]
+    if mode == "stored":
+        return True, raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            hook = None if mode == "edit" else _decode_calibre_json
+            return True, json.loads(raw, object_hook=hook)
+        except json.JSONDecodeError:
+            pass
+    return True, raw if mode in ("raw", "edit") else None
+
+
 class _WriteValidationProvider:
     """In-transaction MetadataProvider for static search-expression validation.
 
@@ -53,17 +80,10 @@ class _WriteValidationProvider:
 
     def _pref(self, key: str) -> Any:
         try:
-            row = self._conn.execute(
-                "SELECT val FROM preferences WHERE key = ?", (key,)
-            ).fetchone()
+            _, value = _read_preference_value(self._conn, key)
         except sqlite3.OperationalError:
             return None
-        if row is None or not isinstance(row[0], str) or not row[0].strip():
-            return None
-        try:
-            return json.loads(row[0], object_hook=_decode_calibre_json)
-        except json.JSONDecodeError:
-            return None
+        return value
 
     def _pref_dict(self, key: str) -> dict[str, Any]:
         decoded = self._pref(key)
@@ -635,10 +655,8 @@ class _PrefsMixin:
                     self._validate_search_expression(
                         expr, ss_override=value, initial_seen=seen
                     )
-            row = self.conn.execute(
-                "SELECT val FROM preferences WHERE key = ?", (key,)
-            ).fetchone()
-            if row is not None and row["val"] == payload:
+            exists, stored = _read_preference_value(self.conn, key, mode="stored")
+            if exists and stored == payload:
                 return False
             self.conn.execute(
                 "INSERT OR REPLACE INTO preferences(key, val) VALUES (?, ?)",
@@ -646,31 +664,16 @@ class _PrefsMixin:
             )
             return True
 
-    def _read_pref_map(self, key: str) -> dict[str, Any]:
-        row = self.conn.execute(
-            "SELECT val FROM preferences WHERE key = ?", (key,)
-        ).fetchone()
-        if row is None or not isinstance(row["val"], str) or not row["val"].strip():
-            return {}
-        try:
-            decoded = json.loads(row["val"])
-        except json.JSONDecodeError:
-            return {}
+    def _read_pref_map(self, key: str, *, for_update: bool = False) -> dict[str, Any]:
+        _, decoded = _read_preference_value(
+            self.conn, key, mode="edit" if for_update else "decoded"
+        )
         return decoded if isinstance(decoded, dict) else {}
 
-    def _read_pref_raw(self, key: str) -> tuple[bool, Any]:
-        row = self.conn.execute(
-            "SELECT val FROM preferences WHERE key = ?", (key,)
-        ).fetchone()
-        if row is None:
-            return False, None
-        raw = row["val"]
-        if isinstance(raw, str) and raw.strip():
-            try:
-                return True, json.loads(raw)
-            except json.JSONDecodeError:
-                return True, raw
-        return True, raw
+    def _read_pref_raw(self, key: str, *, for_update: bool = False) -> tuple[bool, Any]:
+        return _read_preference_value(
+            self.conn, key, mode="edit" if for_update else "raw"
+        )
 
     def _write_pref_json(self, key: str, value: Any) -> None:
         self.conn.execute(
@@ -698,7 +701,7 @@ class _PrefsMixin:
             elif startup.lower() in removed_lower:
                 self._write_pref_json("virtual_lib_on_startup", "")
 
-        exists, order = self._read_pref_raw("virt_libs_order")
+        exists, order = self._read_pref_raw("virt_libs_order", for_update=True)
         if exists:
             if isinstance(order, dict):
                 if old_lower is not None and new_name is not None:
@@ -734,7 +737,7 @@ class _PrefsMixin:
                     if len(filtered_list) != len(order):
                         self._write_pref_json("virt_libs_order", filtered_list)
 
-        exists, hidden = self._read_pref_raw("virt_libs_hidden")
+        exists, hidden = self._read_pref_raw("virt_libs_hidden", for_update=True)
         if exists and isinstance(hidden, list):
             if old_lower is not None and new_name is not None:
                 updated_hidden = [
@@ -799,7 +802,7 @@ class _PrefsMixin:
         if not expression:
             raise ValueError("Virtual library expression must not be empty")
         with self._write_tx():
-            vls = self._read_pref_map("virtual_libraries")
+            vls = self._read_pref_map("virtual_libraries", for_update=True)
             existing = next(
                 (k for k in vls if k == name),
                 next((k for k in vls if k.lower() == name.lower()), None),
@@ -844,7 +847,7 @@ class _PrefsMixin:
         if new_name.startswith("*"):
             raise ValueError("Virtual library name must not start with '*'")
         with self._write_tx():
-            vls = self._read_pref_map("virtual_libraries")
+            vls = self._read_pref_map("virtual_libraries", for_update=True)
             if old_name in vls:
                 stored = old_name
             else:
@@ -880,7 +883,7 @@ class _PrefsMixin:
         if not name:
             raise ValueError("Virtual library name must not be empty")
         with self._write_tx():
-            vls = self._read_pref_map("virtual_libraries")
+            vls = self._read_pref_map("virtual_libraries", for_update=True)
             stored = (
                 name
                 if name in vls
@@ -908,7 +911,7 @@ class _PrefsMixin:
         if any(not n for n in raw_names):
             raise ValueError("Virtual library names must not be empty")
         with self._write_tx():
-            vls = self._read_pref_map("virtual_libraries")
+            vls = self._read_pref_map("virtual_libraries", for_update=True)
             resolved: list[str] = []
             missing: list[str] = []
             for req in raw_names:
@@ -949,7 +952,7 @@ class _PrefsMixin:
         if not expression:
             raise ValueError("Saved search expression must not be empty")
         with self._write_tx():
-            searches = self._read_pref_map("saved_searches")
+            searches = self._read_pref_map("saved_searches", for_update=True)
             updated = dict(searches)
             # The engine resolves saved-search names case-insensitively,
             # so a case-variant spelling REPLACES the existing entry
@@ -986,7 +989,7 @@ class _PrefsMixin:
         if not name:
             raise ValueError("Saved search name must not be empty")
         with self._write_tx():
-            searches = self._read_pref_map("saved_searches")
+            searches = self._read_pref_map("saved_searches", for_update=True)
             if name not in searches:
                 return False
             del searches[name]
@@ -1011,7 +1014,7 @@ class _PrefsMixin:
         if not old_name or not new_name:
             raise ValueError("Saved search names must not be empty")
         with self._write_tx():
-            searches = self._read_pref_map("saved_searches")
+            searches = self._read_pref_map("saved_searches", for_update=True)
             if old_name in searches:
                 stored = old_name
             else:
