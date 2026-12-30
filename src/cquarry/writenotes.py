@@ -82,9 +82,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from cquarry._db_hydration import _is_schema_error
 from cquarry.helpers import (
     _NOTE_RESOURCE_HASH,
     _note_resource_path,
+    db_uri_ro,
     strip_html,
 )
 
@@ -260,12 +262,14 @@ def _connect_notes_ro(db_path: str) -> sqlite3.Connection | None:
     :func:`cquarry.helpers.db_uri_ro` -- hand-built ``file:`` strings
     break on library paths carrying ``?`` or ``#``.
     """
-    path = os.path.join(os.path.dirname(db_path), ".calnotes", "notes.db")
-    if not os.path.exists(path):
+    path = Path(db_path).parent / ".calnotes" / "notes.db"
+    _refuse_link(path.parent)
+    _refuse_link(path)
+    try:
+        path.stat()
+    except FileNotFoundError:
         return None
-    from cquarry.helpers import db_uri_ro
-
-    conn = sqlite3.connect(db_uri_ro(path), uri=True)
+    conn = sqlite3.connect(db_uri_ro(os.fspath(path)), uri=True)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -324,7 +328,9 @@ class NotesWriter:
                     "SELECT item, colname, doc FROM notes ORDER BY id"
                 ).fetchall()
             ]
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as error:
+            if not _is_schema_error(error):
+                raise
             # A sidecar file without the notes table (pre-notes schema)
             # reads as empty, like every sidecar read on the read side.
             return []
@@ -356,8 +362,8 @@ class NotesWriter:
                         " WHERE hash NOT IN (SELECT resource FROM notes_resources_link)"
                     )
                 rows = conn.execute(query + " ORDER BY hash").fetchall()
-            except sqlite3.OperationalError:
-                if not unreferenced_only:
+            except sqlite3.OperationalError as error:
+                if not unreferenced_only or not _is_schema_error(error):
                     raise
                 return ()
             return tuple(row[0] for row in rows)
@@ -421,16 +427,23 @@ class NotesWriter:
             entity_maps: dict[str, dict[int, str]] = {}
             for row in stored:
                 colname = row["colname"]
-                if colname.lower() not in canon:
+                canon_name = colname.strip().lower()
+                if canon_name not in canon:
                     continue
-                imap = entity_maps.get(colname.lower())
-                if imap is None:
-                    imap = entity_maps[colname.lower()] = self._entity_items(colname)
+                if canon_name not in entity_maps:
+                    entity_maps[canon_name] = self._entity_items(canon_name)
+                imap = entity_maps[canon_name]
                 if int(row["item"]) not in imap:
                     orphans.append({"colname": colname, "item": int(row["item"])})
 
             set_ops: list[SetNote] = []
-            existing = {(int(r["item"]), r["colname"].lower()) for r in stored}
+
+            def target_colname(stored_name: str) -> str:
+                return (
+                    stored_name.strip() if normalize_colnames else stored_name
+                ).lower()
+
+            existing = {(int(r["item"]), target_colname(r["colname"])) for r in stored}
             if nfc_normalize_docs:
                 # NFC rewrites go first so an explicit directive for the
                 # same note replaces them in the dedupe below. The op
@@ -445,7 +458,7 @@ class NotesWriter:
                     if not doc or unicodedata.normalize("NFC", doc) == doc:
                         continue
                     colname = row["colname"]
-                    canon_name = colname.lower()
+                    canon_name = target_colname(colname)
                     item = int(row["item"])
                     if canon_name not in canon:
                         continue
@@ -544,7 +557,7 @@ class NotesWriter:
                         r["doc"]
                         for r in stored
                         if int(r["item"]) == from_item
-                        and r["colname"].lower() == colname.lower()
+                        and target_colname(r["colname"]) == colname.lower()
                     ),
                     None,
                 )

@@ -112,6 +112,6 @@ jobs:
               exit 1
             fi
             git for-each-ref "refs/tags/$TAG" --format='%(contents)' > /tmp/release-notes.md
-            TITLE="$(head -1 /tmp/release-notes.md)"
+            TITLE="$(head -1 /tmp/release-notes.md | sed 's/^## //')"
             gh release create "$TAG" --verify-tag --notes-file /tmp/release-notes.md --title "$TITLE"
           fi

@@ -48,7 +48,7 @@ from typing import Any
 
 from cquarry._atomic_files import _atomic_output
 from cquarry._internal import file_sha256
-from cquarry.helpers import is_safe_file_name
+from cquarry.helpers import _contained_path, is_safe_file_name
 
 VERSIONS_SCHEMA_VERSION = 1
 REPOSITORY_SCHEMA_VERSION = 1
@@ -107,6 +107,14 @@ def _manifest_sidecar_digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _repository_path(root: Path, *parts: str) -> Path:
+    try:
+        _contained_path(os.fspath(root), *parts)
+    except (OSError, ValueError) as error:
+        raise VersionRepoError(str(error)) from error
+    return root.joinpath(*parts)
+
+
 def _contained_object_path(root: Path, storage_ref: Any) -> Path:
     """Resolve a manifest ``storage_ref`` under the repository's
     objects/ tree, refusing separators, escapes, and links: a
@@ -117,24 +125,12 @@ def _contained_object_path(root: Path, storage_ref: Any) -> Path:
         not parts
         or len(parts) < 2
         or parts[0] != "objects"
-        or any(p in ("", ".", "..") for p in parts)
+        or any(not is_safe_file_name(part) for part in parts)
     ):
         raise VersionRepoError(
             f"storage_ref {storage_ref!r} is not a contained objects/ path"
         )
-    base = root / "objects"
-    child = base
-    for part in parts[1:]:
-        child /= part
-        if child.is_symlink() or child.is_junction():
-            raise VersionRepoError(
-                f"storage_ref {storage_ref!r} traverses a link inside the repository"
-            )
-    if not child.resolve().is_relative_to(base.resolve()):
-        raise VersionRepoError(
-            f"storage_ref {storage_ref!r} escapes the repository's objects/ tree"
-        )
-    return child
+    return _repository_path(root, *parts)
 
 
 def manifest_digest(manifest: dict[str, Any]) -> str:
@@ -201,14 +197,14 @@ class VersionRepo:
         self.available = False
         self.unusable_reason: str | None = None
         self.repository_uuid: str | None = None
-        marker = self.root / "repository.json"
         try:
+            marker = _repository_path(self.root, "repository.json")
             record = json.loads(marker.read_text(encoding="utf-8"))
         except FileNotFoundError:
             self.unusable_reason = "no repository.json at the root (not initialized)"
             return
-        except (json.JSONDecodeError, OSError) as e:
-            self.unusable_reason = f"repository.json unreadable ({type(e).__name__})"
+        except (OSError, ValueError) as error:
+            self.unusable_reason = f"repository.json unreadable ({error})"
             return
         if not isinstance(record, dict):
             self.unusable_reason = "repository.json is not an object"
@@ -232,16 +228,13 @@ class VersionRepo:
                 f"the repository at {self.root} is unavailable: {self.unusable_reason}"
             )
 
-    def _object_path(self, digest: str) -> Path:
-        return self.root / "objects" / digest[:2] / digest
-
     def _version_path(self, version_id: str) -> Path:
         if not re.fullmatch(r"[0-9a-f]{32}", version_id or ""):
             raise VersionRepoError(
                 f"{version_id!r} is not a version id (32 lowercase hex "
                 "characters); ids are minted by acquire(), never guessed"
             )
-        return self.root / "versions" / f"{version_id}.json"
+        return _repository_path(self.root, "versions", f"{version_id}.json")
 
     def _read_manifest(self, version_id: str) -> dict[str, Any]:
         path = self._version_path(version_id)
@@ -249,10 +242,10 @@ class VersionRepo:
             manifest = json.loads(path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             raise VersionRepoError(f"no such version {version_id!r}") from None
-        except (json.JSONDecodeError, OSError) as e:
+        except (OSError, ValueError) as error:
             raise VersionRepoError(
-                f"the manifest for {version_id!r} is unreadable ({type(e).__name__})"
-            ) from e
+                f"the manifest for {version_id!r} is unreadable ({type(error).__name__})"
+            ) from error
         if not isinstance(manifest, dict) or not _schema_version_is(
             manifest.get("manifest_schema_version"), VERSIONS_SCHEMA_VERSION
         ):
@@ -268,10 +261,16 @@ class VersionRepo:
         ``"unreadable"`` (could not parse) / ``"foreign"`` (parsed but
         not an object). Schema checking stays with the caller, whose
         findings differ."""
-        for path in (self.root / "versions").glob("*.json"):
+        try:
+            versions = _repository_path(self.root, "versions")
+        except VersionRepoError:
+            yield self.root / "versions", None, "unreadable"
+            return
+        for path in versions.glob("*.json"):
             try:
+                _repository_path(self.root, "versions", path.name)
                 manifest = json.loads(path.read_text(encoding="utf-8"))
-            except json.JSONDecodeError, OSError:
+            except OSError, ValueError:
                 yield path, None, "unreadable"
                 continue
             yield path, manifest, None if isinstance(manifest, dict) else "foreign"
@@ -353,7 +352,7 @@ class VersionRepo:
         # the stored object cannot disagree; on deduplication the staged
         # copy is discarded and the stored object's bytes are verified
         # against it instead.
-        object_root = self.root / "objects"
+        object_root = _repository_path(self.root, "objects")
         try:
             object_root.mkdir(parents=True, exist_ok=True)
         except OSError as e:
@@ -370,27 +369,29 @@ class VersionRepo:
                 hasher = hashlib.sha256()
                 size = 0
                 try:
-                    with source.open("rb") as src, open(staged, "wb") as dst:
-                        while True:
+                    src = source.open("rb")
+                except OSError as error:
+                    raise VersionRepoError(
+                        f"the source file could not be read ({type(error).__name__})"
+                    ) from error
+                with src, open(staged, "wb") as dst:
+                    while True:
+                        try:
                             chunk = src.read(_CHUNK)
-                            if not chunk:
-                                break
-                            hasher.update(chunk)
-                            dst.write(chunk)
-                            size += len(chunk)
-                        dst.flush()
-                        os.fsync(dst.fileno())
-                except OSError as e:
-                    raise VersionRepoError(
-                        f"the source file could not be read ({type(e).__name__})"
-                    ) from e
+                        except OSError as error:
+                            raise VersionRepoError(
+                                f"the source file could not be read ({type(error).__name__})"
+                            ) from error
+                        if not chunk:
+                            break
+                        hasher.update(chunk)
+                        dst.write(chunk)
+                        size += len(chunk)
+                    dst.flush()
+                    os.fsync(dst.fileno())
                 digest = hasher.hexdigest()
-                object_path = self._object_path(digest)
-                if object_path.is_symlink():
-                    raise VersionRepoError(
-                        f"the stored object {digest[:12]} is a symlink, not "
-                        "a repository object; the repository is corrupted"
-                    )
+                storage_ref = f"objects/{digest[:2]}/{digest}"
+                object_path = _contained_object_path(self.root, storage_ref)
                 if object_path.is_file():
                     # identical bytes already stored: verify the STORED
                     # object against the staged digest and share it
@@ -425,7 +426,7 @@ class VersionRepo:
                     "algorithm": "sha256",
                     "digest": digest,
                     "size": size,
-                    "storage_ref": f"objects/{digest[:2]}/{digest}",
+                    "storage_ref": storage_ref,
                     "provenance": provenance,
                 }
             ],
@@ -445,12 +446,19 @@ class VersionRepo:
         passing while the payload hashes still match."""
         text = _canonical(manifest)
         path = self._version_path(version_id)
-        _atomic_write(path, text)
-        sidecar = path.with_name(path.name + ".sha256")
-        _atomic_write(
-            sidecar,
-            f"{_manifest_sidecar_digest(text)} {path.name}\n",
-        )
+        sidecar = _repository_path(self.root, "versions", path.name + ".sha256")
+        try:
+            _atomic_write(path, text)
+        except OSError as error:
+            raise VersionRepoError(
+                f"could not store manifest {path.name}: {error}"
+            ) from error
+        try:
+            _atomic_write(sidecar, f"{_manifest_sidecar_digest(text)} {path.name}\n")
+        except OSError as error:
+            raise VersionRepoError(
+                f"manifest {path.name} was stored but its digest sidecar could not be written: {error}"
+            ) from error
 
     def set_role(self, version_id: str, role: str, *, note: str = "") -> dict[str, Any]:
         """Move a version to a new role. Every move is recorded in the
@@ -539,38 +547,36 @@ class VersionRepo:
                 referenced.setdefault(ref, set()).add(obj.get("digest") or "")
                 if in_scope:
                     scoped.setdefault(ref, set()).add(obj.get("digest") or "")
-            if in_scope:
-                versions += 1
-            # Manifest integrity (#419, OCFL 1.1 E058-E062): the digest
-            # sidecar is the manifest's own fixity. A mismatch is a
-            # defect (silent editing or bit-rot the payload hashes
-            # cannot see); a missing sidecar is informational on v1
-            # repositories, which predate the sidecar convention.
-            sidecar_path = path.with_name(path.name + ".sha256")
+            if not in_scope:
+                continue
+            versions += 1
+            # A legacy repository can lack a digest sidecar. A present
+            # but unreadable sidecar is a defect, as is a digest mismatch.
             try:
+                sidecar_path = _repository_path(
+                    self.root, "versions", path.name + ".sha256"
+                )
                 sidecar = sidecar_path.read_text(encoding="utf-8").strip()
-                manifest_text = path.read_text(encoding="utf-8")
-            except OSError:
-                # the manifest vanished between the scan and this read;
-                # nothing else here can classify it
-                sidecar = None
-                manifest_text = None
-            if sidecar is None or manifest_text is None:
+            except FileNotFoundError:
                 findings.append({"code": "MANIFEST-DIGEST-MISSING", "path": path.name})
-            else:
-                expected_digest, _, rest = sidecar.partition(" ")
-                recorded_name = rest.strip()
-                if (
-                    not re.fullmatch(r"[0-9a-f]{64}", expected_digest)
-                    or recorded_name != path.name
-                    or _manifest_sidecar_digest(manifest_text) != expected_digest
-                ):
-                    findings.append(
-                        {
-                            "code": "MANIFEST-DIGEST-MISMATCH",
-                            "path": path.name,
-                        }
-                    )
+                continue
+            except OSError, ValueError:
+                findings.append({"code": "MANIFEST-DIGEST-MISMATCH", "path": path.name})
+                continue
+            try:
+                manifest_text = _repository_path(
+                    self.root, "versions", path.name
+                ).read_text(encoding="utf-8")
+            except OSError, ValueError:
+                findings.append({"code": "MANIFEST-UNREADABLE", "path": path.name})
+                continue
+            expected_digest, _, rest = sidecar.partition(" ")
+            if (
+                not re.fullmatch(r"[0-9a-f]{64}", expected_digest)
+                or rest.strip() != path.name
+                or _manifest_sidecar_digest(manifest_text) != expected_digest
+            ):
+                findings.append({"code": "MANIFEST-DIGEST-MISMATCH", "path": path.name})
         for storage_ref, digests in sorted(scoped.items()):
             try:
                 object_path = _contained_object_path(self.root, storage_ref)
@@ -605,13 +611,37 @@ class VersionRepo:
                             "reason": type(e).__name__,
                         }
                     )
-        stray = [
-            p.relative_to(self.root).as_posix()
-            for p in (self.root / "objects").rglob("*")
-            if p.is_file()
-            and p.relative_to(self.root).as_posix() not in referenced
-            and ".tmp-" not in p.name  # this process's own staging files
-        ]
+        stray = []
+        try:
+            object_root = _repository_path(self.root, "objects")
+        except VersionRepoError as error:
+            findings.append(
+                {
+                    "code": "OBJECT-UNSAFE-REF",
+                    "storage_ref": "objects",
+                    "reason": str(error),
+                }
+            )
+        else:
+            for directory, subdirs, filenames in object_root.walk():
+                subdirs[:] = [
+                    name
+                    for name in subdirs
+                    if not name.startswith(".cquarry-")
+                    and not (directory / name).is_symlink()
+                    and not (directory / name).is_junction()
+                ]
+                for name in filenames:
+                    if re.fullmatch(r"[0-9a-f]{64}\.tmp-[0-9]+", name):
+                        continue  # staging left by an older writer
+                    path = directory / name
+                    ref = path.relative_to(self.root).as_posix()
+                    if (
+                        ref not in referenced
+                        and not path.is_symlink()
+                        and path.is_file()
+                    ):
+                        stray.append(ref)
         for ref in sorted(stray):
             findings.append({"code": "OBJECT-UNREFERENCED", "storage_ref": ref})
         defect_codes = {
@@ -795,6 +825,8 @@ class VersionRepo:
         self._require()
         manifest = self._read_manifest(version_id)
         target = Path(target_dir)
+        if target.is_symlink() or target.is_junction():
+            raise VersionRepoError(f"the restore target {target} is a linked path")
         if target.exists() and not target.is_dir():
             raise VersionRepoError(
                 f"the restore target {target} exists and is not a directory"

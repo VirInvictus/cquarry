@@ -665,7 +665,9 @@ for release history.
   bytes are re-read, every storage_ref resolves through link-refusing
   containment, and since 3.14.0 (#419) each manifest carries an OCFL-style
   digest sidecar written as the final atomic step; a mismatch is a defect and
-  a missing sidecar is informational on v1 repositories.
+  an absent sidecar is informational on v1 repositories. Sidecar checks
+  run only for in-scope manifests. Linked or unreadable manifests and
+  digest sidecars are defects.
 - Retention is a DRY RUN ONLY; restore writes digest-verified NEW files into
   an empty target and rolls back cleanly on a mid-copy failure (#407/#408).
 - Since 3.14.0 (#415) `acquire()` streams the source once into a private

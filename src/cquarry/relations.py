@@ -40,7 +40,7 @@ from pathlib import Path
 from typing import Any
 
 from cquarry._internal import canonical_json
-from cquarry.helpers import db_uri_ro
+from cquarry.helpers import _contained_path, db_uri_ro
 
 SCHEMA_VERSION = 1
 SIDECAR_DIR = ".calrelations"
@@ -85,6 +85,10 @@ __all__ = [
 def sidecar_path(library_path: str | Path) -> Path:
     """The catalogue sidecar's path beside a library root."""
     return Path(library_path) / SIDECAR_DIR / SIDECAR_NAME
+
+
+def _validated_sidecar(path: Path) -> str:
+    return _contained_path(str(path.parent.parent), SIDECAR_DIR, SIDECAR_NAME)
 
 
 def schema_sql() -> str:
@@ -292,12 +296,17 @@ class RelationStore:
 
     def __init__(self, library_path: str | Path):
         self.path = sidecar_path(library_path)
-        self.available = self.path.is_file()
+        self.available = False
         self._conn: sqlite3.Connection | None = None
         self.unusable_version: int | None = None
+        try:
+            validated = _validated_sidecar(self.path)
+            self.available = Path(validated).is_file()
+        except OSError, ValueError:
+            return
         if self.available:
             try:
-                self._conn = sqlite3.connect(db_uri_ro(str(self.path)), uri=True)
+                self._conn = sqlite3.connect(db_uri_ro(validated), uri=True)
                 self._conn.row_factory = sqlite3.Row
                 stored = self._conn.execute(
                     "SELECT value FROM meta WHERE key = 'schema_version'"

@@ -22,7 +22,7 @@ import tempfile
 import unittest
 from datetime import UTC, datetime
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from cquarry.db import CalibreDB
 from cquarry.write import WritableCalibreDB, create_library
@@ -139,6 +139,79 @@ class _NotesFixture(unittest.TestCase):
 
 
 class TestPlanNotes(_NotesFixture):
+    def test_sqlite_failures_propagate_from_plan_queries(self):
+        for query in ("notes", "resources"):
+            for message in ("database is locked", "disk I/O error"):
+                with (
+                    self.subTest(query=query, message=message),
+                    self._reader() as reader,
+                ):
+                    bad = Mock()
+                    bad.execute.side_effect = sqlite3.OperationalError(message)
+                    if query == "notes":
+                        connections = [bad]
+                    else:
+                        connections = [Mock(), Mock(), bad]
+                    if query == "resources":
+                        connections[0].execute.return_value.fetchall.return_value = []
+                    with (
+                        patch(
+                            "cquarry.writenotes._connect_notes_ro",
+                            side_effect=connections,
+                        ),
+                        self.assertRaisesRegex(sqlite3.OperationalError, message),
+                    ):
+                        self._writer(reader).plan_notes(
+                            gc_resources=query == "resources"
+                        )
+                    bad.close.assert_called_once()
+
+    def test_sidecar_without_notes_tables_yields_empty_plan(self):
+        with contextlib.closing(sqlite3.connect(self.notes_path)) as conn, conn:
+            conn.executescript("DROP TABLE notes; DROP TABLE resources;")
+        with self._reader() as reader:
+            plan = self._writer(reader).plan_notes(gc_resources=True)
+        self.assertEqual(plan.ops, ())
+
+    def test_planner_refuses_linked_notes_paths(self):
+        with self._reader() as reader:
+            notes = Path(self.notes_path)
+            for linked in (notes.parent, notes):
+                with (
+                    self.subTest(linked=linked),
+                    patch.object(
+                        Path,
+                        "is_symlink",
+                        autospec=True,
+                        side_effect=lambda path, expected=linked: path == expected,
+                    ),
+                    patch("cquarry.writenotes.sqlite3.connect") as connect,
+                    self.assertRaises(NotesSnapshotError),
+                ):
+                    self._writer(reader).plan_notes()
+                connect.assert_not_called()
+
+    def test_padded_names_are_used_in_drift_orphan_and_nfc_plans(self):
+        with contextlib.closing(sqlite3.connect(self.notes_path)) as conn, conn:
+            conn.execute(
+                "UPDATE notes SET colname = ' authors ', doc = ? WHERE item = 2",
+                ("cafe\u0301",),
+            )
+            conn.execute("UPDATE notes SET colname = ' tags ' WHERE item = 3")
+        with self._reader() as reader:
+            plan = self._writer(reader).plan_notes(
+                normalize_colnames=True, nfc_normalize_docs=True
+            )
+        self.assertEqual(
+            plan.drifted_colnames,
+            (
+                {"stored": " authors ", "canon": "authors", "items": 1},
+                {"stored": " tags ", "canon": "tags", "items": 1},
+            ),
+        )
+        self.assertEqual(plan.orphaned_notes, ({"colname": " tags ", "item": 3},))
+        self.assertIn(SetNote("authors", 2, "caf\u00e9", True), plan.ops)
+
     def test_duplicate_repoint_sources_are_refused(self):
         directive = {"colname": "tags", "from_item": 3, "to_item": 1}
         with (

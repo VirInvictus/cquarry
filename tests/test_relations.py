@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from datetime import UTC, datetime
 from pathlib import Path
+from unittest.mock import patch
 
 from cquarry.relations import (
     CANDIDATE_STATUSES,
@@ -431,6 +432,65 @@ class TestCatalogueResilience(unittest.TestCase):
             store.initialize(exist_ok=True)  # re-entry must also work
             with RelationStore(tricky) as reader:
                 self.assertTrue(reader.available)
+
+    def test_reader_and_batch_refuse_linked_catalogue_paths(self):
+        with tempfile.TemporaryDirectory() as td:
+            writer = WritableRelationStore(td)
+            writer.initialize()
+            for linked in (writer.path, writer.path.parent):
+                with (
+                    self.subTest(linked=linked),
+                    patch.object(
+                        Path,
+                        "is_symlink",
+                        autospec=True,
+                        side_effect=lambda path, expected=linked: path == expected,
+                    ),
+                    patch("cquarry.relations.sqlite3.connect") as connect,
+                ):
+                    with RelationStore(td) as store:
+                        self.assertFalse(store.available)
+                    with self.assertRaises(ValueError), writer.batch():
+                        self.fail("opened a linked catalogue")
+                    connect.assert_not_called()
+
+    def test_claim_text_is_validated_before_writing(self):
+        with tempfile.TemporaryDirectory() as td:
+            writer = WritableRelationStore(td)
+            writer.initialize()
+            with writer.batch():
+                for fields, error in (
+                    ({"effective_date": b"2026"}, TypeError),
+                    ({"effective_date": "\ud800"}, ValueError),
+                    ({"provenance": "\ud800"}, ValueError),
+                    ({"evidence": {"description": "\ud800"}}, ValueError),
+                ):
+                    with self.subTest(fields=fields), self.assertRaises(error):
+                        writer.mint_entity(
+                            "work", **({"evidence": {}, "provenance": "test"} | fields)
+                        )
+                source = writer.mint_entity("work", evidence={}, provenance="test")
+                target = writer.mint_entity("work", evidence={}, provenance="test")
+                with self.assertRaises(TypeError):
+                    writer.relate(
+                        "translation-of",
+                        source,
+                        target,
+                        evidence={},
+                        provenance="test",
+                        effective_date=True,
+                    )
+                candidate = writer.propose_candidate(
+                    "translation-of", source, target, evidence={}, provenance="test"
+                )
+                for note, error in ((1, TypeError), ("\ud800", ValueError)):
+                    with self.assertRaises(error):
+                        writer.decide_candidate(
+                            candidate, "rejected", provenance="test", note=note
+                        )
+                writer.decide_candidate(
+                    candidate, "rejected", provenance="test", note="Reviewed"
+                )
 
     def test_initialize_refuses_symlinked_catalogue_paths(self):
         with tempfile.TemporaryDirectory() as td:
