@@ -129,6 +129,8 @@ Standing rules for any lane, unchanged by the reopen:
 | Documentation and package page refresh | README restructure, PyPI description and keywords, and reference docs reconciled with v3.14.4 (#438, #439, #449, #450) | 2026-12-30 | v3.14.5 |
 | EPUB quality disk checks | Exclude exact library-root quality cache and work directories in both disk-check modes (#490, #491) | 2026-12-30 | v3.14.6 |
 
+| Sidecar and version-store hardening | Path refusals, scoped manifest verification, clear notes errors, and GitHub release titles (#434, #452, #454, #458, #464, #466) | 2026-12-30 | v3.14.7 |
+
 ## The parity program (defined 2026-09-29)
 
 The ecosystem's working answer to "fully 1:1 parity with the Calibre application": every

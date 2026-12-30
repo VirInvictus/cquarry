@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 3.14.6
+**Version:** 3.14.7
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -184,7 +184,10 @@ previews without writing, and `apply()` snapshots the whole `.calnotes/` tree,
 dispatches the four v1 ops (`rename_colname`, `set_note`, `repoint_note`,
 `gc_resources`) through a shipped runner, auto-restores the snapshot on dispatch
 failure, verifies by fresh read-back, and retains the snapshot for manual `restore()` on
-a verification mismatch. The engine owns mechanics; frontends keep the policy rails
+a verification mismatch. Planning refuses linked notes paths, propagates
+SQLite lock and I/O errors, and treats pre-notes schemas as empty. Orphan
+reporting recognizes padded field names. With colname normalization enabled,
+NFC rewrites also target the normalized fields. The engine owns mechanics; frontends keep the policy rails
 (closed-Calibre guard, backup-dir location, dry-run default, exit codes, gate wiring).
 
 **Read-side completeness.** The reader exposes feeds, preferences, tag
@@ -728,7 +731,9 @@ never proposes a value.
 on disk. Calibre's index records the SHA-1 and size of the file it extracted and the
 SHA-1 of the text. A format is verified only when all three still agree and it is not
 queued. "No matches" requires every scoped format to be verified. The existing
-`search_book_text()` keeps its behavior.
+`search_book_text()` keeps its behavior. Full-text evidence reports a
+linked index as `unreadable`, including a dangling link. An absent index is
+reported as `missing`.
 
 ### 3.13 Metadata graph (`graph.py`, cquarry ≥ 2.25)
 
@@ -874,7 +879,7 @@ proposals whose confirmation or rejection is a human decision, and a
 decided candidate never flips (corrections are new candidates). Exact-
 byte aliases (two SHA-256-equal representations) are recorded apart
 from semantic equivalence. The read side opens the sidecar strictly
-read-only and treats a missing or foreign-schema sidecar as recorded
+read-only and treats a missing, linked, or foreign-schema sidecar as recorded
 coverage (`RelationStore.available is False`), never an empty answer;
 `dossier(book_uuid)` answers with bindings, one-hop edges, and touching
 candidates plus coverage counts; `graph()` is a bounded deterministic
@@ -882,7 +887,9 @@ projection; `evidence_digest()` digests the claim content without wall-
 clock fields. The write side (`writerelations.WritableRelationStore`) is
 its own opt-in module: `initialize()` refuses foreign files, `batch()`
 owns every transaction, and every verb validates vocabulary, UUID
-identity, evidence serializability, and provenance strictly. Similarity
+identity, evidence serializability, and provenance strictly. The writer
+refuses linked sidecar directories and database files, and claim text
+must be UTF-8 encodable before writing. Similarity
 is never merging authority; the catalogue never normalizes taxonomy and
 never writes metadata.db. Surface wiring is consumer work.
 
@@ -947,10 +954,12 @@ refused (`OBJECT-UNSAFE-REF` is a verify() defect), the library
 ancestor check resolves symlinks and walks every level, and a failed
 multi-object restore leaves nothing behind. Since 3.14.0 `acquire()` reads the
 source once, hashing it while it copies (#415), and each manifest has a
-`<version_id>.json.sha256` digest sidecar written last (#419). A mismatch
-(`MANIFEST-DIGEST-MISMATCH`) is a defect. A missing sidecar
-(`MANIFEST-DIGEST-MISSING`) is informational, because older repositories
-have none. `restore()` writes
+`<version_id>.json.sha256` digest sidecar written last (#419). Verification
+checks digest sidecars for manifests in scope. A mismatch, unreadable
+sidecar, or linked sidecar is a defect (`MANIFEST-DIGEST-MISMATCH`). An absent
+sidecar is informational (`MANIFEST-DIGEST-MISSING`), because older
+repositories have none. Acquisition refuses linked object directories
+and restore refuses linked targets. `restore()` writes
 digest-verified NEW files into an empty caller-named target and never
 touches the library; a live representation switch is a separate gated
 decision. The layout is deliberately minimal; an OCFL

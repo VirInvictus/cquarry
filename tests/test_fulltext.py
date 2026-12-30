@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
+from unittest import mock
 
 from cquarry.db import CalibreDB
 from cquarry.fulltext import search_text_evidence, text_coverage
@@ -33,6 +34,27 @@ class TestFullText(unittest.TestCase):
         self.sidecar = os.path.join(os.path.dirname(self.path), "full-text-search.db")
         with closing(sqlite3.connect(self.sidecar)) as conn:
             conn.executescript(_SCHEMA)
+
+    def test_linked_index_is_unreadable_without_opening_it(self):
+        book, _ = self._book("reference")
+        for exists in (True, False):
+            with self.subTest(exists=exists):
+                if not exists:
+                    os.unlink(self.sidecar)
+                with (
+                    mock.patch.object(
+                        Path,
+                        "is_symlink",
+                        autospec=True,
+                        side_effect=lambda path: path == Path(self.sidecar),
+                    ),
+                    mock.patch("cquarry.fulltext._open_ro_with_snapshot") as open_index,
+                ):
+                    with CalibreDB(self.path) as db:
+                        self.assertEqual(
+                            text_coverage(db, book_ids=[book]).sidecar, "unreadable"
+                        )
+                    open_index.assert_not_called()
 
     def _book(self, title, text=None, fmt="EPUB", *, err="", index=True):
         source = os.path.join(self.root, f"{title}.{fmt.lower()}")

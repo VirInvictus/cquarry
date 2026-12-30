@@ -1,3 +1,19 @@
+## v3.14.7 (2026-12-30): Contain sidecar and version-store paths and clean up release titles
+
+- **Version stores (#434, #454):** refuse linked object directories, manifests,
+  and restore targets. Verify digest sidecars only for in-scope manifests and
+  report unreadable data as defects. Distinguish staging storage errors from
+  source read errors.
+- **Relationships (#452):** refuse linked sidecars before opening SQLite.
+  Validate claim text and evidence before writing.
+- **Notes and full text (#458, #464):** refuse linked index and notes paths,
+  propagate notes planning I/O and lock errors, and use normalized field names
+  for orphan detection and planned NFC rewrites.
+- **GitHub releases (#466):** remove the Markdown heading marker from the
+  display title while preserving the annotated tag and release notes.
+
+Suite: 2114 tests + 602 subtests.
+
 ## v3.14.6 (2026-12-30): Ignore EPUB quality workspace directories in disk checks (#490)
 
 - Both disk-check modes ignore the exact library-root `.cq-quality-cache`

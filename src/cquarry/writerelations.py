@@ -38,6 +38,7 @@ from cquarry.relations import (
     LEVELS,
     RELATIONSHIPS,
     SCHEMA_VERSION,
+    _validated_sidecar,
     schema_sql,
     sidecar_path,
 )
@@ -62,6 +63,7 @@ def _require_evidence(evidence: Any, where: str) -> str:
         raise ValueError(f"{where}.evidence must be a mapping")  # noqa: TRY004
     try:
         text = canonical_json(evidence)
+        text.encode("utf-8")
     except (TypeError, ValueError) as e:
         raise ValueError(f"{where}.evidence must serialize: {e}") from None
     return text
@@ -70,7 +72,19 @@ def _require_evidence(evidence: Any, where: str) -> str:
 def _require_provenance(provenance: Any, where: str) -> str:
     if not isinstance(provenance, str) or not provenance.strip():
         raise ValueError(f"{where}.provenance must be a non-empty string")
+    _validate_optional_text(provenance, f"{where}.provenance")
     return provenance
+
+
+def _validate_optional_text(text: str | None, field: str) -> None:
+    if text is None:
+        return
+    if not isinstance(text, str):
+        raise TypeError(f"{field} must be a string or None")
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError(f"{field} must be encodable as UTF-8") from None
 
 
 def _require_entities(conn: sqlite3.Connection, *entity_ids: str) -> None:
@@ -96,11 +110,12 @@ class _RelationBatch:
     def __enter__(self) -> WritableRelationStore:
         store = self._store
         if store._conn is None:
-            if not store.path.is_file():
+            path = _validated_sidecar(store.path)
+            if not Path(path).is_file():
                 raise ValueError(f"no catalogue at {store.path}; initialize() first")
             try:
                 store._conn = sqlite3.connect(
-                    store.path, autocommit=sqlite3.LEGACY_TRANSACTION_CONTROL
+                    path, autocommit=sqlite3.LEGACY_TRANSACTION_CONTROL
                 )
                 store._conn.row_factory = sqlite3.Row
                 stored = store._conn.execute(
@@ -199,11 +214,7 @@ class WritableRelationStore:
         the current schema version. Links are refused outright: a
         dangling or real symlink must never place the catalogue
         outside the library."""
-        if self.path.parent.is_symlink() or self.path.is_symlink():
-            raise ValueError(
-                f"refusing to initialize through a link at {self.path}; "
-                "the catalogue must live inside its library"
-            )
+        _validated_sidecar(self.path)
         if self.path.exists():
             if exist_ok and self._is_current_catalogue():
                 return
@@ -271,6 +282,7 @@ class WritableRelationStore:
             raise ValueError(f"unknown level {level!r}; levels are {', '.join(LEVELS)}")
         evidence_text = _require_evidence(evidence, "mint_entity")
         _require_provenance(provenance, "mint_entity")
+        _validate_optional_text(effective_date, "mint_entity.effective_date")
         entity_id = str(uuid.uuid4())
         self._require().execute(
             "INSERT INTO entities (entity_id, level, evidence, provenance,"
@@ -336,6 +348,7 @@ class WritableRelationStore:
             raise ValueError("a relationship needs two distinct entities")
         evidence_text = _require_evidence(evidence, "relate")
         _require_provenance(provenance, "relate")
+        _validate_optional_text(effective_date, "relate.effective_date")
         if not isinstance(uncertain, bool):
             raise ValueError("relate.uncertain must be a boolean")  # noqa: TRY004
         conn = self._require()
@@ -422,6 +435,7 @@ class WritableRelationStore:
                 f"decision must be 'confirmed' or 'rejected', not {decision!r}"
             )
         _require_provenance(provenance, "decide_candidate")
+        _validate_optional_text(note, "decide_candidate.note")
         evidence_text = (
             _require_evidence(evidence, "decide_candidate")
             if evidence is not None

@@ -4,6 +4,7 @@ recorded role history, storage-failure and interruption honesty, the
 dry-run-only retention plan, and restore into new copies. Pure module
 tests: no database, no library writes."""
 
+import hashlib
 import json
 import stat
 import tempfile
@@ -36,6 +37,12 @@ class _RepoCase(unittest.TestCase):
 
 
 class TestInitialization(_RepoCase):
+    def test_invalid_utf8_marker_is_recorded_as_unavailable(self):
+        (self.root / "repository.json").write_bytes(b"\xff")
+        repo = VersionRepo(self.root)
+        self.assertFalse(repo.available)
+        self.assertIn("unreadable", repo.unusable_reason)
+
     def test_refuses_non_empty_directory(self):
         occupied = self.td / "occupied"
         occupied.mkdir()
@@ -169,6 +176,25 @@ class TestAcquisition(_RepoCase):
 
 
 class TestFailureHonesty(_RepoCase):
+    def test_staging_fsync_error_is_reported_as_storage_failure(self):
+        with (
+            mock.patch(
+                "cquarry.versionrepo.os.fsync", side_effect=OSError("disk full")
+            ),
+            self.assertRaisesRegex(VersionRepoError, "object could not be stored"),
+        ):
+            self.repo.acquire(
+                book_uuid="b1", fmt="EPUB", source_path=self.source, role="held"
+            )
+        self.assertEqual(list((self.root / "versions").iterdir()), [])
+        self.assertEqual(list((self.root / "objects").iterdir()), [])
+
+    def test_verify_ignores_active_staging_directory(self):
+        staging = self.root / "objects" / ".cquarry-running"
+        staging.mkdir()
+        (staging / "object").write_bytes(b"pending")
+        self.assertEqual(self.repo.verify()["findings"], [])
+
     def test_storage_failure_records_nothing(self):
         with (
             mock.patch(
@@ -502,6 +528,43 @@ class TestContainment(_RepoCase):
             )
         self.assertEqual(outside.read_bytes(), b"impostor bytes")
 
+    def test_acquire_refuses_linked_object_ancestors(self):
+        objects = self.root / "objects"
+        bucket = objects / hashlib.sha256(self.source.read_bytes()).hexdigest()[:2]
+        for link_type in ("is_symlink", "is_junction"):
+            for linked_path in (objects, bucket):
+                with (
+                    self.subTest(link_type=link_type, linked_path=linked_path),
+                    mock.patch.object(
+                        Path,
+                        link_type,
+                        autospec=True,
+                        side_effect=lambda path, expected=linked_path: path == expected,
+                    ),
+                    mock.patch("cquarry.versionrepo.os.replace") as replace,
+                ):
+                    with self.assertRaises(VersionRepoError):
+                        self.repo.acquire(
+                            book_uuid="b1",
+                            fmt="EPUB",
+                            source_path=self.source,
+                            role="held",
+                        )
+                    replace.assert_not_called()
+
+    def test_restore_plan_refuses_linked_target(self):
+        manifest = self.repo.acquire(
+            book_uuid="b1", fmt="EPUB", source_path=self.source, role="held"
+        )
+        target = self.td / "restored"
+        with mock.patch.object(
+            Path, "is_symlink", autospec=True, side_effect=lambda path: path == target
+        ):
+            for method in (self.repo.restore_plan, self.repo.restore):
+                with self.assertRaisesRegex(VersionRepoError, "linked"):
+                    method(manifest["version_id"], target)
+        self.assertFalse(target.exists())
+
     def test_acquire_reads_the_source_once(self):
         # #415: the source is streamed into staging while it is hashed;
         # a new object reads the file exactly once.
@@ -767,6 +830,65 @@ class TestManifestSidecars(_RepoCase):
     """#419: acquire() and set_role() write OCFL-style digest sidecars
     as their final atomic step; silent manifest editing fails verify()
     as a defect, and legacy sidecar-less manifests are informational."""
+
+    def test_corrupt_sidecars_are_defects_only_in_scope(self):
+        manifest = self.repo.acquire(
+            book_uuid="b1", fmt="EPUB", source_path=self.source, role="held"
+        )
+        self.repo.acquire(
+            book_uuid="b2", fmt="EPUB", source_path=self.source, role="held"
+        )
+        sidecar = self.root / "versions" / f"{manifest['version_id']}.json.sha256"
+        sidecar.write_bytes(b"\xff")
+        self.assertEqual(self.repo.verify(book_uuid="b2")["findings"], [])
+        full = self.repo.verify()
+        self.assertFalse(full["valid"])
+        self.assertEqual(
+            [row["code"] for row in full["findings"]], ["MANIFEST-DIGEST-MISMATCH"]
+        )
+
+        sidecar.unlink()
+        sidecar.mkdir()
+        self.assertEqual(
+            [row["code"] for row in self.repo.verify()["findings"]],
+            ["MANIFEST-DIGEST-MISMATCH"],
+        )
+
+    def test_invalid_utf8_manifest_is_an_unreadable_finding(self):
+        manifest = self.repo.acquire(
+            book_uuid="b1", fmt="EPUB", source_path=self.source, role="held"
+        )
+        version_id = manifest["version_id"]
+        (self.root / "versions" / f"{version_id}.json").write_bytes(b"\xff")
+        self.assertIn(
+            "MANIFEST-UNREADABLE",
+            {row["code"] for row in self.repo.verify()["findings"]},
+        )
+        with self.assertRaisesRegex(VersionRepoError, "unreadable"):
+            self.repo.restore_plan(version_id, self.td / "restored")
+
+    def test_verify_refuses_linked_manifests_and_sidecars(self):
+        manifest = self.repo.acquire(
+            book_uuid="b1", fmt="EPUB", source_path=self.source, role="held"
+        )
+        manifest_path = self.root / "versions" / f"{manifest['version_id']}.json"
+        sidecar = manifest_path.with_suffix(".json.sha256")
+        for linked, code in (
+            (manifest_path, "MANIFEST-UNREADABLE"),
+            (sidecar, "MANIFEST-DIGEST-MISMATCH"),
+        ):
+            with (
+                self.subTest(linked=linked),
+                mock.patch.object(
+                    Path,
+                    "is_symlink",
+                    autospec=True,
+                    side_effect=lambda path, expected=linked: path == expected,
+                ),
+            ):
+                report = self.repo.verify()
+                self.assertFalse(report["valid"])
+                self.assertIn(code, {row["code"] for row in report["findings"]})
 
     def test_sidecars_detect_tampering_and_tolerate_legacy_manifests(self):
         manifest = self.repo.acquire(

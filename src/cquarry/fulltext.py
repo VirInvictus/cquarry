@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Any, Literal, get_args
 from cquarry._db_annotations import _extract_folded_snippet
 from cquarry._db_hydration import _known_book_ids
 from cquarry._db_snapshot import _close_ro_handle, _open_ro_with_snapshot
-from cquarry.helpers import _book_directory, _format_file_path
+from cquarry.helpers import _book_directory, _contained_path, _format_file_path
 from cquarry.search import _fold
 
 if TYPE_CHECKING:
@@ -154,9 +154,15 @@ class TextSearchReport:
 @contextmanager
 def _sidecar(db: CalibreDB):
     """Yield ``(connection, state)`` for a private read-only sidecar handle."""
-    path = os.path.join(os.path.dirname(db.db_path), "full-text-search.db")
-    if not os.path.exists(path):
+    library = os.path.dirname(db.db_path)
+    try:
+        path = _contained_path(library, "full-text-search.db")
+        os.stat(path)
+    except FileNotFoundError:
         yield None, "missing"
+        return
+    except OSError, ValueError:
+        yield None, "unreadable"
         return
     conn = snapshot = None
     try:

@@ -4,7 +4,7 @@ The full per-method reference, including the complete
 [search grammar](#search-grammar). The [README](README.md) has the quick-starts
 and a short note on quoting and regex.
 
-**Version:** 3.14.6
+**Version:** 3.14.7
 
 ## Public API
 
@@ -886,8 +886,8 @@ raise `VersionRepoError` with that reason.
 | `OBJECT-UNSAFE-REF` | yes | A reference leaves `objects/` or crosses a link |
 | `MANIFEST-UNREADABLE` | yes | The manifest could not be read or parsed |
 | `MANIFEST-FOREIGN` | yes | The manifest has another schema version or shape |
-| `MANIFEST-DIGEST-MISMATCH` | yes | The manifest does not match its digest sidecar |
-| `MANIFEST-DIGEST-MISSING` | no | The manifest has no readable digest sidecar |
+| `MANIFEST-DIGEST-MISMATCH` | yes | The digest sidecar is linked, unreadable, malformed, or does not match the manifest |
+| `MANIFEST-DIGEST-MISSING` | no | The manifest has no digest sidecar |
 | `OBJECT-UNREFERENCED` | no | No manifest names the object, so it is a prune candidate |
 
 ### Analytics (from `cquarry.analytics`)
