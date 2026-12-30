@@ -628,17 +628,13 @@ class TestCustomSeriesReCaseAndNumericGuards(unittest.TestCase):
             survivor = wdb.add_book("Book 0", ["Zed"])
             wdb.set_custom_column(survivor, "#myseries", "Keep", series_index=1.0)
             second = wdb.add_book("Book 2", ["Bob"])
-            wdb.set_custom_column(second, "#myseries", "my series", series_index=1.0)
+            wdb.set_custom_column(second, "#myseries", "my series", series_index=20.0)
             with wdb.batch():
                 wdb.rename_entity("#myseries", "my series", "Keep")
         with CalibreDB(self.db_path) as db:
             self.assertEqual(db.field(self.book, "#myseries"), "Keep")
             self.assertEqual(db.field(second, "#myseries"), "Keep")
-            # Sequential max+1 over the survivor's other books (the
-            # builtin's renumber shape): each incoming book's stale
-            # index does not count toward its own next, so the first
-            # lands at 2.0 (max of survivor 1.0 and the other incoming
-            # 1.0 + 1) and the second at 3.0.
+            # Neither incoming index (5.0 or 20.0) belongs to the target.
             self.assertEqual(db.field(self.book, "#myseries_index"), 2.0)
             self.assertEqual(db.field(second, "#myseries_index"), 3.0)
             self.assertEqual(db.field(survivor, "#myseries_index"), 1.0)

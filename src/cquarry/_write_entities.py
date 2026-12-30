@@ -1072,22 +1072,21 @@ class _EntitiesMixin:
             source = f"{links} l"
             update = f"UPDATE {links} SET extra = ? WHERE book = ? AND {fk} = ?"
             scope = (target,)
-        if policy is _APPEND_TO_SERIES:
-            for book_id in books:
-                # The moving book's own stale index must not count.
-                (index,) = self.conn.execute(
-                    f"SELECT COALESCE(MAX({index_column}), 0) + 1 FROM {source} "
-                    f"WHERE l.{fk} = ? AND l.book != ?",
-                    (target, book_id),
-                ).fetchone()
-                self.conn.execute(update, (index, book_id, *scope))
-            return
+        # All incoming books have already been relinked but still carry
+        # their source indices. Only the original target books count.
         sql = f"SELECT l.book, {index_column} FROM {source} WHERE l.{fk} = ?"
-        indices = [
+        existing = (
             float(index)
             for book_id, index in self.conn.execute(sql, (target,))
             if book_id not in changing and isinstance(index, (int, float))
-        ]
+        )
+        if policy is _APPEND_TO_SERIES:
+            index = max(existing, default=0.0)
+            for book_id in books:
+                index += 1
+                self.conn.execute(update, (index, book_id, *scope))
+            return
+        indices = list(existing)
         for book_id in books:
             index = _next_series_number(indices, policy)
             self.conn.execute(update, (index, book_id, *scope))
