@@ -79,6 +79,28 @@ class TestReceiptConstruction(unittest.TestCase):
         receipt = _receipt()
         self.assertEqual(receipt.outcome, "completed")
 
+    def test_builder_rejects_invalid_utf8_and_nonmapping_sections(self):
+        for fields in (
+            {"facts": {"description": "\ud800"}},
+            {"claims": {"\ud800": "description"}},
+            {"objects": [EventObject(object_id="object\ud800")]},
+            {"recovery_ref": "record\ud800"},
+        ):
+            with (
+                self.subTest(fields=fields),
+                self.assertRaisesRegex(ValueError, "UTF-8"),
+            ):
+                _receipt(**fields)
+        for field in ("facts", "claims"):
+            for value in ("bad", "ab", [], False):
+                with (
+                    self.subTest(field=field, value=value),
+                    self.assertRaisesRegex(
+                        ValueError, "facts and claims must be mappings"
+                    ),
+                ):
+                    _receipt(**{field: value})
+
     def test_digest_is_deterministic_and_unicode_safe(self):
         receipt = _receipt(facts={"note": "café — ünïcode ☕"})
         self.assertEqual(receipt.digest(), receipt.digest())
@@ -715,6 +737,23 @@ class TestLedgerVerification(unittest.TestCase):
         payload.update(override)
         self._append_raw(json.dumps(payload))
 
+    def test_unencodable_receipt_is_a_schema_defect_and_not_hashed(self):
+        good = _receipt(event_id="good", idempotency_key="good")
+        self._append(good)
+        expected = self.store.chain_digest(library_uuid=LIB)
+        self._append(
+            _receipt(event_id="bad", idempotency_key="bad"),
+            facts={"description": "\ud800"},
+        )
+        self.assertEqual(self.store.read(library_uuid=LIB).torn_lines, (2,))
+        self.assertEqual(self.store.chain_digest(library_uuid=LIB), expected)
+        result = self.store.verify(library_uuid=LIB)
+        self.assertFalse(result.valid)
+        self.assertEqual(
+            [finding.code for finding in result.findings], ["LEDGER-SCHEMA"]
+        )
+        self.assertEqual(result.chain_digest, expected)
+
     def test_clean_ledger_verifies_with_matching_chain_digest(self):
         first = _receipt(event_id="e1", idempotency_key="k1")
         second = _receipt(event_id="e2", idempotency_key="k2", predecessors=["e1"])
@@ -865,6 +904,81 @@ class TestLedgerVerification(unittest.TestCase):
         )
         self.assertEqual(result.fixity_objects_skipped, 2)
         self.assertTrue(result.valid)
+
+    def test_unverifiable_or_superseded_receipts_do_not_hide_active_fixity(self):
+        class Catalogue:
+            db_path = os.path.join(self.root, "metadata.db")
+
+        stored = Path(self.root, "book.epub")
+        obj = EventObject(
+            object_id="EPUB",
+            digest=hashlib.sha256(b"good").hexdigest(),
+            storage_ref=stored.name,
+        )
+        stored.write_bytes(b"changed")
+        self._append(_receipt(event_id="first", idempotency_key="first", objects=[obj]))
+        self._append(
+            _receipt(
+                event_id="missing-location",
+                idempotency_key="missing-location",
+                objects=[EventObject(object_id="EPUB", digest=obj.digest)],
+            )
+        )
+        self._append(
+            _receipt(
+                event_id="missing-digest",
+                idempotency_key="missing-digest",
+                objects=[EventObject(object_id="EPUB", storage_ref=stored.name)],
+            )
+        )
+        later = _receipt(event_id="later", idempotency_key="later", objects=[obj])
+        self._append(later)
+        self._append(
+            supersedes(
+                later, correction={}, event_id="replace", idempotency_key="replace"
+            )
+        )
+        result = self.store.verify(library_uuid=LIB, db=Catalogue())
+        self.assertFalse(result.valid)
+        self.assertEqual(
+            [(f.code, f.event_id) for f in result.findings],
+            [("FIXITY-MISMATCH", "first")],
+        )
+
+    def test_stat_fixity_reports_filesystem_errors(self):
+        class Catalogue:
+            db_path = os.path.join(self.root, "metadata.db")
+
+        stored = Path(self.root, "book.epub")
+        stored.write_bytes(b"book")
+        obj = EventObject(
+            object_id="EPUB",
+            digest=hashlib.sha256(b"book").hexdigest(),
+            storage_ref=stored.name,
+            size=4,
+        )
+        self._append(_receipt(objects=[obj]))
+        real_lstat = os.lstat
+        for error, expected in (
+            (PermissionError("access failure"), "FIXITY-UNREADABLE"),
+            (FileNotFoundError("vanished"), "FIXITY-MISSING"),
+        ):
+
+            def fail_at_payload(path, *args, failure=error, **kwargs):
+                if os.fspath(path) == str(stored):
+                    raise failure
+                return real_lstat(path, *args, **kwargs)
+
+            with (
+                self.subTest(expected=expected),
+                patch("cquarry.preservation.os.lstat", side_effect=fail_at_payload),
+                patch("cquarry.preservation._contained_path", return_value=str(stored)),
+            ):
+                result = self.store.verify(
+                    library_uuid=LIB, db=Catalogue(), fixity_mode="stat"
+                )
+                self.assertFalse(result.valid)
+                self.assertEqual([f.code for f in result.findings], [expected])
 
     def test_stat_fixity_never_reads_payload_bytes(self):
         # #393 Option A: stat mode verifies containment, presence, and

@@ -65,6 +65,27 @@ class TestLocatorConstruction(unittest.TestCase):
         self.assertEqual(locator.digest(), again.digest())
         self.assertEqual(locator.to_dict()["locator_digest"], locator.digest())
 
+    def test_locator_metadata_and_anchor_text_must_encode_as_utf8(self):
+        base = {
+            "book_uuid": "book",
+            "format": "EPUB",
+            "representation_digest": "a" * 64,
+            "anchor": EpubCfi(_CFIDB),
+        }
+        for changes in (
+            {"book_uuid": "\ud800"},
+            {"library_uuid": "\ud800"},
+            {"extraction_version": "\ud800"},
+            {"format": "\ud800"},
+            {"anchor": EpubTextOffset(0, 0, "code_points", href="\ud800")},
+            {"anchor": PdfPage(1, printed_label="\ud800")},
+        ):
+            with (
+                self.subTest(changes=changes),
+                self.assertRaisesRegex(ValueError, "UTF-8"),
+            ):
+                make_locator(**(base | changes))
+
     def test_quote_witness_must_match_text(self):
         quote = BoundedQuote("exact words", "code_points", _witness("exact words"))
         self.assertEqual(quote.witness_digest, _witness("exact words"))
@@ -391,6 +412,22 @@ class TestVerify(unittest.TestCase):
         self.assertEqual(result.status, "unknown")
         self.assertIn("SyntaxError", result.reason)
 
+    def test_unsafe_path_and_unregistered_format_have_distinct_states(self):
+        from unittest.mock import patch
+
+        with CalibreDB(self.path) as db:
+            locator = self._locator()
+            self.assertEqual(
+                verify_locator(db, replace(locator, format="PDF")).representation_state,
+                "absent",
+            )
+            with patch.object(
+                db, "get_format_path", side_effect=ValueError("unsafe format path")
+            ):
+                self.assertEqual(
+                    verify_locator(db, locator).representation_state, "unreadable"
+                )
+
     def test_unknown_book_and_absent_file(self):
         locator = self._locator(book_uuid="no-such-uuid")
         result = self._verify(locator)
@@ -470,6 +507,13 @@ class TestFromSnapshot(unittest.TestCase):
             self.snapshot = snapshot_reading_state(
                 db, self.book, "EPUB", include_payload=True
             )
+
+    def test_empty_snapshot_still_validates_quote_limit(self):
+        empty = replace(self.snapshot, anchors=(), annotations_payload=())
+        with CalibreDB(self.path) as db:
+            for limit, error in ((0, ValueError), (True, TypeError), (None, TypeError)):
+                with self.subTest(limit=limit), self.assertRaises(error):
+                    locators_from_snapshot(db, empty, max_quote_chars=limit)
 
     def test_builds_locators_with_quote_from_snapshot(self):
         with CalibreDB(self.path) as db:
@@ -789,9 +833,13 @@ class TestLocators392Regressions(unittest.TestCase):
         self.assertEqual(offset["cquarry"]["text_anchor"]["offset"], 12)
         # pages keep their printed number in the extension
         page = to_readium_locator(
-            self._locator(self._quote(), anchor=PdfPage(7, printed_label="vii"))
+            self._locator(
+                self._quote(),
+                anchor=PdfPage(7, printed_label="vii", coordinates=(1.0, 2.0)),
+            )
         )
-        self.assertNotIn("locations", page)
+        self.assertEqual(page["locations"], {"fragments": ["page=7"], "position": 7})
+        self.assertEqual(page["cquarry"]["coordinates"], [1.0, 2.0])
         self.assertEqual(page["cquarry"]["page"], 7)
         self.assertEqual(page["cquarry"]["printed_label"], "vii")
 

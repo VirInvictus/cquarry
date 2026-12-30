@@ -253,6 +253,62 @@ class TestCatalogueReadRegressions(unittest.TestCase):
             self.assertEqual(len(statements), 1, statements)
             self.assertIn("FROM data d JOIN books", statements[0])
 
+    def test_multi_book_export_accepts_iterators_and_keeps_one_format_query(self):
+        from unittest.mock import patch
+
+        from cquarry.export import export_books
+
+        with CalibreDB(self.db_path) as db:
+            db.get_all_books()
+            target = self.root / "bulk"
+            statements = []
+            db.conn.set_trace_callback(statements.append)
+            with patch.object(
+                db, "get_format_path", wraps=db.get_format_path
+            ) as single:
+                plan = plan_export(
+                    db,
+                    iter([self.first, self.second, self.first]),
+                    target,
+                    save_cover=False,
+                    write_opf=False,
+                    save_extra_files=False,
+                )
+            single.assert_not_called()
+            self.assertEqual(
+                sum("FROM data d JOIN books" in sql for sql in statements), 1
+            )
+            copied = export_books(
+                db,
+                iter([self.first, self.second]),
+                target,
+                save_cover=False,
+                write_opf=False,
+                save_extra_files=False,
+            )
+            self.assertEqual(copied, plan)
+            self.assertEqual(
+                [row.destination.read_bytes() for row in copied], [b"fixture"]
+            )
+
+    def test_multi_book_export_checks_each_selected_format_that_bulk_omits(self):
+        from unittest.mock import patch
+
+        with CalibreDB(self.db_path) as db:
+            with (
+                patch.object(
+                    db,
+                    "get_formats_bulk",
+                    return_value={self.first: {"PDF": {"path": "a second format"}}},
+                ),
+                patch.object(
+                    db, "get_format_path", side_effect=ValueError("unsafe format path")
+                ) as single,
+                self.assertRaisesRegex(ValueError, "unsafe format path"),
+            ):
+                plan_export(db, [self.first, self.second], self.root / "output")
+            single.assert_called_once_with(self.first, "EPUB")
+
     def test_export_uses_custom_series_index_and_legal_windows_stem(self):
         with CalibreDB(self.db_path) as db:
             (operation,) = plan_export(

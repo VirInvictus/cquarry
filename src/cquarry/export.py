@@ -220,23 +220,11 @@ def plan_export(
         for col in columns
         if col["datatype"] == "series" and f"{col['label'].lower()}_index" not in labels
     )
-    # One bulk format read (#415): a multi-book export used to run one
-    # get_format_path query per book and format; the bulk map answers
-    # every book from one cached read. Books absent from the map (no
-    # resolvable rows) fall back to the per-book reader, which raises
-    # for its own invalid row exactly as before.
-    format_paths: dict[int, dict[str, str]] = {}
-    if len(book_ids) > 1:
-        bulk = db.get_formats_bulk(list(dict.fromkeys(book_ids)))
-        for book_id, per_fmt in bulk.items():
-            resolved: dict[str, str] = {}
-            for fmt, row in per_fmt.items():
-                if wanted is None or fmt.upper() in wanted:
-                    path = row.get("path")
-                    if path:
-                        resolved[fmt.upper()] = str(path)
-            format_paths[book_id] = resolved
-    for book_id in dict.fromkeys(book_ids):
+    # Materialize the selection once so generators and duplicate IDs
+    # work like lists. Keep one format query for a healthy bulk export.
+    book_ids = tuple(dict.fromkeys(book_ids))
+    format_paths = db.get_formats_bulk(book_ids) if len(book_ids) > 1 else {}
+    for book_id in book_ids:
         book = db.get_book(book_id)
         if book is None:
             raise ValueError(f"No book with id {book_id}")
@@ -283,12 +271,13 @@ def plan_export(
             )
         )
         base = Path(*(parts[-1:] if single_dir else parts))
-        bulk_paths = format_paths.get(book_id)
+        bulk_paths = format_paths.get(book_id, {})
         for fmt in book["formats"]:
             if wanted is None or fmt.upper() in wanted:
-                if bulk_paths is not None:
-                    source = bulk_paths.get(fmt.upper())
-                else:
+                source = bulk_paths.get(fmt.upper(), {}).get("path")
+                if not source or not os.path.exists(source):
+                    # Bulk evidence omits unsafe rows and does not check
+                    # the disk. The single-format API owns those errors.
                     source = db.get_format_path(book_id, fmt)
                 if source:
                     add(book_id, base.parent / f"{base.name}.{fmt.lower()}", source)

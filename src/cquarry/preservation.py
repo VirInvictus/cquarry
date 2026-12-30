@@ -41,7 +41,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 import uuid
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
@@ -369,9 +371,11 @@ def _validated_payload(payload: dict[str, Any]) -> EventReceipt | str:
         except TypeError, ValueError:
             return f"{name} must be deterministically serializable"
     try:
-        canonical_json(tool)
+        canonical_json(payload).encode("utf-8")
+    except UnicodeEncodeError:
+        return "receipt text must be encodable as UTF-8"
     except TypeError, ValueError:
-        return "tool must be deterministically serializable"
+        return "receipt must be deterministically serializable"
     return EventReceipt(
         schema_version=SCHEMA_VERSION,
         event_id=payload["event_id"],
@@ -449,6 +453,11 @@ def make_receipt(
             or any(not isinstance(part, str) for part in invariant)
         ):
             raise ValueError("invariants are (name, expected, observed) strings")
+    if any(
+        section is not None and not isinstance(section, Mapping)
+        for section in (facts, claims)
+    ):
+        raise ValueError("facts and claims must be mappings")
     payload = {
         "schema_version": SCHEMA_VERSION,
         "event_id": event_id or uuid.uuid4().hex,
@@ -462,8 +471,8 @@ def make_receipt(
         "started": started,
         "completed": completed,
         "tool": dict(tool or {}),
-        "facts": dict(facts or {}),
-        "claims": dict(claims or {}),
+        "facts": dict(facts) if facts is not None else {},
+        "claims": dict(claims) if claims is not None else {},
         "invariants": [list(t) for t in invariants],
         "approval_plan_digest": approval_plan_digest,
         "recovery_ref": recovery_ref,
@@ -727,6 +736,11 @@ class PreservationStore:
                     if not isinstance(event_id, str):
                         torn.append(number)
                         continue
+                    try:
+                        canonical_json(payload).encode("utf-8")
+                    except TypeError, ValueError:
+                        torn.append(number)
+                        continue
                     if event_id in seen:
                         duplicates.append(event_id)
                         continue
@@ -774,10 +788,9 @@ class PreservationStore:
         the first problem. With ``db`` given, each ACTIVE object's
         bytes are checked against its receipt (read-only fixity; the
         ledger and the database are never modified): since v3.14.0
-        (#389) only the latest non-superseded verified receipt per
-        object is consulted, so a replaced format or a superseded
-        correction no longer fails fixity against history the disk can
-        no longer carry; the skipped count rides
+        (#389) fixity uses the latest eligible receipt per object.
+        Eligible receipts are non-superseded, verified, and carry both
+        a digest and a storage reference. The skipped count rides
         ``fixity_objects_skipped``. ``fixity_mode`` (issue #393) picks
         the consulted level: "full" streams SHA-256 over every active
         object, "stat" verifies containment, presence, and recorded
@@ -1043,9 +1056,17 @@ class PreservationStore:
             superseded_events = set(superseded_by_targets)
             latest_verified_line: dict[str, int] = {}
             for payload in receipts:
-                line = line_of.get(payload.get("event_id"), 0)
+                event_id = payload.get("event_id")
+                if event_id in superseded_events:
+                    continue
+                line = line_of.get(event_id, 0)
                 for obj in payload.get("objects", []):
-                    if obj.get("provenance") == "verified" and obj.get("object_id"):
+                    if (
+                        obj.get("provenance") == "verified"
+                        and obj.get("object_id")
+                        and obj.get("digest")
+                        and obj.get("storage_ref")
+                    ):
                         latest_verified_line[obj["object_id"]] = max(
                             latest_verified_line.get(obj["object_id"], 0), line
                         )
@@ -1099,7 +1120,32 @@ class PreservationStore:
                             )
                         )
                         continue
-                    if not os.path.isfile(current_path):
+                    try:
+                        if fixity_mode == "stat":
+                            current = os.lstat(current_path)
+                            if not stat.S_ISREG(current.st_mode):
+                                raise FileNotFoundError(current_path)
+                            recorded_size = obj.get("size")
+                            if (
+                                recorded_size is not None
+                                and current.st_size != recorded_size
+                            ):
+                                findings.append(
+                                    LedgerFinding(
+                                        "FIXITY-SIZE-MISMATCH",
+                                        None,
+                                        payload["event_id"],
+                                        f"{obj.get('object_id')}: the file "
+                                        f"holds {current.st_size} bytes, the "
+                                        f"receipt recorded {recorded_size}",
+                                    )
+                                )
+                            continue
+                        if not os.path.isfile(current_path):
+                            raise FileNotFoundError(current_path)
+                        if current_path not in current_digests:
+                            current_digests[current_path] = file_sha256(current_path)
+                    except FileNotFoundError:
                         findings.append(
                             LedgerFinding(
                                 "FIXITY-MISSING",
@@ -1109,30 +1155,6 @@ class PreservationStore:
                             )
                         )
                         continue
-                    if fixity_mode == "stat":
-                        # Presence, containment, and the recorded byte
-                        # size only (#393): no payload byte is ever read,
-                        # so this is a structural audit, never a
-                        # cryptographic one (the returned fixity_mode
-                        # says so).
-                        recorded_size = obj.get("size")
-                        if recorded_size is not None:
-                            actual_size = os.lstat(current_path).st_size
-                            if actual_size != recorded_size:
-                                findings.append(
-                                    LedgerFinding(
-                                        "FIXITY-SIZE-MISMATCH",
-                                        None,
-                                        payload["event_id"],
-                                        f"{obj.get('object_id')}: the file "
-                                        f"holds {actual_size} bytes, the "
-                                        f"receipt recorded {recorded_size}",
-                                    )
-                                )
-                        continue
-                    try:
-                        if current_path not in current_digests:
-                            current_digests[current_path] = file_sha256(current_path)
                     except OSError as exc:
                         findings.append(
                             LedgerFinding(

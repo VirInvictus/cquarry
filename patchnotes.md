@@ -1,3 +1,19 @@
+## v3.14.9 (2026-12-30): Verify preservation receipts and repair evidence exports
+
+- **Preservation (#433, #453).** Check the latest eligible receipt for each
+  object, report stat failures as findings, and reject text that cannot encode
+  as UTF-8. Reject non-mapping receipt facts and claims.
+- **Catalogue exports and citations (#435, #436).** Accept book ID iterators
+  while retaining the bulk format query. Report unsafe selected formats
+  consistently, handle malformed series indices as citation losses, and
+  recognize mixed-case OPF roles while keeping catalogue authors authoritative.
+- **Notes and locators (#460, #469).** Resume rendering after malformed nested
+  tags, classify remote sources and attachment budgets consistently, and escape
+  control characters once. Add PDF page and coordinate data to the advisory
+  Readium projection and validate locator text, paths, and quote limits.
+
+Suite: 2143 tests + 633 subtests.
+
 ## v3.14.8 (2026-12-30): Keep transaction recovery and write previews consistent
 
 - **Recovery (#441).** Keep the journal position aligned with the deferred

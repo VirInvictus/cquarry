@@ -156,6 +156,8 @@ def build_citation_record(
         authors_raw = [authors_raw]
     names: list[CitationName] = []
     for raw in authors_raw or []:
+        if isinstance(raw, (bytes, bytearray, memoryview)):
+            raise TypeError("authors must contain text names")
         name = _name(str(raw))
         if not name.family:
             losses.append("an empty author name was dropped")
@@ -210,7 +212,10 @@ def build_citation_record(
     series_index = None
     raw_index = row.get("series_index")
     if series_text and raw_index is not None:
-        index = float(raw_index)
+        try:
+            index = float(raw_index)
+        except TypeError, ValueError, OverflowError:
+            index = math.nan
         if isinstance(raw_index, bool) or not math.isfinite(index):
             losses.append("the series index was not a finite number and was dropped")
         else:
@@ -218,7 +223,9 @@ def build_citation_record(
 
     edition_text: str | None = None
     if edition is not None:
-        text = str(edition).strip()
+        if not isinstance(edition, str):
+            raise TypeError("edition must be a string or None")
+        text = edition.strip()
         if not text:
             losses.append("an empty edition text was dropped")
         elif _sentinel(text):
@@ -249,7 +256,10 @@ def build_citation_record(
                     f"{type(contributor).__name__}"
                 )
             role = (contributor.effective_role or contributor.role or "").strip()
-            bucket = role_losses.get(role)
+            role_key = role.casefold()
+            if role_key in ("aut", "author"):
+                continue  # the catalogue row owns the citation's author list
+            bucket = role_losses.get(role_key)
             if bucket is None:
                 losses.append(
                     f"contributor role {role!r} has no citation slot and was dropped"

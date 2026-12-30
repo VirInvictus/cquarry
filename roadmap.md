@@ -133,6 +133,8 @@ Standing rules for any lane, unchanged by the reopen:
 
 | Transaction recovery and write previews | Rollback queue bookkeeping, conservative trash restoration, and add-book preview parity (#441, #443, #451) | 2026-12-30 | v3.14.8 |
 
+| Preservation and evidence export fixes | Active receipt verification, bulk export parity, citation normalization, and safe note and locator projections (#433, #435, #436, #453, #460, #469) | 2026-12-30 | v3.14.9 |
+
 ## The parity program (defined 2026-09-29)
 
 The ecosystem's working answer to "fully 1:1 parity with the Calibre application": every
