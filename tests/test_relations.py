@@ -327,6 +327,49 @@ class TestNestedBatchIntegrity(unittest.TestCase):
     """#409: a failed inner batch must not commit its writes, and must
     not drag the outer batch's earlier writes down with it either."""
 
+    def test_outer_failure_rolls_back_successful_inner_first_write(self):
+        with tempfile.TemporaryDirectory() as td:
+            store = WritableRelationStore(td)
+            store.initialize()
+            with self.assertRaisesRegex(RuntimeError, "outer failed"), store.batch():
+                with store.batch():
+                    store.mint_entity("work", evidence={"inner": True}, provenance="p")
+                raise RuntimeError("outer failed")
+            with RelationStore(td) as reader:
+                self.assertEqual(reader.graph()["counts"]["entities"], 0)
+
+    def test_sqlite_rollback_preserves_the_original_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            store = WritableRelationStore(td)
+            store.initialize()
+            conn = sqlite3.connect(store.path)
+            try:
+                conn.execute(
+                    "CREATE TRIGGER reject BEFORE INSERT ON entities "
+                    "BEGIN SELECT RAISE(ROLLBACK, 'rejected'); END"
+                )
+            finally:
+                conn.close()
+            with (
+                self.assertRaisesRegex(sqlite3.IntegrityError, "rejected"),
+                store.batch(),
+                store.batch(),
+            ):
+                store.mint_entity("work", evidence={"inner": True}, provenance="p")
+
+            # Catching the error must not silently start a fresh transaction.
+            with (
+                self.assertRaisesRegex(sqlite3.OperationalError, "rolled back"),
+                store.batch(),
+            ):
+                with self.assertRaises(sqlite3.IntegrityError), store.batch():
+                    store.mint_entity("work", evidence={"bad": True}, provenance="p")
+                with (
+                    self.assertRaisesRegex(sqlite3.OperationalError, "rolled back"),
+                    store.batch(),
+                ):
+                    pass
+
     def test_failed_inner_writes_never_commit(self):
         with tempfile.TemporaryDirectory() as td:
             store = WritableRelationStore(td)

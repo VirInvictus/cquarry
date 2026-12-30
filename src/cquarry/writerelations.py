@@ -99,7 +99,9 @@ class _RelationBatch:
             if not store.path.is_file():
                 raise ValueError(f"no catalogue at {store.path}; initialize() first")
             try:
-                store._conn = sqlite3.connect(store.path)
+                store._conn = sqlite3.connect(
+                    store.path, autocommit=sqlite3.LEGACY_TRANSACTION_CONTROL
+                )
                 store._conn.row_factory = sqlite3.Row
                 stored = store._conn.execute(
                     "SELECT value FROM meta WHERE key = 'schema_version'"
@@ -130,12 +132,19 @@ class _RelationBatch:
                     "the catalogue's schema version does not match this "
                     "writer; refusing to write across versions"
                 )
+            # Otherwise a savepoint before the first write is outermost
+            # and releasing it commits the inner batch.
+            try:
+                store._conn.execute("BEGIN IMMEDIATE")
+            except sqlite3.Error:
+                store._conn.close()
+                store._conn = None
+                raise
+        else:
+            store._require().execute(
+                f"SAVEPOINT cquarry_batch_{store._batch_depth + 1}"
+            )
         store._batch_depth += 1
-        if store._batch_depth > 1:
-            # nested batches isolate through savepoints: a failed inner
-            # body rolls back its own writes only, and the outer batch
-            # commits what it wrote after catching the failure
-            store._conn.execute(f"SAVEPOINT cquarry_batch_{store._batch_depth}")
         return store
 
     def __exit__(self, exc_type, _exc, _tb) -> None:
@@ -143,6 +152,9 @@ class _RelationBatch:
         depth = store._batch_depth
         store._batch_depth -= 1
         if store._batch_depth > 0:
+            if not store._conn.in_transaction:
+                # A SQLite rollback also removed every savepoint.
+                return
             if exc_type is None:
                 store._conn.execute(f"RELEASE SAVEPOINT cquarry_batch_{depth}")
             else:
@@ -156,6 +168,8 @@ class _RelationBatch:
             return
         try:
             if exc_type is None:
+                if not conn.in_transaction:
+                    raise sqlite3.OperationalError("batch transaction was rolled back")
                 conn.commit()
             else:
                 conn.rollback()
@@ -236,6 +250,8 @@ class WritableRelationStore:
     def _require(self) -> sqlite3.Connection:
         if self._conn is None or self._batch_depth == 0:
             raise ValueError("mutating verbs must run inside a batch()")
+        if not self._conn.in_transaction:
+            raise sqlite3.OperationalError("batch transaction was rolled back")
         return self._conn
 
     # -- verbs ----------------------------------------------------------
