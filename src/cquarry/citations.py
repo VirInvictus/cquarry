@@ -286,15 +286,17 @@ def build_citation_record(
     )
 
 
+def _series_number(index: float) -> str:
+    return str(int(index)) if index.is_integer() else str(index)
+
+
 def to_csl_json(record: CitationRecord) -> dict[str, Any]:
     """The CSL-JSON shape for a book. Absent facts are ABSENT KEYS, not
     nulls (a consumer must not be able to mistake a missing fact for an
     empty one)."""
-    out: dict[str, Any] = {
-        "id": record.key,
-        "type": "book",
-        "title": record.title,
-    }
+    out: dict[str, Any] = {"id": record.key, "type": "book"}
+    if record.title:
+        out["title"] = record.title
     if record.authors:
         out["author"] = [
             {
@@ -339,11 +341,7 @@ def to_csl_json(record: CitationRecord) -> dict[str, Any]:
     if record.series:
         out["collection-title"] = record.series
         if record.series_index is not None:
-            out["collection-number"] = (
-                str(int(record.series_index))
-                if record.series_index.is_integer()
-                else str(record.series_index)
-            )
+            out["collection-number"] = _series_number(record.series_index)
     return out
 
 
@@ -352,10 +350,16 @@ def _bibtex_escape(value: str) -> str:
     return value.translate(_BIBTEX_ESCAPES)
 
 
+def _bibtex_name_part(part: str) -> str:
+    escaped = _bibtex_escape(part)
+    # BibTeX splits names on an unbraced "and", even at a component boundary.
+    return f"{{{escaped}}}" if "and" in part.casefold().split() else escaped
+
+
 def _bibtex_name(name: CitationName) -> str:
     if name.literal or not name.given:
         return f"{{{_bibtex_escape(name.family)}}}"
-    return f"{_bibtex_escape(name.family)}, {_bibtex_escape(name.given)}"
+    return f"{_bibtex_name_part(name.family)}, {_bibtex_name_part(name.given)}"
 
 
 _BIBTEX_MONTHS = (
@@ -382,7 +386,8 @@ def to_bibtex(record: CitationRecord) -> str:
     field exists). Months render as the standard unenclosed
     three-letter macros so styles localize them (#420)."""
     lines = ["@book{" + record.key + ","]
-    lines.append("  title = {" + _bibtex_escape(record.title) + "},")
+    if record.title:
+        lines.append("  title = {" + _bibtex_escape(record.title) + "},")
     if record.authors:
         joined = " and ".join(_bibtex_name(name) for name in record.authors)
         lines.append("  author = {" + joined + "},")
@@ -408,7 +413,7 @@ def to_bibtex(record: CitationRecord) -> str:
     if record.series:
         lines.append("  series = {" + _bibtex_escape(record.series) + "},")
         if record.series_index is not None:
-            lines.append("  number = {" + f"{record.series_index:g}" + "},")
+            lines.append("  number = {" + _series_number(record.series_index) + "},")
     lines.append("}")
     return "\n".join(lines)
 
