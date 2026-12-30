@@ -160,6 +160,35 @@ class TestPrecedentTags(unittest.TestCase):
         self.assertEqual(self.db.precedent_tags(["Herbert, Frank"], limit=1), ["Dune"])
 
 
+class TestFractionalRatings(unittest.TestCase):
+    def test_fractional_rating_categories(self):
+        from pathlib import Path
+
+        from cquarry.write import WritableCalibreDB, create_library
+
+        with tempfile.TemporaryDirectory() as td:
+            lib = create_library(Path(td) / "lib")
+            with WritableCalibreDB(lib) as writer:
+                book = writer.add_book("Dune", ["Herbert, Frank"])
+                writer.set_rating(book, 4.5)
+                writer.create_custom_column("stars", "Stars", "rating")
+                writer.set_custom_column(book, "stars", 3.5)
+                writer.set_preference(
+                    "user_categories", {"Rated": [["4.5", "rating", 0]]}
+                )
+
+            with CalibreDB(lib) as db:
+                for query in ("rating:4.5", "rating:=4.5", "#stars:3.5", "@Rated:true"):
+                    with self.subTest(query=query):
+                        self.assertEqual(db.search(query), {book})
+                categories = db.get_categories()
+                for field in ("rating", "#stars"):
+                    (node,) = categories[field]
+                    self.assertEqual(
+                        db.search(node["search_expression"]), node["id_set"]
+                    )
+
+
 class TestGetCategories(unittest.TestCase):
     """get_categories: the restricted tag browser (1.25, Phase 18)."""
 
