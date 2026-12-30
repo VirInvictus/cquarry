@@ -48,11 +48,11 @@ _TOKEN_RE = re.compile(
     r"\{(?:(?P<function>ifempty|strcat|list_union|switch)\("
     # Issue #252, review-hardened: the three branches are first-char
     # DISJOINT (quoted literals vs everything else minus quotes and
-    # parens). A catch-all that also matched quote characters would let
+    # parens and braces). A catch-all that also matched quote characters would let
     # every '' pair decompose two ways -- an ambiguously-quantified
     # alternation, exponential backtracking on failure, the exact shape
     # issue #249 screens for elsewhere in this repo.
-    r"(?P<args>(?:'[^']*'|\"[^\"]*\"|[^()'\"()])*)\)"
+    r"(?P<args>(?:'[^']*'|\"[^\"]*\"|[^()'\"{}])*)\)"
     r"|(?P<field>[^{}:]+)(?::(?P<spec>[^{}]*))?)\}"
 )
 
@@ -121,11 +121,11 @@ def evaluate_template(
             return ""
         if _is_sentinel_date(value):
             return ""
+        if isinstance(value, bool):
+            value = "1" if value else "0"
         if isinstance(value, (list, tuple)):
             parts = [str(v) for v in value if v is not None]
             rendered = ", ".join(parts)
-        elif isinstance(value, bool):
-            rendered = "1" if value else "0"
         elif spec:
             if isinstance(value, str) and "%" in spec:
                 try:

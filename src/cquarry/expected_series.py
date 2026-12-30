@@ -80,6 +80,11 @@ class ExpectedSeries:
     exhaustive: bool = False
 
     def __post_init__(self) -> None:
+        if isinstance(self.checked, datetime):
+            # Use the same calendar day convention as as_of.
+            object.__setattr__(self, "checked", self.checked.date())
+        elif self.checked is not None and not isinstance(self.checked, date):
+            raise TypeError("checked must be a date or datetime, or None")
         if not isinstance(self.exhaustive, bool):
             # "false" is truthy as a string and flipped the completeness
             # answer it named (#386); from_dict wraps this as its

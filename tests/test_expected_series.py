@@ -4,7 +4,7 @@ import json
 import os
 import tempfile
 import unittest
-from datetime import date
+from datetime import UTC, date, datetime
 
 from cquarry.db import CalibreDB
 from cquarry.expected_series import (
@@ -49,6 +49,21 @@ class TestExpectedSeries(unittest.TestCase):
         )
         with CalibreDB(self.path) as db:
             return compare_expected_series(db, expected, **kwargs)
+
+    def test_checked_calendar_day(self):
+        entries = (_entry("1", "First"),)
+        day = date(2026, 1, 1)
+        stamp = datetime(2026, 1, 1, 23, 59, tzinfo=UTC)
+        expected = ExpectedSeries("Saga", "publisher", stamp, entries)
+        self.assertEqual(expected.checked, day)
+        self.assertEqual(
+            self._compare(entries, checked=stamp, as_of=day, max_age_days=1),
+            self._compare(entries, checked=day, as_of=day, max_age_days=1),
+        )
+
+    def test_checked_invalid_type(self):
+        with self.assertRaises(TypeError):
+            self._compare([_entry("1", "First")], checked="2026-01-01")
 
     def test_missing_ends_are_absent_and_numbers_are_not_proof(self):
         self._add("Second", 2)

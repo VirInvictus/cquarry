@@ -16,7 +16,7 @@ from unittest import mock
 
 from cquarry import config, helpers
 from cquarry.search import canonical_language
-from cquarry.template import evaluate_template
+from cquarry.template import TemplateError, evaluate_template
 
 
 class ConfigPathTrioTests(unittest.TestCase):
@@ -217,6 +217,18 @@ class FindDbChainTests(unittest.TestCase):
 
 
 class TemplateTests(unittest.TestCase):
+    def test_boolean_alignment(self):
+        self.assertEqual(evaluate_template("{flag:>3}", {"flag": True}), "  1")
+        self.assertEqual(evaluate_template("{flag:<3}", {"flag": False}), "0  ")
+        self.assertEqual(evaluate_template("{flag}", {"flag": False}), "0")
+
+    def test_braces_in_arguments(self):
+        with self.assertRaises(TemplateError):
+            evaluate_template("{strcat({title}, 'x')}", {"title": "Dune"})
+        self.assertEqual(
+            evaluate_template("{strcat(title, '{x}')}", {"title": "Dune"}), "Dune{x}"
+        )
+
     def test_renders_fields_and_keeps_literal_text(self):
         self.assertEqual(
             evaluate_template(
