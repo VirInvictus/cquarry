@@ -133,6 +133,11 @@ class TestPublicationDate(unittest.TestCase):
 
 
 class TestSentinelsAndLosses(unittest.TestCase):
+    def test_empty_title_is_absent_from_both_exports(self):
+        record = build_citation_record(_row(title=""))
+        self.assertNotIn("title", to_csl_json(record))
+        self.assertNotIn("title =", to_bibtex(record))
+
     def test_unknown_sentinel_publisher_is_missing_not_cited(self):
         record = build_citation_record(_row(publisher="Unknown"))
         self.assertIsNone(record.publisher)
@@ -206,6 +211,22 @@ class TestCslJson(unittest.TestCase):
 
 
 class TestBibtex(unittest.TestCase):
+    def test_and_is_a_separator_only_between_names(self):
+        record = build_citation_record(
+            _row(authors=["Smith and Jones, Alice", "Anderson, A\tAND\nB", "Doe, Jo"])
+        )
+        self.assertIn(
+            "author = {{Smith and Jones}, Alice and Anderson, {A AND B} and Doe, Jo},",
+            to_bibtex(record),
+        )
+
+    def test_series_number_matches_csl_without_rounding(self):
+        for value, expected in ((123456.7, "123456.7"), (1000000.0, "1000000")):
+            with self.subTest(value=value):
+                record = build_citation_record(_row(series_index=value))
+                self.assertEqual(to_csl_json(record)["collection-number"], expected)
+                self.assertIn(f"number = {{{expected}}},", to_bibtex(record))
+
     def test_escape_input_once_and_keep_csl_values_literal(self):
         record = build_citation_record(
             _row(
