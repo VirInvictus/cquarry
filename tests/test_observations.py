@@ -543,6 +543,23 @@ class TestObservations362Regressions(TestObservations):
         self.assertEqual(observed.text_truncated, 1)
         self.assertFalse(observed.complete)
 
+    def test_excerpt_presence_changes(self):
+        self._annot(
+            [(self.book, "EPUB", "local", "viewer", 1.0, "a1", "highlight", _HL_A)]
+        )
+        full = self._observe(include_text=True)
+        metadata = self._observe()
+        self._run(
+            "UPDATE annotations SET annot_data = ? WHERE annot_id = 'a1'",
+            (_HL_A.replace('"highlighted_text": "quoted words",', ""),),
+        )
+        missing = self._observe(include_text=True)
+        for before, after in ((full, missing), (missing, full)):
+            (change,) = compare_observations(before, after).changed
+            self.assertEqual(change.kinds, ("excerpt",))
+        (change,) = compare_observations(metadata, full).changed
+        self.assertEqual(change.kinds, ("capture_scope",))
+
     def test_capture_scope_difference_is_not_a_note_edit(self):
         self._annot(
             [

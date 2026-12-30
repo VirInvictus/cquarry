@@ -721,6 +721,27 @@ class TestValidation(_RepoCase):
         plan = self.repo.retention_plan()
         self.assertEqual(len(plan["versions"]), 1)
 
+    def test_retention_unique_sharing_versions(self):
+        objects = []
+        ids = []
+        for book in ("b1", "b2", "b3"):
+            source = _file(self.td / f"{book}.epub", book.encode())
+            manifest = self.repo.acquire(
+                book_uuid=book, fmt="EPUB", source_path=source, role="held"
+            )
+            ids.append(manifest["version_id"])
+            objects.extend(manifest["objects"])
+            # Each later version also references all the earlier objects.
+            path = self.root / "versions" / f"{ids[-1]}.json"
+            path.write_text(
+                json.dumps({**manifest, "objects": objects}), encoding="utf-8"
+            )
+
+        plan = self.repo.retention_plan(book_uuid="b3")
+        (row,) = plan["versions"]
+        self.assertEqual(row["shared_with_versions"], sorted(ids[:2]))
+        self.assertEqual(plan["reclaimable_bytes_if_pruned"], objects[-1]["size"])
+
     def test_retention_plan_counts_sharing_per_object(self):
         self.repo.acquire(
             book_uuid="b1", fmt="EPUB", source_path=self.source, role="held"
