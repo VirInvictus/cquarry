@@ -5,8 +5,8 @@
 copy when Calibre holds the lock), hydrates book rows over a 6-JOIN cache,
 and implements the :class:`cquarry.search.MetadataProvider` protocol so the
 search engine evaluates against it directly. This module owns the read-only
-contract: it never writes to the database, and the only sanctioned mutation
-path lives in the separate, opt-in :mod:`cquarry.write` module (never
+contract: it never writes to the database, and the only sanctioned path for
+changing it lives in the separate, opt-in :mod:`cquarry.write` module (never
 imported from here).
 
 Everything the module surfaces rides the lazy caches initialized in

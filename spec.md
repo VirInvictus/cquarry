@@ -11,7 +11,7 @@ The contract. Read this before changing semantics.
 
 ## 1. Mission
 
-Provide a single, canonical Calibre database and search evaluation engine for the Python ecosystem: every read path is strictly read-only, and the sanctioned write paths live in explicitly opt-in modules (§3.6: `cquarry.write` for `metadata.db`; §3.1's notes paragraph: `cquarry.writenotes` for the notes sidecar, delegated through Calibre's own interpreter; §3.20: `cquarry.writerelations` for the relationship catalogue; §3.23: `cquarry.versionrepo` for the separately rooted repository). By centralizing the parsing of Calibre's search grammar, cquarry ensures that all consumers (CLI, web, GTK4) agree exactly on which books match a given query or virtual library definition.
+Provide a single, canonical Calibre database and search evaluation engine for the Python ecosystem: every read path is strictly read-only, and the sanctioned write paths live in explicitly opt-in modules (§3.6: `cquarry.write` for `metadata.db`; §3.1's notes paragraph: `cquarry.writenotes` for the notes sidecar, delegated through Calibre's own interpreter; §3.21: `cquarry.writerelations` for the relationship catalogue; §3.23: `cquarry.versionrepo` for the separately rooted repository). By centralizing the parsing of Calibre's search grammar, cquarry ensures that all consumers (CLI, web, GTK4) agree exactly on which books match a given query or virtual library definition.
 
 ## 2. Hard constraints
 
@@ -25,7 +25,7 @@ These are invariants. Violating any of them is a spec breach.
   lock-escape path snapshots the database to a temp file through sqlite's backup API
   rather than attempting a write lock. Write access exists only in separate, explicitly
   opt-in modules: `cquarry.write` (§3.6) for `metadata.db`, `cquarry.writenotes`
-  (§3.1, since 2.15.0) for the notes sidecar, `cquarry.writerelations` (§3.20, since
+  (§3.1, since 2.15.0) for the notes sidecar, `cquarry.writerelations` (§3.21, since
   3.10.0) for the relationship catalogue, and `cquarry.versionrepo` (§3.23, since
   3.12.0) for the separately rooted repository; none is ever reachable through the
   read-only `CalibreDB` class, and each must be imported on purpose.
@@ -50,12 +50,6 @@ These are invariants. Violating any of them is a spec breach.
   `SNAPSHOT_LEASH` now raises an actionable `OperationalError` (release the lock or
   raise the leash) and the failed snapshot's temp artifacts are cleaned up on the spot;
   committed copies clean their temp files on `close()` and on context manager exit.
-
-Version 3.0.0 removed the surfaces deprecated in 2.1.0, 2.2.0, and 2.19.0: the `color()`
-helper and its ANSI constants, `transaction()`, `custom_column_links()`,
-`calibre_rating_to_stars()`, and the synthetic `"untagged"` key of `GenreDistribution`.
-Frontends supply terminal styling. The replacements are `batch()`,
-`get_all_link_maps_for_book()`, `normalize_rating()`, and `GenreDistribution.untagged`.
 
 ## 3. Architecture
 
@@ -179,7 +173,7 @@ independently. A locked notes database uses the same consistent SQLite backup as
 `data-filename`), `export_note_text()`, and `search_notes_text()` cover read, discovery,
 search, and export parity. Writes to `.calnotes/notes.db` stay outside pure-stdlib
 `cquarry.write` because `notes_fts` triggers invoke Calibre's compiled C `calibre` FTS5
-tokenizer. Since 2.15.0 (issue #157), `cquarry.writenotes` is the third opt-in tier: a
+tokenizer. Since 2.15.0 (issue #157), `cquarry.writenotes` is a separate opt-in tier: a
 pure-stdlib plan/snapshot/verify engine that delegates the writes themselves to
 Calibre's own interpreter through `calibre-debug -e` (the tokenizer ships only inside
 Calibre, so no native writer can exist). `NotesWriter.plan_notes()` builds
@@ -401,7 +395,7 @@ Domain-specific utilities shared across the ecosystem. These are public API; dow
 
 ### 3.4 URI encoding (`db_uri_ro`)
 
-SQLite's `file:` URI mode parses `?` as query-string and `#` as fragment. A library path like `Books #2/metadata.db` must be percent-encoded or it opens a different file and fails with "no such table: books". `db_uri_ro()` uses `urllib.parse.quote()` (which leaves `/` alone) and appends `?mode=ro`.
+SQLite's `file:` URI mode parses `?` as query-string and `#` as fragment. A library path like `Books #2/metadata.db` must be percent-encoded or it opens a different file and fails with "no such table: books". `db_uri_ro()` uses `urllib.parse.quote()` (which leaves `/` alone) and appends `?mode=ro`. `immutable=True` also appends `&immutable=1`, for a file that nothing writes while it is open.
 
 ### 3.5 Config (`config.py`)
 
@@ -412,8 +406,9 @@ A JSON file at `~/.config/cquarry/config.json` persists the database path across
 `cquarry.write` owns every `metadata.db` mutation. The notes sidecar's write
 tier (`cquarry.writenotes`, §3.1) is a separate opt-in module with the same
 import-on-purpose fence and its own transaction boundary (the `.calnotes/`
-snapshot); the two write modules never import each other, and neither is
-reachable from the read path.
+snapshot). The relationship catalogue (§3.21) and the version repository
+(§3.23) are opt-in modules of their own. None of the four imports another,
+and none is reachable from the read path.
 
 Since 2.19.1 (issue #241), notes snapshots and restores refuse symlinks and
 junctions in notes trees and use unique work directories. Restore validates
@@ -435,7 +430,7 @@ changed. It refuses occupied destinations and joins the same reversible
 filesystem commit boundary as format replacement. A changed layout queues
 the book for OPF regeneration.
 
-`WritableCalibreDB` is the only sanctioned mutation path. It is a distinct class precisely so no read-only code path can reach it.
+`WritableCalibreDB` is the only sanctioned path for changing `metadata.db`. It is a distinct class precisely so no read-only code path can reach it.
 
 **Safety contract:**
 - Registers Calibre's trigger dependencies before any statement runs: `title_sort()`,
@@ -775,7 +770,9 @@ Printed page labels are recorded, never inferred; offset conventions are stated 
 convertible, refusing offsets that land inside a surrogate pair (#306). A format
 queued in `dirtied_formats` before its first extraction reports `dirty`, not
 `absent`, and payload text that cannot be encoded as UTF-8 is a contract `ValueError`,
-not a raw codec traceback (#385).
+not a raw codec traceback (#385). Since 3.14.0 (#392) a quote can carry bounded
+`before` and `after` context, left out of the serialized form when absent so that
+existing digests stay the same. `to_readium_locator()` is an advisory projection.
 
 ### 3.17 Annotation observations (`observations.py`, cquarry ≥ 3.2)
 
@@ -829,15 +826,16 @@ recorded digest verifies; unrecorded or changed bytes hold instead of being dele
 Converged-after queue journals replay their uninstalled ops forward through the same
 typed records, idempotent the way a retried flush always was; a mid-relayout crash is
 resumed (the recorded stem renames finish against the moved directory). Held records
--- external edits, unreadable or malformed journals, foreign libraries, and the
-states no witness can decide (an OPF sidecar showing new bytes without a committed
-marker; any marker-absent cover journal, because a multi-verb batch moves the stamps
-a lone-verb cover witness would read and replaying from a misread deletes or places
-covers against rolled-back rows) are never touched, the affected write verbs refuse to run while an
-unresolved journal names their book (`RecoveryPendingError`; a writer's own mid-batch
-records never block its own verbs), forged records and symlinked journal paths hold
-instead of steering recovery I/O (#355), a multi-op journal always takes the
-strictest per-op verdict and an uncommitted same-size swap holds (3.6.0, #356), and
+are never touched. They cover external edits, unreadable or malformed journals,
+foreign libraries, and the states no witness can decide: an OPF sidecar showing new
+bytes without a committed marker, and any marker-absent cover journal, because a
+multi-verb batch moves the stamps a lone-verb cover witness would read and replaying
+from a misread deletes or places covers against rolled-back rows. The affected write
+verbs refuse to run while an unresolved journal names their book
+(`RecoveryPendingError`; a writer's own mid-batch records never block its own verbs).
+Forged records and symlinked journal paths hold instead of steering recovery I/O
+(#355). A multi-op journal always takes the strictest per-op verdict, and an
+uncommitted same-size swap holds (3.6.0, #356).
 `acknowledge_held(tx_id)` is the one
 sanctioned human escape, retiring the record's bytes on disk unchanged. Nothing runs
 automatically on open, reads never require recovery, the recovery verbs refuse
@@ -861,7 +859,7 @@ import, imports execute nothing, torn appends are reported coverage, and chain
 digests give tamper evidence only (never authorship). Recording receipts from the
 write path is consumer work; the shipped synthetic vectors pin the schema (#304).
 
-Verification: `PreservationStore.verify(*, library_uuid, db=None, fixity_mode="full")` makes the ledger auditable in one structured pass: code-keyed findings (`LEDGER-TORN`, `LEDGER-SCHEMA`, `LEDGER-DUPLICATE-EVENT`, `LEDGER-IDEMPOTENCY-REUSE`, `LEDGER-MISSING-PREDECESSOR`, `LEDGER-FORWARD-REF`, `LEDGER-PREDECESSOR-CYCLE`, `LEDGER-SUPERSEDE-SELF`, `LEDGER-SUPERSEDE-DANGLING`, `LEDGER-SUPERSEDE-DUPLICATE`, `FIXITY-UNSAFE-REF`, `FIXITY-MISSING`, `FIXITY-MISMATCH`, `FIXITY-UNREADABLE`, with `LEDGER-FOREIGN` informational), never first-error, reusing the construction-time validation as the import-time gate. With a live handle given, byte fixity is checked read-only against each verified object's receipt digest through link-refusing containment (a symlinked ref reports `FIXITY-UNSAFE-REF` instead of being followed) and an unreadable object reports `FIXITY-UNREADABLE` instead of crashing. Since 3.14.0 (#389) live fixity consults only the latest non-superseded verified receipt per object, so a replaced format or superseded correction no longer fails against history the disk can no longer carry, and the skipped count rides `fixity_objects_skipped`; `fixity_mode="stat"` (#393) verifies containment, presence, and recorded byte size via lstat alone and is recorded on the result. Nothing in the ledger or database is modified, and `valid` means no defect-class findings. The graph pass mirrors what `append()` and `import_events()` refuse: forward references (`LEDGER-FORWARD-REF`) and double supersedes (`LEDGER-SUPERSEDE-DUPLICATE`) are defects, and the cycle walk follows every predecessor edge, not just the first (#379).
+Verification: `PreservationStore.verify(*, library_uuid, db=None, fixity_mode="full")` makes the ledger auditable in one structured pass: code-keyed findings (`LEDGER-TORN`, `LEDGER-SCHEMA`, `LEDGER-DUPLICATE-EVENT`, `LEDGER-IDEMPOTENCY-REUSE`, `LEDGER-MISSING-PREDECESSOR`, `LEDGER-FORWARD-REF`, `LEDGER-PREDECESSOR-CYCLE`, `LEDGER-SUPERSEDE-SELF`, `LEDGER-SUPERSEDE-DANGLING`, `LEDGER-SUPERSEDE-DUPLICATE`, `FIXITY-UNSAFE-REF`, `FIXITY-MISSING`, `FIXITY-MISMATCH`, `FIXITY-SIZE-MISMATCH` (stat mode), `FIXITY-UNREADABLE`, with `LEDGER-FOREIGN` informational), never first-error, reusing the construction-time validation as the import-time gate. With a live handle given, byte fixity is checked read-only against each verified object's receipt digest through link-refusing containment (a symlinked ref reports `FIXITY-UNSAFE-REF` instead of being followed) and an unreadable object reports `FIXITY-UNREADABLE` instead of crashing. Since 3.14.0 (#389) live fixity consults only the latest non-superseded verified receipt per object, so a replaced format or superseded correction no longer fails against history the disk can no longer carry, and the skipped count rides `fixity_objects_skipped`; `fixity_mode="stat"` (#393) verifies containment, presence, and recorded byte size via lstat alone and is recorded on the result. Nothing in the ledger or database is modified, and `valid` means no defect-class findings. The graph pass mirrors what `append()` and `import_events()` refuse: forward references (`LEDGER-FORWARD-REF`) and double supersedes (`LEDGER-SUPERSEDE-DUPLICATE`) are defects, and the cycle walk follows every predecessor edge, not just the first (#379).
 
 ### 3.21 The bibliographic relationship catalogue (`relations.py` + `writerelations.py`, cquarry ≥ 3.10)
 
@@ -911,6 +909,15 @@ omitted with a loss, and malformed citation key components refuse.
 BibTeX escapes each field in one pass without escaping its generated
 TeX braces; CSL-JSON retains literal field values.
 
+Since 3.14.0 (#420) the caller can pass an edition and OPF contributor
+evidence. The MARC relators `trl`, `edt`, `ill`, and `nrt` map to
+translators, editors, illustrators, and narrators. Any other role is
+dropped with a loss, never guessed into author. CSL-JSON carries all four
+roles, `edition`, and `citation-key`. BibTeX carries `editor`,
+`translator`, `edition`, and unenclosed month macros. Since 3.14.2 (#463)
+an absent title is omitted, and a BibTeX name component containing "and"
+is braced so it cannot split into two names.
+
 ### 3.23 The version repository (`versionrepo.py`, cquarry ≥ 3.12)
 
 The opt-in, separately rooted store for retained representations
@@ -938,7 +945,12 @@ prune execution is separately authorized consumer work. Since 3.13.9
 `storage_ref` are validated against the objects/ tree with links
 refused (`OBJECT-UNSAFE-REF` is a verify() defect), the library
 ancestor check resolves symlinks and walks every level, and a failed
-multi-object restore leaves nothing behind. `restore()` writes
+multi-object restore leaves nothing behind. Since 3.14.0 `acquire()` reads the
+source once, hashing it while it copies (#415), and each manifest has a
+`<version_id>.json.sha256` digest sidecar written last (#419). A mismatch
+(`MANIFEST-DIGEST-MISMATCH`) is a defect. A missing sidecar
+(`MANIFEST-DIGEST-MISSING`) is informational, because older repositories
+have none. `restore()` writes
 digest-verified NEW files into an empty caller-named target and never
 touches the library; a live representation switch is a separate gated
 decision. The layout is deliberately minimal; an OCFL
@@ -978,7 +990,7 @@ The special locations `vl:"Name"` and `search:"Name"` cross-reference virtual li
 
 ## 5. Documented deviations from Calibre
 
-These are permanent, dependency- or GUI-bound limitations, not bugs.
+These are recorded differences, not bugs. Most are dependency- or GUI-bound, and some are correctness-bound (§2).
 
 1. **Regex engine.** `~` uses stdlib `re`, not the third-party `regex` module. `VERSION1` mode and `\X` (extended grapheme cluster) are unavailable. For the query patterns users actually write, this is transparent.
 2. **Accent/contains folding.** Uses `unicodedata.normalize("NFKD")` with combining-character stripping, not ICU collation. Punctuation-insensitivity (e.g. treating `'` and `'` as equivalent) is not reproduced.
@@ -1056,19 +1068,19 @@ These are permanent, dependency- or GUI-bound limitations, not bugs.
     Upstream's corners read as its own quote-handling bug, so recording
     this beats mimicking it; `tests/test_helpers.py` pins the corners.
 
-*(Former item 7; "`pages` sourcing"; was resolved in v1.3.0: Calibre now maintains page counts natively in `books_pages_link`, which cquarry reads first with the `#pages` custom column kept as an older-schema fallback. It is no longer a deviation.)*
-
 ## 6. Downstream consumers
 
-cquarry is the shared foundation. Changes to its behavior affect all of these:
+cquarry is the shared foundation. Changes to its behavior affect all of these.
+The modules listed are the ones each consumer's own code imported on 2026-12-30.
+Search the consumer before changing an API.
 
-| Consumer | What it uses |
-|----------|-------------|
-| **CalibreQuarry** (CLI/TUI) | `CalibreDB`, `search()`, `search_books()`, `get_book()`, `get_book_dossier()` (the `--book` dossier renders over it), `get_all_books()`, `get_custom_columns()`, `load_custom_column()`, `get_virtual_libraries()`, `get_vl_ui_state()`, `resolve_vl()`, `get_annotations()`, `get_plugin_data()`, `get_dirtied_books()`, `get_formats()`, `get_cover_path()`, `get_library_uuid()`, `get_all_series()`, `get_tag_counts()`, `get_format_path()`, `find_db()`, `format_stars()`, `strip_html()`, `tags_to_tree()`, `normalize_author_display()`, `detect_series_gaps()`, `get_image_size()`, `integrity` (the `--audit` predicates), `analytics` (`--analytics`/`--stats`), `helpers.isbn_normalize`/`isbn_check_digit_is_valid`/`to_isbn13` (LibraryThing exporter + ISBN audit), `write.WritableCalibreDB` |
-| **Hermitage** (GTK4 gallery) | `CalibreDB`, `search()`, `get_all_books()`, `get_custom_columns()`, `load_custom_column()`, `get_virtual_libraries()`, `get_saved_searches()`, `get_vl_ui_state()`, `get_annotations()`, `get_last_read_positions()`, `get_comments()` (bulk comments read; no more `db.conn` reach-ins), `normalize_rating()`, `integrity` + `analytics` (Insights/health views), `helpers.tag_rollup` (genre sidebar) |
-| **Carrel-calibre-web** (web reader) | `CalibreDB`, `search()`, `get_virtual_libraries()`, `get_vl_ui_state()`, `resolve_vl()`, `field()` (native `pages`), `get_annotations()`, `get_last_read_positions()`, `detect_series_gaps()` |
-| **bindery-cli** (EPUB repair; the repo renamed from Bindery) | `get_image_size()` (cover audit), `get_format_path()` (EPUB resolution; the `CalibreIdResolver` id map rides `format_path_index()`), `get_book()` (single-entity `audit --id` fetch), `get_formats()` (audited-format reporting), `write.WritableCalibreDB` (optional flag tagging) |
-| **cquarry-plugins** | Per-plugin cquarry floors. Plugins use read helpers directly or route writes through CalibreQuarry's host. Quality Check uses path repair, and Modify EPUB and Compress PDF use transactional format replacement. |
+| Consumer | Modules used | Main uses |
+|----------|--------------|-----------|
+| **CalibreQuarry** (CLI/TUI) | `analytics`, `annotations`, `catalogue`, `config`, `db`, `export`, `fulltext`, `helpers`, `integrity`, `opf`, `preservation`, `recovery`, `relations`, `search`, `versionrepo`, `virtual_libraries`, `write`, `writenotes` | The full read surface and the guarded write verbs |
+| **Hermitage** (GTK4 gallery) | `db`, `helpers`, `integrity`, `search` | Book rows, search, and the Insights views |
+| **Carrel-calibre-web** (web reader) | `analytics`, `db`, `helpers`, `search` | Search, virtual libraries, shelves, and statistics |
+| **bindery-cli** (EPUB repair) | `db`, `helpers`, `opf`, `preservation`, `recovery`, `write` | Book lookup, format registration, flag tags, repair receipts, and recovery checks |
+| **cquarry-plugins** | `db`, `helpers`, `preservation`, `search`, `writenotes` | Read helpers, with other writes routed through CalibreQuarry's host |
 
 ## 7. Out of scope (non-goals)
 

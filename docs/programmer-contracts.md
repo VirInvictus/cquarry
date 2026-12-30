@@ -223,7 +223,7 @@ for release history.
   upstream never collides because AuthorsTable unserializes stored pipes back to commas,
   keying its lookups by display form). Since 1.27 the whole author write surface is
   display-form parity: the other name-taking verbs (`set_author_sort_name`, `rename_entity`,
-  `set_link_map`, `remove_entity_everywhere`) resolve through `_resolve_author_id` (exact raw,
+  `set_link_map`, `remove_entity_everywhere`) resolve through `_resolve_entity_row` (exact raw,
   NOCASE raw, then piped NOCASE), rename's merge detection detects a piped target for a comma
   new-name (survivor keeps its stored name, upstream's replace path), `set_authors`/`add_book`
   display-normalize incoming pipes to commas before resolution (upstream's authors-only write
@@ -559,7 +559,8 @@ for release history.
   resolver returning a non-answer or an unknown outcome is `unknown`, never verified, and
   the text-index state honors dirty and failed queues and size drift, not just the hash.
   Snapshot locators pair payload rows with anchors by position, so a shared native id
-  across users or kinds cannot swap quotes.
+  across users or kinds cannot swap quotes. Optional quote context (3.14.0, issue #392) must
+  stay out of the serialized form when absent, or every existing locator digest changes.
 - **Annotation observations (3.2.0, issue #310).** Records key on identity PLUS annotation
   kind; text rides only with `include_text=True` and is bounded at 20,000 characters with
   the truncation counted in the set's coverage. `compare_observations()` never deletes
@@ -585,12 +586,31 @@ for release history.
   stdlib and delegates every write through Calibre's own interpreter; the runner module is
   never imported by cquarry itself.
 
+## Shared internals and the preservation contract (v3.8.0 onward)
+
+- `cquarry._internal.canonical_json()` is the package's only canonical
+  serializer: sorted keys, tight separators, no NaN/Infinity. The
+  catalogue's v1 snapshot digest predates it and speaks the ASCII-escaped
+  form, which rides the explicit `ensure_ascii=True` parameter; every
+  digest added since speaks the UTF-8 form.
+- `PreservationStore.import_events()` validates the whole staged batch
+  (schema, identity, duplicates against one initial read, predecessor and
+  supersede order) before the first append, and writes it in one buffered
+  append with one fsync: a refusal anywhere leaves the ledger untouched,
+  and a completed import is one durable line group.
+- `PreservationStore.verify()` classifies in one pass, never first-error,
+  and its live fixity consults only the ACTIVE representation of each
+  object (#389): the ledger is append-only, so a replaced format or a
+  superseded correction leaves historical receipts whose digests the disk
+  can no longer carry. The stat tier (#393) never reads payload bytes and
+  records its level on the result.
+
 ## The relationship catalogue (v3.10.0)
 
 - The relations tier is two modules by the read/write split: relations.py
   reads (strictly `mode=ro`), writerelations.py writes. Read-only code
-  never imports the writer, and the writer never touches metadata.db --
-  the catalogue's only file is `.calrelations/relations.db`.
+  never imports the writer, and the writer never touches metadata.db.
+  The catalogue's only file is `.calrelations/relations.db`.
 - A missing or foreign-schema sidecar is recorded coverage
   (`RelationStore.available is False`), and every read that needs the
   store raises a ValueError that SAYS so. Absence of a catalogue is
@@ -618,7 +638,8 @@ for release history.
   coverage (`available is False`), never a crash, on both the read
   store and the write gate (#409); a symlinked catalogue path is
   refused outright on `initialize()`.
-
+- The outermost `batch()` opens `BEGIN IMMEDIATE` before any savepoint (3.14.2, #440).
+  Without it, releasing an inner savepoint would commit the inner batch.
 
 ## Edition-bound citations (v3.11.0)
 
@@ -651,23 +672,3 @@ for release history.
   staging file while hashing: the recorded digest is taken over the bytes
   actually staged, so the manifest's claim and the stored object cannot
   disagree.
-
-
-## Shared internals and the preservation contract (v3.8.0-v3.9.0)
-
-- `cquarry._internal.canonical_json()` is the package's only canonical
-  serializer: sorted keys, tight separators, no NaN/Infinity. The
-  catalogue's v1 snapshot digest predates it and speaks the ASCII-escaped
-  form, which rides the explicit `ensure_ascii=True` parameter; every
-  digest added since speaks the UTF-8 form.
-- `PreservationStore.import_events()` validates the whole staged batch
-  (schema, identity, duplicates against one initial read, predecessor and
-  supersede order) before the first append, and writes it in one buffered
-  append with one fsync: a refusal anywhere leaves the ledger untouched,
-  and a completed import is one durable line group.
-- `PreservationStore.verify()` classifies in one pass, never first-error,
-  and its live fixity consults only the ACTIVE representation of each
-  object (#389): the ledger is append-only, so a replaced format or a
-  superseded correction leaves historical receipts whose digests the disk
-  can no longer carry. The stat tier (#393) never reads payload bytes and
-  records its level on the result.

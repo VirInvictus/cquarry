@@ -106,7 +106,7 @@ with TemporaryDirectory() as directory:
 - **Context manager.** `CalibreDB` supports `with` statements for automatic cleanup of snapshot files.
 - **Zero dependencies.** Pure Python 3.14+ stdlib (`sqlite3`, `re`, `json`, `unicodedata`).
 
-The package includes inline types for static analysis. `compile_search()` returns a frozen `CompiledQuery` for upfront validation, field introspection, and candidate-scoped evaluation without hydrating book rows. Combine queries from the same engine with `&`, `|`, and `~`. `WritableCalibreDB` provides single-entry virtual-library CRUD (`virtual_library_add`/`rename`/`delete`). Version 3.0.0 removed the ANSI styling helpers, `transaction()`, `custom_column_links()`, and `calibre_rating_to_stars()`; use frontend styling, `batch()`, `get_all_link_maps_for_book()`, and `normalize_rating()`. Read the untagged share from `GenreDistribution.untagged`.
+The package includes inline types for static analysis. `compile_search()` returns a frozen `CompiledQuery` for upfront validation, field introspection, and candidate-scoped evaluation without hydrating book rows. Combine queries from the same engine with `&`, `|`, and `~`. `WritableCalibreDB` provides single-entry virtual-library CRUD (`virtual_library_add`/`rename`/`delete`).
 
 ### Search quoting and regex
 
@@ -191,7 +191,7 @@ PYTHONPATH=src python -m unittest discover -s tests
 ```
 
 CI also runs `PYTHONPATH=src python -m pytest tests/ -q` on Python 3.15.
-The test suite checks the seven version files (plus the release tag). The publish workflow also
+The test suite checks that the seven version files agree. The publish workflow
 checks the release tag against the package version.
 
 See [spec.md](https://github.com/VirInvictus/cquarry/blob/main/spec.md) for the full contract and [roadmap.md](https://github.com/VirInvictus/cquarry/blob/main/roadmap.md) for planned work.
