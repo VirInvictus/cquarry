@@ -171,6 +171,8 @@ def find_deprecated_formats(
     a curation opinion, not a database fact. Formatless books are excluded:
     "no formats at all" is :func:`find_formatless`'s answer, not this one's.
     """
+    if isinstance(formats, (str, bytes)):
+        raise TypeError("formats must be a collection, not str or bytes")
     deprecated = {f.strip().upper() for f in formats}
     out: list[int] = []
     for b in _books(db):
@@ -614,6 +616,8 @@ _TOP_LEVEL_IGNORES = frozenset(
         "full-text-search.db",
         ".caltrash",
         ".calnotes",
+        # Mirror relations.SIDECAR_DIR without importing the relation store.
+        ".calrelations",
         # cquarry's own crash-durable write journal (issue #303; the literal
         # mirrors JOURNAL_DIR in _write_recovery without a write-side import).
         # Recovery keeps it in place after converging, and acknowledge_held()
