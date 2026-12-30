@@ -127,6 +127,7 @@ Standing rules for any lane, unchanged by the reopen:
 | Checked dates and templates | Expected-series dates, unencodable snapshot text, and template booleans and braces (#467) | 2026-12-29 | v3.14.3 |
 | Committed book files and read results | Files of a committed book survive a failed cover retry (#442), and excerpt, composite, rollup, and retention results are corrected (#444) | 2026-12-30 | v3.14.4 |
 | Documentation and package page refresh | README restructure, PyPI description and keywords, and reference docs reconciled with v3.14.4 (#438, #439, #449, #450) | 2026-12-30 | v3.14.5 |
+| EPUB quality disk checks | Exclude exact library-root quality cache and work directories in both disk-check modes (#490, #491) | 2026-12-30 | v3.14.6 |
 
 ## The parity program (defined 2026-09-29)
 

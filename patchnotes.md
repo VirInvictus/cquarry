@@ -1,3 +1,13 @@
+## v3.14.6 (2026-12-30): Ignore EPUB quality workspace directories in disk checks (#490)
+
+- Both disk-check modes ignore the exact library-root `.cq-quality-cache`
+  and `.cq-quality-work` directories created by CalibreQuarry's EPUB quality
+  reports and repair plans. Similarly named and nested directories remain
+  reportable; the check remains read-only.
+
+Thanks to @rishikrrontala-bot for PR #491 and regression coverage.
+Suite: 2099 tests + 582 subtests.
+
 ## v3.14.5 (2026-12-30): Documentation and package page refresh (#438, #439, #449, #450)
 
 Documentation and package metadata only. The library behaves exactly as it
