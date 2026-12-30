@@ -218,6 +218,12 @@ class TestIntegrity(unittest.TestCase):
             os.unlink(format_file)
         self.assertEqual(find_missing_format_files(self.db), [1, 2, 4])
 
+    def test_deprecated_formats_rejects_bare_strings_and_bytes(self):
+        for formats in ("EPUB", b"EPUB"):
+            with self.subTest(formats=formats), self.assertRaises(TypeError):
+                find_deprecated_formats(self.db, formats)
+        self.assertEqual(find_deprecated_formats(self.db, ["EPUB"]), [1, 4])
+
     def test_find_deprecated_formats(self):
         self.assertEqual(find_deprecated_formats(self.db, {"MOBI", "LIT", "LRF"}), [2])
         # EPUB-only books are deprecated-only when the caller says so.
@@ -507,6 +513,16 @@ class TestCheckLibraryDisk(unittest.TestCase):
         out = check_library_disk(self.db)
         self.assertIn(2, [entry["book_id"] for entry in out["malformed_paths"]])
         self.assertNotIn(2, [entry["book_id"] for entry in out["extra_titles"]])
+
+    def test_relation_sidecar_is_not_an_author_or_title(self):
+        before = [check_library_disk(self.db, parity=p) for p in (False, True)]
+        sidecar = os.path.join(self.temp_dir, ".calrelations")
+        os.mkdir(sidecar)
+        with open(os.path.join(sidecar, "relations.db"), "wb"):
+            pass
+        for parity, expected in zip((False, True), before, strict=True):
+            with self.subTest(parity=parity):
+                self.assertEqual(check_library_disk(self.db, parity=parity), expected)
 
     def test_the_write_journal_directory_is_not_a_false_positive(self):
         # Issue #352: every library cquarry has written into carries
