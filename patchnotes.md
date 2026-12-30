@@ -1,3 +1,16 @@
+## v3.14.3 (2026-12-29): Normalize checked dates and harden snapshots/templates (#467)
+
+- Expected-series checked datetimes normalize to their calendar dates,
+  matching `as_of`; invalid types fail at construction.
+- Reading-state snapshot digests reject text that cannot encode as UTF-8
+  with a clear `ValueError`; valid snapshot bytes and digests are unchanged.
+- Template boolean values retain `1`/`0` rendering and honor formatting;
+  unquoted nested braces in function arguments raise `TemplateError`,
+  while quoted literal braces remain valid.
+
+Thanks to @chienniman for PR #482 and its regression coverage.
+Suite: 2093 tests + 572 subtests.
+
 ## v3.14.2 (2026-12-29): Nested transactions, citations, search, restoration and disk checks
 
 - **Relation transaction integrity (#440, PR #473)**: begin the outer
