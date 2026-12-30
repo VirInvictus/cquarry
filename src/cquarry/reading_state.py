@@ -435,7 +435,11 @@ def snapshot_digest(snapshot: ReadingStateSnapshot) -> str:
     payload it never retained.
     """
     body = canonical_json(snapshot.to_dict())
-    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+    try:
+        encoded = body.encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise ValueError("reading state is not encodable as UTF-8") from error
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def diff_reading_state(

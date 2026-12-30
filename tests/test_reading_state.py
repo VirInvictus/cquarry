@@ -353,6 +353,17 @@ class TestReadingState(unittest.TestCase):
 class TestReadingState360Regressions(TestReadingState):
     """Issue #360: the snapshot and diff hardening."""
 
+    def test_snapshot_invalid_unicode(self):
+        from dataclasses import replace
+
+        snapshot = self._snapshot(include_payload=True)
+        for field in ("annotations_payload", "last_read_payload"):
+            with self.subTest(field=field):
+                invalid = replace(snapshot, **{field: ({"text": "\ud800"},)})
+                with self.assertRaises(ValueError) as caught:
+                    snapshot_digest(invalid)
+                self.assertNotIsInstance(caught.exception, UnicodeEncodeError)
+
     def test_a_linked_format_reports_unreadable_not_a_crash(self):
         stored = None
         with CalibreDB(self.path) as db:

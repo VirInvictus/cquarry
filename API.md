@@ -651,7 +651,7 @@ answers the narrower question about numbers already held.
 
 | Type | Attributes |
 | --- | --- |
-| `ExpectedSeries` | `name`, `source`, `checked`, `entries`, `authors=()`, `exhaustive=False` (must be a real boolean since 3.13.1, issue #386); `to_dict()`, `from_dict()` |
+| `ExpectedSeries` | `name`, `source`, `checked` (date or None, datetimes become calendar dates), `entries`, `authors=()`, `exhaustive=False` (must be a real boolean since 3.13.1, issue #386); `to_dict()`, `from_dict()` |
 | `ExpectedEntry` | `key`, `title`, `position=""`, `order="core"` (or `"optional"`, `"branch"`, `"alternate"`), `release="unknown"` (or `"released"`, `"announced"`, `"cancelled"`), `identifiers=()`, `authors=()`, `excluded=""` |
 | `Confirmation` | `key`, `book_id` (a real integer since 3.13.1, issue #386: booleans raise `TypeError`), `relation="equivalent"` (or `"contains"`) |
 | `SeriesCoverage` | `library_uuid`, `series`, `entries`, `unexpected`, `wanted`, `covered`, `complete`, `blockers`; `to_dict()` |
@@ -689,7 +689,7 @@ here writes, and no verdict gates a write.
 | Member | Returns | Description |
 |--------|---------|-------------|
 | `snapshot_reading_state(db, book_id, fmt, *, include_payload=False)` | `ReadingStateSnapshot` | Presence, counts, and coverage for the format. `include_payload=True` adds anchors, annotation rows, and last-read rows (the reviewed local export). Unknown book raises `ValueError`; unknown format raises `ValueError` with the available names. |
-| `snapshot_digest(snapshot)` | `str` | Deterministic SHA-256 over exactly what the snapshot captured; a summary snapshot does not commit to payload it never retained. |
+| `snapshot_digest(snapshot)` | `str` | Deterministic SHA-256 over exactly what the snapshot captured; a summary snapshot does not commit to payload it never retained. Raises `ValueError` for text that cannot be encoded as UTF-8. |
 | `diff_reading_state(old, new, mapping)` | `ReadingStateDiff` | Grades an old-to-new CFI map (`None` = known unmappable; absent = unassessed) between two payload snapshots. Any unmappable or unassessed live anchor, last-read included, is `hold_required`. |
 | `format_replacement_impact(db, book_id, fmt)` | `ReplacementImpact` | The pre-flight check: `"none"`, `"recorded_state"`, `"live_positions"`, or `"unknown"` (a source table could not be read, so presence cannot be answered). |
 
@@ -942,7 +942,7 @@ Scoped read-only evaluator for `{field}`, `{field:format}`, and core non-Python 
 
 | Member | Returns | Description |
 |--------|---------|-------------|
-| `evaluate_template(template, row, custom=None)` | `str` | Evaluate one template against a hydrated book row and optional `{#label: value}` custom map; raises `TemplateError` on malformed templates. Since 2.19.2 (issues #252, #247): quoted literals may carry parentheses (`{ifempty(series, '(standalone)')}`), undefined-date sentinels suppress with or without a `%` spec so `{pubdate}` and `ifempty` probes agree with `{pubdate:%Y}`, `list_union` splits string arguments on the separator, and `#label` references resolve case-insensitively as a fallback (exact key first). Since 2.20.1 (issue #274), `list_union` rejects an empty separator with `TemplateError`, skips undefined-date sentinels (including list elements), and renders scalar bools as `1`/`0`. |
+| `evaluate_template(template, row, custom=None)` | `str` | Evaluate one template against a hydrated book row and optional `{#label: value}` custom map; formats booleans as the strings `1` and `0`. Unquoted nested braces in function arguments raise `TemplateError`. Since 2.19.2 (issues #252, #247): quoted literals may carry parentheses (`{ifempty(series, '(standalone)')}`), undefined-date sentinels suppress with or without a `%` spec so `{pubdate}` and `ifempty` probes agree with `{pubdate:%Y}`, `list_union` splits string arguments on the separator, and `#label` references resolve case-insensitively as a fallback (exact key first). Since 2.20.1 (issue #274), `list_union` rejects an empty separator with `TemplateError`, skips undefined-date sentinels (including list elements), and renders scalar bools as `1`/`0`. |
 | `TemplateError` | `Exception` | Subclass of `ValueError` raised on malformed templates, including empty `list_union` separators. |
 
 
