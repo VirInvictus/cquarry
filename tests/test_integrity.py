@@ -689,6 +689,21 @@ class TestCheckLibraryDisk(unittest.TestCase):
             [entry["path"] for entry in out["extra_formats"]],
         )
 
+    def test_epub_quality_directories_do_not_change_disk_findings(self):
+        os.mkdir(os.path.join(self.temp_dir, ".cq-quality-cache-copy"))
+        os.mkdir(os.path.join(self.temp_dir, "Kept Author", ".cq-quality-work"))
+        before = [check_library_disk(self.db, parity=p) for p in (False, True)]
+        for name in (".cq-quality-cache", ".cq-quality-work"):
+            os.mkdir(os.path.join(self.temp_dir, name))
+            for parity, expected in zip((False, True), before, strict=True):
+                with self.subTest(name=name, parity=parity):
+                    self.assertEqual(
+                        check_library_disk(self.db, parity=parity), expected
+                    )
+        paths = {e["path"] for entries in before[0].values() for e in entries}
+        self.assertIn(".cq-quality-cache-copy", paths)
+        self.assertIn("Kept Author/.cq-quality-work", paths)
+
     def test_top_level_sidecars_are_never_findings(self):
         # .caltrash, full-text-search.db etc. are not books; a walk over a
         # library that uses them reports nothing about them.

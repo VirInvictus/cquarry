@@ -616,6 +616,9 @@ _TOP_LEVEL_IGNORES = frozenset(
         "full-text-search.db",
         ".caltrash",
         ".calnotes",
+        # CalibreQuarry's EPUB quality reports and repair drafts.
+        ".cq-quality-cache",
+        ".cq-quality-work",
         # Mirror relations.SIDECAR_DIR without importing the relation store.
         ".calrelations",
         # cquarry's own crash-durable write journal (issue #303; the literal
