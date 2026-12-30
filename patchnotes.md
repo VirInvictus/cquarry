@@ -1,3 +1,18 @@
+## v3.14.4 (2026-12-30): Preserve committed books and correct read-side results (#442, #444)
+
+- **Committed book files (#442, PR #485):** compensate for failed adds
+  inside their transaction, not after it exits. If retrying earlier
+  deferred cover work fails after SQLite commits a new book, its formats
+  and cover remain intact; failed pre-commit adds still roll back.
+- **Read-side results (#444, PR #484):** report excerpt additions and
+  removals between text-capturing snapshots, reject boolean composite IDs
+  before either cache lookup, normalize legacy pipe-stored author names
+  for virtual-library rollups, and list each shared version once in
+  retention plans without changing per-object reclaimable-byte accounting.
+
+Thanks to @xml-nya-meow and @chienniman for the fixes and regression coverage.
+Suite: 2098 tests + 578 subtests.
+
 ## v3.14.3 (2026-12-29): Normalize checked dates and harden snapshots/templates (#467)
 
 - Expected-series checked datetimes normalize to their calendar dates,
