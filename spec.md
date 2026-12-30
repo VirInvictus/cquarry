@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 3.14.7
+**Version:** 3.14.8
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -818,7 +818,12 @@ and removals, trash restores, original-format saves/sweeps/restores, and whole-b
 removals, whose producers append typed serializable records instead of closures, so
 the journal can serialize them and recovery can replay them. Queue intents go durable
 before the commit on every commit path, and the flush notes each install so recovery
-replays only what a crash left undone.
+replays only what a crash left undone. A rollback discards only the new
+queue entries and their intent bindings, preserving earlier committed retry
+work. A committed OPF intent converges after when its book row and target
+are gone. Recovery removes recorded empty format-creation directories
+from deepest to shallowest. Trash restoration refuses an entry when any
+part of the tree cannot be inspected.
 
 Recovery is explicit (`WritableCalibreDB.recovery_status()` / `recover_interrupted()`):
 classification compares the record with the real files and the committed rows; the

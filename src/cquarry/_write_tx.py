@@ -229,7 +229,7 @@ class _TxMixin:
                                 # an EARLIER committed batch's failed flush
                                 # is committed work that a later flush must
                                 # still complete.
-                                del self._pending_post_commit[self._batch_queue_mark :]
+                                self._truncate_post_commit(self._batch_queue_mark)
                                 self._dup_map = None
                                 for orphan in self._batch_dirs:
                                     shutil.rmtree(orphan, ignore_errors=True)
@@ -269,7 +269,7 @@ class _TxMixin:
                         # rollback undid (the drift net would also catch
                         # this, but a rollback is exactly when to not trust
                         # the snapshot).
-                        del self._pending_post_commit[self._batch_queue_mark :]
+                        self._truncate_post_commit(self._batch_queue_mark)
                         self._dup_map = None
                         # The commit never happened: every journal this
                         # pass opened (file changes, queue intents, staged
@@ -507,6 +507,17 @@ class _TxMixin:
                 raise
         return journals
 
+    def _truncate_post_commit(self, keep: int) -> None:
+        """Discard rolled-back queue entries and their journal bindings."""
+        journals = getattr(self, "_queue_recovery_journals", None)
+        if journals:
+            for entry in self._pending_post_commit[keep:]:
+                journals.pop(id(entry), None)
+        del self._pending_post_commit[keep:]
+        self._queue_journaled_upto = min(
+            getattr(self, "_queue_journaled_upto", 0), len(self._pending_post_commit)
+        )
+
     def _open_queue_journals(self) -> None:
         """One durable intent per queued post-commit operation (#303, phase 2).
 
@@ -691,7 +702,7 @@ class _TxMixin:
                     self._savepoint_stack.pop()
                 else:
                     self._savepoint_stack.clear()
-                    del self._pending_post_commit[self._batch_queue_mark :]
+                    self._truncate_post_commit(self._batch_queue_mark)
                     del self._pending_file_changes[self._batch_swap_mark :]
                     self._batch_poisoned = True
             return
@@ -725,13 +736,13 @@ class _TxMixin:
         if self._batch_depth:
             if self._savepoint_stack:
                 name, queue_mark, swap_mark = self._savepoint_stack.pop()
-                del self._pending_post_commit[queue_mark:]
+                self._truncate_post_commit(queue_mark)
                 del self._pending_file_changes[swap_mark:]
                 if self.conn.in_transaction:
                     self.conn.execute(f"ROLLBACK TO SAVEPOINT {name}")
                     self.conn.execute(f"RELEASE SAVEPOINT {name}")
                 else:
-                    del self._pending_post_commit[self._batch_queue_mark :]
+                    self._truncate_post_commit(self._batch_queue_mark)
                     del self._pending_file_changes[self._batch_swap_mark :]
                     self._savepoint_stack.clear()
                     self._batch_poisoned = True
@@ -759,7 +770,7 @@ class _TxMixin:
         except BaseException:
             self._rollback()
             if not self._batch_depth:
-                del self._pending_post_commit[queue_mark:]
+                self._truncate_post_commit(queue_mark)
                 # The non-batch commit never happened: queue intents
                 # opened for it die with the transaction (#303).
                 self._abort_recovery_journals()

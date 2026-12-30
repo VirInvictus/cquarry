@@ -131,6 +131,8 @@ Standing rules for any lane, unchanged by the reopen:
 
 | Sidecar and version-store hardening | Path refusals, scoped manifest verification, clear notes errors, and GitHub release titles (#434, #452, #454, #458, #464, #466) | 2026-12-30 | v3.14.7 |
 
+| Transaction recovery and write previews | Rollback queue bookkeeping, conservative trash restoration, and add-book preview parity (#441, #443, #451) | 2026-12-30 | v3.14.8 |
+
 ## The parity program (defined 2026-09-29)
 
 The ecosystem's working answer to "fully 1:1 parity with the Calibre application": every

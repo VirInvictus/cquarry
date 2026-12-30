@@ -10,6 +10,7 @@ from collections.abc import Iterable
 from typing import Any, Literal
 
 from cquarry._write_tx import _normalize_pubdate, _normalize_ws, _reject_boolean_numbers
+from cquarry.helpers import normalize_rating
 from cquarry.search import BOOL_FALSE_WORDS, BOOL_TRUE_WORDS
 
 # Calibre's custom-column datatypes by storage pattern (upstream
@@ -48,6 +49,33 @@ class _CustomColumnsMixin:
         except json.JSONDecodeError, TypeError:
             meta["display"] = {}
         return meta
+
+    def _preview_custom_default(self, label: str, value: Any) -> Any:
+        meta = self._custom_column_meta(label)
+        cid = int(meta["id"])
+        datatype = str(meta["datatype"]).lower()
+        if not meta["editable"] or not self._table_exists(f"custom_column_{cid}"):
+            return None
+        if self._table_exists(f"books_custom_column_{cid}_link"):
+            if datatype not in _PATTERN_A_DATATYPES:
+                return None
+            if (
+                datatype == "series"
+                and isinstance(value, (tuple, list))
+                and len(value) == 1
+            ):
+                value = value[0]
+            values = self._pattern_a_values(meta, value)
+            if not values:
+                return None
+            if meta["is_multiple"]:
+                return values
+            if datatype == "rating":
+                return normalize_rating(values[0])
+            return values[0]
+        if datatype in _PATTERN_B_DATATYPES:
+            return self._pattern_b_value(meta, value)
+        return None
 
     def _validate_enum(self, meta: dict[str, Any], sval: str) -> None:
         """Enumeration membership check shared by the Pattern-A writers.
@@ -377,25 +405,13 @@ class _CustomColumnsMixin:
             f"INSERT INTO {value_table} (value) VALUES (?)", (value,)
         ).lastrowid
 
-    def _write_pattern_a(self, meta, link_table, value_table, book_id, value) -> bool:
-        old_rows = [
-            r["v"]
-            for r in self.conn.execute(
-                f"SELECT c.value AS v FROM {link_table} l "
-                f"JOIN {value_table} c ON c.id = l.value WHERE l.book = ? "
-                f"ORDER BY l.rowid",
-                (book_id,),
-            ).fetchall()
-        ]
+    def _pattern_a_values(self, meta, value) -> list[Any]:
         datatype = str(meta["datatype"]).lower()
         is_multiple = bool(meta["is_multiple"])
         if not is_multiple and isinstance(value, (list, tuple)) and len(value) > 1:
             raise ValueError(f"#{meta['label']} accepts only one value")
         if value is None or value == "":
-            if not old_rows:
-                return False
-            self._clear_pattern_a(link_table, value_table, book_id)
-            return True
+            return []
         if datatype == "enumeration":
             # Upstream routes enum values through the same single_text
             # adapter BEFORE validating (9.16 added the whitespace collapse;
@@ -405,10 +421,7 @@ class _CustomColumnsMixin:
             # which clears.
             sval = _normalize_ws(str(value))
             if not sval:
-                if not old_rows:
-                    return False
-                self._clear_pattern_a(link_table, value_table, book_id)
-                return True
+                return []
             self._validate_enum(meta, sval)
             new_vals: list[Any] = [sval]
         elif datatype == "rating":
@@ -423,10 +436,7 @@ class _CustomColumnsMixin:
                 raise ValueError(f"Rating must be within 0-5 stars, got {stars:g}")
             internal = round(stars * 2)
             if internal == 0:
-                if not old_rows:
-                    return False
-                self._clear_pattern_a(link_table, value_table, book_id)
-                return True
+                return []
             new_vals = [internal]
         elif is_multiple or isinstance(value, (list, tuple)):
             # Each item normalizes like upstream's multiple_text adapter
@@ -469,11 +479,22 @@ class _CustomColumnsMixin:
             # reduces a whitespace-only value to None, which clears.
             collapsed = _normalize_ws(str(value))
             if not collapsed:
-                if not old_rows:
-                    return False
-                self._clear_pattern_a(link_table, value_table, book_id)
-                return True
+                return []
             new_vals = [collapsed]
+        return new_vals
+
+    def _write_pattern_a(self, meta, link_table, value_table, book_id, value) -> bool:
+        old_rows = [
+            r["v"]
+            for r in self.conn.execute(
+                f"SELECT c.value AS v FROM {link_table} l "
+                f"JOIN {value_table} c ON c.id = l.value WHERE l.book = ? "
+                f"ORDER BY l.rowid",
+                (book_id,),
+            ).fetchall()
+        ]
+        datatype = str(meta["datatype"]).lower()
+        new_vals = self._pattern_a_values(meta, value)
         if new_vals == old_rows:
             return False
         if (
@@ -513,6 +534,8 @@ class _CustomColumnsMixin:
                         self._touch_book(linked["book"])
             return True
         self._clear_pattern_a(link_table, value_table, book_id)
+        if not new_vals:
+            return True
         link_cols = {
             r[1] for r in self.conn.execute(f"PRAGMA table_info({link_table})")
         }
@@ -535,7 +558,8 @@ class _CustomColumnsMixin:
                 )
         return True
 
-    def _write_pattern_b(self, meta, value_table, book_id, value) -> bool:
+    @staticmethod
+    def _pattern_b_value(meta, value) -> Any:
         datatype = str(meta["datatype"]).lower()
         stored: Any
         if value is None or value == "":
@@ -577,6 +601,10 @@ class _CustomColumnsMixin:
             raise ValueError(
                 f"#{meta['label']}: {datatype!r} is not writable on direct storage"
             )
+        return stored
+
+    def _write_pattern_b(self, meta, value_table, book_id, value) -> bool:
+        stored = self._pattern_b_value(meta, value)
         old = self.conn.execute(
             f"SELECT value FROM {value_table} WHERE book = ?", (book_id,)
         ).fetchone()

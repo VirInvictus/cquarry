@@ -54,6 +54,7 @@ import sqlite3
 import uuid
 from collections.abc import Collection
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any
 
 from cquarry._internal import file_sha256
@@ -809,7 +810,7 @@ def _classify_op(
     if op.kind == "path_repair":
         return _classify_repair(root, db, op, committed)
     if op.kind == "opf_write":
-        return _classify_opf(root, op, committed)
+        return _classify_opf(root, db, op, committed)
     if op.kind == "format_create":
         return _classify_create(root, db, op)
     if op.kind == "book_stage":
@@ -988,7 +989,9 @@ def _classify_cover(
     )
 
 
-def _classify_opf(root: str, op: RecoveryOp, committed: bool) -> tuple[str, str]:
+def _classify_opf(
+    root: str, db: Any, op: RecoveryOp, committed: bool
+) -> tuple[str, str]:
     """OPF sidecar writes install BEFORE the commit (a pre-commit file
     change), so the digest decides like a swap's -- but the sidecar has
     no row witness for the commit-to-marker window: an old-bytes target
@@ -996,10 +999,18 @@ def _classify_opf(root: str, op: RecoveryOp, committed: bool) -> tuple[str, str]
     if not op.target_rel or not op.new_sha256:
         return "held", "record is missing its opf fields"
     try:
-        digest = _sha256(_contained_join(root, op.target_rel))
+        target = _contained_join(root, op.target_rel)
     except ValueError as error:
         return "held", str(error)
+    digest = _sha256(target)
     if digest is None:
+        if committed and _books_row(db, op.book_id) is None:
+            try:
+                os.lstat(target)
+            except FileNotFoundError:
+                return "converged_after", ""
+            except OSError as error:
+                return "held", str(error)
         if op.old_sha256 is None:
             return "converged_before", ""  # never existed, never installed
         return "held", "the target file is gone"
@@ -1127,7 +1138,7 @@ def recover_journals(
         if isinstance(loaded, str):
             reports.append(
                 RecoveryReport(
-                    tx_id=os.path.basename(path)[:-5],
+                    tx_id=os.path.basename(path).removesuffix(".json"),
                     library_uuid="",
                     created="",
                     ops=(),
@@ -1282,16 +1293,18 @@ def _restore_create(root: str, op: RecoveryOp) -> str | None:
     """Remove a rolled-back untracked-format publication, then the
     parent directories the install created (empty ones only)."""
     target = _contained_join(root, op.target_rel or "")
+    target_parents = Path(target).parents
+    directories = [Path(_contained_join(root, rel)) for rel in (op.created_dirs or [])]
     digest = _sha256(target)
     if digest is not None:
         if digest != op.new_sha256:
             return "the created file matches neither recorded digest"
         os.unlink(target)
         _fsync_dir(os.path.dirname(target))
-    for rel in reversed(op.created_dirs or []):
-        path = _contained_join(root, rel)
-        with contextlib.suppress(OSError):
-            os.rmdir(path)  # only succeeds when empty
+    for path in sorted(directories, key=lambda item: len(item.parts), reverse=True):
+        if path in target_parents:
+            with contextlib.suppress(OSError):
+                path.rmdir()  # only succeeds when empty
     return None
 
 
