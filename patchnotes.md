@@ -1,3 +1,16 @@
+## v3.14.1 (2026-12-29): Correct series merge numbering (#461)
+
+When several books join an existing built-in or custom series, exclude
+all incoming books' stale source indices before assigning destination
+indices. Read the existing destination rows once and append in the
+original merge order: a destination ending at 1 receives books 2 and 3,
+not 21 and 22 from their old indices. Empty targets start at 1. Explicit
+numbering policies, scoped merges, and the transaction boundary stay
+unchanged.
+
+Thanks to @KecenLi for the fix and regression coverage (PR #470).
+Suite: 2076 tests + 539 subtests.
+
 ## v3.14.0 (2026-12-29): Integrity, interop, and the docs reconciliation (#389, #390-#393, #415-#417, #419-#420, #422)
 
 preservation: live fixity consults only the latest non-superseded
