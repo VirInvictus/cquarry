@@ -1,3 +1,24 @@
+## v3.14.5 (2026-12-30): Documentation and package page refresh (#438, #439, #449, #450)
+
+Documentation and package metadata only. The library behaves exactly as it
+did in v3.14.4.
+
+- **README (#449, PR #489):** start with what the read-only core and each of
+  the four opt-in write modules can change. Group the features, and list all
+  28 modules by theme.
+- **Package metadata (#449, PR #489):** update the PyPI description and add
+  keywords for EPUB, annotations, citations, BibTeX, preservation, and
+  full-text search.
+- **API reference (#438, PR #488):** remove fields that never existed, add
+  `to_readium_locator()` and the missing parameters and record fields,
+  document every `VersionRepo.verify()` code, and repair table rows whose
+  text GitHub cut off.
+- **Spec, contracts, and roadmap (#438, #439, #450, PR #488):** correct the
+  section references and write-path wording, add the v3.14 contracts, list
+  consumers by the modules they import, and retire finished debts.
+
+Suite: 2098 tests + 578 subtests.
+
 ## v3.14.4 (2026-12-30): Preserve committed books and correct read-side results (#442, #444)
 
 - **Committed book files (#442, PR #485):** compensate for failed adds
