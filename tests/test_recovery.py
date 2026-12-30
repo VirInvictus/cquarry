@@ -1789,6 +1789,101 @@ class TestAudit383Ordering(TestRecoveryBase):
             "the committed ORIGINAL file must survive recovery",
         )
 
+    def test_rolled_back_commit_resets_only_new_queue_intents(self):
+        import sqlite3
+        from unittest.mock import patch
+
+        with WritableCalibreDB(self.path) as wdb:
+            other_book = wdb.add_book("Another book", ["Other author"])
+            with (
+                patch.object(
+                    wdb, "_apply_relayout", side_effect=OSError("flush stalled")
+                ),
+                self.assertRaisesRegex(OSError, "flush stalled"),
+                wdb.batch(),
+            ):
+                wdb.update_title(self.book, "First")
+            self.assertEqual(wdb._queue_journaled_upto, 1)
+            tail = wdb._pending_post_commit[0]
+
+            def fail_commit():
+                wdb._open_queue_journals()
+                raise sqlite3.OperationalError("commit failed")
+
+            with (
+                patch.object(
+                    wdb, "_commit_with_queue_intents", side_effect=fail_commit
+                ),
+                self.assertRaisesRegex(sqlite3.OperationalError, "commit failed"),
+                wdb.batch(),
+            ):
+                wdb.update_title(other_book, "Second")
+            self.assertEqual(wdb._pending_post_commit, [tail])
+            self.assertEqual(wdb._queue_journaled_upto, 1)
+
+            with (
+                patch.object(
+                    wdb, "_apply_relayout", side_effect=OSError("flush stalled")
+                ),
+                self.assertRaisesRegex(OSError, "flush stalled"),
+                wdb.batch(),
+            ):
+                wdb.update_title(other_book, "Final")
+            self.assertEqual(wdb._queue_journaled_upto, 2)
+            self.assertEqual(len(self._journals()), 2)
+            self.assertEqual(wdb.flush_pending_file_operations(), 2)
+
+    def test_recovery_reaps_committed_opf_after_book_was_trashed(self):
+        from cquarry._write_recovery import _classify_opf
+
+        target = self.target.parent / "metadata.opf"
+        target.write_bytes(b"<old/>")
+        op = RecoveryOp(
+            kind="opf_write",
+            book_id=self.book,
+            target_rel=os.path.relpath(target, os.path.dirname(self.path)),
+            old_sha256=self._digest_of(b"<old/>"),
+            new_sha256=self._digest_of(b"<new/>"),
+        )
+        with WritableCalibreDB(self.path) as wdb:
+            wdb.remove_book(self.book, delete_files="trash")
+            self.assertFalse(target.exists())
+            verdict, _reason = _classify_opf(
+                os.path.dirname(self.path), wdb, op, committed=True
+            )
+        self.assertEqual(verdict, "converged_after")
+
+    def test_restore_create_removes_empty_directories_deepest_first(self):
+        from cquarry._write_recovery import _restore_create
+
+        root = Path(self.path).parent
+        author = root / "New Author"
+        book = author / "Example (9)"
+        book.mkdir(parents=True)
+        target = book / "Test.pdf"
+        target.write_bytes(b"payload")
+        op = RecoveryOp(
+            kind="format_create",
+            book_id=9,
+            target_rel=target.relative_to(root).as_posix(),
+            new_sha256=self._digest_of(b"payload"),
+            created_dirs=[
+                book.relative_to(root).as_posix(),
+                author.relative_to(root).as_posix(),
+            ],
+        )
+        self.assertIsNone(_restore_create(os.fspath(root), op))
+        self.assertFalse(author.exists())
+
+    def test_recovery_reports_exact_non_json_error_name(self):
+        root = Path(self.path).parent / JOURNAL_DIR
+        root.rmdir()
+        root.write_text("not a journal directory", encoding="utf-8")
+        with WritableCalibreDB(self.path) as wdb:
+            (report,) = wdb.recovery_status()
+            self.assertEqual(report.verdict, "held")
+            self.assertEqual(report.tx_id, JOURNAL_DIR)
+
     def test_identical_opf_post_commit_converges_after(self):
         from cquarry._write_recovery import _classify_opf
 
@@ -1801,7 +1896,10 @@ class TestAudit383Ordering(TestRecoveryBase):
             old_sha256=self._digest_of(b"<same/>"),
             new_sha256=self._digest_of(b"<same/>"),
         )
-        verdict, _reason = _classify_opf(os.path.dirname(self.path), op, committed=True)
+        with CalibreDB(self.path) as db:
+            verdict, _reason = _classify_opf(
+                os.path.dirname(self.path), db, op, committed=True
+            )
         self.assertEqual(verdict, "converged_after")
 
     def test_rename_only_update_path_journals_and_restores(self):

@@ -419,7 +419,7 @@ class _EntitiesMixin:
         """
         for candidate in dict.fromkeys((name, name.replace(",", "|"))):
             row = self.conn.execute(
-                "SELECT id, sort, name FROM authors WHERE name = ?",
+                "SELECT id, sort, name FROM authors WHERE name = ? COLLATE BINARY",
                 (candidate,),
             ).fetchone()
             if row is not None:
@@ -449,7 +449,7 @@ class _EntitiesMixin:
         those steps. Author creation uses its own precedence rules.
         """
         select = f"SELECT {columns} FROM {table} WHERE {name_col} = ?"
-        row = self.conn.execute(select, (name,)).fetchone()
+        row = self.conn.execute(select + " COLLATE BINARY", (name,)).fetchone()
         if row is not None:
             return row
         nocase = select + " COLLATE NOCASE ORDER BY id LIMIT 1"
@@ -1271,8 +1271,15 @@ class _EntitiesMixin:
             if not isinstance(value, str) or not value.strip():
                 raise ValueError("Custom-column values must not be empty")
             row = self.conn.execute(
-                f"SELECT id, link FROM {value_table} WHERE value = ?", (value,)
+                f"SELECT id, link FROM {value_table} WHERE value = ? COLLATE BINARY",
+                (value,),
             ).fetchone()
+            if row is None:
+                row = self.conn.execute(
+                    f"SELECT id, link FROM {value_table} WHERE value = ? COLLATE NOCASE "
+                    "ORDER BY id LIMIT 1",
+                    (value,),
+                ).fetchone()
             if row is None:
                 raise ValueError(
                     f"No {kind} value matching {value!r} (values must already exist)"

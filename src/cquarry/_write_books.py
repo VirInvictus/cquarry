@@ -1343,9 +1343,7 @@ class _BooksMixin:
 
         clean_identifiers: dict[str, str] = {}
         for id_type, val in (identifiers or {}).items():
-            id_type, clean_value = _clean_identifier(
-                id_type, str(val) if val is not None else None
-            )
+            id_type, clean_value = _clean_identifier(id_type, val)
             if not clean_value:
                 raise ValueError(
                     f"Identifier value for {id_type!r} must not be empty "
@@ -1525,6 +1523,22 @@ class _BooksMixin:
             ):
                 if value is not None:
                     plan[name] = value
+            if apply_defaults:
+                default_tags, default_columns = self._add_book_defaults(
+                    include_tags=tags is None
+                )
+                if default_tags:
+                    plan["new_book_tags"] = default_tags
+                custom_defaults = {}
+                for label, value in default_columns.items():
+                    try:
+                        stored = self._preview_custom_default(label, value)
+                    except ValueError, sqlite3.OperationalError:
+                        continue
+                    if stored is not None:
+                        custom_defaults[label] = stored
+                if custom_defaults:
+                    plan["custom_column_defaults"] = custom_defaults
             return plan
 
         book_dir: str | None = None
@@ -1598,7 +1612,7 @@ class _BooksMixin:
                     staged_files.append(
                         [
                             fmt,
-                            os.path.basename(_format_file_path("", stem, ext)),
+                            os.path.basename(_format_file_path(candidate, stem, ext)),
                             _sha256(Path(src)),
                             os.path.getsize(src),
                         ]
@@ -1705,14 +1719,12 @@ class _BooksMixin:
                 raise
         return book_id
 
-    def _apply_add_book_defaults(
-        self, book_id: int, *, include_tags: bool = True
-    ) -> None:
-        """Apply library import defaults inside ``add_book``'s batch (issue #35):
-        ``preferences.new_book_tags`` and every editable custom column's
-        ``display.default_value``. Minimal fixtures lacking ``preferences`` or
-        ``custom_columns`` degrade cleanly."""
+    def _add_book_defaults(
+        self, *, include_tags: bool
+    ) -> tuple[list[str], dict[str, Any]]:
+        """Read defaults shared by add-book previews and writes."""
         # 1. new_book_tags preference (upstream cache.py:_add_newbook_tag).
+        tags = []
         if include_tags:
             try:
                 pref_row = self.conn.execute(
@@ -1728,8 +1740,7 @@ class _BooksMixin:
                 if isinstance(raw_tags, list):
                     for tag in raw_tags:
                         if isinstance(tag, str) and tag.strip():
-                            with contextlib.suppress(sqlite3.OperationalError):
-                                self.add_tag(book_id, tag.strip())
+                            tags.append(tag.strip())
 
         # 2. Custom-column display.default_value (upstream
         #    cache.py:_add_default_custom_column_values).
@@ -1738,7 +1749,7 @@ class _BooksMixin:
                 r[1] for r in self.conn.execute("PRAGMA table_info(custom_columns)")
             }
             if "display" not in cc_cols:
-                return
+                return tags, {}
             extra_cols = []
             if "editable" in cc_cols:
                 extra_cols.append("editable")
@@ -1749,8 +1760,9 @@ class _BooksMixin:
                 f"SELECT label, datatype, display{suffix} FROM custom_columns"
             ).fetchall()
         except sqlite3.OperationalError:
-            return
+            return tags, {}
 
+        custom = {}
         for cc in cc_rows:
             dtype = str(cc["datatype"] or "").lower()
             if dtype == "composite":
@@ -1785,12 +1797,21 @@ class _BooksMixin:
                 dv = [p.strip() for p in dv.split(sep) if p.strip()]
                 if not dv:
                     continue
+            custom[cc["label"]] = dv
+        return tags, custom
+
+    def _apply_add_book_defaults(
+        self, book_id: int, *, include_tags: bool = True
+    ) -> None:
+        tags, custom = self._add_book_defaults(include_tags=include_tags)
+        for tag in tags:
+            with contextlib.suppress(sqlite3.OperationalError):
+                self.add_tag(book_id, tag)
+        for label, value in custom.items():
             try:
-                self.set_custom_column(book_id, cc["label"], dv)
+                self.set_custom_column(book_id, label, value)
             except ValueError, sqlite3.OperationalError:
-                # A bad default_value (e.g. enum default no longer listed, or
-                # missing storage table) rolls back only its own savepoint and
-                # never aborts add_book, mirroring upstream's try/except.
+                # An invalid or unavailable default never aborts add_book.
                 pass
 
     def _dup_candidates(self, fmt: str, size: int) -> list[tuple[int, str]]:

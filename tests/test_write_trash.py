@@ -745,6 +745,31 @@ class TestTrashEntryGuards(unittest.TestCase):
             )
         )
 
+    def test_unreadable_trash_tree_refuses_before_restoring(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            book = wdb.add_book("Book", ["Alice"])
+            wdb.remove_book(book, delete_files="trash")
+            entry = Path(self.lib) / ".caltrash" / "b" / str(book)
+
+            def inaccessible(directory, *, onerror=None):
+                if onerror is not None:
+                    onerror(
+                        PermissionError(13, "Access denied", str(entry / "unreadable"))
+                    )
+                return iter(())
+
+            with (
+                patch("cquarry._write_trash.os.walk", side_effect=inaccessible),
+                self.assertRaisesRegex(ValueError, "cannot inspect"),
+            ):
+                wdb.move_book_from_trash(book)
+            self.assertTrue(entry.is_dir())
+            self.assertIsNone(
+                wdb.conn.execute(
+                    "SELECT id FROM books WHERE id = ?", (book,)
+                ).fetchone()
+            )
+
     def test_move_from_trash_refuses_a_symlink_entry(self):
         from cquarry.write import WritableCalibreDB
 

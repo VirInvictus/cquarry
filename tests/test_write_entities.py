@@ -874,6 +874,21 @@ class TestAudit384EntityParity(unittest.TestCase):
     def _wdb(self):
         return WritableCalibreDB(self.db_path)
 
+    def test_author_exact_piped_spelling_wins_over_nocase_comma(self):
+        with self._wdb() as wdb:
+            old = wdb.add_book("First", ["Doe, Jane"])
+            wdb.conn.execute(
+                "INSERT INTO authors(name, sort) VALUES ('doe, jane', 'other')"
+            )
+            wdb.conn.commit()
+            new = wdb.add_book("Second", ["Doe, Jane"])
+            linked = wdb.conn.execute(
+                "SELECT book, name FROM books_authors_link JOIN authors ON authors.id = author ORDER BY book"
+            ).fetchall()
+            self.assertEqual(
+                [tuple(row) for row in linked], [(old, "Doe| Jane"), (new, "Doe| Jane")]
+            )
+
     def test_split_tag_whole_library_recases_source_row(self):
         with self._wdb() as wdb:
             b1 = wdb.add_book("Alpha", ["A"])

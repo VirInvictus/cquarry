@@ -1,3 +1,16 @@
+## v3.14.8 (2026-12-30): Keep transaction recovery and write previews consistent
+
+- **Recovery (#441).** Keep the journal position aligned with the deferred
+  queue after rollback. Reap finished OPF intents after a committed book
+  removal, clean up empty parent directories from interrupted format
+  creation, and report the full journal directory name on scan errors.
+- **Book writes (#443).** Report enabled import defaults in add-book previews,
+  reject boolean identifiers, and validate seed filenames in the destination
+  directory. Resolve exact entity spellings before case-insensitive matches.
+- **Trash restoration (#451).** Refuse the restore when a directory scan fails.
+
+Suite: 2122 tests + 604 subtests.
+
 ## v3.14.7 (2026-12-30): Contain sidecar and version-store paths and clean up release titles
 
 - **Version stores (#434, #454):** refuse linked object directories, manifests,

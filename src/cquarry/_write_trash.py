@@ -55,7 +55,13 @@ def _reject_trash_symlinks(trash_dir: str) -> None:
     the entry is refused instead of silently rewritten. The regular
     per-file skips during format/cover registration stay; this is the
     whole-entry guard."""
-    for root, dirs, files in os.walk(trash_dir):
+
+    def refuse_unreadable(error: OSError) -> None:
+        raise ValueError(
+            f"Refusing to restore trash entry {trash_dir!r}: cannot inspect {error.filename!r}"
+        ) from error
+
+    for root, dirs, files in os.walk(trash_dir, onerror=refuse_unreadable):
         for name in dirs + files:
             path = os.path.join(root, name)
             if os.path.islink(path) or (

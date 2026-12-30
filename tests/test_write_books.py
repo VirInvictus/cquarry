@@ -167,6 +167,35 @@ class TestAddBook(_WriteSideFixture, unittest.TestCase):
     def _count(self, sql: str) -> int:
         return self._sql2(sql)[0][0]
 
+    def test_add_book_rejects_boolean_identifiers_in_preview_and_write(self):
+        with self._wdb() as wdb:
+            for dry_run in (True, False):
+                with (
+                    self.subTest(dry_run=dry_run),
+                    self.assertRaisesRegex(TypeError, "bool"),
+                ):
+                    wdb.add_book(
+                        "Probe", ["A"], identifiers={"isbn": True}, dry_run=dry_run
+                    )
+        self.assertEqual(self._count("SELECT COUNT(*) FROM books"), 2)
+
+    def test_add_book_does_not_probe_generated_format_name_in_cwd(self):
+        from unittest.mock import patch
+
+        fake_link = Path.cwd() / "Probe - Author.epub"
+        with (
+            self._wdb() as wdb,
+            patch.object(
+                Path,
+                "is_symlink",
+                autospec=True,
+                side_effect=lambda path: path == fake_link,
+            ),
+        ):
+            book = wdb.add_book("Probe", ["Author"], formats=[self._epub()])
+        with CalibreDB(self.db_path) as db:
+            self.assertTrue(Path(db.get_format_path(book, "EPUB")).is_file())
+
     def test_add_book_minimal_row_links_and_path(self):
         with self._wdb() as wdb:
             book_id = wdb.add_book("The Fifth Head of Data", ["Ann Leckie"])
@@ -3737,6 +3766,33 @@ class TestAddBookDefaultsAndLanguageSort(unittest.TestCase):
                 display={"default_value": "skip-me"},
             )
 
+            plan = wdb.add_book("New Arrival", ["Ann Leckie"], dry_run=True)
+            self.assertEqual(plan["new_book_tags"], ["Inbox", "Fresh"])
+            self.assertEqual(
+                {
+                    label: value
+                    for label, value in plan["custom_column_defaults"].items()
+                    if label != "added_at"
+                },
+                {
+                    "status": "Unread",
+                    "score": 0,
+                    "reviewed": 0,
+                    "narrators": ["Alice", "Bob"],
+                },
+            )
+            self.assertIsInstance(plan["custom_column_defaults"]["added_at"], str)
+            explicit = wdb.add_book("Explicit Tags", [], tags=[], dry_run=True)
+            self.assertNotIn("new_book_tags", explicit)
+            self.assertEqual(explicit["custom_column_defaults"]["status"], "Unread")
+            skipped = wdb.add_book(
+                "No Defaults", [], apply_defaults=False, dry_run=True
+            )
+            self.assertNotIn("new_book_tags", skipped)
+            self.assertNotIn("custom_column_defaults", skipped)
+            self.assertEqual(
+                wdb.conn.execute("SELECT count(*) FROM books").fetchone()[0], 0
+            )
             bid = wdb.add_book("New Arrival", ["Ann Leckie"])
             skipped_id = wdb.add_book(
                 "No Defaults", ["Ann Leckie"], apply_defaults=False
