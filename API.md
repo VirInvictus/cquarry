@@ -1156,7 +1156,7 @@ cquarry implements a three-stage pipeline (lexer, recursive-descent parser, cand
 | `tags` | `tag` | hierarchical | Anchored prefix: `Foo` matches `Foo` and `Foo.*` |
 | `comments` | `comment` | text | |
 | `annotations` | | text | Book's concatenated annotation text; `true`/`false` test presence |
-| `rating` | | rating | Numeric; `true`/`false` for presence |
+| `rating` | | rating | Exact stars including fractions (`rating:=4.5`, `#stars:3.5`); `true`/`false` for presence |
 | `series_index` | | float | |
 | `formats` | `format` | text_multi | |
 | `languages` | `language`, `lang` | text_multi | English names canonicalized to ISO codes |
@@ -1175,6 +1175,8 @@ cquarry implements a three-stage pipeline (lexer, recursive-descent parser, cand
 | `search` | | saved search | Cross-reference: `search:"Saved Name"` |
 | `@Name` | | user category | Books holding any member value: `@Favorites:true`; leading `.` includes subcategories, `false` inverts |
 | `all` | *(bare terms)* | | Searches builtin text fields, searchable text and composite custom columns, and identifier keys. Numeric fields use exact equality. The `true` and `false` presence sweep includes identifiers, cover and additional custom fields. |
+
+Rating and float fields require finite numeric operands. A value such as `size:<inf` or a suffix that scales a number to infinity raises `ParseException`.
 
 Multi-valued locations additionally accept the count operator: `tags:#>3`, `identifiers:#=0`, `formats:#<5`.
 

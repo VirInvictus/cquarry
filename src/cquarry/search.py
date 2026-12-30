@@ -87,6 +87,7 @@ __all__ = [
 ]
 
 import functools
+import math
 import re
 import unicodedata
 from collections.abc import Iterable
@@ -961,11 +962,8 @@ def _num_predicate(query: str, datatype: str):
         query = query[:-1]
         scaled = True
 
-    # Upstream parses a rating operand through int(), which refuses
-    # nan/inf spellings with ParseException; the float cast accepted
-    # them and mis-answered (#358, upstream parity). Only the float
-    # datatypes scale through float.
-    cast = float if datatype == DT_FLOAT else int
+    # Category expressions use fractional stars. Keep integer operands exact.
+    cast = float if datatype in (DT_FLOAT, DT_RATING) else int
     try:
         q = cast(query)
     except (ValueError, TypeError) as e:
@@ -983,6 +981,9 @@ def _num_predicate(query: str, datatype: str):
             raise ParseException(
                 f"Numeric value out of range in query: {query!r}"
             ) from e
+    # Scaling can also turn a finite operand into infinity.
+    if isinstance(q, float) and not math.isfinite(q):
+        raise ParseException(f"Non-numeric value in query: {query!r}")
     return lambda v: v is not None and op(v, q)
 
 

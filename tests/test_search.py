@@ -629,16 +629,19 @@ class TestIntegration(unittest.TestCase):
         self.assertEqual(self.db.search("isbn:9781841499789"), {1})
         self.assertEqual(self.db.search("opera"), {1})  # comments via 'all'
 
-    def test_rating_nan_inf_operands_are_parse_errors(self):
-        # Upstream casts a rating operand through int(), which refuses
-        # the nan/inf spellings with ParseException; the float cast
-        # answered them instead (#358, upstream parity).
-        for query in ("rating:!=nan", "rating:<inf", "rating:!=inf"):
-            with self.assertRaises(ParseException):
-                self.db.search(query)
-        # The float datatype keeps its float cast, so the inf/nan
-        # spellings stay grammar-valid there (upstream parity too).
-        self.assertIsInstance(self.db.search("size:<inf"), set)
+    def test_fractional_rating_comparisons(self):
+        self.assertEqual(self.db.search("rating:>3.5"), {1, 3})
+        self.assertEqual(self.db.search("rating:4.3"), set())
+
+    def test_nonfinite_numeric_operands_are_parse_errors(self):
+        # Reject non-finite values even after scaling a finite operand (#358, #455).
+        for field in ("rating", "size", "series_index"):
+            for operand in ("nan", "!=nan", "<inf", "!=inf", "-inf", "1e309", "1e308k"):
+                with (
+                    self.subTest(field=field, operand=operand),
+                    self.assertRaises(ParseException),
+                ):
+                    self.db.search(f"{field}:{operand}")
 
     def test_resolve_vl(self):
         self.assertEqual(self.db.resolve_vl("SciFi"), {1, 2, 3})
