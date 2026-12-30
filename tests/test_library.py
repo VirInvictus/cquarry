@@ -29,6 +29,53 @@ class TestNativeLibrary(unittest.TestCase):
             )
         )
 
+    def test_opf_category_member_identity_includes_location(self):
+        xml = (
+            "<package xmlns='http://www.idpf.org/2007/opf' version='2.0'>"
+            "<metadata><meta name='calibre:user_categories' "
+            """content='{"Favs":[["Dune","tags"],["Dune","series"],["Dune","series",0]]}'/>"""
+            "</metadata></package>"
+        )
+        with WritableCalibreDB(self.source) as db:
+            book = db.add_book("Dune", ["Frank Herbert"])
+            db.set_preference("user_categories", {"Favs": [["Dune", "tags", 7]]})
+            db.set_metadata_from_opf(book, xml)
+            db.set_metadata_from_opf(book, xml)
+        with CalibreDB(self.source) as db:
+            self.assertEqual(
+                db.get_user_categories(),
+                {"Favs": [["Dune", "tags", 7], ["Dune", "series"]]},
+            )
+
+    def test_opf_restore_preserves_category_members(self):
+        categories = {"Favs": [["Sci-Fi", "tags", 0]]}
+        with WritableCalibreDB(self.source) as db:
+            book = db.add_book("Dune", ["Frank Herbert"])
+            db.add_tag(book, "Sci-Fi")
+            db.set_preference("user_categories", categories)
+            db.backup_metadata(all_books=True)
+            db.write_metadata_db_prefs_backup()
+
+        restored = shutil.copytree(self.source.parent, self.root / "restored")
+        (restored / "metadata.db").unlink()
+        restore_database(restored)
+        with CalibreDB(restored / "metadata.db") as db:
+            self.assertEqual(db.get_book(book)["title"], "Dune")
+            self.assertEqual(db.get_user_categories(), categories)
+
+    def test_opf_inline_bom(self):
+        xml = (
+            "\ufeff<?xml version='1.0'?>"
+            "<package xmlns='http://www.idpf.org/2007/opf' version='2.0'>"
+            "<metadata xmlns:dc='http://purl.org/dc/elements/1.1/'>"
+            "<dc:title>Dune</dc:title></metadata></package>"
+        )
+        with WritableCalibreDB(self.source) as db:
+            book = db.add_book("Original", ["Frank Herbert"])
+            db.set_metadata_from_opf(book, xml)
+        with CalibreDB(self.source) as db:
+            self.assertEqual(db.get_book(book)["title"], "Dune")
+
     def test_v28_schema_and_clone(self):
         with CalibreDB(self.source) as source:
             self.assertEqual(source.schema_version(), 28)
