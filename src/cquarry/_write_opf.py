@@ -230,7 +230,8 @@ class _OpfWritesMixin:
         """Apply fields present in an OPF, leaving the destination UUID in place."""
         path = None
         if isinstance(opf_source, bytes) or (
-            isinstance(opf_source, str) and opf_source.lstrip().startswith("<")
+            isinstance(opf_source, str)
+            and opf_source.removeprefix("\ufeff").lstrip().startswith("<")
         ):
             meta = parse_opf(opf_source)
         else:
@@ -370,11 +371,21 @@ class _OpfWritesMixin:
                     self.set_link_map(kind, links, only_set_if_no_existing_link=True)
                 )
         if meta["user_categories"] and self._table_exists("preferences"):
+            # Calibre preferences can carry extra fields after the value and
+            # location saved in the OPF. Keep the original entry intact.
+            def member_key(member):
+                return member[:2] if isinstance(member, list) else member
+
             categories = self._opf_reader().get_user_categories()
             for name, members in meta["user_categories"].items():
                 if isinstance(members, list):
                     target = categories.setdefault(name, [])
-                    target.extend(member for member in members if member not in target)
+                    keys = [member_key(entry) for entry in target]
+                    for member in members:
+                        key = member_key(member)
+                        if key not in keys:
+                            target.append(member)
+                            keys.append(key)
             changed |= self.set_preference("user_categories", categories)
         annotations = {}
         for item in meta["annotations"]:
