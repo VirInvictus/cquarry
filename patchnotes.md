@@ -1,3 +1,23 @@
+## v3.14.2 (2026-12-29): Nested transactions, citations, search, restoration and disk checks
+
+- **Relation transaction integrity (#440, PR #473)**: begin the outer
+  write transaction explicitly before opening nested savepoints. Successful
+  inner writes remain subject to outer rollback, SQLite-triggered rollback
+  preserves the original error, and an aborted batch cannot silently restart.
+- **Citation export (#463, PR #472)**: protect name components containing
+  `and` in BibTeX, preserve series-number precision, and omit absent titles.
+- **Fractional ratings (#455, PR #474)**: accept fractional star operands
+  for built-in and custom rating fields, round-trip category expressions,
+  and reject non-finite numeric operands without changing integer precision.
+- **OPF restore (#456, PR #475)**: recognize inline XML starting with a BOM
+  and deduplicate user category members by value and location, preserving
+  existing extra fields and idempotence on reapplication.
+- **Disk checks (#457, PR #476)**: exclude the library-root relation sidecar
+  and reject bare string/bytes format arguments rather than iterating them.
+
+Thanks to @crick137 for #472 and @chienniman for #473 through #476.
+Suite: 2088 tests + 570 subtests.
+
 ## v3.14.1 (2026-12-29): Correct series merge numbering (#461)
 
 When several books join an existing built-in or custom series, exclude
