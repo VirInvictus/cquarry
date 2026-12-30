@@ -86,6 +86,11 @@ class TestMarkdownEscaping(unittest.TestCase):
         self.assertIn("\\x1f", escaped)
         self.assertIn("\\x7f", escaped)
 
+    def test_control_escapes_have_one_backslash(self):
+        self.assertEqual(escape_markdown_literal("\x00"), r"\x00")
+        self.assertEqual(escape_markdown_literal("\u202e"), r"\u202e")
+        self.assertEqual(escape_markdown_literal(r"\x00"), r"\\x00")
+
     def test_newlines_and_tabs_pass_through(self):
         escaped = escape_markdown_literal("a\tb\nc")
         self.assertEqual(escaped, "a\tb\nc")
@@ -240,6 +245,32 @@ class TestSafeNoteHtml(unittest.TestCase):
     def _render(self, **kwargs):
         with CalibreDB(self.path) as db:
             return render_safe_note_html(db, "authors", 1, **kwargs)
+
+    def test_closing_dropped_ancestor_resumes_at_the_next_paragraph(self):
+        from cquarry.safe_export import _SafeNoteParser
+
+        with CalibreDB(self.path) as db:
+            parser = _SafeNoteParser(db, 32, 64)
+            parser.handle_starttag("template", [])
+            parser.handle_starttag("object", [])
+            parser.handle_endtag("template")
+            parser.handle_starttag("p", [])
+            parser.handle_data("Following note")
+            parser.handle_endtag("p")
+        self.assertEqual("".join(parser.out), "<p>Following note</p>")
+
+    def test_padded_remote_source_and_data_total_budget_are_classified(self):
+        self._note_doc(
+            '<p><img src=" https://example.invalid/cover.png ">'
+            '<img src="data:image/png;base64,AAAA"></p>'
+        )
+        result = self._render(max_attachment_bytes=64, max_total_attachment_bytes=8)
+        self.assertEqual(result.html, "<p></p>")
+        self.assertEqual(result.inline_bytes, 0)
+        self.assertEqual(
+            [entry.kind for entry in result.coverage],
+            ["remote_resource_dropped", "total_budget_exceeded"],
+        )
 
     def test_note_absent_returns_none(self):
         self.assertIsNone(self._render())

@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 3.14.8
+**Version:** 3.14.9
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -778,6 +778,10 @@ queued in `dirtied_formats` before its first extraction reports `dirty`, not
 not a raw codec traceback (#385). Since 3.14.0 (#392) a quote can carry bounded
 `before` and `after` context, left out of the serialized form when absent so that
 existing digests stay the same. `to_readium_locator()` is an advisory projection.
+PDF locators include a physical page fragment and position, with recorded coordinates
+in the cquarry extension. Locator construction requires UTF-8 text. Snapshot
+conversion validates the quote limit before traversing anchors. Verification reports
+linked or otherwise unsafe format paths as unreadable.
 
 ### 3.17 Annotation observations (`observations.py`, cquarry ≥ 3.2)
 
@@ -802,7 +806,10 @@ wiki/transclusion shapes, control characters made visible), and every quote and 
 keeps a SHA-256 witness so the literal bytes stay checkable. Stored note HTML is
 rebuilt from a tag allowlist: event handlers, script/style content, remote resources,
 and link targets never survive; `calres://` attachments inline only as bounded
-`data:` URIs, and everything dropped is named in the export's coverage (#311).
+`data:` URIs, and everything dropped is named in the export's coverage (#311). An enclosing
+dropped tag closes its malformed nested contexts, and an unmatched closing
+tag leaves the drop scope intact. Attachment coverage distinguishes a single
+oversized inline image from exhaustion of the combined budget.
 
 ### 3.19 Crash-durable write recovery (`_write_recovery.py` + `recovery.py`, cquarry ≥ 3.3, every deferred write ≥ 3.5)
 
@@ -869,7 +876,7 @@ import, imports execute nothing, torn appends are reported coverage, and chain
 digests give tamper evidence only (never authorship). Recording receipts from the
 write path is consumer work; the shipped synthetic vectors pin the schema (#304).
 
-Verification: `PreservationStore.verify(*, library_uuid, db=None, fixity_mode="full")` makes the ledger auditable in one structured pass: code-keyed findings (`LEDGER-TORN`, `LEDGER-SCHEMA`, `LEDGER-DUPLICATE-EVENT`, `LEDGER-IDEMPOTENCY-REUSE`, `LEDGER-MISSING-PREDECESSOR`, `LEDGER-FORWARD-REF`, `LEDGER-PREDECESSOR-CYCLE`, `LEDGER-SUPERSEDE-SELF`, `LEDGER-SUPERSEDE-DANGLING`, `LEDGER-SUPERSEDE-DUPLICATE`, `FIXITY-UNSAFE-REF`, `FIXITY-MISSING`, `FIXITY-MISMATCH`, `FIXITY-SIZE-MISMATCH` (stat mode), `FIXITY-UNREADABLE`, with `LEDGER-FOREIGN` informational), never first-error, reusing the construction-time validation as the import-time gate. With a live handle given, byte fixity is checked read-only against each verified object's receipt digest through link-refusing containment (a symlinked ref reports `FIXITY-UNSAFE-REF` instead of being followed) and an unreadable object reports `FIXITY-UNREADABLE` instead of crashing. Since 3.14.0 (#389) live fixity consults only the latest non-superseded verified receipt per object, so a replaced format or superseded correction no longer fails against history the disk can no longer carry, and the skipped count rides `fixity_objects_skipped`; `fixity_mode="stat"` (#393) verifies containment, presence, and recorded byte size via lstat alone and is recorded on the result. Nothing in the ledger or database is modified, and `valid` means no defect-class findings. The graph pass mirrors what `append()` and `import_events()` refuse: forward references (`LEDGER-FORWARD-REF`) and double supersedes (`LEDGER-SUPERSEDE-DUPLICATE`) are defects, and the cycle walk follows every predecessor edge, not just the first (#379).
+Verification: `PreservationStore.verify(*, library_uuid, db=None, fixity_mode="full")` makes the ledger auditable in one structured pass: code-keyed findings (`LEDGER-TORN`, `LEDGER-SCHEMA`, `LEDGER-DUPLICATE-EVENT`, `LEDGER-IDEMPOTENCY-REUSE`, `LEDGER-MISSING-PREDECESSOR`, `LEDGER-FORWARD-REF`, `LEDGER-PREDECESSOR-CYCLE`, `LEDGER-SUPERSEDE-SELF`, `LEDGER-SUPERSEDE-DANGLING`, `LEDGER-SUPERSEDE-DUPLICATE`, `FIXITY-UNSAFE-REF`, `FIXITY-MISSING`, `FIXITY-MISMATCH`, `FIXITY-SIZE-MISMATCH` (stat mode), `FIXITY-UNREADABLE`, with `LEDGER-FOREIGN` informational), never first-error, reusing the construction-time validation as the import-time gate. With a live handle given, byte fixity is checked read-only against each verified object's receipt digest through link-refusing containment (a symlinked ref reports `FIXITY-UNSAFE-REF` instead of being followed) and an unreadable object reports `FIXITY-UNREADABLE` instead of crashing. Live fixity consults the latest non-superseded verified receipt per object that records both a digest and a storage reference, so a replaced format or superseded correction no longer fails against history the disk can no longer carry, and the skipped count rides `fixity_objects_skipped`; `fixity_mode="stat"` (#393) verifies containment, presence, and recorded byte size via lstat alone and is recorded on the result. Receipt text must encode as UTF-8. Verification reports unencodable text as `LEDGER-SCHEMA` and excludes it from the rolling digest. Nothing in the ledger or database is modified, and `valid` means no defect-class findings. The graph pass mirrors what `append()` and `import_events()` refuse: forward references (`LEDGER-FORWARD-REF`) and double supersedes (`LEDGER-SUPERSEDE-DUPLICATE`) are defects, and the cycle walk follows every predecessor edge, not just the first (#379).
 
 ### 3.21 The bibliographic relationship catalogue (`relations.py` + `writerelations.py`, cquarry ≥ 3.10)
 

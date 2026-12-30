@@ -100,6 +100,10 @@ def _usable_format_code(fmt: object) -> bool:
     )
 
 
+class _FormatLookupError(ValueError):
+    """The requested book or format is absent from the catalogue."""
+
+
 def _is_schema_error(exc: sqlite3.OperationalError) -> bool:
     """True when an OperationalError is the documented degrade shape: the
     statement hit a schema that predates the table or column it names.
@@ -770,7 +774,7 @@ class _HydrationMixin:
         cur.execute("SELECT path FROM books WHERE id = ?", (book_id,))
         brow = cur.fetchone()
         if brow is None:
-            raise ValueError(f"Book {book_id} not found")
+            raise _FormatLookupError(f"Book {book_id} not found")
         cur.execute(
             "SELECT name FROM data WHERE book = ? AND upper(format) = upper(?)",
             (book_id, fmt),
@@ -783,7 +787,7 @@ class _HydrationMixin:
                     "SELECT format FROM data WHERE book = ?", (book_id,)
                 )
             ]
-            raise ValueError(
+            raise _FormatLookupError(
                 f"Book {book_id} has no {fmt.upper()} format. Available: "
                 f"{', '.join(avail) or 'none'}"
             )

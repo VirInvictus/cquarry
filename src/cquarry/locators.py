@@ -24,6 +24,7 @@ from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 from urllib.parse import unquote
 
+from cquarry._db_hydration import _FormatLookupError
 from cquarry._internal import canonical_json
 from cquarry.annotations import (
     _parse_epubcfi,
@@ -260,10 +261,29 @@ def _cfi_parses(cfi: str) -> bool:
     return bool(path) and not leftover
 
 
+def _validate_utf8(text: str | None, field: str) -> None:
+    if text is None:
+        return
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise ValueError(
+            f"{field} must be encodable as UTF-8 (no lone surrogates)"
+        ) from error
+
+
+def _validate_limit(value: int, field: str) -> None:
+    if type(value) is not int:
+        raise TypeError(f"{field} must be an integer")
+    if value <= 0:
+        raise ValueError(f"{field} must be a positive integer")
+
+
 def _validated_anchor(anchor: Anchor) -> Anchor:
     if isinstance(anchor, EpubCfi):
         if not isinstance(anchor.cfi, str):
             raise TypeError("the EpubCfi cfi must be a string")
+        _validate_utf8(anchor.cfi, "cfi")
         if not _cfi_parses(anchor.cfi):
             raise ValueError(f"anchor is not a parseable EPUB CFI: {anchor.cfi!r}")
         return anchor
@@ -278,6 +298,7 @@ def _validated_anchor(anchor: Anchor) -> Anchor:
             )
         if anchor.href is not None and not isinstance(anchor.href, str):
             raise TypeError("href must be a string or None")
+        _validate_utf8(anchor.href, "href")
         return anchor
     if isinstance(anchor, PdfPage):
         if type(anchor.page) is not int or anchor.page < 1:
@@ -288,6 +309,7 @@ def _validated_anchor(anchor: Anchor) -> Anchor:
             raise TypeError("printed_label must be a string or None")
         if anchor.printed_label is not None and not anchor.printed_label.strip():
             raise ValueError("printed_label must be non-empty when present")
+        _validate_utf8(anchor.printed_label, "printed_label")
         coords = anchor.coordinates
         if coords is not None and (
             not isinstance(coords, tuple)
@@ -395,28 +417,22 @@ def make_locator(
         raise TypeError("library_uuid must be a string or None")
     if extraction_version is not None and not isinstance(extraction_version, str):
         raise TypeError("extraction_version must be a string or None")
-    if isinstance(max_quote_chars, bool) or type(max_quote_chars) is not int:
-        raise TypeError("max_quote_chars must be an integer")
-    if max_quote_chars <= 0:
-        raise ValueError("max_quote_chars must be a positive integer")
-    if isinstance(max_context_chars, bool) or type(max_context_chars) is not int:
-        raise TypeError("max_context_chars must be an integer")
-    if max_context_chars <= 0:
-        raise ValueError("max_context_chars must be a positive integer")
+    for field, value in (
+        ("book_uuid", book_uuid),
+        ("format", fmt),
+        ("library_uuid", library_uuid),
+        ("extraction_version", extraction_version),
+    ):
+        _validate_utf8(value, field)
+    _validate_limit(max_quote_chars, "max_quote_chars")
+    _validate_limit(max_context_chars, "max_context_chars")
     anchor = _validated_anchor(anchor)
     if quote is not None:
         if not isinstance(quote, BoundedQuote):
             raise TypeError("quote must be a BoundedQuote or None")
         if not isinstance(quote.text, str):
             raise TypeError("quote text must be a string")
-        try:
-            quote.text.encode("utf-8")
-        except UnicodeEncodeError as error:
-            # A lone surrogate cannot be witnessed as bytes; refusing at
-            # construction beats a UnicodeEncodeError from _witness (#361).
-            raise ValueError(
-                "quote text must be encodable UTF-8 (no lone surrogates)"
-            ) from error
+        _validate_utf8(quote.text, "quote text")
         if quote.offset_convention not in _OFFSET_CONVENTIONS:
             raise ValueError(
                 "quote offset_convention must be one of "
@@ -435,12 +451,7 @@ def make_locator(
                 continue
             if not isinstance(context, str):
                 raise TypeError(f"quote {side} must be a string or None")
-            try:
-                context.encode("utf-8")
-            except UnicodeEncodeError as error:
-                raise ValueError(
-                    f"quote {side} must be encodable UTF-8 (no lone surrogates)"
-                ) from error
+            _validate_utf8(context, f"quote {side}")
             if len(context) > max_context_chars:
                 raise ValueError(
                     f"quote {side} is {len(context)} characters, more than "
@@ -461,15 +472,13 @@ def to_readium_locator(locator: PassageLocator) -> dict[str, Any]:
     """A conservative Readium Locator-shaped projection (advisory only,
     mirroring observations.to_web_annotation()).
 
-    Only semantics with proven meaning are mapped: an EPUB CFI rides
-    ``locations.fragments``; a text-offset anchor with a known spine
-    href uses it as the fragment and keeps its offset facts in a
-    ``cquarry`` extension; pages keep their printed number in the same
-    extension; the quote's text/before/after become Readium's
-    ``text`` object (#392, TextLocator). cquarry records passages, not
-    publication resources, so ``href`` names the book by URN and
-    ``type`` stays out rather than guessed; no conformance with the
-    Readium packaging models is claimed.
+    An EPUB CFI rides ``locations.fragments``. An EPUB text offset uses
+    its known spine href as the fragment and records offsets in the
+    ``cquarry`` extension. A PDF page contributes a page fragment and
+    position, with coordinates in the extension when recorded. Printed
+    labels also live in the extension. The quote and its context become
+    the ``text`` object. The projection identifies the book by URN and
+    omits the publication resource type.
     """
     out: dict[str, Any] = {"href": f"urn:uuid:{locator.book_uuid}"}
     locations: dict[str, Any] = {}
@@ -495,6 +504,11 @@ def to_readium_locator(locator: PassageLocator) -> dict[str, Any]:
     else:
         page = anchor.page
         extension["page"] = page
+        if isinstance(anchor, PdfPage):
+            locations["fragments"] = [f"page={page}"]
+            locations["position"] = page
+            if anchor.coordinates is not None:
+                extension["coordinates"] = list(anchor.coordinates)
         printed = getattr(anchor, "printed_label", None)
         if printed is not None:
             extension["printed_label"] = printed
@@ -633,6 +647,10 @@ def verify_locator(
         return LocatorVerification(
             locator, "unknown", "the format file is absent", "absent", "not_checked"
         )
+    except _FormatLookupError as error:
+        return LocatorVerification(
+            locator, "unknown", str(error), "absent", "not_checked"
+        )
     except OSError:
         return LocatorVerification(
             locator,
@@ -643,7 +661,7 @@ def verify_locator(
         )
     except ValueError as error:
         return LocatorVerification(
-            locator, "unknown", str(error), "absent", "not_checked"
+            locator, "unknown", str(error), "unreadable", "not_checked"
         )
     if source_sha256 != locator.representation_digest:
         return LocatorVerification(
@@ -759,6 +777,7 @@ def locators_from_snapshot(
     Anchors whose CFIs do not parse (PDF-style positions, MOBI data) are
     skipped here, not guessed into the wrong anchor type.
     """
+    _validate_limit(max_quote_chars, "max_quote_chars")
     if snapshot.anchors is None or snapshot.annotations_payload is None:
         raise ValueError("the snapshot must carry payloads (include_payload=True)")
     if not snapshot.format_digest:

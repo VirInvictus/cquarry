@@ -15,7 +15,7 @@ from cquarry.citations import (
     to_csl_json,
 )
 from cquarry.db import CalibreDB
-from cquarry.opf import OPFContributor
+from cquarry.opf import OPFContributor, parse_opf
 from cquarry.write import WritableCalibreDB, create_library
 
 UUID_ONE = "abcdef12-3456-4789-8abc-def012345678"
@@ -299,10 +299,10 @@ class TestContributors420(unittest.TestCase):
     def test_roles_map_into_typed_fields_and_csl(self):
         record = self._record(
             contributors=[
-                _contributor("Miyaxè, Amélie", role="aut", effective_role="trl"),
-                _contributor("Editor, Ed", role="edt"),
-                _contributor("Draws, Dee", effective_role="ill"),
-                _contributor("Voiced, Val", effective_role="nrt"),
+                _contributor("Miyaxè, Amélie", role="aut", effective_role="TRL"),
+                _contributor("Editor, Ed", role="EdT"),
+                _contributor("Draws, Dee", effective_role="ILL"),
+                _contributor("Voiced, Val", effective_role="nRt"),
             ],
             edition="2nd revised",
         )
@@ -347,6 +347,39 @@ class TestContributors420(unittest.TestCase):
     def test_contributors_type_check(self):
         with self.assertRaises(TypeError):
             self._record(contributors=["Not A Contributor"])
+
+    def test_author_contributors_do_not_duplicate_catalogue_authors(self):
+        opf = """<package xmlns="http://www.idpf.org/2007/opf">
+            <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                <dc:creator opf:role="aut" xmlns:opf="http://www.idpf.org/2007/opf">John Wyndham</dc:creator>
+            </metadata>
+        </package>"""
+        contributors = parse_opf(opf, include_contributors=True)["contributors"]
+        self.assertTrue(contributors)
+        record = self._record(contributors=contributors)
+        self.assertEqual(record.authors, self._record().authors)
+        self.assertFalse(
+            any("no citation slot" in loss for loss in citation_losses(record))
+        )
+
+    def test_non_numeric_series_index_is_reported_as_a_loss(self):
+        for value in ("unknown", "", [], True):
+            with self.subTest(value=value):
+                record = build_citation_record(_row(series_index=value))
+                self.assertIsNone(record.series_index)
+                self.assertTrue(
+                    any("series index" in loss for loss in citation_losses(record))
+                )
+
+    def test_binary_author_members_and_nontext_editions_are_refused(self):
+        with self.assertRaisesRegex(TypeError, "authors"):
+            build_citation_record(_row(authors=[b"John Wyndham"]))
+        for edition in (b"2nd", True):
+            with (
+                self.subTest(edition=edition),
+                self.assertRaisesRegex(TypeError, "edition"),
+            ):
+                self._record(edition=edition)
 
     def test_sentinel_edition_exports_as_missing(self):
         record = self._record(edition="Unknown")

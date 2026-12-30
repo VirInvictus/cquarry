@@ -122,9 +122,8 @@ def escape_markdown_literal(text: str) -> str:
     """
     if not isinstance(text, str):
         raise TypeError("text must be a string")
-    out = text.translate(_CONTROLS)
-    out = out.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-    out = "".join(_MD_ESCAPE.get(ch, ch) for ch in out)
+    out = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    out = "".join(_MD_ESCAPE.get(ch, ch) for ch in out).translate(_CONTROLS)
     lines = out.split("\n")
     for index, line in enumerate(lines):
         stripped = line.lstrip()
@@ -362,10 +361,13 @@ class _SafeNoteParser(HTMLParser):
     def handle_endtag(self, tag: str) -> None:
         tag = tag.lower()
         if self._drop_stack:
-            # Only the end tag of the innermost dropped context closes it;
-            # anything else inside dropped content is content (#353).
-            if tag == self._drop_stack[-1]:
-                self._drop_stack.pop()
+            # Closing a dropped ancestor also ends malformed nested
+            # contexts. An unmatched end tag leaves the drop scope intact.
+            if tag in _DROP_CONTENT_TAGS and tag not in _VOID_DROP_TAGS:
+                for index in range(len(self._drop_stack) - 1, -1, -1):
+                    if tag == self._drop_stack[index]:
+                        del self._drop_stack[index:]
+                        break
             return
         if tag in _ALLOW_TAGS and tag not in _VOID_TAGS:
             self.out.append(f"</{tag}>")
@@ -422,6 +424,7 @@ class _SafeNoteParser(HTMLParser):
         return pieces
 
     def _safe_src(self, uri: str) -> str | None:
+        uri = uri.strip()
         lowered = uri.lower()
         if lowered.startswith(_SAFE_DATA_URI_PREFIX):
             # Pre-inlined by the author: inert in an img context, but it
@@ -435,15 +438,17 @@ class _SafeNoteParser(HTMLParser):
             if mime not in _INLINE_IMAGE_MIMES:
                 self._note("attachment_not_image", uri[:60])
                 return None
-            if (
-                len(uri) > self._max_one
-                or self.inline_bytes + len(uri) > self._max_total
-            ):
+            if len(uri) > self._max_one:
                 self._note("attachment_oversize", f"data uri ({len(uri)} chars)")
+                return None
+            if self.inline_bytes + len(uri) > self._max_total:
+                self._note(
+                    "total_budget_exceeded", f"{self.inline_bytes} inline so far"
+                )
                 return None
             self.inline_bytes += len(uri)
             return html.escape(uri, quote=True)
-        if uri.lower().startswith(("http://", "https://", "ftp://", "//")):
+        if lowered.startswith(("http://", "https://", "ftp://", "//")):
             self._note("remote_resource_dropped", uri[:80])
             return None
         # The db's own validator is the contract (it raises ValueError on
