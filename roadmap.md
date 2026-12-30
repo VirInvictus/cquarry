@@ -12,11 +12,11 @@ Standing rules for any lane, unchanged by the reopen:
 
 - **Cross-Repo Implementation Rule.** A cquarry feature is done only when every affected
   consumer repo is synced or explicitly waived: CalibreQuarry, bindery-cli, Hermitage,
-  Carrel-calibre-web. Each consumer roadmap now carries its side of the program.
+  Carrel-calibre-web, cquarry-plugins. Each consumer roadmap now carries its side of the program.
 - **Parity claims name their lanes.** No roadmap in the ecosystem claims bare "1:1 parity";
   claims count native (N), owned native gaps (G), and orchestrated (O) coverage, and name
   the excluded process-bound (P) and declined (D) surface. Definitions below.
-- **Version sync.** The test suite checks seven files (plus the release tag). The publish workflow
+- **Version sync.** The test suite checks that seven files agree. The publish workflow
   checks the release tag against the package version.
 - **Hermitage Flatpak pin.** The manifest pins cquarry `v1.28.3+py313.1` on `compat-py313`. Update it when a new compatible tag ships. The Python 3.14+ installation path uses Hermitage's PyPI floor.
 
@@ -92,7 +92,7 @@ Standing rules for any lane, unchanged by the reopen:
 | Read-path grammar and template fixes | Hierarchy-component genre parenting and contains agreement, identifier-node expression honesty, safe_regex alternation/class/comment coverage plus stored-body screening, export template splitting with ordered component guards and casefold labels, quoted-paren/sentinel/list_union template edges, packaging metadata (#235, #237, #245-#247, #249, #252) | 2026-12-22 | v2.19.2 |
 | OPF round-trip and recovery integrity | XML 1.0 sanitization, language-less round-trip, custom-column key normalization and restore extras guards, batch-queue trash-OPF and duplicate-probe path resolution, restore unsafe-stem skip with create_library backup honesty, trash symlink refusal, v28-strict fixtures with the latent BINARY-probe re-case fix and negative-test fill (#238, #243, #244, #248, #255) | 2026-12-22 | v2.19.3 |
 | Write-edge value and preview parity fixes | Custom-series re-case index preservation with numeric bool/non-finite refusals and merge renumbering, identifier stringification with saved-search case-collision rules, notes verification plan-awareness (combined plans, image-only notes, bool and contradictory directives), and dry-run disk-preflight parity (#242, #250, #251, #253) | 2026-12-22 | v2.19.4 |
-| Composable queries, OPF diagnostics, and the consolidation pass | CompiledQuery &/|/~ AST composition, parse_opf unrecognized-tag reporting with restore aggregation, the public post-commit tail surface with streaming format copies, one-hydration backup and composite/single-cache ordering with single-parse safe_regex, the _publish_no_clobber/_trash_opf_summary/preferences-decode/path-builder consolidations with CALIBRE_RATING_SCALE exported and the two #240 removals, and the docs reconciliation pass (#239, #240, #254, #256, #257, #258, #259, #260) | 2026-12-22 | v2.20.0 |
+| Composable queries, OPF diagnostics, and the consolidation pass | CompiledQuery &/\|/~ AST composition, parse_opf unrecognized-tag reporting with restore aggregation, the public post-commit tail surface with streaming format copies, one-hydration backup and composite/single-cache ordering with single-parse safe_regex, the _publish_no_clobber/_trash_opf_summary/preferences-decode/path-builder consolidations with CALIBRE_RATING_SCALE exported and the two #240 removals, and the docs reconciliation pass (#239, #240, #254, #256, #257, #258, #259, #260) | 2026-12-22 | v2.20.0 |
 | Safe list_union template evaluation | Typed empty-separator errors, sentinel suppression and scalar boolean rendering; composite field/search/category regression coverage (#274, #290) | 2026-12-23 | v2.20.1 |
 | Preserve book files across relayout and trash operations | Refuse occupied book and trash directories, guard conflicting queued formats, and share preview preflight with apply (#279, #280, #302) | 2026-12-25 | v2.20.2 |
 | Verify format candidates and report write plans | Candidate digest verification and in-memory commit receipts, native page-count previews, and richer trash retry records (#287, #292, #300) | 2026-12-25 | v2.21.0 |
@@ -122,6 +122,10 @@ Standing rules for any lane, unchanged by the reopen:
 | The version repository | The opt-in, separately rooted store: content-addressed objects, immutable manifests with role history, digest-verified restore, and the dry-run-only retention plan (#389 engine) | 2026-12-28 | v3.12.0 |
 | The 2026-12-28 audit waves | Preservation-verify containment and safe-export fixes (#379-#381), the read/write audit fixes (#384-#386), the recovery containment fixes (#382-#383, #383 reverted same day), and the read-side contributor reconciliations (#396, #399, #411, #414, #424, #426) | 2026-12-28 | v3.13.0-v3.13.8 |
 | The 2026-12-29 issue sweep | The containment/recovery/read-side audit fixes (#387, #407-#410, #412-#413), the internal hygiene cuts and shared-helper reuse (#395, #421, #422), and the integrity, interop, and docs pass: preservation fixity scoping (#389), the stat tier (#393), manifest digest sidecars (#419), citation contributor roles (#420), locator context and the Readium projection (#392), the single-pass acquire and batched SQL (#415), and the v3.5-v3.13 docs reconciliation (#390-#391, #416-#417) | 2026-12-29 | v3.13.9-v3.14.0 |
+| Series merge numbering | Merged books append after the target series' own highest index and ignore their old indices (#461) | 2026-12-29 | v3.14.1 |
+| Contributor fixes | Nested relation transactions (#440), citation export (#463), fractional rating searches (#455), OPF category restore (#456), and disk checks that ignore the relations sidecar (#457) | 2026-12-29 | v3.14.2 |
+| Checked dates and templates | Expected-series dates, unencodable snapshot text, and template booleans and braces (#467) | 2026-12-29 | v3.14.3 |
+| Committed book files and read results | Files of a committed book survive a failed cover retry (#442), and excerpt, composite, rollup, and retention results are corrected (#444) | 2026-12-30 | v3.14.4 |
 
 ## The parity program (defined 2026-09-29)
 
@@ -148,8 +152,8 @@ headless tools, so any Calibre work can be automated without opening the GUI. La
 The honest parity claim is therefore "N + G + O complete", never "equals Calibre". The
 full-surface classification against the v9.15.0+103 reference clone (2026-09-29): the
 database-layer survey shipped as Phases 14–18. The CLI surface is
-CalibreQuarry's lane (calibredb 23-command parity is already met or exceeded, plus ~10
-headless upstream verbs with no ecosystem wiring yet: its Phase 20); conversion is O-lane
+CalibreQuarry's lane (calibredb 23-command parity is met or exceeded, and its Phase 20
+wired the remaining headless upstream verbs); conversion is O-lane
 (`run convert` around ebook-convert, ~45 input / ~20 output formats); polish is O-lane
 plus bindery-cli's native repair domain, which exceeds ebook-polish on acceptance (the
 epubcheck gate, byte determinism, atomic library replacement); the browse GUI is
@@ -166,18 +170,9 @@ full GPM function library. Spec §7 (as amended) keeps that remainder out of sco
 the parity ledger records it as the boundary's standing cost, revisitable only by a
 new decision.
 
-**Open unowned automation surface (recorded 2026-09-29, deliberately not declined):**
-
-- **News fetching**: 1,094 upstream recipes (`recipes/`; engine
-  `src/calibre/web/feeds/news.py`, anti-bot infra `src/calibre/web/automate/`). Headless
-  today via `ebook-convert <recipe> out.epub`; the natural owner is a CalibreQuarry
-  `run news` verb. Unowned until a lane claims it.
-- **Device sync**: the USBMS subset is headless today (`ebook-device`,
-  `src/calibre/devices/cli.py:247-390`); MTP/wireless (~65 drivers) is P. Natural owner:
-  a CalibreQuarry `run device` verb for the USBMS subset. Unowned until claimed.
-
-These rows stay visible here so nothing is silently out of scope; claiming one is a
-normal lane decision, not a reversal.
+**Automation surface claimed since (recorded unowned on 2026-09-29).** CalibreQuarry's
+Phase 20 shipped both open rows by 2026-11-21: `run news` for Calibre's news recipes and
+`run device` for USB mass-storage devices. MTP and wireless devices stay in the P lane.
 
 Phases 14–18 shipped in the parity program release range in the ledger
 above. The [API reference](API.md) documents the resulting surfaces, and
@@ -233,24 +228,13 @@ None. Version 3.0.0 removed every surface deprecated in the 2.x line (#73, #112,
 
 ## Consumer-side debts (re-homed 2026-09-29)
 
-Each consumer roadmap now carries its own queue; this section is the pointer map, not
-the queue. The cquarry half of every item is phased above.
+Each consumer roadmap carries its own queue. Most debts recorded here on 2026-09-29 are
+closed: CalibreQuarry shipped its Phase 20 verbs, Hermitage adopted the shared readers in
+1.8.6, and Carrel-calibre-web 0.6.44 retired `preserve_order` and its two raw
+custom-column reads. Carrel's ORM residuals stay in its own lanes. Two notes remain:
 
-- **CalibreQuarry**: its Phase 20 (opened 2026-09-29) carries the orchestration verbs
-  (`backup-metadata`, `restore-database`, `clone`, `fts-index`, catalog plugin builds,
-  `customize`, the calibre-debug subset, the ebook-device USBMS wrapper).
-  `get_dirtied_formats()` is ADOPTED there (the API shipped v1.24.0; CalibreQuarry
-  calls it in its db_ops and FTS paths).
-- **Hermitage**: ADOPTED 2026-10-02 in 1.8.6 (get_annotations_decoded,
-  ordered-VL-names, unpipe_author, the canonical identifier table); the optional
-  `strip_html(keep_paragraphs=True)` growth was DECLINED for now (the local
-  `_clean_html` keeps its v1.7.0 render-parity waiver); the pip-floor decision
-  landed with 1.8.6.
-- **Carrel-calibre-web**: the Phase 16 helper adoptions (including the Open Library
-  ISBN switch) are DONE in 0.6.43 (2026-10-02; CI pin moved to v1.25.0). Its roadmap
-  still carries the `preserve_order` retirement via `list_books(sort="ids")`
-  (shipped 1.21.0), the two raw custom-column reads to `load_custom_column()`, and
-  the ORM residuals for its own lanes.
+- **Hermitage paragraph rendering**: `strip_html(keep_paragraphs=True)` was declined for
+  now. Its local `_clean_html` keeps the v1.7.0 render-parity waiver.
 - **Stats-metrics tripwire** (Carrel spec §12.3): unchanged; a FOURTH library-metrics
   consumer triggers the headless metrics-layer promotion. Three lanes exist today
   (CalibreQuarry `--analytics`, Hermitage Insights, Carrel `stats.py`).
@@ -298,8 +282,7 @@ shipped in v2.8.0; the native OPF sidecar writer shipped in v2.7.0.
   web2disk website mirroring (`web/fetch/simple.py`), LRF legacy tools
   (`ebooks/lrf/`), email/SMTP delivery (`utils/smtp.py`, `gui2/email.py`). These are
   reader-experience features of the GUI, not library automation; no ecosystem lane
-  claims them. Reversal is a normal new decision, and the open-unowned rows above
-  (news, devices) show the shape a claim would take.
+  claims them. Reversal is a normal new decision.
 
 ## Records kept from the minimized blocks
 
@@ -316,7 +299,7 @@ shipped in v2.8.0; the native OPF sidecar writer shipped in v2.7.0.
 - Upstream parity watch: Calibre release audits land here as dated upstream-watch
   entries (workspace automation plus the `calibre-parity-diff` script, seeded at
   v9.15.0). The 9.15 audit found no parity changes and led to the snapshot
-  retry hardening shipped in v1.31.0.
+  retry hardening shipped in v1.31.0. Parity with 9.21 landed in v2.10.1 to v2.12.0.
 - The 2026-09-29 restructure draws its upstream evidence from a full-surface taxonomy
   pass over the reference clone (tool set `src/calibre/linux.py:23-54`, conversion
   `ebooks/conversion/`, devices `devices/`, 1,094 recipes `recipes/`, GPM

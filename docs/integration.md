@@ -20,7 +20,6 @@ distribution, `calibrequarry`, which installs the `cquarry` CLI.
   and [batch change plans](../API.md#batch-change-plans).
 - Entity-note changes use [the separate notes writer](../API.md#notes-sidecar-writes-from-cquarrywritenotes-since-2150)
   and Calibre's interpreter. Use the notes plan and snapshot before applying.
-
 - The opt-in persistence tiers each carry their own boundary: `WritableCalibreDB`
   for `metadata.db` (see above), the [notes writer](../API.md#notes-sidecar-writes-from-cquarrywritenotes-since-2150)
   for `.calnotes/notes.db`, [the relationship catalogue](../API.md#the-relationship-catalogue-from-cquarryrelations-and-cquarrywriterelations-since-3100)
@@ -33,6 +32,9 @@ distribution, `calibrequarry`, which installs the `cquarry` CLI.
   to run them. The notes writer raises `NotesWriteError` /
   `NotesVerifyError` / `NotesDispatchError`; restore from the returned
   snapshot instead of hand-editing.
+- The relationship store raises `ValueError` when its catalogue is unavailable
+  or a write breaks its vocabulary. The version repository raises
+  `VersionRepoError`. Check `available` on either handle before reading.
 - Read `cquarry.VERSION` (also available as `cquarry.__version__`) for
-the installed version. Open `API.md` and `spec.md` at the corresponding
-[`vX.Y.Z` release tag](https://github.com/VirInvictus/cquarry/tags).
+  the installed version. Open `API.md` and `spec.md` at the corresponding
+  [`vX.Y.Z` release tag](https://github.com/VirInvictus/cquarry/tags).

@@ -33,11 +33,20 @@ PYTHONPATH=src python -m pytest tests/ -q
 ```
 (The bare `python -m pytest` picks up whatever cquarry is pip-installed in the environment; check its version if results look stale.)
 
+CI also gates on lint, so run both before pushing:
+```sh
+ruff check .
+ruff format --check .
+```
+CI runs stdlib unittest on Python 3.14, pytest on Python 3.15, and the installed wheel on Linux, macOS, and Windows. `tests/wheel_smoke.py` runs the README's "Read a catalogue" and "Try a write on a disposable library" examples, so keep those headings and code blocks runnable.
+
 ## Release flow
 
 Implementation or review alone is not release authorization. Before starting a release batch, confirm the target branch, version, and which pushes, tags, publications, and issue closures are in scope. Verify CI on the exact release commit before tagging, and verify publication before closing issues as shipped.
 
 Commit and push verified work (the standing push grant in the global file; force-pushes still need approval), wait for CI to go green, then tag: annotated `vX.Y.Z` at the release commit, message = that release's `## vX.Y.Z` patchnotes entry verbatim (`--cleanup=verbatim`; the full tag procedure lives in `~/.zcode/AGENTS.md`). The PyPI publish rides the tag; the downstream repos in the Cross-Repo Implementation Rule pick up the new floor in their own waves.
+
+Seven files carry the version, and `tests/test_version_sync.py` checks that they agree: `VERSION`, `pyproject.toml`, `src/cquarry/__init__.py`, `src/cquarry/config.py`, `spec.md`, `API.md`, and the top entry of `patchnotes.md`. Add the release's row to the `roadmap.md` ledger too, which no test checks.
 
 ## Cross-Repo Implementation Rule
 If any major update or new feature is added to `cquarry`, you MUST immediately assess and implement it throughout `~/.gitrepos/CalibreQuarry`, `~/.gitrepos/bindery-cli`, `~/.gitrepos/Hermitage`, `~/.gitrepos/Carrel-calibre-web`, and `~/.gitrepos/cquarry-plugins` if the update logically fits their respective domains. Keep the entire Calibre ecosystem synchronized with `cquarry`'s latest capabilities.
@@ -47,36 +56,45 @@ If any major update or new feature is added to `cquarry`, you MUST immediately a
 Read [the programmer contracts](docs/programmer-contracts.md) for the affected code before changing read/write behavior, data shape, schema assumptions, or search semantics. See [spec.md](spec.md) for the documented contract and [API.md](API.md) for per-method behavior.
 
 ## Layout
-- `src/cquarry/db.py` (assembled from private read-only mixins `_db_snapshot.py`, `_db_hydration.py`, `_db_annotations.py`, `_db_categories.py`, `_db_search_provider.py` since 1.32.0, issue #36; never imports any write module): `CalibreDB` connection management, snapshot handling for locked databases (a consistent sqlite backup-API copy behind `SNAPSHOT_LEASH`, with `_backup_into` retrying transient `SQLITE_IOERR`; `backup_to(dest, *, leash=...)` and `external_changes_detected()`), book hydration, single-entity/composed reads (`list_books()` with per-field sort directions; the entity-note reader resolves resource hashes and `calres://` attachments; read-only SQLite open and snapshot cleanup share a connection helper), FTS sidecar and `.calnotes/notes.db` reads, annotations (incl. `get_annotations(sort_by_cfi=True)` and `export_annotations_markdown()`), `get_categories(book_ids=None, sort="name", *, include_composites=False)` (sorts `"name"`/`"popularity"`/`"rating"`, language-aware `title_sort` on custom series, `author_to_author_sort` on `display.is_names` columns, `categories_using_hierarchy` `.` -> `\t` ordering), and the `MetadataProvider` search implementation (composite columns wire into `#label:query` and bare-term search via `cquarry.template`, cached lazily per book and cleared by `refresh()`; `display.is_names` columns split on `&`).
-- `src/cquarry/annotations.py` (since 1.32.0, issue #35): Pure-stdlib EPUB CFI reading-order sort keys (`cfi_sort_key`, `bookmark_sort_key`, `highlight_sort_key`, `annotation_sort_key`, `sort_annotations`) and `ChapterGroup` Markdown/plain-text renderer (`format_annotation_timestamp`, `render_highlight_as_text`, `render_bookmark_as_text`, `annotations_to_markdown`).
-- `src/cquarry/catalogue.py`: Read-only catalogue evidence and policy-based diff. Capture uses a read transaction. Optional sidecars have independent snapshots, and plaintext details require explicit book IDs.
-- `src/cquarry/virtual_libraries.py`: One catalogue view for dependency inspection, portable definitions, and membership analytics. The writable handle applies strict plans through native preference rows after revalidation under the write lock.
-- `src/cquarry/template.py` (since 1.31.0; quoted-comma fix 1.32.0, issue #35): Scoped minimal read-only composite/template evaluator (`evaluate_template`, `TemplateError`) for `{field}`, `{field:format}`, and `ifempty`/`strcat`/`list_union`/`switch`.
-- `src/cquarry/search.py`: Lexer, AST Parser, and Evaluator for Calibre's search grammar (incl. saved-search interpolation, count operator, lang canonicalization, grouped search terms, `@Name` user categories, and composite/is_names custom columns). `CompiledQuery` supports `&`, `|`, and `~` composition. Regex checks use `safe_regex`.
-- `src/cquarry/helpers.py`: Common domain-specific logic (star ratings, JPEG/PNG header sniffing, author normalization incl. `author_to_author_sort`, `strip_html`, `tags_to_tree`, `tag_rollup`, language-aware `title_sort` + `PER_LANGUAGE_TITLE_SORT_ARTICLES` + `get_title_sort_pat`, `safe_data_relpath` shared by `db` and `write`, the ISBN family, `unpipe_author`, `IDENTIFIER_LINKS` + `identifier_link()`).
-- `src/cquarry/integrity.py`: Pure library-integrity predicates over the cached rows (`find_untagged` … `find_series_gaps`, plus the metadata-quality trio, `find_duplicate_groups`, `find_missing_format_files`, and `check_library_disk`). No SQL of their own; since 1.30.0 (issue #31) the disk predicates ride the bulk helpers (`format_path_index`'s one query; cover paths joined from the rows, `get_image_size` for the sniff). `run_integrity_checks()` (2.24.0, issue #339) runs the `INTEGRITY_CHECKS` registry; add new predicates to the registry too, which a test enforces.
-- `src/cquarry/curation.py` (since 2.24.0, issue #299): Batch curation evidence (`curation_dossiers()`, `author_precedents()`) over one indexed pass of the cached rows. It cites books and never proposes values.
-- `src/cquarry/fulltext.py` (since 2.25.0, issue #305): Extracted-text coverage and search bound to current file bytes. Opens its own short-lived sidecar handle.
-- `src/cquarry/graph.py` (since 2.25.0, issue #307): Link-table projection and bounded traversal by row ID.
-- `src/cquarry/expected_series.py` (since 2.25.0, issue #309): Comparison with a caller-supplied series list, using the matching in `curation.py`.
-- `src/cquarry/reading_state.py` (since 3.1.0, issue #301): Format-scoped reading-state snapshots tied to the book UUID and file SHA-256 (`snapshot_reading_state`, `snapshot_digest`), the caller-mapping diff (`diff_reading_state`) whose `hold_required` is a verdict, never a gate, and `format_replacement_impact`. Missing or unreadable source tables are recorded coverage, never empty answers (#285).
-- `src/cquarry/locators.py` (since 3.1.0, issue #306): Typed passage locators bound to one representation digest (`make_locator`, `PassageLocator`), disk-verified `verify_locator` with injected `AnchorResolver` resolution, offset-convention math (`utf16_units`/`codepoint_index`), and `locators_from_snapshot`. Never parses book markup; printed labels are recorded, never inferred.
-- `src/cquarry/observations.py` (since 3.2.0, issue #310): Canonical annotation observations keyed by native id plus scope (`observe_annotations`, `ObservationSet`); the representation digest is recorded, not identity. Text (excerpt and note) only with `include_text=True`; comparison keys on identity, never text (`compare_observations`), and absence from partial snapshots is never deletion.
-- `src/cquarry/citations.py` (since 3.11.0, issue #392 foundation): Stable edition-bound citations: `cit-<uuid8>-<entity8>` keys over the #388 identity layer, book-shaped CSL-JSON with absent-facts-as-absent-keys, a conservative BibTeX projection, and explicit `citation_losses()`. Sentinels export as missing; no page inference; the catalog-parity bibtex CLI surface is untouched.
-- `src/cquarry/versionrepo.py` (since 3.12.0, issue #389 engine): The opt-in, separately rooted version repository: content-addressed immutable objects (SHA-256, verified before sharing, never hardlinked), immutable version manifests with recorded role history (master/rejected terminal), predecessor chains that never cross books, optional #304 receipt links, verify() with missing/corrupt/unreferenced findings, a DRY-RUN-ONLY retention plan, and restore into new digest-verified copies. The root is refused inside a Calibre library; prune execution and live representation switches are consumer work.
-- `src/cquarry/relations.py` + `src/cquarry/writerelations.py` (since 3.10.0, issue #388): The opt-in bibliographic relationship catalogue: LRM-lite identities bound by book UUID, typed relationship edges with evidence/provenance/uncertainty, reviewed-or-rejected candidates that never flip, byte aliases apart from semantic equivalence; read side strictly `mode=ro` with missing-sidecar recorded coverage, write side behind `initialize()` + `batch()` with strict vocabulary refusals. Read-only code never imports the writer.
-- `src/cquarry/safe_export.py` (since 3.2.0, issue #311): The explicit safe projection beside the unchanged parity exports: `escape_markdown_literal`/`render_safe_markdown` (witnessed quotes and notes, no structural Markdown survives) and `render_safe_note_html` (allowlisted note HTML, event handlers/remote resources/link targets dropped, bounded `calres://` inlining with named coverage).
-- `src/cquarry/_write_recovery.py` (since 3.3.0, issue #303; every deferred write since 3.5.0): The crash-durable write journal: fsynced intents in `<library>/.cquarry-journal/` before destructive steps: phase 1 journaled format swaps and `update_path()` repairs, phase 2 extends the same schema to OPF writes, untracked-format creation, add_book staging, and the whole post-commit queue (typed serializable records, not closures), with queue intents opened pre-commit on every commit path. A durable committed marker after SQLite confirms; per-kind row witnesses classify the crash window; converged-after queue journals replay their uninstalled ops through the same typed records; explicit `recovery_status()`/`recover_interrupted()` verbs; `RecoveryPendingError` blocking on affected books (never on the writer's own mid-batch records); held records are never touched. Read-side companion `src/cquarry/recovery.py`.
-- `src/cquarry/preservation.py` (since 3.4.0, issue #304): The preservation-event contract: append-only receipt ledgers (`PreservationStore`), canonical deterministic serialization (`receipt_digest`), total-construction builders (`make_receipt`, `supersedes`), plan checks, the structured one-pass verifier (`verify()` with `LedgerFinding`/`LedgerVerification`, active-representation fixity scoping and the stat tier since 3.14.0), PREMIS-aligned mapping, and pinned synthetic vectors. The contract layer only: write-path recording is consumer work.
-- `src/cquarry/analytics.py`: Pure derivations over the cached rows (`addition_timeline`, `author_stats`, `rating_distribution`, `genre_distribution`, `vl_overlap` with `max_arity`). Formatting stays in the frontends.
-- `src/cquarry/write.py` (assembled from private write-side mixins since 1.32.0, issue #36: `_write_tx.py`, `_write_entities.py`, `_write_custom_columns.py`, `_write_paths.py`, `_write_trash.py`, `_write_extras.py`, `_write_books.py`, `_write_prefs.py`; `_write_annotations.py` is older, since 2.6.0, and `_write_opf.py` since 2.7.0; `__all__` re-exports the preview shapes `ChangePlan`/`FieldDiff`/`FileOperation`/`SetDiff` from `_write_preview.py`, `FormatInstallReceipt` from `_write_books.py`, `register_udfs`/`uuid4`/`title_sort`, the recovery report types `RecoveryOp`/`RecoveryPendingError`/`RecoveryReport` (since 3.6.0), and the lifecycle trio `clone_library`/`create_library`/`restore_database` from `_write_library.py`): Opt-in `WritableCalibreDB` + `register_udfs()` for trigger-safe writes, `batch()`/`_write_tx()` savepoint transactions, entity CRUD/renames (`rename_entity()` accepts a book scope), custom-column DML/DDL (`display.is_names` `&` splitting on bare-string write), NFKD ASCII path transliteration and language-aware `title_sort` on `add_book`/`update_title`, `add_book(..., apply_defaults=True)` honoring `new_book_tags` and custom-column `display.default_value` (`copy_book_from_library` passes `apply_defaults=False`), `replace_format_file()`/`update_path()` journaling file changes through the write batch, `reindex_annotations()`, `maintain()`, FTS queue verbs, trash lifecycle/restore, extra-files verbs, blob writers, pending-file inspection and retry (`pending_file_operations()` and `flush_pending_file_operations()`), and typed preference writers including `virtual_library_*`. Separate module by design (spec §3.6).
-- `src/cquarry/opf.py` (since 2.7.0): OPF metadata render (`metadata_to_opf`) and parse (`parse_opf`), plus contributor evidence since 2.23.0 (`OPFContributor`, `contributor_authors`), for the backup/exchange/recovery lanes.
-- `src/cquarry/export.py` (since 2.7.0): Collision-checked outside-library export planning (`plan_export`) over the scoped template evaluator.
-- `src/cquarry/writenotes.py` + `src/cquarry/_writenotes_runner.py` (since 2.15.0, issue #157): The opt-in notes-sidecar tier: plan/snapshot/verify in stdlib, writes delegated through `calibre-debug` (the runner exists only for Calibre's interpreter and is never imported by cquarry).
-- `src/cquarry/_write_schema.py`: The v28 `initialize_schema` behind library creation and recovery.
-- `src/cquarry/_atomic_files.py`: The shared atomic-write helper (`_atomic_output`) behind config saves, preference writes, path repair, and extra-file placement.
-- `src/cquarry/_internal.py` (since 3.8.0, issue #366): The shared private internals: the canonical-JSON serializer (`canonical_json`, with the `ensure_ascii=True` catalogue-v1 form on an explicit parameter) and the streamed file SHA-256 (`file_sha256`). Private by design; consumers route through their own modules.
-- `src/cquarry/py.typed`: The PEP 561 marker (since 2.1.0).
-- `src/cquarry/config.py`: Default paths and `CALIBRE_RATING_SCALE`.
-- `tests/`: Fixture-based database, search, and write tests. CI runs stdlib unittest on Python 3.14 and pytest on Python 3.15.
-- `API.md`: The full per-method reference (moved out of the README in 1.8.0); keep it in sync when the API changes.
+
+One line per module. [API.md](API.md) has the signatures and [spec.md](spec.md) §3 has the contracts; put new detail there, not here.
+
+Read side (never imports a write module; `recovery.py` is the one exception):
+- `db.py`: `CalibreDB`, assembled from `_db_snapshot.py`, `_db_hydration.py`, `_db_annotations.py`, `_db_categories.py`, and `_db_search_provider.py`.
+- `search.py`: Lexer, parser, and evaluator for Calibre's search grammar, plus `CompiledQuery`.
+- `helpers.py`: Shared domain helpers for ratings, authors, title sort, ISBNs, tags, images, and safe paths.
+- `template.py`: The scoped composite-template evaluator.
+- `annotations.py`: EPUB CFI sort keys and Markdown or text rendering of annotations.
+- `integrity.py`: Library-integrity predicates. Add a new predicate to `INTEGRITY_CHECKS` too, which a test enforces.
+- `analytics.py`: Derivations over the cached rows. Formatting stays in the frontends.
+- `catalogue.py`: Catalogue evidence snapshots and the policy-based diff.
+- `virtual_libraries.py`: Definition graph, portable definitions, and membership analysis.
+- `curation.py`: Batch curation evidence. It cites books and never proposes values.
+- `fulltext.py`: Extracted-text coverage and search, checked against the current file bytes.
+- `graph.py`: Bounded traversal of the link tables by row ID.
+- `expected_series.py`: Comparison with a series list the caller supplies.
+- `reading_state.py`: Format-scoped reading-state snapshots and the replacement diff. Its verdict never gates a write.
+- `locators.py`: Passage locators bound to one representation digest. It never parses book markup.
+- `observations.py`: Canonical annotation observations and their comparison by identity.
+- `safe_export.py`: The escaped and allowlisted projections beside the unchanged parity exports.
+- `citations.py`: Edition-bound citation records, CSL-JSON, and BibTeX.
+- `relations.py`: Reader for the relationship catalogue.
+- `recovery.py`: Read-only inspection of interrupted write transactions.
+- `preservation.py`: The append-only receipt ledger, which writes only the file its caller names.
+- `opf.py`: OPF render and parse, plus contributor evidence.
+- `export.py`: Collision-checked export outside the library.
+- `config.py`: Default paths, the saved database path, and `CALIBRE_RATING_SCALE`.
+
+Opt-in writers (none imports another):
+- `write.py`: `WritableCalibreDB` for `metadata.db`, assembled from `_write_tx.py`, `_write_entities.py`, `_write_custom_columns.py`, `_write_paths.py`, `_write_trash.py`, `_write_extras.py`, `_write_books.py`, `_write_prefs.py`, `_write_annotations.py`, and `_write_opf.py`.
+- `_write_library.py` and `_write_schema.py`: Library creation, cloning, and recovery over the v28 schema.
+- `_write_preview.py`: The `dry_run()` change-plan shapes.
+- `_write_recovery.py`: The crash-durable write journal.
+- `writenotes.py`: The notes-sidecar tier, delegated through `calibre-debug`. `_writenotes_runner.py` runs only in Calibre's interpreter and is never imported here.
+- `writerelations.py`: Writer for the relationship catalogue.
+- `versionrepo.py`: The separately rooted version repository. Its root is refused inside a Calibre library.
+
+Shared and packaging:
+- `_atomic_files.py`: The atomic-write helper. `_internal.py`: Canonical JSON and streamed SHA-256.
+- `py.typed`: The PEP 561 marker.
+- `tests/`: Fixture-based tests. Shared write fixtures live in `_write_fixtures.py`.
