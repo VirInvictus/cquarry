@@ -1541,8 +1541,8 @@ class _BooksMixin:
         # Attach before the batch opens so the seeded formats can be queued
         # for extraction (see _ensure_fts_attached).
         self._ensure_fts_attached()
-        try:
-            with self.batch():
+        with self.batch():
+            try:
                 # Insert FIRST, id from lastrowid (books_insert_trg fills
                 # sort/uuid; the caller never passes either); path written
                 # after, now that the id exists.
@@ -1697,13 +1697,13 @@ class _BooksMixin:
                 # Issue #26: this verb's own writes are now accounted for;
                 # the drift net must not count them as unhooked mutations.
                 self._dup_map_sync()
-            return book_id
-        except BaseException:
-            # Failure compensation for the filesystem half: the SQL undoes
-            # itself via the batch above; the created directory goes too.
-            if book_dir is not None:
-                shutil.rmtree(book_dir, ignore_errors=True)
-            raise
+            except BaseException:
+                # Only undo a failed add here. The batch handles rollback
+                # and can still raise after commit while retrying file work.
+                if book_dir is not None:
+                    shutil.rmtree(book_dir, ignore_errors=True)
+                raise
+        return book_id
 
     def _apply_add_book_defaults(
         self, book_id: int, *, include_tags: bool = True

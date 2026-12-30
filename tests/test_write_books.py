@@ -1340,6 +1340,32 @@ class TestAddBook(_WriteSideFixture, unittest.TestCase):
         self.assertEqual(self._count("SELECT COUNT(*) FROM metadata_dirtied"), 0)
         self.assertFalse(os.path.exists(book_dir))
 
+    def test_add_book_keeps_files_when_an_earlier_cover_write_fails_again(self):
+        with self._wdb() as wdb:
+            first = wdb.add_book("First", ["Author"])
+            # A directory in place of cover.jpg blocks the deferred write.
+            blocked = Path(wdb.book_dir_path(first), "cover.jpg")
+            blocked.mkdir()
+            with self.assertRaises(OSError):
+                wdb.set_cover(first, _JPEG_1295)
+            with self.assertRaises(OSError):
+                wdb.add_book(
+                    "Second", ["Author"], formats=[self._epub()], cover=_JPEG_1295
+                )
+
+            # The second book committed before the first book's cover was retried.
+            ((path, stem),) = self._sql2(
+                "SELECT books.path, data.name FROM books JOIN data ON books.id = data.book "
+                "WHERE books.title = 'Second' AND data.format = 'EPUB'"
+            )
+            directory = Path(self.temp_dir, path)
+            self.assertEqual((directory / f"{stem}.epub").read_bytes(), b"EPUBPAYLOAD")
+            self.assertEqual((directory / "cover.jpg").read_bytes(), _JPEG_1295)
+
+            blocked.rmdir()
+            self.assertEqual(wdb.flush_pending_file_operations(), 1)
+            self.assertEqual(blocked.read_bytes(), _JPEG_1295)
+
     def test_add_book_nested_failure_rolls_back_together(self):
         # add_book joined to a caller's batch: its OWN failure must remove
         # its files (inner compensation) while the outer batch undoes the
