@@ -438,6 +438,9 @@ class _SearchProviderMixin:
         return out
 
     def _composite_row(self, book_id: int) -> dict[str, Any] | None:
+        # A bool would hit an integer key before get_book can reject it.
+        if isinstance(book_id, bool):
+            raise TypeError("book_id must be an integer, got bool")
         if self._composite_rows_cache is None:
             # A hydrated library makes the bulk rows the composite map
             # for free (issue #260): get_all_books() / get_categories()

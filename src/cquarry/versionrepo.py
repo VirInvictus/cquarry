@@ -743,10 +743,12 @@ class VersionRepo:
                 }
             )
             shared = sorted(
-                other
-                for ref in refs
-                for other in share_index.get(ref, set())
-                if other != vid
+                {
+                    other
+                    for ref in refs
+                    for other in share_index.get(ref, set())
+                    if other != vid
+                }
             )
             # An object is reclaimable only when NO other version
             # references IT -- in scope or out, per object and not per

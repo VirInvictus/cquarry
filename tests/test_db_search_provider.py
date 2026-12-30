@@ -728,6 +728,18 @@ class TestCompositeTemplate(unittest.TestCase):
         self.db.close()
         shutil.rmtree(self.temp_dir)
 
+    def test_bool_id_across_caches(self):
+        for stage in ("cold", "single", "bulk"):
+            if stage == "bulk":
+                self.db.get_all_books()
+            for value in (True, False):
+                with (
+                    self.subTest(stage=stage, value=value),
+                    self.assertRaises(TypeError),
+                ):
+                    self.db.composite_value(value, "{title}")
+            self.assertEqual(self.db.composite_value(1, "{title}"), "Old Book")
+
     def test_field_and_literal(self):
         self.assertEqual(
             self.db.composite_value(1, "{title} by unknown"), "Old Book by unknown"

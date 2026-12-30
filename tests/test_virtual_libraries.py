@@ -36,6 +36,16 @@ class TestVirtualLibraries(unittest.TestCase):
             writer.saved_search_add("From focus", 'vl:"Focus"')
             writer.saved_search_add("Literal", 'title:"vl:Báse Library"')
 
+    def test_rollup_unpipes_primary_author(self):
+        with WritableCalibreDB(self.path) as writer, writer.conn:
+            writer.conn.executemany(
+                "UPDATE authors SET name = ? WHERE name = ?",
+                [("Herbert| Frank", "Author"), ("Herbert, Frank", "Other")],
+            )
+        with CalibreDB(self.path) as db:
+            result = analyze_membership(db, ["Báse Library"], include_rollups=True)
+            self.assertEqual(result.wings[0].rollup.authors, (("Herbert, Frank", 2),))
+
     def test_graph_and_lexical_rename(self):
         with WritableCalibreDB(self.path) as writer:
             writer.saved_search_add(

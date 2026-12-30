@@ -885,7 +885,11 @@ def _rollups(view, memberships):
     from collections import Counter
 
     from cquarry import integrity
-    from cquarry.helpers import SENTINEL_DATE_PREFIXES, normalize_author_display
+    from cquarry.helpers import (
+        SENTINEL_DATE_PREFIXES,
+        normalize_author_display,
+        unpipe_author,
+    )
 
     selected = set().union(*memberships)
     rows = (
@@ -926,7 +930,9 @@ def _rollups(view, memberships):
             ):
                 additions[ts[:7]] += 1
             if row["authors"]:
-                author = normalize_author_display(row["authors"], primary_only=True)
+                author = normalize_author_display(
+                    [unpipe_author(a) for a in row["authors"]], primary_only=True
+                )
                 authors[author] += 1
             if row["series"]:
                 series[row["series"]] += 1

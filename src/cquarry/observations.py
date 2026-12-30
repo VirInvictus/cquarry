@@ -593,7 +593,8 @@ def compare_observations(
             kinds.append("tombstone")
         if old.created != new.created:
             kinds.append("created")
-        if (
+        presence_changed = (old.excerpt is None) != (new.excerpt is None)
+        if (presence_changed and not capture_mode_differs) or (
             old.excerpt is not None
             and new.excerpt is not None
             and old.excerpt.witness_digest != new.excerpt.witness_digest
