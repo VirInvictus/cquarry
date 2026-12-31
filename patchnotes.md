@@ -1,3 +1,15 @@
+## v3.14.10 (2026-12-30): Normalize read-side book IDs and strengthen regression coverage
+
+- **Read APIs (#459, #468).** Resolve numeric strings through one book ID
+  conversion for composite, dossier, and OPF reads. Reject booleans across
+  single-book lookups and collection filters before IDs can alias integers.
+- **Tests (#437).** Check every public module in the installed wheel, pin six
+  preservation digests, verify the version headers and test discovery guards,
+  strengthen the citation, locator and connection assertions, and clean up
+  the notes test fixture directories.
+
+Suite: 2148 tests + 758 subtests.
+
 ## v3.14.9 (2026-12-30): Verify preservation receipts and repair evidence exports
 
 - **Preservation (#433, #453).** Check the latest eligible receipt for each

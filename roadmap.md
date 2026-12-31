@@ -135,6 +135,8 @@ Standing rules for any lane, unchanged by the reopen:
 
 | Preservation and evidence export fixes | Active receipt verification, bulk export parity, citation normalization, and safe note and locator projections (#433, #435, #436, #453, #460, #469) | 2026-12-30 | v3.14.9 |
 
+| Read IDs and regression coverage | Consistent book ID handling, installed wheel imports and stronger verification fixtures (#437, #459, #468) | 2026-12-30 | v3.14.10 |
+
 ## The parity program (defined 2026-09-29)
 
 The ecosystem's working answer to "fully 1:1 parity with the Calibre application": every

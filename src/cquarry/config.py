@@ -22,7 +22,7 @@ import sys
 
 from cquarry._atomic_files import _atomic_output
 
-VERSION = "3.14.9"
+VERSION = "3.14.10"
 
 DEFAULT_DB_PATHS = [
     "metadata.db",

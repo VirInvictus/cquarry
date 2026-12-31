@@ -12,7 +12,12 @@ from collections.abc import Iterable, Iterator, Sequence
 from datetime import datetime
 from typing import Any
 
-from cquarry._db_hydration import _is_schema_error
+from cquarry._db_hydration import (
+    _checked_book_ids,
+    _coerce_book_id,
+    _is_schema_error,
+    _reject_boolean_book_id,
+)
 from cquarry.helpers import (
     DEFAULT_HIERARCHY_SEPARATOR,
     hierarchy_separators_from_pref,
@@ -439,8 +444,7 @@ class _SearchProviderMixin:
 
     def _composite_row(self, book_id: int) -> dict[str, Any] | None:
         # A bool would hit an integer key before get_book can reject it.
-        if isinstance(book_id, bool):
-            raise TypeError("book_id must be an integer, got bool")
+        _reject_boolean_book_id(book_id)
         if self._composite_rows_cache is None:
             # A hydrated library makes the bulk rows the composite map
             # for free (issue #260): get_all_books() / get_categories()
@@ -511,7 +515,7 @@ class _SearchProviderMixin:
         return custom
 
     def composite_value(
-        self, book_id: int, template: str, *, custom: dict[str, Any] | None = None
+        self, book_id: int | str, template: str, *, custom: dict[str, Any] | None = None
     ) -> str:
         """Evaluate one composite/template expression against a book
         (issue #35; Brandon's recorded 2026-12-01 reversal of §7's
@@ -525,6 +529,9 @@ class _SearchProviderMixin:
         """
         from cquarry.template import evaluate_template
 
+        book_id = _coerce_book_id(book_id)
+        if book_id is None:
+            return ""
         row = self._composite_row(book_id)
         if row is None:
             return ""
@@ -703,6 +710,7 @@ class _SearchProviderMixin:
         IDs. ``safe_regex=True`` (issue #169) refuses the catastrophic
         nested-quantifier regex shapes with :class:`ParseException`; the
         default keeps exact parity with Calibre's own unguarded regex."""
+        candidates = _checked_book_ids(candidates)
         return self._engine(safe_regex).search(query, candidates=candidates)
 
     def resolve_vl(self, vl_name: str) -> set[int]:
@@ -756,6 +764,7 @@ class _SearchProviderMixin:
         every book; ids absent from the library come back as empty tuples
         exactly like members of no library.
         """
+        book_ids = _checked_book_ids(book_ids)
         if self._vl_for_books_cache is None:
             owners: dict[int, list[str]] = {}
             for name in self.get_virtual_libraries():
@@ -790,6 +799,7 @@ class _SearchProviderMixin:
         member lookups yield no matches.
         ``book_ids=None`` means every book.
         """
+        book_ids = _checked_book_ids(book_ids)
         categories = self.get_user_categories()
         ids = set(self._get_all_book_ids() if book_ids is None else book_ids)
         if not ids:
@@ -854,6 +864,7 @@ class _SearchProviderMixin:
         Custom columns are addressed by ``#label``; comments, pages, and
         annotations have dedicated lazy paths; everything else reads the
         search view."""
+        _reject_boolean_book_id(book_id)
         if location.startswith("#"):
             return self._custom_value(book_id, location)
 

@@ -41,9 +41,10 @@ def _row(**overrides):
 
 class TestKeys(unittest.TestCase):
     def test_key_is_uuid_plus_entity_never_numeric(self):
-        record = build_citation_record(_row(), edition_entity_id=ENTITY)
+        record = build_citation_record(_row(id=999999), edition_entity_id=ENTITY)
+        different_row = build_citation_record(_row(id=7), edition_entity_id=ENTITY)
         self.assertEqual(record.key, "cit-abcdef12-01234567")
-        self.assertNotIn("1", record.key[:4])
+        self.assertEqual(record.key, different_row.key)
 
     def test_unbound_key_is_stable_and_distinct_from_bound(self):
         unbound = build_citation_record(_row()).key

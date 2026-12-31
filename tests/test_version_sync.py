@@ -40,7 +40,10 @@ class TestVersionSync(unittest.TestCase):
         for name in ("src/cquarry/config.py", "src/cquarry/__init__.py"):
             self.assertIn(f'VERSION = "{VERSION}"', _read_text(name), name)
         for name in ("spec.md", "API.md"):
-            self.assertIn(f"**Version:** {VERSION}", _read_text(name), name)
+            versions = re.findall(
+                r"^\*\*Version:\*\*[ \t]+(\S+)[ \t]*$", _read_text(name), re.MULTILINE
+            )
+            self.assertEqual(versions, [VERSION], name)
         self.assertEqual(_read_text("VERSION").strip(), VERSION, "VERSION")
 
     def test_package_exposes_inline_typing_marker(self):

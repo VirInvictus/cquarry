@@ -100,6 +100,43 @@ def _usable_format_code(fmt: object) -> bool:
     )
 
 
+def _reject_boolean_book_id(book_id: object) -> None:
+    if isinstance(book_id, bool):
+        raise TypeError("book_id must be an integer, got bool")
+
+
+def _checked_book_ids(
+    book_ids: Iterable[int] | None, *, require_int: bool = False
+) -> Sequence[int] | set[int] | frozenset[int] | None:
+    if book_ids is None:
+        return None
+    _reject_boolean_book_id(book_ids)
+    ids = (
+        book_ids
+        if isinstance(book_ids, (list, tuple, range, set, frozenset))
+        else tuple(book_ids)
+    )
+    for book_id in ids:
+        _reject_boolean_book_id(book_id)
+        if require_int and not isinstance(book_id, int):
+            raise TypeError(
+                f"book_ids must hold integers, got {type(book_id).__name__}"
+            )
+    return ids
+
+
+def _coerce_book_id(book_id: int | str) -> int | None:
+    _reject_boolean_book_id(book_id)
+    if isinstance(book_id, int):
+        return book_id
+    if not isinstance(book_id, str):
+        raise TypeError(f"book_id must be an integer, got {type(book_id).__name__}")
+    try:
+        return int(book_id)
+    except ValueError:
+        return None
+
+
 class _FormatLookupError(ValueError):
     """The requested book or format is absent from the catalogue."""
 
@@ -506,6 +543,7 @@ class _HydrationMixin:
         schemas predating the native table (the ``#pages`` custom-column
         fallback is invisible here, exactly as it is to the native rows).
         """
+        _reject_boolean_book_id(book_id)
         sql = (
             "SELECT book, pages, algorithm, format, format_size, "
             "timestamp, needs_scan FROM books_pages_link"
@@ -529,6 +567,7 @@ class _HydrationMixin:
         return out
 
     def get_identifiers(self, book_id: int) -> dict[str, str]:
+        _reject_boolean_book_id(book_id)
         cur = self.conn.cursor()
         try:
             cur.execute("SELECT type, val FROM identifiers WHERE book = ?", (book_id,))
@@ -539,7 +578,7 @@ class _HydrationMixin:
         return {row["type"]: row["val"] for row in cur.fetchall()}
 
     def get_book(
-        self, book_id: int, include_comments: bool = False
+        self, book_id: int | str, include_comments: bool = False
     ) -> dict[str, Any] | None:
         """Fetch a single hydrated book record without scanning the library.
 
@@ -561,17 +600,9 @@ class _HydrationMixin:
         like the cold path's INTEGER affinity always did, so a warm cache
         answers the same row instead of None.
         """
-        if isinstance(book_id, bool) or not isinstance(book_id, (int, str)):
-            raise TypeError(f"book_id must be an integer, got {type(book_id).__name__}")
-        if isinstance(book_id, str):
-            # SQLite's INTEGER affinity answered digit strings on the cold
-            # path while the warm id map answered None; coerce once, on
-            # both paths (#386). A string that is not a number finds no
-            # row on either path, like the cold comparison always did.
-            try:
-                book_id = int(book_id)
-            except ValueError:
-                return None
+        book_id = _coerce_book_id(book_id)
+        if book_id is None:
+            return None
         if self._books_cache is not None:
             if self._books_by_id is None:
                 self._books_by_id = {b["id"]: b for b in self._books_cache}
@@ -741,6 +772,7 @@ class _HydrationMixin:
         sanctioned reads. Pass results through
         :func:`cquarry.helpers.strip_html` before rendering.
         """
+        _reject_boolean_book_id(book_id)
         try:
             if book_id is not None:
                 row = self.conn.execute(
@@ -770,6 +802,7 @@ class _HydrationMixin:
         the book or format is unknown and FileNotFoundError when ``verify`` is
         set and the file is missing on disk.
         """
+        _reject_boolean_book_id(book_id)
         cur = self.conn.cursor()
         cur.execute("SELECT path FROM books WHERE id = ?", (book_id,))
         brow = cur.fetchone()
@@ -803,6 +836,7 @@ class _HydrationMixin:
         map without building its per-format dicts. The size-syncing twin
         is the write module's :meth:`refresh_format_sizes` (this class
         never writes)."""
+        _reject_boolean_book_id(book_id)
         fmt = (fmt or "").strip().upper()
         return bool(fmt) and fmt in self.get_formats(book_id)
 
@@ -816,6 +850,7 @@ class _HydrationMixin:
         ``name`` is the filename stem Calibre stores in ``data.name``.
         Returns ``{}`` for unknown books.
         """
+        _reject_boolean_book_id(book_id)
         cur = self.conn.cursor()
         brow = cur.execute("SELECT path FROM books WHERE id = ?", (book_id,)).fetchone()
         if brow is None:
@@ -881,6 +916,7 @@ class _HydrationMixin:
         :meth:`get_all_books` shares its rows. ``refresh()`` clears the
         cache.
         """
+        book_ids = _checked_book_ids(book_ids)
         if self._format_rows_cache is None:
             root = os.path.dirname(os.path.abspath(self.db_path))
             try:
@@ -947,6 +983,7 @@ class _HydrationMixin:
         when the file is missing. A pathless book returns None. Raises
         ValueError for unknown books and invalid catalogue paths.
         """
+        _reject_boolean_book_id(book_id)
         cur = self.conn.cursor()
         brow = cur.execute(
             "SELECT path, has_cover FROM books WHERE id = ?", (book_id,)
@@ -991,6 +1028,7 @@ class _HydrationMixin:
         :meth:`get_cover_path`; the datetime is timezone-aware UTC (upstream
         surfaces a naive UTC stamp).
         """
+        _reject_boolean_book_id(book_id)
         path = self.get_cover_path(book_id)
         if path is None:
             return None
@@ -1039,6 +1077,7 @@ class _HydrationMixin:
         directory or no backup file yet (upstream's missing-file answer);
         ``ValueError`` for an unknown book, like every path-riding read.
         """
+        _reject_boolean_book_id(book_id)
         cur = self.conn.cursor()
         brow = cur.execute("SELECT path FROM books WHERE id = ?", (book_id,)).fetchone()
         if brow is None:
@@ -1085,6 +1124,7 @@ class _HydrationMixin:
         ``refresh()`` clears the cache, and a sidecar written after the
         cache was built stays unmapped until the next ``refresh()``.
         """
+        book_ids = _checked_book_ids(book_ids)
         if self._backup_path_index is None:
             root = os.path.dirname(os.path.abspath(self.db_path))
             built: dict[int, str] = {}
@@ -1152,6 +1192,7 @@ class _HydrationMixin:
         ``{}`` too (upstream's ``_has_id`` rule). Schemas whose entity
         tables predate the ``link`` column degrade field by field.
         """
+        _reject_boolean_book_id(book_id)
         out: dict[str, dict[str, str]] = {}
         for field, etable, ltable, fk in (
             ("authors", "authors", "books_authors_link", "author"),
@@ -1219,6 +1260,7 @@ class _HydrationMixin:
         and never appear here. Sorted by ``relpath``; empty list when the
         book has no ``data/`` directory; ``ValueError`` for unknown books.
         """
+        _reject_boolean_book_id(book_id)
         data_dir = self._book_data_dir(book_id)
         if data_dir is None:
             return []
@@ -1276,6 +1318,7 @@ class _HydrationMixin:
         absolute path. When ``dest`` is a writable binary stream, copies into
         it and returns the number of bytes written.
         """
+        _reject_boolean_book_id(book_id)
         path = self._resolve_data_file(book_id, relpath)
         if path is None:
             raise FileNotFoundError(f"Data file not found: {relpath!r}")
@@ -1346,6 +1389,7 @@ class _HydrationMixin:
         :meth:`read_backup`, for the files upstream's content server
         serves under ``data/``.
         """
+        _reject_boolean_book_id(book_id)
         path = self._resolve_data_file(book_id, relpath)
         if path is None:
             return None
@@ -1512,6 +1556,7 @@ class _HydrationMixin:
         formatting are the renderer's job. ``ids`` restricts the result;
         rows are ordered as ``get_all_books()`` orders them.
         """
+        ids = _checked_book_ids(ids)
         all_custom = list(self.get_custom_columns().values())
         all_labels_lower = {(m.get("label") or "").lower() for m in all_custom}
         custom_cols = (
@@ -1584,7 +1629,7 @@ class _HydrationMixin:
 
     def get_book_dossier(
         self,
-        book_id: int,
+        book_id: int | str,
         *,
         include_comments: bool = False,
         include_link_maps: bool = False,
@@ -1608,6 +1653,7 @@ class _HydrationMixin:
         book = self.get_book(book_id)
         if book is None:
             return None
+        book_id = book["id"]
         # The composed read behaves like the cache/export surfaces it is
         # documented to compose (issue #188): a poisoned row renders the
         # metadata with no file section instead of aborting the whole
@@ -1660,7 +1706,7 @@ class _HydrationMixin:
 
     def book_to_opf(
         self,
-        book_id: int,
+        book_id: int | str,
         *,
         cover_href: str | None = "cover.jpg",
         include_annotations: bool = False,
@@ -1671,6 +1717,7 @@ class _HydrationMixin:
         book = self.get_book(book_id, include_comments=True)
         if book is None:
             raise ValueError(f"No book with id {book_id}")
+        book_id = book["id"]
         definitions = {
             "#" + col["label"]: col for col in self.get_custom_columns().values()
         }
@@ -1811,6 +1858,7 @@ class _HydrationMixin:
         ``_rollup`` with that waiver: the private copy stays until a
         consumer wave.
         """
+        ids = _checked_book_ids(ids)
         # One O(len(ids)) normalization instead of a list scan per book
         # (issue #200): a set/frozenset passes through as-is.
         wanted = (
@@ -1928,16 +1976,7 @@ class _HydrationMixin:
         requires ``ids``) replaces the sort with the caller's id sequence.
         Unknown keys raise ValueError.
         """
-        if ids is not None:
-            # Materialize once: ids may be any iterable, including a
-            # generator the listing reads below (#362's rule).
-            ids = list(ids)
-            for bid in ids:
-                # True is an int in Python and aliased book 1 in the id
-                # filter (#386); the guard matches get_book's and
-                # observe_annotations' (#362) refusal.
-                if isinstance(bid, bool) or not isinstance(bid, int):
-                    raise TypeError("ids must be integers")
+        ids = _checked_book_ids(ids, require_int=True)
         keys = (sort,) if isinstance(sort, str) else tuple(sort)
         if not keys:
             raise ValueError("sort must name at least one key")
@@ -2354,6 +2393,7 @@ class _HydrationMixin:
         read is :meth:`get_plugin_data`). Payloads JSON-decode like the
         writer's dumps; rows whose payload does not decode are skipped.
         Empty dict on schemas predating the table."""
+        _reject_boolean_book_id(book_id)
         try:
             rows = self.conn.execute(
                 "SELECT name, val FROM books_plugin_data WHERE book = ?",

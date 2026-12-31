@@ -22,6 +22,11 @@ def _exercise_examples(wheel_dir: Path) -> None:
     readme = (repo / "README.md").read_text(encoding="utf-8")
     read_code = _example(readme, "Read a catalogue")
     write_code = _example(readme, "Try a write on a disposable library")
+    public_modules = sorted(
+        path.stem
+        for path in (repo / "src" / "cquarry").glob("*.py")
+        if not path.stem.startswith("_")
+    )
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         env = root / "venv"
@@ -62,8 +67,10 @@ def _exercise_examples(wheel_dir: Path) -> None:
         run(
             "-c",
             f"""
+from importlib import import_module
 from importlib.metadata import distribution
 from importlib.resources import files
+from pkgutil import iter_modules
 from pathlib import Path
 import sys
 import cquarry
@@ -76,6 +83,11 @@ package = distribution("cquarry")
 assert package.version == cquarry.VERSION and not package.requires
 assert Path(cquarry.__file__).is_relative_to(Path(sys.prefix))
 assert files("cquarry").joinpath("py.typed").is_file()
+installed = sorted(info.name for info in iter_modules(cquarry.__path__) if not info.name.startswith("_"))
+assert installed == {public_modules!r}, installed
+for name in installed:
+    module = import_module(f"cquarry.{{name}}")
+    assert Path(module.__file__).is_relative_to(Path(sys.prefix)), name
 create_library({str(path.parent)!r})
 """,
         )

@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 3.14.9
+**Version:** 3.14.10
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -56,6 +56,8 @@ These are invariants. Violating any of them is a spec breach.
 ### 3.1 The database layer (`db.py`)
 
 `CalibreDB` is the primary public interface.
+
+All book ID arguments on `CalibreDB` reject booleans, including IDs inside collections. `get_book()`, `book_to_opf()`, `get_book_dossier()`, and `composite_value()` accept numeric strings consistently on cold and warm handles.
 
 **Connection management.** The constructor takes a path to `metadata.db`, opens it
 read-only via a percent-encoded `file:` URI (§3.4), and issues a `SELECT 1 FROM books

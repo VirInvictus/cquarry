@@ -181,6 +181,10 @@ class TestAudit386CoreGuards(unittest.TestCase):
         try:
             db.get_all_books()
             view = db._connection_view(db.db_path, db.conn)
-            view.close()  # used to hit a missing _snapshot_finalizer (#386)
+            view.close()
+            self.assertIs(view.conn, db.conn)
+            self.assertIsNone(view._snapshot_finalizer)
+            with self.assertRaisesRegex(sqlite3.ProgrammingError, "closed"):
+                view.conn.execute("SELECT 1")
         finally:
             db.close()

@@ -9,7 +9,7 @@ from collections.abc import Callable, Sequence
 from datetime import datetime
 from typing import Any
 
-from cquarry._db_hydration import _is_schema_error
+from cquarry._db_hydration import _checked_book_ids, _is_schema_error
 from cquarry._db_search_provider import _is_names_column
 from cquarry.helpers import (
     _next_series_number,
@@ -64,6 +64,7 @@ class _CategoriesMixin:
         library, a hand-picked shelf); ``None`` means the whole library.
         See :meth:`facet_counts` for the counting rules.
         """
+        ids = _checked_book_ids(ids)
         if locations is None:
             locations = self._FACET_LOCATIONS
         custom_labels = self._custom_by_label()
@@ -189,6 +190,7 @@ class _CategoriesMixin:
         Years key as plain ints, ascending order not guaranteed (dict over
         insertion; sort keys before display).
         """
+        ids = _checked_book_ids(ids)
         out: dict[int, set[int]] = {}
         for book_id, value in self._date_field_values(field, ids).items():
             bucket = self._date_bucket(value, 1)
@@ -205,6 +207,7 @@ class _CategoriesMixin:
         Same contract as :meth:`books_by_year`, one level finer; the key is
         the ``(year, month)`` tuple.
         """
+        ids = _checked_book_ids(ids)
         out: dict[tuple[int, int], set[int]] = {}
         for book_id, value in self._date_field_values(field, ids).items():
             bucket = self._date_bucket(value, 2)
@@ -416,6 +419,7 @@ class _CategoriesMixin:
         language-aware ``title_sort`` keys and ``display.is_names``
         columns compute ``author_to_author_sort`` keys (issue #35).
         """
+        book_ids = _checked_book_ids(book_ids)
         if sort not in ("name", "popularity", "rating"):
             raise ValueError(
                 f"sort {sort!r} is not a valid value (expected 'name', 'popularity', or 'rating')"
