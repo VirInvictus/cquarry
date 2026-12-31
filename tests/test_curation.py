@@ -4,8 +4,14 @@ import json
 import os
 import tempfile
 import unittest
+from unittest import mock
 
-from cquarry.curation import author_precedents, curation_dossiers
+from cquarry import curation
+from cquarry.curation import (
+    author_precedents,
+    curation_dossiers,
+    find_similar_entities,
+)
 from cquarry.db import CalibreDB
 from cquarry.write import WritableCalibreDB, create_library
 
@@ -215,6 +221,172 @@ class TestCuration363Regressions(unittest.TestCase):
             )
         self.assertEqual(len(precedents), 1)
         self.assertEqual(precedents[0].match, "exact")
+
+
+class _Names:
+    """Just enough of a database to compare a list of names."""
+
+    def __init__(self, names, separators=None):
+        self.rows = [
+            {"id": number, "name": name, "count": 1}
+            for number, name in enumerate(names, 1)
+        ]
+        self.separators = separators or {}
+
+    def get_entities(self, kind):
+        return list(self.rows)
+
+    def get_hierarchy_separators(self):
+        return self.separators
+
+
+def _found(names, kind="publishers", separators=None, **kwargs):
+    result = find_similar_entities(_Names(names, separators), kind, **kwargs)
+    return [(p.first.name, p.second.name, p.reason) for p in result.pairs]
+
+
+class TestSimilarEntities(unittest.TestCase):
+    def test_real_library_rows(self):
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        path = create_library(os.path.join(root, "lib"))
+        with WritableCalibreDB(path) as wdb:
+            one = wdb.add_book("One", ["Le Guin, Ursula K."], tags=["Sci-Fi"])
+            two = wdb.add_book("Two", ["Ursula K Le Guin"], tags=["SciFi"])
+            three = wdb.add_book("Three", ["Ursula K Le Guin"])
+            wdb.set_publisher(one, "Tor")
+            wdb.set_publisher(two, "Tor Books")
+            wdb.set_series(two, "Discworld", 1)
+            wdb.set_series(three, "Discwrold", 1)
+        with CalibreDB(path) as db:
+            stored = {row["name"] for row in db.get_entities("authors")}
+            self.assertIn("Le Guin| Ursula K.", stored)
+            before = db.conn.total_changes
+            for kind, names, reason in (
+                ("authors", ("Le Guin, Ursula K.", "Ursula K Le Guin"), "same-words"),
+                ("tags", ("Sci-Fi", "SciFi"), "same-letters"),
+                ("publishers", ("Tor", "Tor Books"), "contained"),
+                ("series", ("Discworld", "Discwrold"), "spelling"),
+            ):
+                with self.subTest(kind=kind):
+                    (pair,) = find_similar_entities(db, kind).pairs
+                    self.assertEqual((pair.first.name, pair.second.name), names)
+                    self.assertEqual(pair.reason, reason)
+            (pair,) = find_similar_entities(db, "authors").pairs
+            self.assertEqual((pair.first.book_count, pair.second.book_count), (1, 2))
+            self.assertEqual(db.conn.total_changes, before)
+
+    def test_letter_order_matters(self):
+        # quick_ratio() alone scores this pair 1.0.
+        self.assertEqual(_found(["silent", "listen"]), [])
+
+    def test_symbols_and_numbers_tell_names_apart(self):
+        self.assertEqual(_found(["C", "C++", "C#"], "tags"), [])
+        self.assertEqual(_found(["Fallout Part 3", "Fallout Part 4"], "series"), [])
+        self.assertEqual(_found(["...", "!!!"]), [])
+        for kind, *names in (
+            ("tags", "C Programming", "C++ Programming", "C# Programming"),
+            ("tags", "Rating.★★★", "Rating.★★★★★"),
+            ("tags", "Price.!", "Price.!!"),
+            ("tags", "Rating ★★★", "Rating ★★★★"),
+            ("series", "Fallout 1.5", "Fallout 15"),
+        ):
+            with self.subTest(names=names):
+                self.assertEqual(_found(names, kind), [])
+        self.assertEqual(
+            _found(["Chapter 03", "Chapter 3"], "series"),
+            [("Chapter 03", "Chapter 3", "spelling")],
+        )
+
+    def test_vowel_signs_are_letters(self):
+        self.assertEqual(_found(["กิน", "กัน"]), [])
+        self.assertEqual(_found(["कला", "काला"]), [])
+
+    def test_tags_compare_within_their_hierarchy(self):
+        names = [
+            "Fiction.Fantasy",
+            "Fiction.Fantasy.Urban",
+            "Fiction.Fantasy.Rural",
+            "Fiction.Mystery.Detective",
+            "Fiction.Mystery.Detectives",
+        ]
+        close = ("Fiction.Mystery.Detective", "Fiction.Mystery.Detectives", "spelling")
+        self.assertEqual(_found(names, "tags"), [close])
+        slashed = [name.replace(".", "/") for name in names]
+        self.assertEqual(
+            _found(slashed, "tags", {"tags": "/"}),
+            [(close[0].replace(".", "/"), close[1].replace(".", "/"), "spelling")],
+        )
+
+    def test_tag_parents_match_in_any_case(self):
+        names = ["programming languages", "Programming Languages.C"]
+        self.assertEqual(_found(names, "tags"), [])
+        # Compared as whole names, the shared parent would hide the difference.
+        names = ["Programming Languages.Ada", "programming languages.Awk"]
+        self.assertEqual(_found(names, "tags"), [])
+
+    def test_contained_names(self):
+        self.assertEqual(
+            _found(["Dark", "The Dark Tower", "Dark Horse"], "series"),
+            [("Dark", "Dark Horse", "contained")],
+        )
+        self.assertEqual(
+            _found(["Karl Popper", "Karl Raimund Popper"], "authors"),
+            [("Karl Popper", "Karl Raimund Popper", "contained")],
+        )
+        self.assertEqual(
+            _found(["Fallout New Vegas", "Fallout New Vegas 2"], "series"),
+            [("Fallout New Vegas", "Fallout New Vegas 2", "contained")],
+        )
+        self.assertEqual(_found(["Fantasy", "Fantasy Humor"], "tags"), [])
+
+    def test_order_and_limit_keep_the_total(self):
+        names = ["Tor", "Tor Books", "Orbit Press", "Orbit Pres", "Ace-Books"]
+        names += ["AceBooks", "Books, Ace"]
+        everything = find_similar_entities(_Names(names), "publishers")
+        reasons = [pair.reason for pair in everything.pairs]
+        order = ["same-words", "same-letters", "spelling", "contained"]
+        self.assertEqual(reasons, sorted(reasons, key=order.index))
+        self.assertEqual(set(reasons), set(order))
+        self.assertEqual(everything, find_similar_entities(_Names(names), "publishers"))
+        short = find_similar_entities(_Names(names), "publishers", max_candidates=1)
+        self.assertEqual(short.pairs, everything.pairs[:1])
+        self.assertEqual(short.pair_count, everything.pair_count)
+        self.assertEqual(json.loads(json.dumps(short.to_dict()))["entity_count"], 7)
+
+    def test_threshold_and_validation(self):
+        names = ["Warner Books", "Mariner Books"]
+        self.assertEqual(len(_found(names)), 1)
+        self.assertEqual(_found(names, threshold=0.95), [])
+        for bad in (True, "0.9", 0.4, 1.01, float("nan"), None):
+            with self.subTest(threshold=bad), self.assertRaises(ValueError):
+                _found(names, threshold=bad)
+        for bad in (-1, 1.5, True):
+            with self.subTest(limit=bad), self.assertRaises(ValueError):
+                _found(names, max_candidates=bad)
+        for kind in ("languages", "ratings", "Authors", None):
+            with (
+                self.subTest(kind=kind),
+                self.assertRaisesRegex(ValueError, "Available: authors"),
+            ):
+                _found(names, kind)
+
+    def test_comparisons_grow_with_names_not_pairs(self):
+        # Every fragment is common here, the worst case for the lookup.
+        syllables = ["ba", "ke", "di", "fo", "gu", "la", "me", "ni", "po", "ru"]
+        names = [
+            "".join(syllables[int(digit)] for digit in f"{number * 7919 % 100000:05d}")
+            + " Press Books"
+            for number in range(400)
+        ]
+        with (
+            mock.patch.object(curation, "_LOOKUPS_PER_NAME", 20),
+            mock.patch.object(
+                curation, "_compare_names", return_value=None
+            ) as compared,
+        ):
+            _found(names, "tags")
+        self.assertGreater(compared.call_count, 0)
+        self.assertLessEqual(compared.call_count, 20 * len(names))
 
 
 if __name__ == "__main__":

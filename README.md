@@ -119,6 +119,7 @@ with TemporaryDirectory() as directory:
 - **Library checks.** Missing metadata, covers, and files, duplicates, series gaps, bad language codes, and files on disk that the catalogue doesn't know about. `run_integrity_checks()` returns one report.
 - **Statistics.** Additions over time, author and genre breakdowns, ratings, and virtual library overlap.
 - **Curation evidence.** Tag precedents, series conflicts, possible duplicate editions, and gaps against a series list you supply. Each finding names the books behind it.
+- **Similar names.** Author, tag, series, and publisher names that may be two spellings of one thing, listed for you to review.
 - **Change tracking.** Catalogue snapshots compared under a policy you choose, plus dependency and membership analysis for virtual libraries.
 
 ### Reading evidence, citations, and preservation
@@ -178,7 +179,7 @@ The [full search grammar](https://github.com/VirInvictus/cquarry/blob/main/API.m
 |--------|--------------|
 | `cquarry.integrity` | Library checks and the combined report |
 | `cquarry.analytics` | Statistics over the catalogue |
-| `cquarry.curation` | Evidence for curating a batch of books |
+| `cquarry.curation` | Evidence for curating a batch of books, and similar names to review |
 | `cquarry.expected_series` | Compares held books with a series list you supply |
 | `cquarry.graph` | Follows links between books, authors, series, tags, and custom values |
 | `cquarry.fulltext` | Searches book text and reports what it couldn't check |

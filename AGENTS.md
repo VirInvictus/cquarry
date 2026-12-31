@@ -69,7 +69,7 @@ Read side (never imports a write module; `recovery.py` is the one exception):
 - `analytics.py`: Derivations over the cached rows. Formatting stays in the frontends.
 - `catalogue.py`: Catalogue evidence snapshots and the policy-based diff.
 - `virtual_libraries.py`: Definition graph, portable definitions, and membership analysis.
-- `curation.py`: Batch curation evidence. It cites books and never proposes values.
+- `curation.py`: Batch curation evidence, and pairs of similar entity names. It cites books or entities and never proposes values.
 - `fulltext.py`: Extracted-text coverage and search, checked against the current file bytes.
 - `graph.py`: Bounded traversal of the link tables by row ID.
 - `expected_series.py`: Comparison with a series list the caller supplies.

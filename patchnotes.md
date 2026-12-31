@@ -1,3 +1,19 @@
+## v3.17.0 (2026-12-31): Find similar entity names for curation review
+
+- **Similar names (#465).** `cquarry.curation.find_similar_entities()` lists
+  author, publisher, series, and tag names that may be two spellings of one
+  thing, such as "Le Guin, Ursula K." and "Ursula K Le Guin", or "Tor" and
+  "Tor Books". Each pair has a reason, a score, and both book counts. Nothing
+  is merged or changed.
+- **Fewer false pairs.** Letter order, numbers, and symbols count, so "silent"
+  and "listen", "Part 3" and "Part 4", and "C" and "C++" stay apart. A tag is
+  never paired with its own parent.
+- **Speed.** The work grows with the number of names, not the number of pairs.
+  A library with 8,300 authors takes about three seconds. The search is
+  approximate and can miss an unusual pair.
+
+Suite: 2199 tests + 848 subtests.
+
 ## v3.16.0 (2026-12-31): Add BagIt export and offline verification
 
 - **BagIt export (#462).** `cquarry.bagit.export_bag()` writes selected books

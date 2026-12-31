@@ -143,6 +143,8 @@ Standing rules for any lane, unchanged by the reopen:
 
 | BagIt archives | Checksummed export of selected books and read-only verification without the library (#462) | 2026-12-31 | v3.16.0 |
 
+| Similar entity names | Read-only pairs of similar author, publisher, series, and tag names for curation review (#465) | 2026-12-31 | v3.17.0 |
+
 ## The parity program (defined 2026-09-29)
 
 The ecosystem's working answer to "fully 1:1 parity with the Calibre application": every
