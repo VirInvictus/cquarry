@@ -323,6 +323,16 @@ def export_books(
 ) -> tuple[ExportFile, ...]:
     """Copy an entire validated plan without overwriting existing files."""
     plan = plan_export(db, book_ids, destination, **options)
+    _write_plan(db, plan, destination)
+    return plan
+
+
+def _write_plan(
+    db: CalibreDB,
+    plan: Iterable[ExportFile],
+    destination: str | os.PathLike[str],
+) -> None:
+    """Publish a :func:`plan_export` result, removing it all if one file fails."""
     library = Path(db.db_path).parent.resolve()
     root = Path(destination).expanduser().resolve()
     source_library = Path(db.db_path).parent.absolute()
@@ -363,4 +373,3 @@ def export_books(
                 _publish_no_clobber(os.fspath(staged), os.fspath(target))
                 rollback.callback(target.unlink)
         rollback.pop_all()
-    return plan

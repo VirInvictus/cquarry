@@ -674,3 +674,15 @@ for release history.
   staging file while hashing: the recorded digest is taken over the bytes
   actually staged, so the manifest's claim and the stored object cannot
   disagree.
+
+## BagIt archives (v3.16.0)
+
+- `export_bag()` plans and copies through `cquarry.export`. Put new path or
+  collision rules there, so both exports keep them.
+- `verify_bag()` never opens a path taken from a manifest. Manifest names only
+  look up files the scan already found, which is what keeps links and `..`
+  out. Keep it that way when adding a check.
+- Only a pass that compared checksums may be `valid` (RFC 8493, section
+  2.2.2). A new shortcut must leave `valid` False.
+- Split tag files on LF, CR, and CRLF only. `str.splitlines()` also breaks on
+  characters such as U+0085 that are legal in file names.

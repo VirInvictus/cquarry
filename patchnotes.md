@@ -1,3 +1,20 @@
+## v3.16.0 (2026-12-31): Add BagIt export and offline verification
+
+- **BagIt export (#462).** `cquarry.bagit.export_bag()` writes selected books
+  to a new folder in the standard BagIt 1.0 layout, with SHA-256 or SHA-512
+  manifests. It uses the same collision and containment checks as
+  `export_books()`, and a failed export removes what it wrote. Preservation
+  receipts for the exported books can be included on request.
+- **Verification (#462).** `verify_bag()` checks a bag without the Calibre
+  library and without writing or following links. The full check compares
+  every checksum. The fast check compares names, sizes, and counts, and never
+  calls a bag valid.
+- **Known limit.** Following the standard, a `%` in a file name is written as
+  `%25` in the manifests. `bagit-python` 1.9.0 does not decode that and
+  rejects such a bag.
+
+Suite: 2189 tests + 826 subtests.
+
 ## v3.15.0 (2026-12-30): Add EPUB CFI tools and KOReader fingerprints
 
 - **EPUB CFIs (#368).** Validate complete point and range fragments, factor
