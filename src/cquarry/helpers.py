@@ -26,6 +26,7 @@ __all__ = [
     "is_safe_file_name",
     "isbn_check_digit_is_valid",
     "isbn_normalize",
+    "koreader_partial_md5",
     "normalize_author_display",
     "normalize_rating",
     "safe_data_relpath",
@@ -41,6 +42,7 @@ __all__ = [
 
 import contextlib
 import functools
+import hashlib
 import json
 import math
 import ntpath
@@ -701,6 +703,27 @@ def get_png_size(filepath: str) -> tuple[int, int] | None:
     except Exception:
         return None
     return None
+
+
+# KOReader frontend/util.lua partialMD5, including LuaJIT's initial shift to 0.
+_KOREADER_SAMPLE_OFFSETS = (0, *(1024 << (2 * i) for i in range(11)))
+
+
+def koreader_partial_md5(path: str | os.PathLike[str]) -> str:
+    """Return KOReader's lookup fingerprint for a caller-supplied file.
+
+    This samples at most 12 KiB. Use full-file SHA-256 for fixity.
+    File and I/O errors propagate from the underlying read.
+    """
+    digest = hashlib.md5(usedforsecurity=False)
+    with open(path, "rb") as stream:
+        for offset in _KOREADER_SAMPLE_OFFSETS:
+            stream.seek(offset)
+            block = stream.read(1024)
+            if not block:
+                break
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def get_image_size(filepath: str) -> tuple[int, int] | None:

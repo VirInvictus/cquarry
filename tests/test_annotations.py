@@ -10,17 +10,111 @@ import unittest
 from cquarry.annotations import (
     NO_CFI_SORT_KEY,
     ChapterGroup,
+    ParsedCFI,
     annotation_sort_key,
     annotations_to_markdown,
     bookmark_sort_key,
+    build_cfi_range,
     cfi_sort_key,
+    collapse_cfi,
     format_annotation_timestamp,
     highlight_sort_key,
+    parse_cfi,
     render_bookmark_as_text,
     render_highlight_as_text,
     sort_annotations,
 )
 from cquarry.db import CalibreDB
+
+
+class TestStrictCFI(unittest.TestCase):
+    def test_preserves_assertions_escapes_indirections_and_side_bias(self):
+        path = "/6/4[ch^]ap^,1]!/2/6!/4/1:5[ab^^c,de^(f^);vnd.key=a^=b,c;s=b]"
+        point = f"epubcfi({path})"
+        self.assertEqual(parse_cfi(point), ParsedCFI(path))
+        self.assertEqual(str(parse_cfi(point)), point)
+        self.assertEqual(collapse_cfi(point, to_end=True), point)
+        for suffix in ("~3.25", "@0:100", "~0@10:20[map]", "!~4", "/2[;s=a]"):
+            with self.subTest(suffix=suffix):
+                point = f"epubcfi(/6/4{suffix})"
+                self.assertEqual(str(parse_cfi(point)), point)
+
+    def test_builds_and_collapses_a_shared_text_step(self):
+        start = "epubcfi(/6/4[ch^,1]!/4/1:2[,word])"
+        end = "epubcfi(/6/4[ch^,1]!/4/1:11[tail;vnd.key=x])"
+        expected = ParsedCFI("/6/4[ch^,1]!/4/1", ":2[,word]", ":11[tail;vnd.key=x]")
+        result = build_cfi_range(start, end)
+        self.assertEqual(parse_cfi(result), expected)
+        self.assertEqual(result, str(expected))
+        self.assertEqual(collapse_cfi(result), start)
+        self.assertEqual(collapse_cfi(result, to_end=True), end)
+
+    def test_factors_complete_steps_and_accepts_an_empty_start(self):
+        start = "epubcfi(/6/4!/4/2)"
+        end = "epubcfi(/6/4!/4/2/1:0)"
+        result = build_cfi_range(start, end)
+        self.assertEqual(result, "epubcfi(/6/4!/4/2,,/1:0)")
+        self.assertEqual(collapse_cfi(result), start)
+        self.assertEqual(collapse_cfi(result, to_end=True), end)
+        alternate = "epubcfi(/6/4!/8/1:0)"
+        self.assertEqual(
+            build_cfi_range(start, alternate), "epubcfi(/6/4,!/4/2,!/8/1:0)"
+        )
+        self.assertEqual(build_cfi_range(start, start), "epubcfi(/6/4!/4,/2,/2)")
+
+    def test_orders_numbers_and_ignores_assertions(self):
+        for raw in (
+            "epubcfi(/6/4,/2[z]~9.9@90:99,/2[a]~10@10:0)",
+            "epubcfi(/6/4,/2@99:1,/2@1:2)",
+        ):
+            self.assertEqual(str(parse_cfi(raw)), raw)
+        with self.assertRaisesRegex(ValueError, "precedes"):
+            parse_cfi("epubcfi(/6/4,/2@1:2,/2@99:1)")
+        with self.assertRaisesRegex(ValueError, "precedes"):
+            build_cfi_range("epubcfi(/6/12!/4)", "epubcfi(/6/4!/4)")
+
+    def test_rejects_malformed_or_incompatible_fragments(self):
+        malformed = (
+            "/6/4",
+            "epubcfi()",
+            "epubcfi(/)",
+            "epubcfi(/06/4)",
+            "epubcfi(/6/4)junk",
+            "epubcfi(/6/4)epubcfi(/6/8)",
+            "epubcfi(/6/4:1/2)",
+            "epubcfi(/6/4!)",
+            "epubcfi(/6/4!!/2)",
+            "epubcfi(/6/4[bad)",
+            "epubcfi(/6/4[])",
+            "epubcfi(/6/4[bad^-escape])",
+            "epubcfi(/6/4[bad^])",
+            "epubcfi(/6/4[bad\ud800])",
+            "epubcfi(/6/4[before,])",
+            "epubcfi(/6/4[;key=x,])",
+            "epubcfi(/6/4[;s=z])",
+            "epubcfi(/6/4[;s=a;s=b])",
+            "epubcfi(/6/4~1.10)",
+            "epubcfi(/6/4@101:20)",
+            "epubcfi(/6/4@1:20[;s=b])",
+            "epubcfi(/6/4,/2)",
+            "epubcfi(/6/4,/2,)",
+            "epubcfi(/6/4,/2,/4,/6)",
+            "epubcfi(/6/4!,/2,/4)",
+            "epubcfi(/6/4:5,:1,:3)",
+            "epubcfi(/6/4,/2[;s=a],/4)",
+        )
+        for raw in malformed:
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                parse_cfi(raw)
+        with self.assertRaises(TypeError):
+            parse_cfi(b"epubcfi(/6/4)")
+        for start, end in (
+            ("epubcfi(/6/2)", "epubcfi(/8/2)"),
+            ("epubcfi(/6,/2,/4)", "epubcfi(/6/4)"),
+            ("epubcfi(/6/2[;s=b])", "epubcfi(/6/4)"),
+        ):
+            with self.subTest(start=start, end=end), self.assertRaises(ValueError):
+                build_cfi_range(start, end)
 
 
 class TestCFISortKey(unittest.TestCase):

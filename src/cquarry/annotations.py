@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import Any, Self
 from urllib.parse import quote
 
@@ -22,12 +24,16 @@ __all__ = [
     "NO_CFI_SORT_KEY",
     "CFISortKey",
     "ChapterGroup",
+    "ParsedCFI",
     "annotation_sort_key",
     "annotations_to_markdown",
     "bookmark_sort_key",
+    "build_cfi_range",
     "cfi_sort_key",
+    "collapse_cfi",
     "format_annotation_timestamp",
     "highlight_sort_key",
+    "parse_cfi",
     "render_bookmark_as_text",
     "render_highlight_as_text",
     "sort_annotations",
@@ -188,6 +194,166 @@ _CSV_ITEM_RE = re.compile(rf"({_CHARS}),?")
 _UNESCAPE_RE = re.compile(rf"\^([{_SPECIAL}-])")
 
 _EMPTY_SORT_KEY: CFISortKey = ((), (0.0, (0.0, 0.0), 0))
+
+
+# The standalone parser implements EPUB CFI 1.1. The Calibre sort parser
+# below remains tolerant of legacy spellings and partial paths.
+_CFI_ESCAPE = rf"\^[{_SPECIAL}]"
+_CFI_VALUE = rf"(?:{_UNESCAPED_CHAR}|{_CFI_ESCAPE})+"
+_CFI_NAME = rf"(?:{_UNESCAPED_NO_SPACE}|{_CFI_ESCAPE})+"
+_CFI_ASSERTION_TEXT = re.compile(rf"(?:{_CFI_VALUE}(?:,{_CFI_VALUE})?|,{_CFI_VALUE})")
+_CFI_PARAMETER = re.compile(rf";({_CFI_NAME})=({_CFI_VALUE}(?:,{_CFI_VALUE})*)")
+_CFI_NUMBER = rf"{_INTEGER}(?:\.[0-9]*[1-9])?"
+_CFI_MEDIA = re.compile(
+    rf"(?:~(?P<time>{_CFI_NUMBER}))?(?:@(?P<x>{_CFI_NUMBER}):(?P<y>{_CFI_NUMBER}))?"
+)
+
+
+@dataclass(frozen=True)
+class ParsedCFI:
+    """A point path or the common path and relative endpoints of a range."""
+
+    path: str
+    start: str | None = None
+    end: str | None = None
+
+    def __str__(self) -> str:
+        if self.start is None:
+            return f"epubcfi({self.path})"
+        return f"epubcfi({self.path},{self.start},{self.end})"
+
+
+@dataclass(frozen=True)
+class _CFISegment:
+    text: str
+    order: tuple[int | Decimal, ...]
+    side_bias: bool = False
+
+
+def _cfi_assertion(raw: str, at: int) -> tuple[int, bool]:
+    if raw[at : at + 1] != "[":
+        return at, False
+    begin = at + 1
+    at = begin
+    text = _CFI_ASSERTION_TEXT.match(raw, at)
+    if text is not None:
+        at = text.end()
+    side_bias = False
+    while (parameter := _CFI_PARAMETER.match(raw, at)) is not None:
+        name, value = parameter.groups()
+        if name == "s":
+            if side_bias or value not in ("a", "b"):
+                raise ValueError("Invalid EPUB CFI side bias")
+            side_bias = True
+        at = parameter.end()
+    if at == begin or raw[at : at + 1] != "]":
+        raise ValueError("Invalid EPUB CFI assertion")
+    return at + 1, side_bias
+
+
+def _cfi_path(raw: str, at: int) -> tuple[list[_CFISegment], int]:
+    result: list[_CFISegment] = []
+    while at < len(raw) and raw[at] != ",":
+        begin = at
+        marker = raw[at]
+        if marker == "!":
+            if raw[at + 1 : at + 2] not in ("/", ":", "~", "@"):
+                raise ValueError("Invalid EPUB CFI indirection")
+            result.append(_CFISegment("!", (3,)))
+            at += 1
+            continue
+        if marker == "/" and (step := _STEP_RE.match(raw, at)):
+            at, side_bias = _cfi_assertion(raw, step.end())
+            result.append(_CFISegment(raw[begin:at], (1, Decimal(step[1])), side_bias))
+            continue
+        if marker == ":" and (offset := _TEXT_OFFSET_RE.match(raw, at)):
+            at, side_bias = _cfi_assertion(raw, offset.end())
+            result.append(
+                _CFISegment(raw[begin:at], (0, Decimal(offset[1])), side_bias)
+            )
+            break
+        if (
+            marker in ("~", "@")
+            and (media := _CFI_MEDIA.match(raw, at))
+            and media.end() > at
+        ):
+            time, x, y = (
+                Decimal(value) if value is not None else Decimal(-1)
+                for value in media.groups()
+            )
+            at, side_bias = _cfi_assertion(raw, media.end())
+            if x > 100 or y > 100 or (x >= 0 and side_bias):
+                raise ValueError("Invalid EPUB CFI spatial offset")
+            result.append(_CFISegment(raw[begin:at], (2, time, y, x), side_bias))
+            break
+        raise ValueError("Invalid EPUB CFI path")
+    return result, at
+
+
+def _validate_cfi_range(
+    parent: list[_CFISegment], start: list[_CFISegment], end: list[_CFISegment]
+) -> None:
+    if not parent or not parent[-1].text.startswith("/") or not end:
+        raise ValueError(
+            "An EPUB CFI range needs a shared parent step and an end subpath"
+        )
+    if any(part.side_bias for path in (parent, start, end) for part in path):
+        raise ValueError("An EPUB CFI range cannot include side bias")
+    if tuple(part.order for part in start) > tuple(part.order for part in end):
+        raise ValueError("An EPUB CFI range end precedes its start")
+
+
+def _parse_cfi(cfi: str) -> tuple[ParsedCFI, list[_CFISegment]]:
+    if not isinstance(cfi, str):
+        raise TypeError("Expected an EPUB CFI string")
+    if not cfi.startswith("epubcfi(/") or not cfi.endswith(")"):
+        raise ValueError("Expected a complete epubcfi(...) fragment")
+    body = cfi[len("epubcfi(") : -1]
+    parent, sep = _cfi_path(body, 0)
+    if sep == len(body):
+        return ParsedCFI(body), parent
+    if body[sep] != ",":
+        raise ValueError("Trailing text in EPUB CFI point")
+    start, second = _cfi_path(body, sep + 1)
+    if body[second : second + 1] != ",":
+        raise ValueError("An EPUB CFI range needs two endpoint subpaths")
+    end, last = _cfi_path(body, second + 1)
+    if last != len(body):
+        raise ValueError("Trailing text in EPUB CFI range")
+    _validate_cfi_range(parent, start, end)
+    return ParsedCFI(body[:sep], body[sep + 1 : second], body[second + 1 :]), parent
+
+
+def parse_cfi(cfi: str) -> ParsedCFI:
+    """Validate a complete EPUB CFI point or range without opening the book."""
+    return _parse_cfi(cfi)[0]
+
+
+def collapse_cfi(cfi: str, *, to_end: bool = False) -> str:
+    """Return a point fragment at the selected endpoint of a CFI range."""
+    parsed = parse_cfi(cfi)
+    endpoint = parsed.end if to_end else parsed.start
+    return f"epubcfi({parsed.path}{endpoint if endpoint is not None else ''})"
+
+
+def build_cfi_range(start_cfi: str, end_cfi: str) -> str:
+    """Factor two ordered point CFIs into a range with a shared parent path."""
+    start_point, start = _parse_cfi(start_cfi)
+    end_point, end = _parse_cfi(end_cfi)
+    if start_point.start is not None or end_point.start is not None:
+        raise ValueError("EPUB CFI range construction requires two point fragments")
+    shared = 0
+    for index, (first, last) in enumerate(zip(start, end), 1):
+        if first.text != last.text:
+            break
+        if first.text.startswith("/") and index < len(end):
+            shared = index
+    parent, start, end = start[:shared], start[shared:], end[shared:]
+    _validate_cfi_range(parent, start, end)
+    path, first, last = (
+        "".join(part.text for part in parts) for parts in (parent, start, end)
+    )
+    return str(ParsedCFI(path, first, last))
 
 
 def _unescape(text: str) -> str:

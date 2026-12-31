@@ -1812,6 +1812,33 @@ class TestFormatHashAndMetadata(unittest.TestCase):
             with self.assertRaises(ValueError):
                 db.format_hash(999, "EPUB")  # unknown book
 
+    def test_koreader_hash_uses_the_verified_format_lookup(self):
+        with open(self.epub, "wb") as file:
+            file.write(b"short EPUB")
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(
+                db.format_partial_md5(1, "epub"), "07ca6b332663ecdbf4da880cc355032d"
+            )
+            with self.assertRaises(TypeError):
+                db.format_partial_md5(True, "EPUB")
+            with self.assertRaises(ValueError):
+                db.format_partial_md5(999, "EPUB")
+            with self.assertRaises(ValueError):
+                db.format_partial_md5(1, "NO_FORMAT")
+            os.unlink(self.epub)
+            with self.assertRaises(FileNotFoundError):
+                db.format_partial_md5(1, "EPUB")
+
+    def test_koreader_hash_refuses_linked_formats(self):
+        stored = self.epub + ".original"
+        os.rename(self.epub, stored)
+        try:
+            os.symlink(stored, self.epub)
+        except OSError, NotImplementedError:
+            self.skipTest("file symlinks are unavailable")
+        with CalibreDB(self.db_path) as db, self.assertRaises(ValueError):
+            db.format_partial_md5(1, "EPUB")
+
     def test_format_metadata_reports_disk_facts(self):
         from datetime import UTC
 

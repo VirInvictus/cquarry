@@ -29,6 +29,7 @@ from cquarry.helpers import (
     is_safe_book_path,
     is_safe_file_name,
     isbn_normalize,
+    koreader_partial_md5,
     safe_data_relpath,
     strip_html,
     title_sort,
@@ -1047,6 +1048,10 @@ class _HydrationMixin:
         """
         path = self.get_format_path(book_id, fmt)
         return file_sha256(str(path))
+
+    def format_partial_md5(self, book_id: int, fmt: str) -> str:
+        """Return the KOReader lookup fingerprint of a verified format path."""
+        return koreader_partial_md5(self.get_format_path(book_id, fmt))
 
     def format_metadata(self, book_id: int, fmt: str) -> dict[str, Any]:
         """A format file's on-disk facts (upstream ``Cache.format_metadata``):

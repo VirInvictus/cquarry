@@ -1,3 +1,14 @@
+## v3.15.0 (2026-12-30): Add EPUB CFI tools and KOReader fingerprints
+
+- **EPUB CFIs (#368).** Validate complete point and range fragments, factor
+  ordered point CFIs into a range, and collapse a range to either endpoint.
+  Callers opt in through `cquarry.annotations`.
+- **KOReader (#447).** Compute the reader's sampled MD5 lookup key from a
+  caller-supplied file or a safely resolved Calibre format. Preservation
+  continues to use the full-file SHA-256.
+
+Suite: 2165 tests + 797 subtests.
+
 ## v3.14.11 (2026-12-30): Simplify deferred writes and reduce repeated catalogue work
 
 - **Write queue (#366).** Use typed deferred filesystem operations and one

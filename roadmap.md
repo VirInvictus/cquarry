@@ -139,6 +139,8 @@ Standing rules for any lane, unchanged by the reopen:
 
 | Deferred writes and catalogue performance | Typed filesystem queue, linear category counts, and simpler restore, preference, and note handling (#366, #445, #446, #448) | 2026-12-30 | v3.14.11 |
 
+| EPUB CFI and KOReader interoperability | Standalone CFI validation and range helpers, plus read-only KOReader file matching (#368, #447) | 2026-12-30 | v3.15.0 |
+
 ## The parity program (defined 2026-09-29)
 
 The ecosystem's working answer to "fully 1:1 parity with the Calibre application": every
