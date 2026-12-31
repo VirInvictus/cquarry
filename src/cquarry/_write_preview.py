@@ -226,23 +226,13 @@ def _fields(before: dict, after: dict, multi=()) -> dict:
 def _file_operations(writer: WritableCalibreDB) -> tuple[FileOperation, ...]:
     from cquarry._write_books import _FormatSwap
     from cquarry._write_opf import _OpfWrite
-    from cquarry._write_paths import _PathRepair
+    from cquarry._write_paths import _PathRepair, _preview_relayout, _to_file_operations
 
     library = Path(writer.db_path).parent
     ops = []
 
     def path(value):
         return os.fspath(library / value) if value else None
-
-    def layout(book_id, old, new, renames, stem):
-        if old and old != new:
-            ops.append(FileOperation("move_book", book_id, path(old), path(new)))
-        for fmt, old_stem in renames:
-            src = os.path.join(new, f"{old_stem}.{fmt.lower()}")
-            dst = os.path.join(new, f"{stem}.{fmt.lower()}")
-            ops.append(
-                FileOperation("rename_format", book_id, path(src), path(dst), fmt)
-            )
 
     repaired = {}
     for item in writer._pending_file_changes:
@@ -274,8 +264,15 @@ def _file_operations(writer: WritableCalibreDB) -> tuple[FileOperation, ...]:
                 )
             )
         elif isinstance(item, _PathRepair):
-            layout(
-                item.book_id, item.old_rel, item.new_rel, item.renames, item.new_stem
+            ops.extend(
+                _preview_relayout(
+                    library,
+                    item.book_id,
+                    item.old_rel,
+                    item.new_rel,
+                    item.renames,
+                    item.new_stem,
+                )
             )
             if item.old_rel and item.old_rel != item.new_rel:
                 repaired[path(item.old_rel)] = path(item.new_rel)
@@ -287,30 +284,12 @@ def _file_operations(writer: WritableCalibreDB) -> tuple[FileOperation, ...]:
                     destination=path(os.path.join(item.relpath, "metadata.opf")),
                 )
             )
-    for kind, item in writer._pending_post_commit:
-        if kind == "relayout":
-            layout(*item)
-        elif kind == "removal":
-            book_id, directory, mode = item
-            if mode == "trash":
-                dest = path(os.path.join(".caltrash", "b", str(book_id)))
-                ops.append(FileOperation("trash_book", book_id, directory, dest))
-            else:
-                ops.append(FileOperation("delete_book", book_id, directory))
-        elif kind == "cover":
-            directory, update = item
-            operation = update.preview_file_operation
-            target = os.path.join(repaired.get(directory, directory), "cover.jpg")
-            ops.append(
-                FileOperation(
-                    operation.action,
-                    operation.book_id,
-                    source=operation.source,
-                    destination=target,
-                )
+    for item in writer._pending_post_commit:
+        ops.extend(
+            _to_file_operations(
+                item, preview_root=library, repaired_cover_dirs=repaired
             )
-        elif kind == "book_fs_op":
-            ops.append(item[2].preview_file_operation)
+        )
     return tuple(ops)
 
 

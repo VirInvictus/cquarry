@@ -98,8 +98,8 @@ for release history.
     caller's contract violation) makes the next `_begin` reopen the transaction, so a
     savepoint release cannot auto-commit the pass.
   - Deferred filesystem work (1.29.5, issue #16) lives on ONE causal-ordered FIFO queue
-    `_pending_post_commit` (entries `("removal", ...)` / `("relayout", op)` / `("cover", ...)` / `("book_fs_op", ...)` / `("fs_op",
-    callable)`) flushed in list order after the outermost commit; causal order is the contract
+    `_pending_post_commit`, which holds typed operation records flushed in list order
+    after the outermost commit. Causal order is the contract
     (a cover queued before a same-batch rename must ride the rename's move, a rename followed
     by `remove_book` must trash the renamed directory). Since 1.29.7 (issues #24, #28) the
     savepoint stack entries carry the queue watermark at open: a caught failure's `_rollback`

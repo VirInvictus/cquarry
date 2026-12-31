@@ -129,7 +129,7 @@ def escape_markdown_literal(text: str) -> str:
         stripped = line.lstrip()
         if stripped:
             first = stripped[0]
-            if first in _LINE_START and first in line:
+            if first in _LINE_START:
                 head, body = line[: len(line) - len(stripped)], stripped
                 lines[index] = head + _LINE_START[first] + body[1:]
     out = "\n".join(lines)
@@ -346,10 +346,10 @@ class _SafeNoteParser(HTMLParser):
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag = tag.lower()
+        if self._drop_stack:
+            return
         if tag in _DROP_CONTENT_TAGS:
             self._note("active_content_dropped", f"<{tag}/>")
-            return
-        if self._drop_stack:
             return
         if tag not in _ALLOW_TAGS:
             self._note("unknown_tag_flattened", f"<{tag}/> kept as text")

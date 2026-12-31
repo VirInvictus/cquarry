@@ -481,7 +481,13 @@ class _CategoriesMixin:
                 return False
             return fold_counts[_fold(key)] == 1
 
-        def _text_node_expression(location: str, name: str, spellings: set[str]) -> str:
+        def _text_fold(location: str, value: str) -> str:
+            # Author queries also ignore padding around commas (issue #330).
+            return _fold(_exact_author_value(value) if location == "authors" else value)
+
+        def _text_node_expression(
+            location: str, name: str, fold_counts: Counter[str]
+        ) -> str:
             # Issue #227 (the #192 empty-expression convention for text
             # nodes): the engine folds accents case-insensitively under
             # exact match and gives leading dots their hierarchy meaning
@@ -492,13 +498,7 @@ class _CategoriesMixin:
             # spelling; only the expression yields.
             if name.startswith("."):
                 return ""
-            # Exact author queries also ignore padding around commas, so
-            # "Rivera,Sam" and "Rivera, Sam" collide too (issue #330).
-            normal = _exact_author_value if location == "authors" else str
-            probe = _fold(normal(name))
-            if any(
-                other != name and _fold(normal(other)) == probe for other in spellings
-            ):
+            if fold_counts[_text_fold(location, name)] > 1:
                 return ""
             return f'{location}:="{_escape(name)}"'
 
@@ -587,6 +587,7 @@ class _CategoriesMixin:
                     spellings.add(key)
                     if book_ids is None or b["id"] in wanted:
                         buckets.setdefault(key, set()).add(b["id"])
+            fold_counts = Counter(_text_fold(location, name) for name in spellings)
             nodes: list[dict[str, Any]] = []
             for name, ids in buckets.items():
                 stored_sort = (meta.get(name, {}) or {}).get("sort")
@@ -603,7 +604,7 @@ class _CategoriesMixin:
                         name,
                         stored_sort or name,
                         ids,
-                        _text_node_expression(location, name, spellings),
+                        _text_node_expression(location, name, fold_counts),
                     )
                 )
             return _sort_nodes(location, nodes)
@@ -707,13 +708,14 @@ class _CategoriesMixin:
                             spellings.add(sval)
                             if book_ids is None or b["id"] in wanted:
                                 buckets.setdefault(sval, set()).add(b["id"])
+                fold_counts = Counter(_text_fold(location, name) for name in spellings)
                 nodes = [
                     _node(
                         None,
                         sval,
                         author_to_author_sort(sval) if is_names else sval,
                         ids,
-                        _text_node_expression(location, sval, spellings),
+                        _text_node_expression(location, sval, fold_counts),
                     )
                     for sval, ids in buckets.items()
                 ]
@@ -726,20 +728,18 @@ class _CategoriesMixin:
                 values = self.load_custom_column(col["name"])
             except ValueError:
                 continue
-            value_ids: dict[Any, int] = {}
-            if col["normalized"]:
-                cid = int(col["id"])
-                try:
-                    value_ids = {
-                        r["value"]: r["id"]
-                        for r in self.conn.execute(
-                            f"SELECT id, value FROM custom_column_{cid}"
-                        )
-                    }
-                except sqlite3.OperationalError as exc:
-                    if not _is_schema_error(exc):
-                        raise
-                    value_ids = {}
+            cid = int(col["id"])
+            try:
+                value_ids = {
+                    r["value"]: r["id"]
+                    for r in self.conn.execute(
+                        f"SELECT id, value FROM custom_column_{cid}"
+                    )
+                }
+            except sqlite3.OperationalError as exc:
+                if not _is_schema_error(exc):
+                    raise
+                value_ids = {}
             is_names = _is_names_column(col)
             buckets: dict[Any, set[int]] = {}
             for b in restricted:
@@ -777,6 +777,7 @@ class _CategoriesMixin:
                     for sval in (str(one),)
                     if sval.strip()
                 }
+                fold_counts = Counter(_text_fold(location, name) for name in spellings)
                 nodes = []
                 for value, ids in buckets.items():
                     sval = str(value)
@@ -797,7 +798,7 @@ class _CategoriesMixin:
                             sval,
                             sort_val,
                             ids,
-                            _text_node_expression(location, sval, spellings),
+                            _text_node_expression(location, sval, fold_counts),
                         )
                     )
                 out[location] = _sort_nodes(location, nodes)

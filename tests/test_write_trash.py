@@ -17,6 +17,7 @@ from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
 
+from cquarry._write_paths import _QueuedCallback
 from cquarry._write_trash import _read_trash_opf
 from cquarry.write import (
     WritableCalibreDB,
@@ -580,7 +581,7 @@ class TestRestoreFromTrash(unittest.TestCase):
             def boom():
                 raise OSError("transient")
 
-            wdb._pending_post_commit.append(("fs_op", boom))
+            wdb._pending_post_commit.append(_QueuedCallback(boom))
         # The exit flush ran the restore's move and retained the failing entry.
         trash_dir = os.path.join(self.temp_dir, ".caltrash", "b", "3")
         self.assertFalse(os.path.isdir(trash_dir))  # moved out

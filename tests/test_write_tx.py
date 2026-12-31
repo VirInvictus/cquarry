@@ -22,6 +22,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
+from cquarry._write_paths import _QueuedCallback, _QueuedRemoval
 from cquarry.write import (
     WritableCalibreDB,
     create_library,
@@ -408,7 +409,7 @@ class TestBatchSavepointSemantics(_Batch3Fixture):
                 def boom():
                     raise OSError("transient")
 
-                wdb._pending_post_commit.append(("fs_op", boom))
+                wdb._pending_post_commit.append(_QueuedCallback(boom))
             # The exit flush completed the cover placement and relayout.
             self.assertEqual(len(wdb._pending_post_commit), 1)
             self.assertTrue(
@@ -578,7 +579,8 @@ class TestBatchFlushFailure(unittest.TestCase):
         # The doomed book's removal is still pending (the flush failed
         # before performing any of it), not silently lost.
         self.assertEqual(
-            len([e for e in wdb._pending_post_commit if e[0] == "removal"]), 1
+            len([e for e in wdb._pending_post_commit if isinstance(e, _QueuedRemoval)]),
+            1,
         )
         # A later FAILED batch must leave the committed book's files alone
         # and keep the committed retry tail for the next flush (issue
@@ -589,7 +591,8 @@ class TestBatchFlushFailure(unittest.TestCase):
             raise RuntimeError("boom")
         self.assertTrue(os.path.isdir(new_dir))
         self.assertEqual(
-            len([e for e in wdb._pending_post_commit if e[0] == "removal"]), 1
+            len([e for e in wdb._pending_post_commit if isinstance(e, _QueuedRemoval)]),
+            1,
         )
         # The same handle's next flush completes the committed removal.
         wdb._flush_pending_post_commit()
@@ -978,7 +981,8 @@ class TestFailedBatchCommit(unittest.TestCase):
         )
         # ... book 2's removal is still pending for a retried flush ...
         self.assertEqual(
-            len([e for e in wdb._pending_post_commit if e[0] == "removal"]), 1
+            len([e for e in wdb._pending_post_commit if isinstance(e, _QueuedRemoval)]),
+            1,
         )
         self.assertTrue(os.path.isdir(d2))
         # ... and the batch state reset as always.

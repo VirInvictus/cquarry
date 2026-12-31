@@ -234,6 +234,26 @@ class TestIntegrity(unittest.TestCase):
     def test_find_low_res_covers(self):
         self.assertEqual(find_low_res_covers(self.db), {4: (100, 100)})
 
+    def test_cover_scans_parse_shared_directory_once_per_scan(self):
+        from cquarry.helpers import _book_path_parts
+
+        rows = [
+            {"id": 1, "path": "p4", "has_cover": True},
+            {"id": 2, "path": "p4", "has_cover": True},
+        ]
+        with (
+            mock.patch.object(self.db, "get_all_books", return_value=rows),
+            mock.patch(
+                "cquarry.integrity._book_path_parts", wraps=_book_path_parts
+            ) as directory,
+        ):
+            self.assertEqual(find_missing_cover_files(self.db), [])
+            self.assertEqual(directory.call_count, 1)
+            self.assertEqual(
+                find_low_res_covers(self.db), {1: (100, 100), 2: (100, 100)}
+            )
+            self.assertEqual(directory.call_count, 2)
+
     def test_find_duplicate_books_resolves_piped_primary_author(self):
         from unittest.mock import patch
 

@@ -137,6 +137,8 @@ Standing rules for any lane, unchanged by the reopen:
 
 | Read IDs and regression coverage | Consistent book ID handling, installed wheel imports and stronger verification fixtures (#437, #459, #468) | 2026-12-30 | v3.14.10 |
 
+| Deferred writes and catalogue performance | Typed filesystem queue, linear category counts, and simpler restore, preference, and note handling (#366, #445, #446, #448) | 2026-12-30 | v3.14.11 |
+
 ## The parity program (defined 2026-09-29)
 
 The ecosystem's working answer to "fully 1:1 parity with the Calibre application": every

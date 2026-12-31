@@ -905,6 +905,23 @@ class TestNodeExpressionHonesty(unittest.TestCase):
             )
             wdb.set_preference("user_categories", {"CompCat": [["B1", "#comp"]]})
 
+    def test_unique_tag_spellings_take_linear_folds(self):
+        from unittest.mock import patch
+
+        from cquarry.search import _fold
+        from cquarry.write import WritableCalibreDB
+
+        names = [f"Tag {n}" for n in range(180)]
+        with WritableCalibreDB(self.db_path) as writer:
+            writer.set_tags(self.one, names)
+        with (
+            CalibreDB(self.db_path) as db,
+            patch("cquarry._db_categories._fold", wraps=_fold) as fold,
+        ):
+            tags = db.get_categories()["tags"]
+        self.assertEqual({node["name"] for node in tags}, set(names))
+        self.assertLess(fold.call_count, 4 * len(names))
+
     def test_expressions_reproduce_their_nodes_or_are_empty(self):
         with CalibreDB(self.db_path) as db:
             categories = db.get_categories()

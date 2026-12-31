@@ -33,7 +33,15 @@ def file_sha256(path: str) -> str:
 
     ``hashlib.file_digest`` reads in chunks internally, so hand-rolled
     1 MiB loops behave identically. Errors (a missing or unreadable
-    path) raise; callers with soft contracts keep their own try/except.
+    path) raise.
     """
     with open(path, "rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def file_sha256_or_none(path: str) -> str | None:
+    """Stream a file digest, returning None when the file cannot be read."""
+    try:
+        return file_sha256(path)
+    except OSError:
+        return None

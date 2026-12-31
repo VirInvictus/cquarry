@@ -33,7 +33,8 @@ from cquarry._db_hydration import _duplicate_title_key, _known_book_ids
 from cquarry.helpers import (
     SENTINEL_DATE_PREFIXES,
     _book_directory,
-    _book_file,
+    _book_path_parts,
+    _contained_path,
     detect_series_gaps,
     get_image_size,
     isbn_normalize,
@@ -108,13 +109,15 @@ def find_coverless(db: CalibreDB) -> list[int]:
     return sorted(b["id"] for b in _books(db) if not b["has_cover"])
 
 
-def _cover_path_for(db: CalibreDB, book_path: str) -> str | None:
-    """The book's cover.jpg, built the way :meth:`CalibreDB.get_cover_path`
-    builds it (library root from the original DB location, cover.jpg only)
-    -- inlined so a whole-library audit does not run one SQL query per
-    book (issue #31)."""
+def _cover_path_for(
+    root: str, book_path: str, directories: dict[str, tuple[str, ...]]
+) -> str | None:
+    """Reuse parsed paths while validating every component from the library root."""
     try:
-        return _book_file(os.path.dirname(db.db_path), book_path, "cover.jpg")
+        parts = directories.get(book_path)
+        if parts is None:
+            parts = directories[book_path] = _book_path_parts(book_path)
+        return _contained_path(root, *parts, "cover.jpg")
     except ValueError:
         return None
 
@@ -128,10 +131,12 @@ def find_missing_cover_files(db: CalibreDB) -> list[int]:
     1.30.0 (issue #31): the rows already carry ``books.path``.
     """
     out: list[int] = []
+    root = os.path.dirname(db.db_path)
+    directories: dict[str, tuple[str, ...]] = {}
     for b in _books(db):
         if not b["has_cover"] or not b["path"]:
             continue
-        cover_path = _cover_path_for(db, b["path"])
+        cover_path = _cover_path_for(root, b["path"], directories)
         if cover_path is None or not os.path.exists(cover_path):
             out.append(b["id"])
     return sorted(out)
@@ -193,10 +198,12 @@ def find_low_res_covers(
     skipped rather than guessed at.
     """
     out: dict[int, tuple[int, int]] = {}
+    root = os.path.dirname(db.db_path)
+    directories: dict[str, tuple[str, ...]] = {}
     for b in _books(db):
         if not b["has_cover"] or not b["path"]:
             continue
-        cover = _cover_path_for(db, b["path"])
+        cover = _cover_path_for(root, b["path"], directories)
         if cover is None:
             continue
         if not os.path.exists(cover):
@@ -769,9 +776,10 @@ def check_library_disk(
                         "path": os.path.relpath(path, root),
                     }
                 )
+        directories: dict[str, tuple[str, ...]] = {}
         for row in rows:
             if row["has_cover"] and row["path"] and not ignored("cover.jpg"):
-                cover = _cover_path_for(db, row["path"])
+                cover = _cover_path_for(root, row["path"], directories)
                 if cover is None or not os.path.isfile(cover):
                     out["missing_covers"].append(
                         {

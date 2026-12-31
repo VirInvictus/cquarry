@@ -231,6 +231,7 @@ def _read_view(db: CalibreDB):
     if owns_transaction:
         db.conn.execute("BEGIN")
     view = db._connection_view(db.db_path, db.conn)
+    view.SNAPSHOT_LEASH = db.SNAPSHOT_LEASH
     try:
         yield view
     finally:

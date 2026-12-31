@@ -36,18 +36,26 @@ def _read_preference_value(
     conn: sqlite3.Connection,
     key: str,
     *,
-    mode: Literal["decoded", "raw", "edit", "stored"] = "decoded",
+    mode: Literal["decoded", "raw", "edit", "stored", "plain"] = "decoded",
+    fallback: Any = None,
 ) -> tuple[bool, Any]:
     """Return presence and value from the active transaction.
 
     Raw and edit reads retain undecodable values. Edits also keep tagged
     objects as JSON so untouched entries can be written back losslessly.
     Stored reads compare the original text with set_preference's payload.
+    Plain reads use standard JSON decoding, including legacy BLOB values.
+    The fallback applies to missing keys and undecodable plain values.
     """
     row = conn.execute("SELECT val FROM preferences WHERE key = ?", (key,)).fetchone()
     if row is None:
-        return False, None
+        return False, fallback
     raw = row[0]
+    if mode == "plain":
+        try:
+            return True, json.loads(raw)
+        except ValueError, TypeError:
+            return True, fallback
     if mode == "stored":
         return True, raw
     if isinstance(raw, str) and raw.strip():

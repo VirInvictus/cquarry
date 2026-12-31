@@ -19,6 +19,7 @@ from cquarry._write_paths import (
     _FormatRestore,
     _PathRepair,
     _place_stream,
+    _QueuedBookFS,
     _reject_unsafe_format_parts,
     _TrashCleanup,
     construct_book_path,
@@ -388,10 +389,10 @@ class _TrashMixin:
             self.set_format(book_id, fmt, stem, size)
 
             operation = _FormatRestore(book_id, fmt, src, dest, size, prev_name, stem)
-            self._pending_post_commit.append(("book_fs_op", (book_id, fmt, operation)))
+            self._pending_post_commit.append(_QueuedBookFS(book_id, fmt, operation))
 
             cleanup = _TrashCleanup(book_id, fmt, trash_dir, src, prev_name, stem)
-            self._pending_post_commit.append(("book_fs_op", (book_id, fmt, cleanup)))
+            self._pending_post_commit.append(_QueuedBookFS(book_id, fmt, cleanup))
         return True
 
     def move_book_from_trash(self, book_id: int) -> None:
@@ -566,7 +567,7 @@ class _TrashMixin:
             _check_relayout_destination(None, Path(book_dir))
 
             operation = _BookRestore(book_id, trash_dir, book_dir)
-            self._pending_post_commit.append(("book_fs_op", (book_id, None, operation)))
+            self._pending_post_commit.append(_QueuedBookFS(book_id, None, operation))
 
     # Upstream's library-local trash directory (constants.py TRASH_DIR_NAME);
     # a plain shutil.move target, so stdlib-only trash is exact parity.

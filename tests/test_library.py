@@ -7,7 +7,9 @@ import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
+from cquarry._write_recovery import RecoveryJournal
 from cquarry.db import CalibreDB
 from cquarry.integrity import check_library_disk
 from cquarry.write import (
@@ -58,7 +60,17 @@ class TestNativeLibrary(unittest.TestCase):
 
         restored = shutil.copytree(self.source.parent, self.root / "restored")
         (restored / "metadata.db").unlink()
-        restore_database(restored)
+        with patch.object(
+            RecoveryJournal, "create", wraps=RecoveryJournal.create
+        ) as intents:
+            restore_database(restored)
+        self.assertFalse(
+            any(
+                op.kind == "relayout"
+                for call in intents.call_args_list
+                for op in call.args[2]
+            )
+        )
         with CalibreDB(restored / "metadata.db") as db:
             self.assertEqual(db.get_book(book)["title"], "Dune")
             self.assertEqual(db.get_user_categories(), categories)

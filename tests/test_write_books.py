@@ -26,6 +26,7 @@ from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from cquarry._write_paths import _QueuedCallback
 from cquarry.db import CalibreDB
 from cquarry.write import (
     WritableCalibreDB,
@@ -1563,7 +1564,7 @@ class TestPathRelaying(_WriteSideFixture, unittest.TestCase):
                 def fail_flush():
                     raise OSError("retry")
 
-                wdb._pending_post_commit.append(("fs_op", fail_flush))
+                wdb._pending_post_commit.append(_QueuedCallback(fail_flush))
             with self.assertRaisesRegex(OSError, "retry"):
                 wdb._flush_pending_post_commit()
         book_dir = Path(self._dir(final))
@@ -2235,7 +2236,7 @@ class TestOriginalFormat(unittest.TestCase):
                 wdb.batch(),
             ):
                 wdb.replace_format_file(1, "EPUB", replacement, preserve_original=True)
-                wdb._pending_post_commit.append(("fs_op", lambda: None))
+                wdb._pending_post_commit.append(_QueuedCallback(lambda: None))
             self.assertEqual(wdb._pending_post_commit, [])
         self.assertEqual(self.read_file("One - Zed A. Writer.epub"), b"ORIGINAL-BYTES")
         self.assertFalse(
@@ -4896,7 +4897,7 @@ class TestPostCommitQueueSurface(unittest.TestCase):
             def _boom():
                 raise OSError("simulated flush failure")
 
-            wdb._pending_post_commit.append(("fs_op", _boom))
+            wdb._pending_post_commit.append(_QueuedCallback(_boom))
             ops = wdb.pending_file_operations()
             self.assertEqual(len(ops), 1)
             self.assertEqual(ops[0].action, "fs_op")
@@ -4917,7 +4918,7 @@ class TestPostCommitQueueSurface(unittest.TestCase):
                     raise OSError("transient")
                 (Path(self.temp_dir, "done.marker")).write_bytes(b"1")
 
-            wdb._pending_post_commit.append(("fs_op", _flaky))
+            wdb._pending_post_commit.append(_QueuedCallback(_flaky))
             with self.assertRaises(OSError):
                 wdb.flush_pending_file_operations()
             self.assertEqual(len(wdb.pending_file_operations()), 1)
