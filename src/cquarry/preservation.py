@@ -1209,7 +1209,8 @@ class PreservationStore:
         staged: list[EventReceipt] = []
         seen_ids: set[str] = set()
         seen_keys: set[str] = set()
-        for number, line in enumerate(blob.splitlines(), 1):
+        # JSONL uses LF between receipts. Unicode line separators can be part of a string.
+        for number, line in enumerate(blob.split("\n"), 1):
             if not line.strip():
                 continue
             try:
