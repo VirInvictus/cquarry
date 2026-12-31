@@ -4,7 +4,7 @@ The full per-method reference, including the complete
 [search grammar](#search-grammar). The [README](README.md) has the quick-starts
 and a short note on quoting and regex.
 
-**Version:** 3.15.0
+**Version:** 3.16.0
 
 All book ID arguments on `CalibreDB` reject booleans, including IDs inside collections. `get_book()`, `book_to_opf()`, `get_book_dossier()`, and `composite_value()` accept numeric strings consistently on cold and warm handles.
 
@@ -1115,6 +1115,46 @@ available and a no-clobber exclusive-create copy on filesystems without
 hard links (issue #220), with whole-call rollback. Existing files and
 conflicting targets raise.
 
+
+### BagIt archives (from `cquarry.bagit`, since 3.16.0)
+
+Export books as a standard [BagIt](https://www.rfc-editor.org/rfc/rfc8493)
+folder with checksums, and check one later without the library.
+
+```python
+from cquarry.bagit import export_bag, verify_bag
+
+export_bag(db, db.search("tags:Favourites"), "/mnt/backup/favourites")
+result = verify_bag("/mnt/backup/favourites")
+if not result.valid:
+    for finding in result.findings:
+        print(finding.code, finding.path, finding.detail)
+```
+
+| Member | Returns | Description |
+|--------|---------|-------------|
+| `export_bag(db, book_ids, destination, *, algorithms=("sha256",), include_preservation=None, **export_options)` | `BagExport` | Write a BagIt 1.0 bag to a new or empty directory outside the library. `export_options` are those of `plan_export()`. A non-empty destination raises `FileExistsError`; an unknown algorithm, a selection with no files, or a name a manifest cannot list raises `ValueError`. Pass a `PreservationStore` to add the exported books' receipts, and the events they name, as `metadata/preservation-events.jsonl`. |
+| `verify_bag(bag_dir, *, fast=False)` | `BagVerification` | Check a BagIt 0.97 or 1.0 bag, read-only. `fast=True` skips the checksums and needs `Payload-Oxum`. Defects are findings. Only a missing or non-directory path raises. |
+| `BAG_ALGORITHMS` | `tuple[str, ...]` | The algorithms `export_bag()` can write: `sha256` and `sha512`. Verification also reads MD5, SHA-1, SHA-224, and SHA-384. |
+
+| Type | Attributes |
+| --- | --- |
+| `BagExport` | `path`, `algorithms`, `files` (the payload `ExportFile` records), `payload_bytes`, `tag_files`, `event_count`, `torn_event_lines` |
+| `BagVerification` | `path`, `version`, `fast`, `algorithms`, `payload_files`, `payload_bytes`, `findings`; `ok` (no findings), `valid` (no findings and checksums checked); `to_dict()` |
+| `BagFinding` | `code`, `path`, `detail`; `to_dict()` |
+
+| Code | Meaning |
+| --- | --- |
+| `BAG-MISSING-TAG` | The declaration, every manifest, or a listed tag file is absent |
+| `BAG-INVALID-TAG` | A tag file is malformed, incomplete, not UTF-8, or an unsupported version |
+| `BAG-MISSING-PAYLOAD` | A listed payload file, or `data/` itself, is absent |
+| `BAG-EXTRA-PAYLOAD` | A payload file is in no manifest |
+| `BAG-DIGEST-MISMATCH` | The bytes do not match a manifest |
+| `BAG-OXUM-MISMATCH` | The payload's total size or file count is wrong |
+| `BAG-MISSING-OXUM` | A fast check found no `Payload-Oxum` to compare |
+| `BAG-UNSAFE-PATH` | A link, a special file, or a manifest path outside its place |
+| `BAG-UNSUPPORTED-ALGORITHM` | A manifest uses digests this module cannot check |
+| `BAG-UNREADABLE` | A file or directory could not be read |
 
 ### Batch change plans
 

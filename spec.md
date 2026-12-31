@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 3.15.0
+**Version:** 3.16.0
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -999,6 +999,29 @@ hexadecimal. `CalibreDB.format_partial_md5()` uses the same routine after
 the normal format lookup checks catalogued paths and file presence. The
 fingerprint provides candidate matching evidence for KOReader records.
 Continue using full-file SHA-256 for exact representation identity and fixity.
+
+### 3.25 BagIt archives (`bagit.py`, cquarry ≥ 3.16)
+
+`export_bag()` writes selected books as an [RFC 8493](https://www.rfc-editor.org/rfc/rfc8493)
+BagIt 1.0 bag. It uses `plan_export()` for the payload, so the collision,
+containment, and outside-the-library rules are the same, and it takes only a
+new or empty destination. Digests are read back from the copies. `bagit.txt`
+is written last, and a failed export removes what it wrote. Receipts are
+included only on request, and only those for the exported books plus the
+events they name.
+
+`verify_bag()` needs no Calibre library, writes nothing, and never opens a
+path written in a manifest: it scans the bag and looks names up in the scan.
+Links and special files are findings and are never followed or read. A full
+check hashes every listed file. A fast check compares names, sizes, and
+counts only, so its result can be `ok` but never `valid`. Names that differ
+only in Unicode normalization match, unless more than one file fits.
+
+`fetch.txt` is ignored, so nothing is ever downloaded, and tag files must be
+UTF-8. Tag files are read strictly: only a 0.97 bag may pad its colons, and an
+`md5sum`-style `*` before a path counts as part of the name. The RFC requires
+a percent sign in a path to be written as `%25`. `bagit-python` 1.9.0 does
+not decode that, so it rejects a bag with `%` in a file name.
 
 ## 4. Field location table
 

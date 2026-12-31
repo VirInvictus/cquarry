@@ -127,6 +127,7 @@ with TemporaryDirectory() as directory:
 - **Passage locators.** EPUB, PDF, and DjVu positions with a bounded quote to verify against.
 - **Safe exports.** Annotations in EPUB reading order as Markdown or plain text, with an escaped profile for untrusted content.
 - **Citations.** Edition-bound records as CSL-JSON and BibTeX, with a list of what each format couldn't carry.
+- **Portable archives.** Books exported as a standard BagIt folder with checksums, which can be checked years later without the library.
 - **Preservation.** An append-only receipt ledger, a catalogue of works and editions, and content-addressed storage for past versions of a file.
 
 ### Opt-in writes and recovery
@@ -195,6 +196,7 @@ The [full search grammar](https://github.com/VirInvictus/cquarry/blob/main/API.m
 | `cquarry.safe_export` | Escaped annotation Markdown and sanitized note HTML |
 | `cquarry.opf` | Reads and writes OPF metadata |
 | `cquarry.export` | Copies books out of the library with collision checks |
+| `cquarry.bagit` | Exports books as a BagIt archive, and verifies any such archive |
 
 ### Preservation, relations, and citations
 

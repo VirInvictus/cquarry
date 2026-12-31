@@ -83,6 +83,7 @@ Read side (never imports a write module; `recovery.py` is the one exception):
 - `preservation.py`: The append-only receipt ledger, which writes only the file its caller names.
 - `opf.py`: OPF render and parse, plus contributor evidence.
 - `export.py`: Collision-checked export outside the library.
+- `bagit.py`: BagIt export through the same plan, and read-only verification that needs no library.
 - `config.py`: Default paths, the saved database path, and `CALIBRE_RATING_SCALE`.
 
 Opt-in writers (none imports another):
