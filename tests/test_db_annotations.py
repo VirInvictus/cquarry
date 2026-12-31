@@ -1018,7 +1018,7 @@ class TestNoteResourceMetadata413(unittest.TestCase):
     files themselves, and the remaining readers refuse bool ids."""
 
     def setUp(self):
-        self.temp_dir = tempfile.mkdtemp()
+        self.temp_dir = self.enterContext(tempfile.TemporaryDirectory())
         self.db_path = os.path.join(self.temp_dir, "metadata.db")
         conn = sqlite3.connect(self.db_path)
         conn.execute("CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT)")

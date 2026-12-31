@@ -374,8 +374,17 @@ class TestVectorsAndMapping(unittest.TestCase):
     def test_vectors_are_digest_stable(self):
         vectors = synthetic_vectors()
         self.assertEqual(len(vectors), 6)
-        again = synthetic_vectors()
-        self.assertEqual([v["digest"] for v in vectors], [v["digest"] for v in again])
+        self.assertEqual(
+            [vector["digest"] for vector in vectors],
+            [
+                "def772b4bcdf2cfcb7351dcd35ff22bc5d2224bd832cccfdcc1ed394ef607ab1",
+                "eb24388bc9e6faf72c7a637c3e1f07705ba58ff9e53d0cecb6fc06341436bd66",
+                "a780cdec82443b293d68e240f013f2ac97eff0dd69201f8b6238fc411119b982",
+                "013a97153c2dabcb81c8aa0e525d123cc737e88289c243ecbb5d6fd8ab77796f",
+                "09eabce9403aa33a446842cb00a95ff71dab62623c89e3c1f380095d2f5f5a2a",
+                "97257f83d6eac1353e9236070105cc337c0dd9b6e80dc18e4440856ca5fd7f99",
+            ],
+        )
         for vector in vectors:
             self.assertEqual(vector["digest"], receipt_digest(vector["receipt"]))
 

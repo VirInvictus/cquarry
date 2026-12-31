@@ -236,10 +236,9 @@ class TestLocatorConstruction(unittest.TestCase):
             "epub-text:2:10:utf16_units",
         )
         self.assertEqual(anchor_identity(DjVuPage(7)), "djvu-page:7")
-        self.assertEqual(
-            anchor_identity(PdfPage(3, coordinates=(1.5, 2.0))),
-            anchor_identity(PdfPage(3, coordinates=(1.5, 2.0))),
-        )
+        identity = anchor_identity(PdfPage(3, coordinates=(1.5, 2.0)))
+        self.assertEqual(identity, "pdf-page:3:1.5,2.0")
+        self.assertEqual(identity, anchor_identity(PdfPage(3, "iii", (1.5, 2.0))))
 
 
 class TestOffsetMath(unittest.TestCase):

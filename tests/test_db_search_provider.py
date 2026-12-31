@@ -1001,6 +1001,16 @@ class TestCompositeSearchWiring(unittest.TestCase):
         self.db.close()
         shutil.rmtree(self.temp_dir)
 
+    def test_numeric_string_composite_id_resolves_custom_fields_cold_and_warm(self):
+        for warm in (False, True):
+            with self.subTest(warm=warm):
+                if warm:
+                    self.db.get_all_books()
+                self.assertEqual(
+                    self.db.composite_value("1", "{title} ({#theme})"), "Dune (Desert)"
+                )
+                self.assertEqual(self.db.composite_value("unknown", "{title}"), "")
+
     def test_composite_field_search_and_custom_column_ref(self):
         self.assertEqual(self.db.field(1, "#summary"), "Dune - Chilton [Desert]")
         self.assertEqual(

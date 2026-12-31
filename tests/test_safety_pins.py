@@ -154,35 +154,61 @@ class TestCategoriesNodeContract(unittest.TestCase):
         self.assertEqual(sorted(db.search(nodes[0]["search_expression"])), [1, 2])
 
 
-class TestNoStrandedTestClasses(unittest.TestCase):
-    """#387's recurring regression, guarded structurally: a mid-file
-    ``unittest.main()`` calls sys.exit() at import time, so every test
-    class defined below it is silently skipped on direct runs (#282,
-    #359, #379, #387). Direct runs must execute the same classes
-    discovery does."""
+def _stranded_tests(source: str) -> list[tuple[int, str]]:
+    import ast
 
+    seen_main = False
+    stranded = []
+    for node in ast.parse(source).body:
+        if isinstance(node, ast.If) and ast.unparse(node.test) in (
+            "__name__ == '__main__'",
+            "'__main__' == __name__",
+        ):
+            seen_main = True
+        elif seen_main and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.name.startswith("test_"):
+                stranded.append((node.lineno, node.name))
+        elif (
+            seen_main
+            and isinstance(node, ast.ClassDef)
+            and (
+                any(
+                    isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and member.name.startswith("test_")
+                    for member in node.body
+                )
+                or any(ast.unparse(base).endswith("TestCase") for base in node.bases)
+            )
+        ):
+            stranded.append((node.lineno, node.name))
+    return stranded
+
+
+class TestNoStrandedTestClasses(unittest.TestCase):
     def test_no_test_class_below_a_main_block(self):
-        import ast
         from pathlib import Path
 
-        tests_dir = Path(__file__).parent
-        offenders = []
-        for path in sorted(tests_dir.glob("test_*.py")):
-            tree = ast.parse(path.read_text(encoding="utf-8"))
-            seen_main = False
-            for node in tree.body:
-                if isinstance(node, ast.If):
-                    text = ast.unparse(node.test)
-                    if "__name__" in text and "main" in text:
-                        seen_main = True
-                        continue
-                if (
-                    seen_main
-                    and isinstance(node, (ast.ClassDef, ast.FunctionDef))
-                    and node.name.startswith("Test")
-                ):
-                    offenders.append(f"{path.name}:{node.lineno} ({node.name})")
+        offenders = [
+            f"{path.name}:{line} ({name})"
+            for path in sorted(Path(__file__).parent.glob("test_*.py"))
+            for line, name in _stranded_tests(path.read_text(encoding="utf-8"))
+        ]
         self.assertEqual(offenders, [])
+
+    def test_guard_detects_suffixed_classes_and_test_functions(self):
+        source = """if __name__ == '__main__':
+    unittest.main()
+class SomeTests:
+    def test_example(self):
+        pass
+def test_example():
+    pass
+def helper():
+    pass
+"""
+        self.assertEqual(
+            _stranded_tests(source), [(3, "SomeTests"), (6, "test_example")]
+        )
 
 
 if __name__ == "__main__":

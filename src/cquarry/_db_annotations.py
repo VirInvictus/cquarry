@@ -13,7 +13,11 @@ import sqlite3
 from collections.abc import Iterable
 from typing import Any
 
-from cquarry._db_hydration import _is_schema_error
+from cquarry._db_hydration import (
+    _checked_book_ids,
+    _is_schema_error,
+    _reject_boolean_book_id,
+)
 from cquarry._db_snapshot import _open_ro_with_snapshot
 from cquarry.annotations import (
     _COLLECTION_TYPE,
@@ -46,23 +50,16 @@ def _annotation_scope(
 ) -> tuple[list[str], list[Any]]:
     conditions: list[str] = []
     params: list[Any] = []
-    # True is an int in Python and aliased book 1 (#386, #413); the
-    # guards match get_book's refusal.
+    _reject_boolean_book_id(book_id)
     if book_id is not None:
-        if isinstance(book_id, bool) or not isinstance(book_id, int):
+        if not isinstance(book_id, int):
             raise TypeError(f"book_id must be an integer, got {type(book_id).__name__}")
         conditions.append(f"{column} = ?")
         params.append(book_id)
-    if book_ids is not None:
-        ids: list[int] = []
-        for value in book_ids:
-            if isinstance(value, bool) or not isinstance(value, int):
-                raise TypeError(
-                    f"book_ids must hold integers, got {type(value).__name__}"
-                )
-            ids.append(value)
+    ids = _checked_book_ids(book_ids, require_int=True)
+    if ids is not None:
         conditions.append(f"{column} IN (SELECT value FROM json_each(?))")
-        params.append(json.dumps(ids))
+        params.append(json.dumps(tuple(ids)))
     return conditions, params
 
 
@@ -424,9 +421,10 @@ class _AnnotationsMixin:
         Returns ``{colname: [(item_id, display_name), ...]}`` omitting fields
         with no noted entities. Empty dict when the book or notes DB is absent.
         """
+        _reject_boolean_book_id(book_id)
         # True is an int in Python and aliased book 1 (#386); the guard
         # matches get_book's refusal.
-        if isinstance(book_id, bool) or not isinstance(book_id, int):
+        if not isinstance(book_id, int):
             raise TypeError(f"book_id must be an integer, got {type(book_id).__name__}")
         conn = self._notes_connect()
         if conn is None:
@@ -905,6 +903,7 @@ class _AnnotationsMixin:
         -- the "where was I in THIS book" read. Rows default to
         ``ORDER BY book, device``.
         """
+        _reject_boolean_book_id(book_id)
         cur = self.conn.cursor()
         sql = (
             "SELECT id, book, format, user, device, cfi, epoch, pos_frac "
@@ -914,7 +913,7 @@ class _AnnotationsMixin:
         params: list[Any] = []
         if book_id is not None:
             # True is an int in Python and aliased book 1 (#386, #413).
-            if isinstance(book_id, bool) or not isinstance(book_id, int):
+            if not isinstance(book_id, int):
                 raise TypeError(
                     f"book_id must be an integer, got {type(book_id).__name__}"
                 )
@@ -952,6 +951,7 @@ class _AnnotationsMixin:
         keyed by ``name`` (e.g. ``goodreads_id``, ``wordcount``, ``pages``).
         Filter by ``name`` to pull one metric across the library.
         """
+        _reject_boolean_book_id(book_id)
         cur = self.conn.cursor()
         sql = "SELECT book, name, val FROM books_plugin_data"
         conds, params = [], []
@@ -992,6 +992,7 @@ class _AnnotationsMixin:
         invalid rows are what upstream's viewer also answers None to).
         ``fmt`` is case-insensitive.
         """
+        _reject_boolean_book_id(book_id)
         fmt = (fmt or "").strip().upper()
         if not fmt:
             raise ValueError("Book-storage format must not be empty")
@@ -1032,6 +1033,7 @@ class _AnnotationsMixin:
         ``data`` (and its length under ``data_size``) so consumers can detect
         overrides without unpickling untrusted payloads.
         """
+        _reject_boolean_book_id(book_id)
         cur = self.conn.cursor()
         sql = "SELECT book, format, data FROM conversion_options"
         params: tuple = ()
@@ -1099,6 +1101,7 @@ class _AnnotationsMixin:
         machinery is involved: the index tables are unqueryable outside
         Calibre, the plain table is all there is here.
         """
+        _reject_boolean_book_id(book_id)
         conn = self._fts_connect()
         if conn is None:
             return None
@@ -1126,6 +1129,7 @@ class _AnnotationsMixin:
         (``err_msg``) and format-hash change detection. Empty list when the
         sidecar is absent or the schema predates the table.
         """
+        _reject_boolean_book_id(book_id)
         conn = self._fts_connect()
         if conn is None:
             return []
@@ -1186,6 +1190,8 @@ class _AnnotationsMixin:
         With snippets, each matching format maps to an excerpt containing
         the marked match. The result is empty when the sidecar is absent.
         """
+        checked_ids = _checked_book_ids(ids)
+        ids = set(checked_ids) if checked_ids is not None else None
         q = _fold(query or "")
         if not q:
             raise ValueError("query must not be empty")
@@ -1295,6 +1301,8 @@ class _AnnotationsMixin:
         an empty query.
         """
         if not (query or "").strip():
+            _reject_boolean_book_id(book_id)
+            _checked_book_ids(book_ids)
             return []
         table = "annotations_fts_stemmed" if stemmed else "annotations_fts"
         select = (
@@ -1360,6 +1368,8 @@ class _AnnotationsMixin:
         required FTS tables or annotation columns, or on an empty query.
         """
         if not (query or "").strip():
+            _reject_boolean_book_id(book_id)
+            _checked_book_ids(book_ids)
             return 0
         table = "annotations_fts_stemmed" if stemmed else "annotations_fts"
         # Issue #226: one WHERE builder with the row search; COUNT(*) with
@@ -1455,6 +1465,8 @@ class _AnnotationsMixin:
         first N of that ordering. Empty list on schemas predating the
         table, like every annotations read.
         """
+        _reject_boolean_book_id(book_id)
+        book_ids = _checked_book_ids(book_ids, require_int=True)
         if limit is not None and limit <= 0:
             return []
         if annotation_type is not None:

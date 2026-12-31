@@ -10,6 +10,7 @@ import tempfile
 import time
 import unittest
 from datetime import UTC
+from pathlib import Path
 
 from cquarry.db import CalibreDB
 
@@ -3810,6 +3811,119 @@ class TestBookToOpfPreExtraSeriesLink(unittest.TestCase):
         self.assertIn("<dc:title>Titled</dc:title>", opf)
         self.assertIn("The Cycle", opf)
         self.assertIn("#extra#&quot;: null", opf)  # degraded, not crashed
+
+
+class TestReadBookIdContracts(unittest.TestCase):
+    def setUp(self):
+        from cquarry.write import WritableCalibreDB, create_library
+
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.path = create_library(self.root / "library")
+        with WritableCalibreDB(self.path) as writer:
+            self.book = writer.add_book("Title", ["Author"])
+            writer.create_custom_column("shelf", "Shelf", "text")
+            writer.set_custom_column(self.book, "shelf", "Reference")
+
+    def test_composed_reads_use_the_hydrated_numeric_book_id(self):
+        for warm in (False, True):
+            with self.subTest(warm=warm), CalibreDB(self.path) as db:
+                if warm:
+                    db.get_all_books()
+                book_id = str(self.book)
+                opf = db.book_to_opf(book_id)
+                self.assertIn("Reference", opf)
+                self.assertEqual(opf, db.book_to_opf(self.book))
+                row = db.get_book_dossier(book_id)
+                self.assertEqual(row, db.get_book_dossier(self.book))
+                self.assertEqual(row["custom_columns"]["#shelf"]["value"], "Reference")
+                self.assertIsNone(db.get_book_dossier("missing"))
+
+    def test_public_read_methods_refuse_boolean_book_ids(self):
+        with CalibreDB(self.path) as db:
+            methods = {
+                name: ()
+                for name in [
+                    "get_page_metadata",
+                    "get_identifiers",
+                    "get_book",
+                    "get_comments",
+                    "get_formats",
+                    "get_cover_path",
+                    "get_cover_bytes",
+                    "get_cover_last_modified",
+                    "read_backup",
+                    "get_all_link_maps_for_book",
+                    "list_data_files",
+                    "get_plugin_data_for_book",
+                    "get_book_dossier",
+                    "book_to_opf",
+                    "items_with_notes_in_book",
+                    "get_annotations",
+                    "export_annotations_markdown",
+                    "get_last_read_positions",
+                    "get_plugin_data",
+                    "get_conversion_profiles",
+                    "get_text_extractions",
+                    "get_annotations_decoded",
+                ]
+            }
+            methods.update(
+                {
+                    name: ("EPUB",)
+                    for name in (
+                        "get_format_path",
+                        "has_format",
+                        "format_hash",
+                        "format_metadata",
+                        "get_book_storage",
+                        "get_book_text",
+                    )
+                }
+            )
+            methods.update(
+                get_data_file=("fixture.txt",),
+                copy_data_file_to=("fixture.txt", self.root / "exported.txt"),
+                field=("title",),
+                composite_value=("{title}",),
+            )
+            for name, trailing in methods.items():
+                for value in (True, False):
+                    with (
+                        self.subTest(method=name, value=value),
+                        self.assertRaises(TypeError),
+                    ):
+                        getattr(db, name)(value, *trailing)
+
+    def test_public_read_scopes_refuse_boolean_book_ids_before_set_conversion(self):
+        with CalibreDB(self.path) as db:
+            scopes = {
+                "get_formats_bulk": ("book_ids", ()),
+                "backup_path_index": ("book_ids", ()),
+                "export_rows": ("ids", ()),
+                "list_books": ("ids", ()),
+                "tag_rollup_ids": ("ids", ()),
+                "facet_counts_for_ids": ("ids", ()),
+                "books_by_year": ("ids", ()),
+                "books_by_month": ("ids", ()),
+                "get_categories": ("book_ids", ()),
+                "virtual_libraries_for_books": ("book_ids", ()),
+                "user_categories_for_books": ("book_ids", ()),
+                "search": ("candidates", ("title:Title",)),
+                "get_annotations": ("book_ids", ()),
+                "get_annotations_filtered": ("book_ids", ()),
+                "export_annotations_markdown": ("book_ids", ()),
+                "export_annotations_collection": ("book_ids", ()),
+                "search_annotations": ("book_ids", ("",)),
+                "annotation_search_count": ("book_ids", ("",)),
+                "search_book_text": ("ids", ("Title",)),
+            }
+            for method, (parameter, args) in scopes.items():
+                for bad in (True, iter([self.book, True]), [False]):
+                    with (
+                        self.subTest(method=method, bad=bad),
+                        self.assertRaises(TypeError),
+                    ):
+                        getattr(db, method)(*args, **{parameter: bad})
 
 
 class TestWarmCacheBookReads(unittest.TestCase):
