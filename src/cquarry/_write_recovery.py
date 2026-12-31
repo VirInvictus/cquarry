@@ -57,7 +57,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from cquarry._internal import file_sha256
+from cquarry._internal import file_sha256_or_none
 from cquarry.helpers import (
     _book_directory,
     _contained_path,
@@ -135,7 +135,7 @@ class RecoveryOp:
     consumed_rel: str | None = None  # trash cleanup's consumed file
     stage_rel: str | None = None  # journal payload file (bytes a replay needs)
     original_fmt: str | None = None  # ORIGINAL_<FMT> of a save/restore
-    witness_value: str | None = None  # books.last_modified at intent (cover ops)
+    witness_value: str | None = None  # retained for v1 journal compatibility
     files: list = field(default_factory=list)  # book_stage [fmt, name, sha256, size]
     created_dirs: list = field(default_factory=list)  # format_create parents
     stage: str = "intent"
@@ -153,7 +153,7 @@ class RecoveryReport:
     library_uuid: str
     created: str
     ops: tuple[RecoveryOp, ...]
-    verdict: str  # "converged_before" | "converged_after" | "held" | "unreadable"
+    verdict: str  # "converged_before" | "converged_after" | "held" | "recovered"
     reasons: tuple[str, ...]
     foreign: bool = False
 
@@ -187,13 +187,6 @@ def _contained_join(root: str, rel: Any) -> str:
     if not isinstance(rel, str) or not is_safe_book_path(rel):
         raise ValueError(f"recorded path escapes the library: {rel!r}")
     return _contained_path(root, *rel.replace("\\", "/").split("/"))
-
-
-def _sha256(path: str) -> str | None:
-    try:
-        return file_sha256(path)
-    except OSError:
-        return None
 
 
 def _fsync_dir(path: str) -> None:
@@ -619,7 +612,7 @@ def _classify_swap(
         target = _contained_join(root, op.target_rel)
     except ValueError as error:
         return "held", str(error)
-    digest = _sha256(target)
+    digest = file_sha256_or_none(target)
     if digest is None:
         return "held", "the target file is gone"
     original_committed = (
@@ -966,7 +959,7 @@ def _classify_cover(
             directory = _book_directory(root, row["path"])
         except ValueError:
             return "held", "the committed book path is malformed"
-        digest = _sha256(os.path.join(directory, "cover.jpg"))
+        digest = file_sha256_or_none(os.path.join(directory, "cover.jpg"))
     if digest is not None:
         known = (op.old_sha256, op.new_sha256) if not removing else (op.old_sha256,)
         # old_sha256 None means the write CREATED the cover: the new
@@ -1002,7 +995,7 @@ def _classify_opf(
         target = _contained_join(root, op.target_rel)
     except ValueError as error:
         return "held", str(error)
-    digest = _sha256(target)
+    digest = file_sha256_or_none(target)
     if digest is None:
         if committed and _books_row(db, op.book_id) is None:
             try:
@@ -1053,10 +1046,10 @@ def _classify_create(root: str, db: Any, op: RecoveryOp) -> tuple[str, str]:
     except ValueError as error:
         return "held", str(error)
     if _data_row(db, op.book_id, op.fmt or ""):
-        if _sha256(target) is None:
+        if file_sha256_or_none(target) is None:
             return "held", "the created file is gone"
         return "converged_after", ""
-    digest = _sha256(target)
+    digest = file_sha256_or_none(target)
     if digest is None:
         return "converged_before", ""  # never placed
     if digest == op.new_sha256:
@@ -1084,7 +1077,7 @@ def _classify_stage(
 
 def _restore_swap(root: str, op: RecoveryOp) -> str | None:
     target = _contained_join(root, op.target_rel)
-    if _sha256(target) != op.old_sha256:
+    if file_sha256_or_none(target) != op.old_sha256:
         backup = _contained_join(root, op.backup_rel) if op.backup_rel else None
         if backup is None or not os.path.isfile(backup):
             return "the backup file is gone; restore it by hand from the report"
@@ -1097,7 +1090,7 @@ def _restore_swap(root: str, op: RecoveryOp) -> str | None:
     if op.original_rel:
         original = _contained_join(root, op.original_rel)
         if os.path.lexists(original):
-            if _sha256(original) != op.old_sha256:
+            if file_sha256_or_none(original) != op.old_sha256:
                 return "the untracked original holds foreign bytes; resolve it by hand"
             os.unlink(original)
             _fsync_dir(os.path.dirname(original))
@@ -1237,7 +1230,7 @@ def _restore_opf(root: str, op: RecoveryOp) -> str | None:
             os.unlink(target)
             _fsync_dir(os.path.dirname(target))
         return None
-    if _sha256(target) == op.old_sha256:
+    if file_sha256_or_none(target) == op.old_sha256:
         return None  # already the recorded before-state (an intent crash)
     backup = _contained_join(root, op.backup_rel) if op.backup_rel else None
     if backup is None or not os.path.isfile(backup):
@@ -1282,7 +1275,7 @@ def _restore_stage(root: str, op: RecoveryOp) -> str | None:
                     f"the record does not describe: {entry.name}"
                 )
             expected = recorded[entry.name]
-            if expected is not None and _sha256(entry.path) != expected:
+            if expected is not None and file_sha256_or_none(entry.path) != expected:
                 return f"the staged bytes changed after the record: {entry.name}"
     shutil.rmtree(directory)
     _fsync_dir(os.path.dirname(directory))
@@ -1295,7 +1288,7 @@ def _restore_create(root: str, op: RecoveryOp) -> str | None:
     target = _contained_join(root, op.target_rel or "")
     target_parents = Path(target).parents
     directories = [Path(_contained_join(root, rel)) for rel in (op.created_dirs or [])]
-    digest = _sha256(target)
+    digest = file_sha256_or_none(target)
     if digest is not None:
         if digest != op.new_sha256:
             return "the created file matches neither recorded digest"

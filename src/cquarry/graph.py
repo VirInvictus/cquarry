@@ -159,7 +159,7 @@ def _fields(db: CalibreDB, wanted: Collection[str] | None) -> list[_Field]:
             "books_series_link",
             "series",
             "name",
-            "(SELECT series_index FROM books WHERE id = l.book)",
+            "b.series_index",
         ),
         _Field(
             "publisher",

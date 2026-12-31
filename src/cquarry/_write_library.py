@@ -368,6 +368,7 @@ def _restore_rows(
     errors: list[dict],
     editable_flags: Mapping[str, bool] | None = None,
 ) -> int:
+    from cquarry._write_paths import _QueuedRelayout
     from cquarry.write import WritableCalibreDB
 
     restored = 0
@@ -375,6 +376,7 @@ def _restore_rows(
         for book in books:
             try:
                 with writer.batch():
+                    queue_mark = len(writer._pending_post_commit)
                     writer.conn.execute(
                         "INSERT INTO books (id, title, path, has_cover) VALUES (?, ?, ?, ?)",
                         (
@@ -406,6 +408,17 @@ def _restore_rows(
                             "UPDATE books SET uuid = ? WHERE id = ?",
                             (book.metadata["uuid"], book.book_id),
                         )
+                    # The stage contains only a database. The original layout
+                    # has just been restored in the rows, so the temporary
+                    # relayouts for this book have no filesystem work to do.
+                    writer._pending_post_commit[queue_mark:] = [
+                        entry
+                        for entry in writer._pending_post_commit[queue_mark:]
+                        if not (
+                            isinstance(entry, _QueuedRelayout)
+                            and entry.book_id == book.book_id
+                        )
+                    ]
                     writer._mark_dirty(book.book_id)
                 restored += 1
             except (OSError, ValueError, TypeError, sqlite3.Error) as error:

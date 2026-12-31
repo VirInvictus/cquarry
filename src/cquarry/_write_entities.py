@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import math
 import sqlite3
 from collections.abc import Iterable
@@ -1310,16 +1309,14 @@ class _EntitiesMixin:
         return self._ENTITY_NAME_TABLES[kind]
 
     def _series_write_preference(self) -> object:
-        if self._table_exists("preferences"):
-            row = self.conn.execute(
-                "SELECT val FROM preferences WHERE key = 'series_index_auto_increment'"
-            ).fetchone()
-            if row is not None:
-                try:
-                    return json.loads(row["val"])
-                except ValueError, TypeError:
-                    pass
-        return "next"
+        from cquarry._write_prefs import _read_preference_value
+
+        if not self._table_exists("preferences"):
+            return "next"
+        _, value = _read_preference_value(
+            self.conn, "series_index_auto_increment", mode="plain", fallback="next"
+        )
+        return value
 
     def _series_write_index(
         self,

@@ -7,13 +7,14 @@ import hashlib
 import os
 import shutil
 import sqlite3
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from cquarry._atomic_files import _atomic_output
 from cquarry._db_hydration import _TRASH_DIR_NAME
-from cquarry._internal import file_sha256
+from cquarry._internal import file_sha256_or_none
 from cquarry._write_preview import FileOperation
 from cquarry._write_recovery import (
     RecoveryOp,
@@ -547,52 +548,172 @@ def _replay_payload(root: str, op: Any) -> bytes:
         raise ValueError(f"the staged cover payload is gone: {error}") from error
 
 
-def _sha256_path(path: str) -> str | None:
-    try:
-        return file_sha256(path)
-    except OSError:
-        return None
+@dataclass(frozen=True)
+class _QueuedCover:
+    kind: ClassVar[str] = "cover"
+    book_dir: str
+    operation: _CoverWrite | _CoverRemove
 
 
-def queue_recovery_op(kind: str, entry: Any, root: str) -> RecoveryOp | None:
-    """Serialize one deferred queue entry to its journal record (#303
-    phase 2). Returns None for entries that carry no journalable file
-    work."""
+@dataclass(frozen=True)
+class _QueuedRelayout:
+    kind: ClassVar[str] = "relayout"
+    book_id: int
+    old_rel: str
+    new_rel: str
+    renames: list[tuple[str, str]]
+    new_stem: str
+
+
+@dataclass(frozen=True)
+class _QueuedBookFS:
+    kind: ClassVar[str] = "book_fs_op"
+    book_id: int
+    fmt: str | None
+    operation: (
+        _FormatRemove
+        | _FormatRestore
+        | _TrashCleanup
+        | _BookRestore
+        | _OriginalSave
+        | _OriginalRestore
+        | _OriginalSweep
+    )
+
+
+@dataclass(frozen=True)
+class _QueuedRemoval:
+    kind: ClassVar[str] = "removal"
+    book_id: int
+    book_dir: str
+    mode: str
+
+
+@dataclass(frozen=True)
+class _QueuedCallback:
+    kind: ClassVar[str] = "fs_op"
+    operation: Callable[[], None]
+
+
+type _QueuedOperation = (
+    _QueuedCover | _QueuedRelayout | _QueuedBookFS | _QueuedRemoval | _QueuedCallback
+)
+
+
+def _preview_relayout(
+    library: Path,
+    book_id: int,
+    old_rel: str,
+    new_rel: str,
+    renames: list[tuple[str, str]],
+    new_stem: str,
+) -> tuple[FileOperation, ...]:
+    operations = []
+    if old_rel and old_rel != new_rel:
+        operations.append(
+            FileOperation(
+                "move_book",
+                book_id,
+                os.fspath(library / old_rel),
+                os.fspath(library / new_rel),
+            )
+        )
+    for fmt, old_stem in renames:
+        directory = library / new_rel
+        operations.append(
+            FileOperation(
+                "rename_format",
+                book_id,
+                os.fspath(directory / f"{old_stem}.{fmt.lower()}"),
+                os.fspath(directory / f"{new_stem}.{fmt.lower()}"),
+                fmt,
+            )
+        )
+    return tuple(operations)
+
+
+def _to_file_operations(
+    entry: _QueuedOperation,
+    *,
+    preview_root: Path | None = None,
+    repaired_cover_dirs: dict[str, str] | None = None,
+) -> tuple[FileOperation, ...]:
+    """Project a queued operation as a pending record or a detailed preview."""
+    if isinstance(entry, _QueuedCover):
+        directory = entry.book_dir
+        if repaired_cover_dirs is not None:
+            directory = repaired_cover_dirs.get(directory, directory)
+        return (
+            replace(
+                entry.operation.preview_file_operation,
+                destination=os.path.join(directory, "cover.jpg"),
+            ),
+        )
+    if isinstance(entry, _QueuedBookFS):
+        return (entry.operation.preview_file_operation,)
+    if isinstance(entry, _QueuedRelayout):
+        if preview_root is not None:
+            return _preview_relayout(
+                preview_root,
+                entry.book_id,
+                entry.old_rel,
+                entry.new_rel,
+                entry.renames,
+                entry.new_stem,
+            )
+        return (FileOperation("relayout", entry.book_id, entry.old_rel, entry.new_rel),)
+    if isinstance(entry, _QueuedRemoval):
+        if preview_root is None:
+            return (
+                FileOperation("removal", entry.book_id, destination=entry.book_dir),
+            )
+        if entry.mode == "trash":
+            target = preview_root / ".caltrash" / "b" / str(entry.book_id)
+            return (
+                FileOperation(
+                    "trash_book", entry.book_id, entry.book_dir, os.fspath(target)
+                ),
+            )
+        return (FileOperation("delete_book", entry.book_id, entry.book_dir),)
+    return (FileOperation("fs_op", 0),) if preview_root is None else ()
+
+
+def queue_recovery_op(entry: _QueuedOperation, root: str) -> RecoveryOp | None:
+    """Serialize a deferred operation to its journal record when it has one."""
 
     def rel(path: str) -> str:
         return os.path.relpath(path, root)
 
-    if kind == "cover":
-        book_dir, operation = entry
-        directory = _book_directory(root, rel(book_dir))
+    if isinstance(entry, _QueuedCover):
+        book_rel = rel(entry.book_dir)
+        directory = _book_directory(root, book_rel)
+        operation = entry.operation
+        old_sha256 = file_sha256_or_none(os.path.join(directory, "cover.jpg"))
         if isinstance(operation, _CoverWrite):
             return RecoveryOp(
                 kind="cover_write",
                 book_id=operation.book_id,
-                dir_rel=rel(book_dir),
-                old_sha256=_sha256_path(os.path.join(directory, "cover.jpg")),
+                dir_rel=book_rel,
+                old_sha256=old_sha256,
                 new_sha256=hashlib.sha256(operation.data).hexdigest(),
             )
-        if isinstance(operation, _CoverRemove):
-            return RecoveryOp(
-                kind="cover_remove",
-                book_id=operation.book_id,
-                dir_rel=rel(book_dir),
-                old_sha256=_sha256_path(os.path.join(directory, "cover.jpg")),
-            )
-        return None
-    if kind == "relayout":
-        book_id, old_rel, new_rel, renames, new_stem = entry
+        return RecoveryOp(
+            kind="cover_remove",
+            book_id=operation.book_id,
+            dir_rel=book_rel,
+            old_sha256=old_sha256,
+        )
+    if isinstance(entry, _QueuedRelayout):
         return RecoveryOp(
             kind="relayout",
-            book_id=book_id,
-            old_rel_dir=old_rel,
-            new_rel_dir=new_rel,
-            renames=[list(pair) for pair in renames],
-            new_stem=new_stem,
+            book_id=entry.book_id,
+            old_rel_dir=entry.old_rel,
+            new_rel_dir=entry.new_rel,
+            renames=[list(pair) for pair in entry.renames],
+            new_stem=entry.new_stem,
         )
-    if kind == "book_fs_op":
-        book_id, fmt, operation = entry
+    if isinstance(entry, _QueuedBookFS):
+        book_id, fmt, operation = entry.book_id, entry.fmt, entry.operation
         if isinstance(operation, _FormatRemove):
             return RecoveryOp(
                 kind="format_remove",
@@ -663,15 +784,14 @@ def queue_recovery_op(kind: str, entry: Any, root: str) -> RecoveryOp | None:
                 new_stem=operation.new_name,
             )
         return None
-    if kind == "removal":
-        book_id, book_dir, mode = entry
+    if isinstance(entry, _QueuedRemoval):
         return RecoveryOp(
             kind="book_removal",
-            book_id=book_id,
-            dir_rel=rel(book_dir),
-            mode=mode,
+            book_id=entry.book_id,
+            dir_rel=rel(entry.book_dir),
+            mode=entry.mode,
         )
-    return None  # "fs_op": a raw deferred closure stays unjournaled
+    return None
 
 
 def _replay_queue_op(root: str, db: Any, op: Any) -> None:
@@ -950,7 +1070,7 @@ class _PathsMixin:
             )
             self._mark_dirty(book_id)
             operation = _CoverWrite(book_id, data)
-            self._pending_post_commit.append(("cover", (book_dir, operation)))
+            self._pending_post_commit.append(_QueuedCover(book_dir, operation))
         return True
 
     def remove_cover(self, book_id: int) -> bool:
@@ -976,7 +1096,7 @@ class _PathsMixin:
                 _contained_path(book_dir, "cover.jpg")
                 _contained_path(book_dir, "cover.png")
                 operation = _CoverRemove(book_id)
-                self._pending_post_commit.append(("cover", (book_dir, operation)))
+                self._pending_post_commit.append(_QueuedCover(book_dir, operation))
         return changed
 
     def _book_dir_path(self, book_id: int) -> str | None:
@@ -1155,13 +1275,13 @@ class _PathsMixin:
             old_rel, new_rel, renames, new_stem
         )
         physical_rel = old_rel
-        for kind, queued in reversed(self._pending_post_commit):
+        for queued in reversed(self._pending_post_commit):
             if (
-                kind == "relayout"
-                and queued[0] == book_id
-                and queued[2] == physical_rel
+                isinstance(queued, _QueuedRelayout)
+                and queued.book_id == book_id
+                and queued.new_rel == physical_rel
             ):
-                physical_rel = queued[1]
+                physical_rel = queued.old_rel
         if self.conn.execute(
             "SELECT 1 FROM books WHERE path IN (?, ?) AND id != ?",
             (physical_rel or new_rel, new_rel, book_id),
@@ -1208,37 +1328,39 @@ class _PathsMixin:
         if repair:
             self._pending_file_changes.append(path_repair)
             return True
-        op = (book_id, old_rel, new_rel, renames, new_stem)
+        op = _QueuedRelayout(book_id, old_rel, new_rel, renames, new_stem)
         # Always queued: the fs half lands only after the rows COMMIT.
         # Inside a batch that is the outermost exit's flush; a bare setter
         # flushes right after its own commit (a failed commit then leaves
         # rows and files in agreement: both old).
-        self._pending_post_commit.append(("relayout", op))
+        self._pending_post_commit.append(op)
         return True
 
     def _has_deferred_format_work(self, book_id: int, fmt: str | None) -> bool:
         return any(
-            kind == "book_fs_op"
-            and op[0] == book_id
+            isinstance(op, _QueuedBookFS)
+            and op.book_id == book_id
             and (
                 fmt is None
-                or op[1] is None
-                or op[1] == fmt
-                or getattr(op[2], "related_format", None) == fmt
+                or op.fmt is None
+                or op.fmt == fmt
+                or op.operation.related_format == fmt
             )
-            for kind, op in self._pending_post_commit
+            for op in self._pending_post_commit
         )
 
     def _has_deferred_layout_work(self, book_id: int, fmt: str | None = None) -> bool:
-        for kind, op in self._pending_post_commit:
-            if kind == "relayout" and op[0] == book_id:
-                _, old, new, renames, _ = op
-                if (
+        for op in self._pending_post_commit:
+            if (
+                isinstance(op, _QueuedRelayout)
+                and op.book_id == book_id
+                and (
                     fmt is None
-                    or old != new
-                    or any(f.upper() == fmt for f, _ in renames)
-                ):
-                    return True
+                    or op.old_rel != op.new_rel
+                    or any(f.upper() == fmt for f, _ in op.renames)
+                )
+            ):
+                return True
         return self._has_deferred_format_work(book_id, fmt)
 
     def _retarget_repaired_covers(self) -> None:
@@ -1255,52 +1377,23 @@ class _PathsMixin:
         }
         if not moves:
             return
-        for index, (kind, op) in enumerate(self._pending_post_commit):
-            if kind == "cover":
-                book_dir, apply = op
-                new = moves.get(os.path.normcase(os.path.normpath(book_dir)))
+        for index, op in enumerate(self._pending_post_commit):
+            if isinstance(op, _QueuedCover):
+                new = moves.get(os.path.normcase(os.path.normpath(op.book_dir)))
                 if new is not None:
-                    self._pending_post_commit[index] = (kind, (new, apply))
+                    self._pending_post_commit[index] = replace(op, book_dir=new)
 
     def pending_file_operations(self) -> tuple[FileOperation, ...]:
-        """The unflushed post-commit tail, as preview-shaped records
-        (issue #254).
+        """The unflushed post-commit tail, in causal order.
 
-        After a flush failure the queue keeps the committed batch's
-        remaining file work; this is the public inspection half of
-        recovering from it (the refusal message on a later
-        :meth:`dry_run` names the same tail). Entries that carry no
-        book id in the queue (cover writes, raw ``fs_op`` closures)
-        report ``book_id=0``; ``book_fs_op`` entries that carry a
-        preview record pass it through verbatim.
+        The queue keeps the remaining file work after a flush failure.
+        A deferred callback with no book association reports book ID 0.
         """
-        out: list[FileOperation] = []
-        for kind, op in self._pending_post_commit:
-            if kind == "removal":
-                book_id, path, _mode = op
-                out.append(FileOperation("removal", book_id, destination=path))
-            elif kind == "relayout":
-                book_id, old_rel, new_rel, _renames, _stem = op
-                out.append(FileOperation("relayout", book_id, old_rel, new_rel))
-            elif kind == "cover":
-                book_dir, queued = op
-                # The queued wrapper carries the real preview (write vs
-                # delete and the book id); the destination is re-anchored
-                # to this tail entry's directory and spelled the same way
-                # the dry-run plan spells it: the cover file, not the
-                # bare directory (#358).
-                target = os.path.join(book_dir, "cover.jpg")
-                out.append(replace(queued.preview_file_operation, destination=target))
-            elif kind == "book_fs_op":
-                book_id, fmt, callable_ = op
-                preview = getattr(callable_, "preview_file_operation", None)
-                if preview is not None:
-                    out.append(preview)
-                else:
-                    out.append(FileOperation("book_fs_op", book_id, format=fmt))
-            else:  # "fs_op": a raw deferred closure
-                out.append(FileOperation("fs_op", 0))
-        return tuple(out)
+        return tuple(
+            record
+            for entry in self._pending_post_commit
+            for record in _to_file_operations(entry)
+        )
 
     def flush_pending_file_operations(self) -> int:
         """Retry a failed post-commit tail outside a write (issue #254).
@@ -1338,7 +1431,6 @@ class _PathsMixin:
         completed = 0
         try:
             for entry in list(pending):
-                kind, op = entry
                 # Journals bind to the entry's identity (#383): after a
                 # partial failure trims the list, a retry reads each
                 # entry's OWN record -- the old index lookup noted the
@@ -1346,20 +1438,18 @@ class _PathsMixin:
                 # at intent.
                 journal = journals.get(id(entry))
                 if journal is not None:
-                    _maybe_crash(f"queue_{kind}_{completed}")
-                if kind == "removal":
-                    self._remove_book_dir(*op)
-                elif kind == "relayout":
-                    self._apply_relayout(op)
-                elif kind == "cover":
-                    book_dir, apply = op
+                    _maybe_crash(f"queue_{entry.kind}_{completed}")
+                if isinstance(entry, _QueuedRemoval):
+                    self._remove_book_dir(entry.book_id, entry.book_dir, entry.mode)
+                elif isinstance(entry, _QueuedRelayout):
+                    self._apply_relayout(entry)
+                elif isinstance(entry, _QueuedCover):
                     root = os.path.dirname(self.db_path)
-                    apply(_book_directory(root, os.path.relpath(book_dir, root)))
-                elif kind == "book_fs_op":
-                    _book_id, _fmt, apply = op
-                    apply()
-                else:  # "fs_op": the deferred closure itself
-                    op()
+                    entry.operation(
+                        _book_directory(root, os.path.relpath(entry.book_dir, root))
+                    )
+                else:
+                    entry.operation()
                 if journal is not None:
                     journal.note_installed(0)
                 completed += 1
@@ -1389,12 +1479,11 @@ class _PathsMixin:
             _format_file_path(old_dir or new_dir, new_stem, fmt)
         return old_dir, new_dir
 
-    def _apply_relayout(self, op: tuple) -> None:
+    def _apply_relayout(self, op: _QueuedRelayout) -> None:
         """Move a book's files in queue order and undo a partial relayout."""
-        _book_id, old_rel, new_rel, renames, new_stem = op
         root = os.path.dirname(self.db_path)
-        self._relayout_directories(old_rel, new_rel, renames, new_stem)
-        _apply_relayout_core(root, old_rel, new_rel, renames, new_stem)
+        self._relayout_directories(op.old_rel, op.new_rel, op.renames, op.new_stem)
+        _apply_relayout_core(root, op.old_rel, op.new_rel, op.renames, op.new_stem)
 
     def _remove_book_dir(self, book_id: int, book_dir: str, mode: str) -> None:
         _remove_book_dir_path(os.path.dirname(self.db_path), book_id, book_dir, mode)

@@ -557,12 +557,16 @@ def _note_resource_path(library: str, algorithm: str, digest: str) -> str:
     )
 
 
-def _book_directory(library: str, book_path: str) -> str:
-    """Resolve a catalogued book directory under its original library."""
+def _book_path_parts(book_path: str) -> tuple[str, ...]:
     parts = safe_data_relpath(book_path)
     if parts is None or any(ntpath.splitdrive(p)[0] or "\x00" in p for p in parts):
         raise ValueError(f"Invalid library book directory: {book_path!r}")
-    return _contained_path(library, *parts)
+    return tuple(parts)
+
+
+def _book_directory(library: str, book_path: str) -> str:
+    """Resolve a catalogued book directory under its original library."""
+    return _contained_path(library, *_book_path_parts(book_path))
 
 
 def _book_file(library: str, book_path: str, filename: str) -> str:

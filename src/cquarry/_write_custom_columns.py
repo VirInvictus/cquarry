@@ -429,8 +429,9 @@ class _CustomColumnsMixin:
             # UNIQUE value rows) but the API takes stars, exactly like
             # set_rating, so one library never carries two conventions.
             # 0 stars means unrated: Calibre purges 0-rating rows.
-            if isinstance(value, bool):
-                raise TypeError(f"#{meta['label']} does not accept bool values")
+            _reject_boolean_numbers(
+                value=value, message=f"#{meta['label']} does not accept bool values"
+            )
             stars = float(value)
             if not 0 <= stars <= 5:
                 raise ValueError(f"Rating must be within 0-5 stars, got {stars:g}")
@@ -579,12 +580,14 @@ class _CustomColumnsMixin:
             else:
                 stored = 1 if value else 0
         elif datatype == "int":
-            if isinstance(value, bool):
-                raise TypeError(f"#{meta['label']} does not accept bool values")
+            _reject_boolean_numbers(
+                value=value, message=f"#{meta['label']} does not accept bool values"
+            )
             stored = int(value)
         elif datatype == "float":
-            if isinstance(value, bool):
-                raise TypeError(f"#{meta['label']} does not accept bool values")
+            _reject_boolean_numbers(
+                value=value, message=f"#{meta['label']} does not accept bool values"
+            )
             stored = float(value)
             # Non-finite floats cannot round-trip: SQLite stores them
             # but the OPF sidecar's JSON gains invalid Infinity (issue

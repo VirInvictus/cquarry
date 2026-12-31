@@ -27,6 +27,9 @@ from cquarry._write_paths import (
     _PathRepair,
     _place_bytes,
     _place_stream,
+    _QueuedBookFS,
+    _QueuedRelayout,
+    _QueuedRemoval,
     _reject_extension_name,
     _reject_unsafe_format_parts,
     _remove_empty_directory,
@@ -733,7 +736,7 @@ class _BooksMixin:
                 )
 
         operation = _FormatRemove(book_id, fmt, library, relpath, name, trash)
-        self._pending_post_commit.append(("book_fs_op", (book_id, fmt, operation)))
+        self._pending_post_commit.append(_QueuedBookFS(book_id, fmt, operation))
 
     def set_format(self, book_id: int, fmt: str, name: str, size: int) -> bool:
         """Sanctioned replace of one format row, remove+add in one
@@ -1126,14 +1129,14 @@ class _BooksMixin:
                         book_id, nfmt, old_path, orig["name"], old_name
                     )
                     self._pending_post_commit.append(
-                        ("book_fs_op", (book_id, fmt, operation))
+                        _QueuedBookFS(book_id, fmt, operation)
                     )
             dest = _format_file_path(book_dir, src["name"], nfmt)
 
             operation = _OriginalSave(
                 book_id, fmt, nfmt, src_path, dest, size, prev_name, src["name"]
             )
-            self._pending_post_commit.append(("book_fs_op", (book_id, fmt, operation)))
+            self._pending_post_commit.append(_QueuedBookFS(book_id, fmt, operation))
         return True
 
     def restore_original_format(self, book_id: int, original_fmt: str) -> bool:
@@ -1191,7 +1194,7 @@ class _BooksMixin:
             # reserves both formats until the batch has flushed.
             self.remove_format(book_id, nfmt)
             operation = _OriginalRestore(book_id, fmt, nfmt, orig_path, dest, size)
-            self._pending_post_commit.append(("book_fs_op", (book_id, fmt, operation)))
+            self._pending_post_commit.append(_QueuedBookFS(book_id, fmt, operation))
         return True
 
     def add_book(
@@ -1726,21 +1729,20 @@ class _BooksMixin:
         # 1. new_book_tags preference (upstream cache.py:_add_newbook_tag).
         tags = []
         if include_tags:
+            from cquarry._write_prefs import _read_preference_value
+
             try:
-                pref_row = self.conn.execute(
-                    "SELECT val FROM preferences WHERE key = 'new_book_tags'"
-                ).fetchone()
+                _, raw_tags = _read_preference_value(
+                    self.conn, "new_book_tags", mode="plain"
+                )
             except sqlite3.OperationalError:
-                pref_row = None
-            if pref_row and pref_row["val"]:
-                try:
-                    raw_tags = json.loads(pref_row["val"])
-                except ValueError, TypeError:
-                    raw_tags = None
-                if isinstance(raw_tags, list):
-                    for tag in raw_tags:
-                        if isinstance(tag, str) and tag.strip():
-                            tags.append(tag.strip())
+                raw_tags = None
+            if isinstance(raw_tags, list):
+                tags = [
+                    tag.strip()
+                    for tag in raw_tags
+                    if isinstance(tag, str) and tag.strip()
+                ]
 
         # 2. Custom-column display.default_value (upstream
         #    cache.py:_add_default_custom_column_values).
@@ -1870,9 +1872,9 @@ class _BooksMixin:
         for change in self._pending_file_changes:
             if isinstance(change, _PathRepair) and change.book_id == book_id:
                 return _book_directory(root, change.old_rel)
-        for kind, op in self._pending_post_commit:
-            if kind == "relayout" and op[0] == book_id:
-                return _book_directory(root, op[1])
+        for op in self._pending_post_commit:
+            if isinstance(op, _QueuedRelayout) and op.book_id == book_id:
+                return _book_directory(root, op.old_rel)
         return _book_directory(root, path)
 
     def _live_format_name(self, book_id: int, fmt: str, name: str) -> str:
@@ -1885,9 +1887,9 @@ class _BooksMixin:
                 for renamed_fmt, old_name in change.renames:
                     if renamed_fmt.upper() == upper:
                         name = old_name
-        for kind, op in self._pending_post_commit:
-            if kind == "relayout" and op[0] == book_id:
-                for renamed_fmt, old_name in op[3]:
+        for op in self._pending_post_commit:
+            if isinstance(op, _QueuedRelayout) and op.book_id == book_id:
+                for renamed_fmt, old_name in op.renames:
                     if renamed_fmt.upper() == upper:
                         name = old_name
         return name
@@ -2258,5 +2260,5 @@ class _BooksMixin:
                 self._prune_orphans(table)
             if book_dir is not None:
                 self._pending_post_commit.append(
-                    ("removal", (book_id, book_dir, delete_files))
+                    _QueuedRemoval(book_id, book_dir, delete_files)
                 )

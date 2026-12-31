@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from cquarry._db_hydration import _is_schema_error
-from cquarry._write_paths import _PathRepair, _place_bytes
+from cquarry._write_paths import _PathRepair, _place_bytes, _QueuedRelayout
 from cquarry._write_recovery import RecoveryPendingError
 from cquarry.annotations import _clean_annotation
 from cquarry.db import CalibreDB
@@ -123,9 +123,9 @@ class _OpfWritesMixin:
         relpath = os.path.relpath(directory, library)
         physical = next(
             (
-                op[1]
-                for kind, op in self._pending_post_commit
-                if kind == "relayout" and op[0] == book_id
+                op.old_rel
+                for op in self._pending_post_commit
+                if isinstance(op, _QueuedRelayout) and op.book_id == book_id
             ),
             relpath,
         )

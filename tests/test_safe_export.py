@@ -259,6 +259,14 @@ class TestSafeNoteHtml(unittest.TestCase):
             parser.handle_endtag("p")
         self.assertEqual("".join(parser.out), "<p>Following note</p>")
 
+    def test_self_closing_tag_inside_dropped_content_has_no_second_finding(self):
+        self._note_doc("<template><embed/></template><p>Following note</p>")
+        export = self._render()
+        self.assertEqual(export.html.count("<p>Following note</p>"), 1)
+        self.assertEqual(
+            sum(item.kind == "active_content_dropped" for item in export.coverage), 1
+        )
+
     def test_padded_remote_source_and_data_total_budget_are_classified(self):
         self._note_doc(
             '<p><img src=" https://example.invalid/cover.png ">'

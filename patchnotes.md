@@ -1,3 +1,18 @@
+## v3.14.11 (2026-12-30): Simplify deferred writes and reduce repeated catalogue work
+
+- **Write queue (#366).** Use typed deferred filesystem operations and one
+  projection for dry-run plans and pending operation inspection. Preserve
+  operation order, recovery records, and retry semantics.
+- **Catalogue work (#446).** Count folded category spellings once per category,
+  resolve cover paths from a scan-local directory memo, and use the existing
+  book join for series indices. Skip temporary relayout journals during
+  database restoration before publishing the rebuilt catalogue.
+- **Cleanup (#445, #448).** Preserve the serialized recovery witness field,
+  remove stale branches, share preference reads and file hashing, preserve the
+  snapshot leash in borrowed views, and suppress duplicate note coverage.
+
+Suite: 2154 tests + 758 subtests.
+
 ## v3.14.10 (2026-12-30): Normalize read-side book IDs and strengthen regression coverage
 
 - **Read APIs (#459, #468).** Resolve numeric strings through one book ID

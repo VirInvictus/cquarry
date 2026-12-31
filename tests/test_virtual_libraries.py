@@ -36,6 +36,16 @@ class TestVirtualLibraries(unittest.TestCase):
             writer.saved_search_add("From focus", 'vl:"Focus"')
             writer.saved_search_add("Literal", 'title:"vl:Báse Library"')
 
+    def test_read_view_inherits_instance_leash(self):
+        from cquarry.virtual_libraries import _read_view
+
+        with CalibreDB(self.path) as db:
+            db.SNAPSHOT_LEASH = 0.125
+            with _read_view(db) as view:
+                self.assertEqual(view.SNAPSHOT_LEASH, 0.125)
+                self.assertIs(view.conn, db.conn)
+            self.assertFalse(db.conn.in_transaction)
+
     def test_rollup_unpipes_primary_author(self):
         with WritableCalibreDB(self.path) as writer, writer.conn:
             writer.conn.executemany(

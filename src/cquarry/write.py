@@ -36,7 +36,7 @@ Example::
 import contextlib
 import os
 import sqlite3
-from typing import Any, Self
+from typing import Self
 
 from cquarry._write_annotations import _AnnotationWritesMixin
 from cquarry._write_books import FormatInstallReceipt, _BooksMixin, _FormatSwap
@@ -48,6 +48,7 @@ from cquarry._write_opf import _OpfWrite, _OpfWritesMixin
 from cquarry._write_paths import (
     _PathRepair,
     _PathsMixin,
+    _QueuedOperation,
 )
 from cquarry._write_prefs import _PrefsMixin
 from cquarry._write_preview import (
@@ -158,7 +159,7 @@ class WritableCalibreDB(
         # rollback drops everything queued); the old three type-grouped
         # queues flushed in a fixed removals->relayouts->fs_ops order that
         # broke causal chains mixing renames with covers/removals.
-        self._pending_post_commit: list[tuple[str, Any]] = []
+        self._pending_post_commit: list[_QueuedOperation] = []
         self._pending_file_changes: list[_FormatSwap | _PathRepair | _OpfWrite] = []
         self._last_format_install_receipts: tuple[FormatInstallReceipt, ...] = ()
         # full-text-search.db attach state: None = not tried yet, True =

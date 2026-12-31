@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
-import json
 import os
 import re
 import shutil
@@ -15,6 +14,7 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any, Self
 
+from cquarry._internal import file_sha256_or_none
 from cquarry.helpers import _book_directory, _contained_path, title_sort
 
 
@@ -128,10 +128,10 @@ def _normalize_ws(value: str) -> str:
     return _BREAKING_WHITESPACE_PAT.sub(" ", x).strip(" ")
 
 
-def _reject_boolean_numbers(**values: Any) -> None:
+def _reject_boolean_numbers(*, message: str | None = None, **values: Any) -> None:
     for name, value in values.items():
         if isinstance(value, bool):
-            raise TypeError(f"{name} must be numeric, got bool")
+            raise TypeError(message or f"{name} must be numeric, got bool")
 
 
 class _TxMixin:
@@ -391,9 +391,6 @@ class _TxMixin:
             RecoveryOp,
             abort_journals,
         )
-        from cquarry._write_recovery import (
-            _sha256 as _sha256_file,
-        )
 
         journals: dict[int, Any] = {}
         if not hasattr(self, "_recovery_journals"):
@@ -404,7 +401,7 @@ class _TxMixin:
             op = None
             if isinstance(change, _FormatSwap) and not change.create:
                 target_rel = os.path.relpath(os.fspath(change.target), os.fspath(root))
-                old_digest = _sha256_file(os.fspath(change.target))
+                old_digest = file_sha256_or_none(os.fspath(change.target))
                 if old_digest is None:
                     continue  # install's own guards will refuse first
                 try:
@@ -457,7 +454,7 @@ class _TxMixin:
                     kind="opf_write",
                     book_id=change.book_id,
                     target_rel=os.path.relpath(os.fspath(target), os.fspath(root)),
-                    old_sha256=_sha256_file(os.fspath(target)),
+                    old_sha256=file_sha256_or_none(os.fspath(target)),
                     new_sha256=hashlib.sha256(change.data).hexdigest(),
                 )
             elif (
@@ -528,7 +525,7 @@ class _TxMixin:
         batch exit completes the records. Cover writes stage their new
         bytes into the journal so a replay never needs the caller's
         originals."""
-        from cquarry._write_paths import queue_recovery_op
+        from cquarry._write_paths import _CoverWrite, _QueuedCover, queue_recovery_op
         from cquarry._write_recovery import (
             RecoveryJournal,
             abort_journals,
@@ -564,19 +561,18 @@ class _TxMixin:
             # retry tail keeps its own record through every retry.
             upto = getattr(self, "_queue_journaled_upto", 0)
             for index in range(upto, len(pending)):
-                # The binding key is the QUEUED TUPLE's identity (what
-                # the flush iterates), not the unpacked inner op.
                 queued = pending[index]
-                kind, inner = queued
-                op = queue_recovery_op(kind, inner, root)
+                op = queue_recovery_op(queued, root)
                 if op is None:
                     journals[id(queued)] = None
                     continue
                 journal = RecoveryJournal.create(self.db_path, library_uuid, [op])
                 self._recovery_journals.append(journal)
                 journals[id(queued)] = journal
-                if op.kind == "cover_write":
-                    journal.stage_payload(0, inner[1].data)
+                if isinstance(queued, _QueuedCover) and isinstance(
+                    queued.operation, _CoverWrite
+                ):
+                    journal.stage_payload(0, queued.operation.data)
             self._queue_journaled_upto = len(pending)
         except BaseException:
             # Same rule as the file-change intents: no half-recorded
@@ -828,32 +824,23 @@ class _TxMixin:
         """Read ``title_series_sorting`` and ``per_language_title_sort_articles``
         from the library's ``preferences`` table, degrading to ``(None, None)``
         when the table or keys are absent."""
-        order: str | None = None
-        articles: dict[str, Sequence[str]] | None = None
+        from cquarry._write_prefs import _read_preference_value
+
         if not self._table_exists("preferences"):
-            return order, articles
+            return None, None
         try:
-            rows = self.conn.execute(
-                "SELECT key, val FROM preferences "
-                "WHERE key IN ('title_series_sorting', 'per_language_title_sort_articles')"
-            ).fetchall()
+            _, order = _read_preference_value(
+                self.conn, "title_series_sorting", mode="plain"
+            )
+            _, articles = _read_preference_value(
+                self.conn, "per_language_title_sort_articles", mode="plain"
+            )
         except sqlite3.OperationalError:
-            return order, articles
-        for row in rows:
-            raw = row["val"]
-            if not raw:
-                continue
-            try:
-                val = json.loads(raw)
-            except ValueError, TypeError:
-                continue
-            if row["key"] == "title_series_sorting" and isinstance(val, str):
-                order = val
-            elif row["key"] == "per_language_title_sort_articles" and isinstance(
-                val, dict
-            ):
-                articles = val
-        return order, articles
+            return None, None
+        return (
+            order if isinstance(order, str) else None,
+            articles if isinstance(articles, dict) else None,
+        )
 
     def _book_primary_language(self, book_id: int) -> str | None:
         """Return a book's primary language code (``item_order`` first), or None."""
