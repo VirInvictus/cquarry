@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 3.14.11
+**Version:** 3.15.0
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -978,6 +978,27 @@ digest-verified NEW files into an empty caller-named target and never
 touches the library; a live representation switch is a separate gated
 decision. The layout is deliberately minimal; an OCFL
 1.1 adapter is an explicit future evaluation, not a silent format.
+
+### 3.24 EPUB CFI tools and KOReader matching (cquarry ≥ 3.15)
+
+`cquarry.annotations` validates complete decoded [EPUB CFI 1.1 fragments](https://idpf.org/epub/linking/cfi/epub-cfi.html)
+with `parse_cfi()` and retains each path and assertion verbatim. Its checks
+cover step syntax, indirections, escaped assertions, side bias, offsets, and
+range order. Parsing works on fragment text alone. Resolving referenced
+positions and checking assertions against the EPUB require a reading system.
+`build_cfi_range()` creates a range from two ordered point fragments by
+factoring complete common steps with their assertions. A range may have an
+empty start subpath and must omit side bias. `collapse_cfi()` returns either
+full endpoint.
+
+`cquarry.helpers.koreader_partial_md5()` produces the lookup key used by
+KOReader's [`util.partialMD5`](https://github.com/koreader/koreader/blob/efe768eaee61c6028456fdb847ee21bf310528a9/frontend/util.lua#L1094-L1112).
+It reads up to 1,024 bytes at offset zero and each of the offsets
+`1024 × 4ⁱ`, for `i = 0…10`, stopping at EOF, and returns lowercase
+hexadecimal. `CalibreDB.format_partial_md5()` uses the same routine after
+the normal format lookup checks catalogued paths and file presence. The
+fingerprint provides candidate matching evidence for KOReader records.
+Continue using full-file SHA-256 for exact representation identity and fixity.
 
 ## 4. Field location table
 

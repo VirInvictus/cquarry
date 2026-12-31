@@ -8,6 +8,7 @@ import unittest
 from contextlib import closing
 from dataclasses import replace
 
+from cquarry.annotations import build_cfi_range, collapse_cfi
 from cquarry.db import CalibreDB
 from cquarry.locators import (
     BoundedQuote,
@@ -506,6 +507,19 @@ class TestFromSnapshot(unittest.TestCase):
             self.snapshot = snapshot_reading_state(
                 db, self.book, "EPUB", include_payload=True
             )
+
+    def test_callers_can_build_a_range_from_separate_snapshot_points(self):
+        with CalibreDB(self.path) as db:
+            locators = locators_from_snapshot(db, self.snapshot)
+        start, end = (
+            locator.anchor.cfi
+            for locator in locators
+            if isinstance(locator.anchor, EpubCfi)
+        )
+        range_cfi = build_cfi_range(start, end)
+        self.assertEqual(range_cfi, "epubcfi(/6/4!/4/2,:0,:9)")
+        self.assertEqual(collapse_cfi(range_cfi), start)
+        self.assertEqual(collapse_cfi(range_cfi, to_end=True), end)
 
     def test_empty_snapshot_still_validates_quote_limit(self):
         empty = replace(self.snapshot, anchors=(), annotations_payload=())

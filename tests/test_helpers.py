@@ -5,6 +5,7 @@ import sqlite3
 import struct
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from cquarry.helpers import (
@@ -20,6 +21,7 @@ from cquarry.helpers import (
     identifier_link,
     isbn_check_digit_is_valid,
     isbn_normalize,
+    koreader_partial_md5,
     normalize_rating,
     safe_data_relpath,
     strip_html,
@@ -29,6 +31,38 @@ from cquarry.helpers import (
     to_isbn13,
     unpipe_author,
 )
+
+
+class TestKOReaderFingerprint(unittest.TestCase):
+    def test_luajit_reference_vectors(self):
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "book.epub"
+        # Reference samples generated with LuaJIT bit.lshift and md5sum.
+        for data, expected in (
+            (b"", "d41d8cd98f00b204e9800998ecf8427e"),
+            (b"short EPUB", "07ca6b332663ecdbf4da880cc355032d"),
+            (b"a" * 1024, "c9a34cfc85d982698c6ac89f76071abd"),
+            (bytes(range(251)) * 83, "04a4d10f5e5583d7173cce0782769cb1"),
+        ):
+            with self.subTest(size=len(data)):
+                path.write_bytes(data)
+                self.assertEqual(koreader_partial_md5(path), expected)
+
+    def test_sparse_sample_past_four_mebibytes(self):
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "book.pdf"
+        with path.open("wb") as file:
+            file.write(b"head")
+            file.seek(4096)
+            file.write(b"middle")
+            file.seek(4194304)
+            file.write(b"tail marker")
+        self.assertEqual(
+            koreader_partial_md5(os.fspath(path)), "48af1dd1519b3462c2efe39e9abc7d41"
+        )
+
+    def test_missing_path_reports_an_io_error(self):
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "missing.epub"
+        with self.assertRaises(FileNotFoundError):
+            koreader_partial_md5(path)
 
 
 class TestTagRollup(unittest.TestCase):
