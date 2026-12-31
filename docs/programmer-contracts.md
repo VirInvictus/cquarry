@@ -539,6 +539,10 @@ for release history.
 - **Curation evidence (2.24.0, issue #299).** `_Library` indexes the cached rows once per
   call. Add new evidence to that index instead of querying per book. Keep the match levels
   conservative: a shared identifier alone, or a title alone, stays `"ambiguous"`.
+- **Similar names (3.17.0, issue #465).** `quick_ratio()` ignores letter order, so "silent" and
+  "listen" score 1.0. Use it only to rule a pair out. The three limits above `NamedEntity` trade
+  missed pairs for speed: if you change one, compare the result with scoring every pair on a
+  large library first.
 - **Full-text evidence (2.25.0, issue #305).** Calibre hashes format files for its index with
   SHA-1, while `format_hash()` is SHA-256. The scan reads the index rows, hashes files
   without holding a transaction on the sidecar, then reads each text and rejects it if the

@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 3.16.0
+**Version:** 3.17.0
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -726,6 +726,17 @@ the same work. Every record cites book IDs. The number of queries does not grow 
 batch, a selection above the limit is refused, and shortened lists carry their full
 totals. The match levels state what was compared. They are not decisions, and the module
 never proposes a value.
+
+`find_similar_entities()` (≥ 3.17, issue #465) lists pairs of stored author, publisher,
+series, or tag names that may be two spellings of one thing. It reads the entity rows and
+writes nothing. Pairs cite entity IDs and book counts, carry a reason and a score, and are
+review candidates in the sense of §3.21: similarity is never merging authority. Scoring
+uses `SequenceMatcher.ratio()` over word-sorted and unspaced forms; `quick_ratio()` only
+rules pairs out, because it ignores letter order. Names whose numbers or symbols differ
+match only as `"contained"`. A tag is never paired with its own parent, and tags with the
+same parent compare by their last part. Each name is compared with a limited number of others found through shared
+rare fragments, so the cost grows with the number of names and a rare match can be missed.
+The order is deterministic, and a shortened list carries its full total.
 
 ### 3.12 Full-text evidence (`fulltext.py`, cquarry ≥ 2.25)
 

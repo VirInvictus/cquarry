@@ -4,7 +4,7 @@ The full per-method reference, including the complete
 [search grammar](#search-grammar). The [README](README.md) has the quick-starts
 and a short note on quoting and regex.
 
-**Version:** 3.16.0
+**Version:** 3.17.0
 
 All book ID arguments on `CalibreDB` reject booleans, including IDs inside collections. `get_book()`, `book_to_opf()`, `get_book_dossier()`, and `composite_value()` accept numeric strings consistently on cold and warm handles.
 
@@ -565,6 +565,7 @@ and nothing here chooses a tag, an edition, or a value.
 |--------|---------|-------------|
 | `curation_dossiers(db, *, book_ids=None, query=None, max_books=200, max_tags=12, max_examples=5, max_neighbours=2, max_candidates=10)` | `tuple[CurationDossier, ...]` | One dossier per selected book, ordered by ID. Pass exactly one of `book_ids` and `query`. An unknown ID or a selection above `max_books` raises `ValueError`. |
 | `author_precedents(db, authors, *, exclude_ids=(), max_tags=12, max_examples=5)` | `tuple[AuthorPrecedent, ...]` | How each named author's books are tagged, one record per stored author. `precedent_tags()` remains the plain list of names. |
+| `find_similar_entities(db, kind, *, threshold=0.84, max_candidates=200)` | `SimilarEntities` | Pairs of stored names that may be two spellings of one thing (since 3.17.0). `kind` is `authors`, `publishers`, `series`, or `tags`. `threshold`, from 0.5 to 1, applies to `"spelling"` pairs. Pairs are for review and are never a reason to merge by themselves. An unknown kind or an invalid number raises `ValueError`. |
 
 | Type | Attributes |
 | --- | --- |
@@ -574,6 +575,9 @@ and nothing here chooses a tag, an edition, or a value.
 | `TagCount` | `tag`, `count` |
 | `SeriesPlacement` | `series`, `index`, `book_count`, `before`, `after`, `conflict_count`, `conflicts` |
 | `EditionCandidate` | `match` (`"exact"`, `"work"`, or `"ambiguous"`), `evidence`, `book` |
+| `SimilarEntities` | `kind`, `threshold`, `entity_count`, `pair_count` (the full total), `pairs`; `to_dict()` |
+| `SimilarEntityPair` | `reason`, `score`, `first`, `second` |
+| `NamedEntity` | `entity_id`, `name`, `book_count` |
 
 A `"folded"` author differs by accents and may be a different person. Two
 people who share one stored name cannot be told apart, so check the examples.
@@ -583,6 +587,19 @@ An `"exact"` candidate shares an edition identifier and a title or author. A
 identifiers are valid ISBNs in either length, ASINs, DOI, Goodreads, Google,
 and OCLC. A shared classification number is never evidence. The count fields
 are full totals when a list is shortened.
+
+Similar pairs are ordered by reason, then by score:
+
+| Reason | Meaning |
+| --- | --- |
+| `"same-words"` | Only word order, case, accents, or punctuation differ |
+| `"same-letters"` | Only spacing differs as well, as in `Sci-Fi` and `SciFi` |
+| `"spelling"` | The score reached `threshold` |
+| `"contained"` | None of the above, but one name has every word of the other, as in `Tor` and `Tor Books`. A one-word name must come first in the longer one. Not reported for tags |
+
+Names whose numbers or symbols differ, such as `Part 3` and `Part 4` or `C` and
+`C++`, can only be `"contained"`. Two tags with the same parent compare by
+their last part, and a tag is never paired with its own parent. The search can miss an unusual pair.
 
 ### Full-text evidence (from `cquarry.fulltext`)
 
