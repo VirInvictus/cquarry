@@ -236,6 +236,16 @@ class TestStore(unittest.TestCase):
             other.import_events(blob, library_uuid=LIB)
         self.assertEqual(len(other.read(library_uuid=LIB).receipts), 2)
 
+    def test_export_import_preserves_unicode_line_separators(self):
+        for separator in ("\u2028", "\u2029", "\u0085"):
+            receipt = _receipt(facts={"title": f"one{separator}two"})
+            self.store.append(receipt, library_uuid=LIB)
+
+        blob = self.store.export_events(library_uuid=LIB)
+        other = PreservationStore(os.path.join(self.root, "other.jsonl"))
+        other.import_events(blob, library_uuid=LIB)
+        self.assertEqual(other.export_events(library_uuid=LIB), blob)
+
     def test_records_and_source_bytes_untouched_on_read(self):
         receipt = _receipt()
         digest = self.store.append(receipt, library_uuid=LIB)
