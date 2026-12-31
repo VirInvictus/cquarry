@@ -145,6 +145,8 @@ Standing rules for any lane, unchanged by the reopen:
 
 | Similar entity names | Read-only pairs of similar author, publisher, series, and tag names for curation review (#465) | 2026-12-31 | v3.17.0 |
 
+| Receipt interchange | Preserve Unicode line separators within JSONL strings (#502, #503) | 2026-12-31 | v3.17.1 |
+
 ## The parity program (defined 2026-09-29)
 
 The ecosystem's working answer to "fully 1:1 parity with the Calibre application": every

@@ -1,3 +1,12 @@
+## v3.17.1 (2026-12-31): Preserve Unicode separators in receipt interchange
+
+- **Preservation (#502, #503).** JSONL receipt imports split only at LF, so raw
+  U+2028, U+2029, and U+0085 characters in JSON strings survive export/import
+  round trips without changing receipt bytes or digests. CRLF and a missing final
+  newline remain supported. Thanks to @kehangzhang for the fix and regression test.
+
+Suite: 2200 tests + 848 subtests.
+
 ## v3.17.0 (2026-12-31): Find similar entity names for curation review
 
 - **Similar names (#465).** `cquarry.curation.find_similar_entities()` lists
