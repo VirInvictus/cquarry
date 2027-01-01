@@ -591,7 +591,9 @@ class TestCheckLibraryDisk(unittest.TestCase):
     def test_shared_listing_matches_live_walk_without_relisting(self):
         from unittest.mock import patch
 
-        listing = {path: tuple(os.listdir(path)) for path, _, _ in os.walk(self.temp_dir)}
+        listing = {
+            path: tuple(os.listdir(path)) for path, _, _ in os.walk(self.temp_dir)
+        }
         for parity in (False, True):
             with self.subTest(parity=parity):
                 expected = check_library_disk(self.db, parity=parity)
