@@ -147,6 +147,8 @@ Standing rules for any lane, unchanged by the reopen:
 
 | Receipt interchange | Preserve Unicode line separators within JSONL strings (#502, #503) | 2026-12-31 | v3.17.1 |
 
+| Shared disk listing | One folder listing shared between a caller's checks and `check_library_disk()`, and matching cold and cached book sizes (#504, #505, #507) | 2026-12-31 | v3.18.0 |
+
 ## The parity program (defined 2026-09-29)
 
 The ecosystem's working answer to "fully 1:1 parity with the Calibre application": every

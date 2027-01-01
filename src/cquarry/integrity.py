@@ -53,6 +53,7 @@ __all__ = [
     "IntegrityCheckResult",
     "IntegrityFinding",
     "IntegrityReport",
+    "LibraryListing",
     "check_library_disk",
     "find_authorless",
     "find_bad_language_codes",
@@ -669,12 +670,51 @@ def _looks_like_ebook_file(filename: str) -> bool:
     return _PLAGIBLE_EXT_RE.fullmatch(ext) is not None
 
 
+class LibraryListing:
+    """Folder listings of one library, each read from disk at most once.
+
+    Pass one listing to :func:`check_library_disk` and read the same object
+    from your own checks, so they share a single walk (issue #504). A folder
+    is listed on first use. A failed read is remembered too, and every later
+    request raises the same :class:`OSError`. Nothing expires: make a new
+    listing after the library changes.
+    """
+
+    def __init__(self, db: CalibreDB) -> None:
+        self.root = os.path.dirname(os.path.abspath(db.db_path))
+        self._folders: dict[
+            tuple[str, ...], tuple[os.DirEntry[str], ...] | OSError
+        ] = {}
+
+    def entries(self, path: str = "") -> tuple[os.DirEntry[str], ...]:
+        """The entries of one folder, sorted by name.
+
+        ``path`` is relative to the library root with ``/`` separators, like
+        ``books.path``; ``""`` is the root itself. An absolute path or one
+        with ``..`` raises ``ValueError``. A linked folder is followed, as
+        :func:`os.scandir` does, so check for links first when that matters.
+        """
+        parts = _book_path_parts(path) if path else ()
+        found = self._folders.get(parts)
+        if found is None:
+            try:
+                with os.scandir(os.path.join(self.root, *parts)) as scan:
+                    found = tuple(sorted(scan, key=lambda entry: entry.name))
+            except OSError as error:
+                found = error
+            self._folders[parts] = found
+        if isinstance(found, OSError):
+            raise found.with_traceback(None)
+        return found
+
+
 def check_library_disk(
     db: CalibreDB,
     *,
     name_ignores: set[str] | list[str] | tuple[str, ...] = (),
     extension_ignores: set[str] | list[str] | tuple[str, ...] = (),
     parity: bool = False,
+    listing: LibraryListing | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """The extra-side disk checks of upstream's ``check_library`` (1.24).
 
@@ -708,8 +748,23 @@ def check_library_disk(
     ``is_case_sensitive``).
     With ``parity=True``, return all twelve Calibre categories and apply
     case-sensitive glob matching to ignored names.
+
+    ``listing`` reuses a caller's :class:`LibraryListing` instead of reading
+    the folders again. Findings are the same either way, and the path-safety
+    and missing-file checks still ask the disk. A listing of a different
+    library raises ``ValueError``.
     """
     root = os.path.dirname(os.path.abspath(db.db_path))
+    if listing is not None and os.path.realpath(listing.root) != os.path.realpath(root):
+        raise ValueError(
+            f"The listing is for a different library: {listing.root!r}, not {root!r}"
+        )
+
+    def names_in(rel: str, path: str) -> list[str]:
+        if listing is None:
+            return os.listdir(path)
+        return [entry.name for entry in listing.entries(rel)]
+
     rows = db.get_all_books()
     row_by_id = {b["id"]: b for b in rows}
     books_by_path = {b["path"]: b for b in rows if b["path"]}
@@ -791,7 +846,7 @@ def check_library_disk(
     book_dirs: list[tuple[str, str, int, dict[str, Any]]] = []
 
     try:
-        author_dirs = sorted(os.listdir(root))
+        author_dirs = sorted(names_in("", root))
     except OSError as error:
         out["failed_folders"].append(
             {"book_id": 0, "title_dir": "", "path": ".", "error": str(error)}
@@ -836,7 +891,7 @@ def check_library_disk(
             continue
         found_titles = False
         try:
-            for title_dir in sorted(os.listdir(auth_path)):
+            for title_dir in sorted(names_in(auth_dir, auth_path)):
                 if ignored(title_dir):
                     continue
                 rel = auth_dir + "/" + title_dir
@@ -907,7 +962,7 @@ def check_library_disk(
             book_path = _book_directory(root, rel)
             filenames = {
                 f
-                for f in os.listdir(book_path)
+                for f in names_in(rel, book_path)
                 if not ignored(f)
                 and (
                     os.path.splitext(f)[1].lower() not in ext_ignores

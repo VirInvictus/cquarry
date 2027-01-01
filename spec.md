@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 3.17.1
+**Version:** 3.18.0
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -637,7 +637,7 @@ the routed bindery OPF-085 item): `find_invalid_uuids` (empty or unparseable uui
 `find_sentinel_pubdates` (the `0101-01-01`/`0100-01-01` undefined-date sentinels), and
 `find_bad_language_codes` (a linked code that is not three lowercase ASCII letters;
 shape check only, so a valid rare code never false-positives). `check_library_disk(db,
-*, name_ignores=(), extension_ignores=(), parity=False)` (cquarry ≥ 1.24) is the
+*, name_ignores=(), extension_ignores=(), parity=False, listing=None)` (cquarry ≥ 1.24) is the
 family's extra-side disk walk, upstream `check_library`'s categories (extra
 titles/authors, malformed paths and formats, extra formats/files/covers, failed folders)
 in one tree pass; by default the missing side is deliberately not re-answered
@@ -646,7 +646,10 @@ answers it, returning all twelve Calibre categories (adding `invalid_authors`,
 `invalid_titles`, `missing_formats`, `missing_covers`) and applying case-sensitive glob
 matching to ignored names (exact matching is the default). The format-vs-unknown-file
 classifier is structural (a token extension minus the image/OPF/junk set) rather than
-upstream's curated book-extension list.
+upstream's curated book-extension list. An optional `listing=LibraryListing(db)`
+(cquarry ≥ 3.18) lets a caller's own checks and this one read each folder once between
+them. It changes no finding: link, containment, and missing-file checks still ask the disk,
+and a remembered read error lands in `failed_folders` as a fresh one would.
 
 Use `find_failed_text_extraction()` for extraction failures and
 `find_duplicate_groups()` for deterministic duplicate groups.

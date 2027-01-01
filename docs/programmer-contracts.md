@@ -536,6 +536,10 @@ for release history.
   no second definition. `_ScopedRows` narrows the rows, format index, and extraction rows
   for single-book checks, so a scoped disk check opens no other book's files. A new
   predicate that reads the database another way must be added to that view.
+- **Shared folder listing (3.18.0, issue #504).** `LibraryListing` remembers folder entries and
+  read errors, never safety verdicts: `check_library_disk()` still calls `_book_directory()` on
+  every path before it reads the listing. Without a listing it uses `os.listdir()` and keeps
+  nothing, so a default run on a large library holds no entries in memory.
 - **Curation evidence (2.24.0, issue #299).** `_Library` indexes the cached rows once per
   call. Add new evidence to that index instead of querying per book. Keep the match levels
   conservative: a shared identifier alone, or a title alone, stays `"ambiguous"`.

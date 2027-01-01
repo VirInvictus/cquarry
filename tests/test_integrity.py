@@ -17,6 +17,7 @@ from unittest import mock
 from cquarry.db import CalibreDB
 from cquarry.integrity import (
     INTEGRITY_CHECKS,
+    LibraryListing,
     check_library_disk,
     find_authorless,
     find_bad_language_codes,
@@ -737,6 +738,103 @@ class TestCheckLibraryDisk(unittest.TestCase):
         )
         # Empty Author remains a genuine extra author; the sidecars do not.
         self.assertEqual([e["path"] for e in out["extra_authors"]], ["Empty Author"])
+
+    def test_a_shared_listing_gives_the_same_findings(self):
+        # Issue #504: the default reads the folders itself; the findings
+        # must not depend on who listed them.
+        ignores = {"name_ignores": {"README"}, "extension_ignores": {"txt"}}
+        for parity in (False, True):
+            for options in ({}, ignores):
+                with self.subTest(parity=parity, options=options):
+                    self.assertEqual(
+                        check_library_disk(
+                            self.db,
+                            parity=parity,
+                            listing=LibraryListing(self.db),
+                            **options,
+                        ),
+                        check_library_disk(self.db, parity=parity, **options),
+                    )
+
+    def test_a_shared_listing_reads_each_folder_once(self):
+        listing = LibraryListing(self.db)
+        scandir = os.scandir
+        with (
+            mock.patch("cquarry.integrity.os.scandir", side_effect=scandir) as scans,
+            mock.patch("cquarry.integrity.os.listdir") as listdir,
+        ):
+            names = [entry.name for entry in listing.entries("Kept Author/Kept (1)")]
+            check_library_disk(self.db, parity=True, listing=listing)
+            check_library_disk(self.db, listing=listing)
+        self.assertEqual(
+            names, ["Kept - Kept Author.epub", "README", "cover.jpg", "notes.txt"]
+        )
+        listdir.assert_not_called()
+        scanned = [call.args[0] for call in scans.call_args_list]
+        self.assertEqual(len(scanned), len(set(scanned)))
+        self.assertIn(self.temp_dir, scanned)
+
+    def test_a_shared_listing_repeats_a_failed_read(self):
+        broken = os.path.join(self.temp_dir, "Kept Author")
+        real = {"listdir": os.listdir, "scandir": os.scandir}
+
+        def refusing(name):
+            def read(path):
+                if path == broken:
+                    raise PermissionError(13, "Permission denied", path)
+                return real[name](path)
+
+            return read
+
+        with (
+            mock.patch("cquarry.integrity.os.listdir", side_effect=refusing("listdir")),
+            mock.patch(
+                "cquarry.integrity.os.scandir", side_effect=refusing("scandir")
+            ) as scans,
+        ):
+            listing = LibraryListing(self.db)
+            for _ in range(2):
+                with self.assertRaises(PermissionError) as caught:
+                    listing.entries("Kept Author")
+                self.assertEqual(caught.exception.filename, broken)
+            shared = check_library_disk(self.db, listing=listing)
+            self.assertEqual([c.args[0] for c in scans.call_args_list].count(broken), 1)
+            self.assertEqual(shared, check_library_disk(self.db))
+        self.assertEqual(
+            [(e["path"], e["error"]) for e in shared["failed_folders"]],
+            [("Kept Author", f"[Errno 13] Permission denied: {broken!r}")],
+        )
+
+    def test_a_shared_listing_reports_an_unreadable_root(self):
+        with mock.patch(
+            "cquarry.integrity.os.scandir", side_effect=PermissionError("access denied")
+        ):
+            out = check_library_disk(self.db, listing=LibraryListing(self.db))
+        self.assertEqual(out["failed_folders"][0]["error"], "access denied")
+
+    def test_a_shared_listing_does_not_bypass_the_link_check(self):
+        with tempfile.TemporaryDirectory() as outside:
+            os.mkdir(os.path.join(outside, "Away (1)"))
+            os.symlink(outside, os.path.join(self.temp_dir, "Linked Author"))
+            listing = LibraryListing(self.db)
+            listing.entries("Linked Author")
+            out = check_library_disk(self.db, listing=listing)
+        self.assertEqual(
+            [entry["path"] for entry in out["failed_folders"]], ["Linked Author"]
+        )
+
+    def test_listing_refuses_unsafe_paths_and_other_libraries(self):
+        listing = LibraryListing(self.db)
+        for path in ("..", "Kept Author/../..", "/etc", "Kept Author//Kept (1)"):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                listing.entries(path)
+        with tempfile.TemporaryDirectory() as other:
+            shutil.copy(self.db_path, other)
+            with (
+                CalibreDB(os.path.join(other, "metadata.db")) as db,
+                self.assertRaisesRegex(ValueError, "different library"),
+            ):
+                check_library_disk(db, listing=listing)
 
 
 class TestBulkQueryShape(unittest.TestCase):
