@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 3.19.0
+**Version:** 3.19.1
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -586,6 +586,12 @@ The first name renames the original row, so its ID, notes, and link survive,
 and the other names are added to the same books. `split_multi=False` stores
 one literal name. Series, publishers, and single-value columns are never
 split. A blank new name changes nothing and returns 0.
+
+**Author sort keys on rename (≥ 3.19.1, issue #517).** An author renamed in
+place, a case-only rename included, gets a new sort key from the new name, as
+in Calibre. This replaces a key set by hand. A merge keeps the surviving
+author's key. Renaming an author to its current spelling changes nothing here;
+Calibre still rebuilds the key.
 
 **Annotation content (≥ 2.6.0).** The reader supports book-scoped collection
 and Markdown export, plus filtered annotation search and FTS5 snippets.

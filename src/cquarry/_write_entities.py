@@ -709,8 +709,10 @@ class _EntitiesMixin:
         is the row's new spelling. A whole-library rename to an existing
         row moves the links to that row, drops duplicate links, and removes
         the old row. The surviving row keeps its spelling. Every affected
-        book is touched and queued for OPF resync. For authors, ``books.author_sort`` is recomputed
-        from the surviving authors' sort keys and each affected book's
+        book is touched and queued for OPF resync. An author renamed in
+        place gets a new sort key from the new name, as in Calibre (issue
+        #517); a merge keeps the surviving author's key. ``books.author_sort``
+        is recomputed from those keys and each affected book's
         on-disk layout re-lays (the directory carries the author name; the
         fs half lands after the commit, riding the batch machinery). For a
         series MERGE, incoming books get the next free series index
@@ -871,6 +873,13 @@ class _EntitiesMixin:
                     f"UPDATE {table} SET {name_col} = ? WHERE id = ?",
                     (new, row["id"]),
                 )
+                if table == "authors":
+                    # Upstream re-keys a simple rename only; a merge keeps
+                    # the survivor's sort (issue #517).
+                    self.conn.execute(
+                        "UPDATE authors SET sort = ? WHERE id = ?",
+                        (author_to_author_sort(new.replace("|", ",")), row["id"]),
+                    )
             for book_id in affected:
                 if table == "authors":
                     self._recompute_books_author_sort(book_id)

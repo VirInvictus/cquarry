@@ -227,12 +227,12 @@ class TestEntityRename(_WriteSideFixture, unittest.TestCase):
         self.assertEqual(n, 2)  # both seeded books carry the author
         self.assertEqual(
             self._sql2("SELECT name, sort FROM authors WHERE id = 1"),
-            [("Zed A. Writer Junior", "Writer, Zed A.")],
+            [("Zed A. Writer Junior", "Writer, Zed A. Junior")],
         )
-        # author_sort recomputed from the surviving per-author sort keys.
+        # author_sort recomputed from the per-author sort keys.
         self.assertEqual(
             self._sql2("SELECT author_sort FROM books WHERE id = 1")[0][0],
-            "Writer, Zed A. & Leckie, Ann",
+            "Writer, Zed A. Junior & Leckie, Ann",
         )
         self.assertEqual(self._dirtied(), [1, 2])
         # The on-disk layout re-laid to the new author name.
@@ -241,6 +241,54 @@ class TestEntityRename(_WriteSideFixture, unittest.TestCase):
             os.path.isdir(
                 os.path.join(self.temp_dir, "Zed A. Writer Junior", "Old Title (1)")
             )
+        )
+
+    def _author_sorts(self):
+        return dict(self._sql2("SELECT name, sort FROM authors"))
+
+    def test_rename_author_rekeys_a_hand_set_sort(self):
+        # Calibre's AuthorsTable.rename_item re-keys every simple rename,
+        # a case-only one included (issue #517).
+        with self._wdb() as wdb:
+            wdb.set_author_sort_name("Zed A. Writer", "By Hand")
+            wdb.rename_entity("authors", "Zed A. Writer", "zed a. writer")
+            self.assertEqual(self._author_sorts(), {"zed a. writer": "writer, zed a."})
+            wdb.rename_entity("authors", "zed a. writer", "Bee, Bob")
+        self.assertEqual(self._author_sorts(), {"Bee, Bob": "Bee, Bob"})
+        self.assertEqual(
+            self._sql2("SELECT DISTINCT author_sort FROM books"), [("Bee, Bob",)]
+        )
+
+    def test_rename_author_piped_spelling_keys_from_the_display_form(self):
+        with self._wdb() as wdb:
+            wdb.rename_entity("authors", "Zed A. Writer", "Bee| Bob")
+        self.assertEqual(self._author_sorts(), {"Bee| Bob": "Bee, Bob"})
+
+    def test_rename_author_to_the_same_name_keeps_the_sort(self):
+        with self._wdb() as wdb:
+            wdb.set_author_sort_name("Zed A. Writer", "By Hand")
+            self.assertEqual(
+                wdb.rename_entity("authors", "Zed A. Writer", "Zed A. Writer"), 0
+            )
+        self.assertEqual(self._author_sorts(), {"Zed A. Writer": "By Hand"})
+
+    def test_rename_author_merge_keeps_the_survivors_sort(self):
+        self._exec("INSERT INTO authors (id, name, sort) VALUES (2, 'Eve', 'By Hand')")
+        with self._wdb() as wdb:
+            wdb.rename_entity("authors", "Zed A. Writer", "Eve")
+        self.assertEqual(self._author_sorts(), {"Eve": "By Hand"})
+        self.assertEqual(
+            self._sql2("SELECT DISTINCT author_sort FROM books"), [("By Hand",)]
+        )
+
+    def test_scoped_author_rename_leaves_the_shared_sort(self):
+        with self._wdb() as wdb:
+            wdb.set_author_sort_name("Zed A. Writer", "By Hand")
+            wdb.rename_entity(
+                "authors", "Zed A. Writer", "Bob Bee", restrict_to_book_ids=[1]
+            )
+        self.assertEqual(
+            self._author_sorts(), {"Zed A. Writer": "By Hand", "Bob Bee": "Bee, Bob"}
         )
 
     def test_rename_author_case_merge_drops_duplicate_links(self):

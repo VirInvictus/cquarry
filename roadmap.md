@@ -153,6 +153,8 @@ Standing rules for any lane, unchanged by the reopen:
 
 | Rename parity | Split multi-part new names by default, keep the original row, and ignore blank names, as Calibre 9.22 does (#511) | 2027-01-01 | v3.19.0 |
 
+| Author sort on rename | An author renamed in place gets a new sort key from the new name, as in Calibre (#517) | 2027-01-01 | v3.19.1 |
+
 ## The parity program (defined 2026-09-29)
 
 The ecosystem's working answer to "fully 1:1 parity with the Calibre application": every
