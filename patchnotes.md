@@ -1,3 +1,16 @@
+## v3.18.0 (2026-12-31): Share one directory listing between disk checks
+
+- **Disk checks (#504).** `check_library_disk()` accepts an optional
+  `listing=LibraryListing(db)`. A caller that also walks the library can read
+  the same listing, so each folder is listed once. Read errors are remembered,
+  and the findings, including `failed_folders`, are the same with or without it.
+- **Book sizes (#505, #507).** `get_book()` no longer raises `TypeError` when a
+  damaged database holds text in a format's stored size. It now gives the same
+  size as `get_all_books()`. Thanks to @chienniman for the fix and regression
+  test.
+
+Suite: 2207 tests + 856 subtests.
+
 ## v3.17.1 (2026-12-31): Preserve Unicode separators in receipt interchange
 
 - **Preservation (#502, #503).** JSONL receipt imports split only at LF, so raw
