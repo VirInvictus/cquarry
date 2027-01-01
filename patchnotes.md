@@ -1,3 +1,18 @@
+## v3.19.0 (2027-01-01): Match Calibre's rename rules for blank and multi-part names
+
+- **Changed default (#511).** `rename_entity()` now splits a new name that has
+  several parts, as Calibre does. Renaming the tag "Fiction" to "Modern Art,
+  New" gives two tags; it used to store one tag with a comma in it. Tags and
+  multi-value text columns split on commas, and authors and name columns split
+  on `&`. Pass `split_multi=False` to store the name exactly as given.
+- **Blank names (#511).** A blank new name, or one with only separators, now
+  changes nothing and returns 0. It used to raise `ValueError`.
+- **Notes and links survive a split (#511).** The first name now renames the
+  original item, which keeps its ID, notes, and link. Splitting a tag or a
+  custom column value used to replace the item and lose them.
+
+Suite: 2222 tests + 901 subtests.
+
 ## v3.18.1 (2027-01-01): Report every bad regex and keep restore out of book data folders
 
 - **Search (#510, #514).** A regex that Python cannot compile now always raises

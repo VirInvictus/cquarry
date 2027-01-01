@@ -13,6 +13,7 @@ from cquarry._write_tx import (
     _normalize_ws,
     _reject_boolean_numbers,
     _same_instant,
+    _split_names,
 )
 from cquarry.helpers import _next_series_number, author_to_author_sort, title_sort
 
@@ -687,6 +688,8 @@ class _EntitiesMixin:
         "publishers": ("publishers", "name", "publisher"),
         "tags": ("tags", "name", "tag"),
     }
+    # Calibre's ui_to_list separators for the multi-valued kinds.
+    _ENTITY_SEPARATORS = {"authors": "&", "tags": ","}
 
     def rename_entity(
         self,
@@ -695,7 +698,7 @@ class _EntitiesMixin:
         new: str,
         *,
         restrict_to_book_ids: Iterable[int] | None = None,
-        split_multi: bool = False,
+        split_multi: bool = True,
         use_series_preference: bool = False,
     ) -> int:
         """Rename an author, series, publisher, or tag, optionally within a scope.
@@ -721,24 +724,34 @@ class _EntitiesMixin:
         A case-only change that would re-case the shared source row
         requires a whole-library rename.
 
-        Raises ValueError for an unknown kind, an empty name, an
-        unrepresentable partial rename, or when no row matches ``old``.
+        A new name for a multi-valued kind is split into several names, as
+        in Calibre (issue #511): tags on commas, authors on ampersands.
+        Blank parts are dropped. The first name renames the row, which keeps
+        its id, notes, and link; the others are added to the same books.
+        ``split_multi=False`` stores ``new`` as one literal name. A blank
+        ``new`` changes nothing and returns 0.
+
+        Raises ValueError for an unknown kind, an empty ``old``, a ``new``
+        that is not a string, an unrepresentable partial rename, or when no
+        row matches ``old``.
         """
         kind = (kind or "").strip().lower()
+        if not isinstance(new, str):
+            raise ValueError("The new entity name must be a string")  # noqa: TRY004
         if kind.startswith("#"):
-            new = new.strip() if isinstance(new, str) else ""
-            if not new:
-                raise ValueError("Entity names must not be empty")
             return self._edit_custom_item(
                 kind, old, new, restrict_to_book_ids, split_multi, use_series_preference
             )
         table, name_col, fk = self._entity_name_table(kind)
         old = old.strip() if isinstance(old, str) else ""
-        new = new.strip() if isinstance(new, str) else ""
-        if not old or not new:
+        if not old:
             raise ValueError("Entity names must not be empty")
-        if split_multi and kind == "tags":
-            return self._split_tag_item(old, new, restrict_to_book_ids)
+        new = new.strip()
+        names = [new]
+        separator = self._ENTITY_SEPARATORS.get(table) if split_multi else None
+        if separator is not None and separator in new:
+            names = _split_names(new, separator)
+            new = names[0] if names else ""
         affected: list[int] = []
 
         with self.batch():
@@ -747,6 +760,17 @@ class _EntitiesMixin:
             )
             if row is None:
                 raise ValueError(f"No {kind} row matching {old!r}")
+            if not new:
+                return 0
+            if len(names) > 1:
+                return self._rename_to_several(
+                    kind,
+                    (table, name_col, f"books_{table}_link", fk),
+                    row["id"],
+                    old,
+                    names,
+                    restrict_to_book_ids,
+                )
             if row["name"] == new or (
                 table == "authors" and old == new == row["name"].replace("|", ",")
             ):
@@ -974,76 +998,61 @@ class _EntitiesMixin:
                     )
         return len(affected)
 
-    def _split_tag_item(self, old: str, new: str, scope: Iterable[int] | None) -> int:
-        # Case-insensitive dedup keeps the first spelling of each item,
-        # exactly like _edit_custom_item's split (#384).
-        spellings: dict[str, str] = {}
-        for part in new.split(","):
-            if tag := part.strip():
-                spellings.setdefault(tag.lower(), tag)
-        names = list(spellings.values())
-        if not names:
-            raise ValueError("Split rename needs at least one tag")
-        if len(names) == 1:
-            return self.rename_entity("tags", old, names[0], restrict_to_book_ids=scope)
-        selected = set(scope) if scope is not None else None
-        with self.batch():
-            row = self._resolve_entity_row("tags", "name", old, columns="id, name")
-            if row is None:
-                raise ValueError(f"No tags row matching {old!r}")
-            old_id = row["id"]
-            linked = [
-                book_id
-                for (book_id,) in self.conn.execute(
-                    "SELECT book FROM books_tags_link WHERE tag = ?", (old_id,)
-                )
-            ]
-            books = [
-                book_id for book_id in linked if selected is None or book_id in selected
-            ]
-            if not books:
-                return 0
-            targets = {
-                self._resolve_or_create("tags", "name", name, case_change=False)[0]
-                for name in names
-            }
-            # A split spelling that nocase-resolves to the source row
-            # re-cases it when the scope covers every linked book,
-            # mirroring _edit_custom_item's #327 rule: "sci-fi" ->
-            # "Sci-Fi, Fantasy" must not leave the row storing the old
-            # spelling. A partial scope keeps the shared spelling.
-            recased = False
-            if len(books) == len(linked) and row["name"] not in names:
-                for name in names:
-                    if name.lower() == row["name"].lower():
-                        self.conn.execute(
-                            "UPDATE tags SET name = ? WHERE id = ?", (name, old_id)
-                        )
-                        recased = True
-                        break
-            changed = 0
-            for book_id in books:
-                before = self.conn.total_changes
-                self.conn.executemany(
-                    "INSERT OR IGNORE INTO books_tags_link(book, tag) VALUES (?, ?)",
-                    ((book_id, target) for target in targets if target != old_id),
-                )
-                if old_id not in targets:
-                    self.conn.execute(
-                        "DELETE FROM books_tags_link WHERE book = ? AND tag = ?",
-                        (book_id, old_id),
-                    )
-                if self.conn.total_changes != before:
-                    self._touch_book(book_id)
-                    changed += 1
-            if recased:
-                # The surviving row's spelling changed for every linked
-                # book, link changes or not.
-                for book_id in books:
-                    self._touch_book(book_id)
-                changed = len(books)
-            self._prune_unlinked("tags", "books_tags_link", "tag", old_id)
-            return changed
+    def _rename_to_several(
+        self,
+        kind: str,
+        storage: tuple[str, str, str, str],
+        source_id: int,
+        old: str,
+        names: list[str],
+        scope: Iterable[int] | None,
+    ) -> int:
+        """Rename one item to ``names[0]`` and add the other names to its books.
+
+        ``storage`` is the value table, its name column, the link table, and
+        the link column. A partial scope whose first name is only a new case
+        of the shared item keeps the shared spelling.
+        """
+        table, name_col, links, fk = storage
+        if table == "authors":
+            names = [name.replace("|", ",") for name in names]
+        first, *extra = names
+        linked = [
+            book_id
+            for (book_id,) in self.conn.execute(
+                f"SELECT book FROM {links} WHERE {fk} = ? ORDER BY book", (source_id,)
+            )
+        ]
+        selected = set(linked if scope is None else scope)
+        books = [book_id for book_id in linked if book_id in selected]
+        if not books:
+            return 0
+        if table == "authors":
+            hit = self._author_row_for_name(first)
+        else:
+            hit = self._resolve_entity_row(table, name_col, first)
+        renamed = 0
+        if len(books) == len(linked) or hit is None or hit["id"] != source_id:
+            renamed = self.rename_entity(
+                kind, old, first, restrict_to_book_ids=books, split_multi=False
+            )
+        targets = [
+            self._resolve_or_create(table, name_col, name, case_change=False)[0]
+            for name in extra
+        ]
+        changed = 0
+        for book_id in books:
+            before = self.conn.total_changes
+            self.conn.executemany(
+                f"INSERT OR IGNORE INTO {links} (book, {fk}) VALUES (?, ?)",
+                ((book_id, target) for target in targets),
+            )
+            if self.conn.total_changes != before:
+                if table == "authors":
+                    self._recompute_books_author_sort(book_id)
+                self._touch_book(book_id)
+                changed += 1
+        return len(books) if renamed else changed
 
     def _renumber_series_items(
         self,

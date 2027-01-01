@@ -945,3 +945,217 @@ class TestAudit384EntityParity(unittest.TestCase):
                 wdb.set_languages(book, ["eng", b"fre"])
             # A None element alone is no change, not a "None" row (#384).
             self.assertFalse(wdb.set_languages(book, [None, "eng"]))
+
+
+class TestRenameToSeveralNames(unittest.TestCase):
+    """Issue #511: blank and multi-part new names follow Calibre 9.22's
+    test_rename_items_ignore_empty_parts."""
+
+    def setUp(self):
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        self.db_path = create_library(os.path.join(root, "lib"))
+        self.wdb = self.enterContext(WritableCalibreDB(self.db_path))
+        for label, display in (("genre", None), ("people", {"is_names": True})):
+            self.wdb.create_custom_column(
+                label, label.title(), "text", is_multiple=True, display=display
+            )
+        self.wdb.create_custom_column("arc", "Arc", "series")
+        self.one = self.wdb.add_book(
+            "One", ["Ann Author"], tags=["Fiction", "Short"], series="Saga"
+        )
+        self.two = self.wdb.add_book(
+            "Two", ["Ann Author"], tags=["Fiction"], publisher="Press"
+        )
+
+    def _ids(self, table, column="name"):
+        return {
+            name: item_id
+            for item_id, name in self.wdb.conn.execute(
+                f"SELECT id, {column} FROM {table}"
+            )
+        }
+
+    def _tags(self, book):
+        return [
+            name
+            for (name,) in self.wdb.conn.execute(
+                "SELECT t.name FROM books_tags_link l JOIN tags t ON t.id = l.tag "
+                "WHERE l.book = ? ORDER BY l.id",
+                (book,),
+            )
+        ]
+
+    def _authors(self, book):
+        return [
+            name
+            for (name,) in self.wdb.conn.execute(
+                "SELECT a.name FROM books_authors_link l "
+                "JOIN authors a ON a.id = l.author WHERE l.book = ? ORDER BY l.id",
+                (book,),
+            )
+        ]
+
+    def _clear_dirty(self):
+        self.wdb.conn.execute("DELETE FROM metadata_dirtied")
+        self.wdb.conn.commit()
+
+    def _dirty(self):
+        return sorted(
+            book
+            for (book,) in self.wdb.conn.execute("SELECT book FROM metadata_dirtied")
+        )
+
+    def test_tag_split_drops_blanks_and_keeps_the_original_row(self):
+        source = self._ids("tags")["Fiction"]
+        self.wdb.set_link_map("tags", {"Fiction": "https://example.org/fiction"})
+        changed = self.wdb.rename_entity("tags", "Fiction", " , Modern  Art, , New, ")
+        self.assertEqual(changed, 2)
+        self.assertEqual(self._ids("tags")["Modern Art"], source)
+        self.assertEqual(
+            self.wdb.conn.execute(
+                "SELECT link FROM tags WHERE id = ?", (source,)
+            ).fetchone()[0],
+            "https://example.org/fiction",
+        )
+        self.assertEqual(self._tags(self.one), ["Modern Art", "Short", "New"])
+        self.assertEqual(self._tags(self.two), ["Modern Art", "New"])
+
+    def test_scoped_tag_split_changes_only_selected_books(self):
+        source = self._ids("tags")["Fiction"]
+        self._clear_dirty()
+        changed = self.wdb.rename_entity(
+            "tags", "Fiction", ", Winter  Art, New", restrict_to_book_ids=[self.one]
+        )
+        self.assertEqual(changed, 1)
+        self.assertEqual(self._ids("tags")["Fiction"], source)
+        self.assertEqual(sorted(self._tags(self.one)), ["New", "Short", "Winter Art"])
+        self.assertEqual(self._tags(self.two), ["Fiction"])
+        self.assertEqual(self._dirty(), [self.one])
+
+    def test_split_may_reuse_the_old_name_in_a_later_part(self):
+        source = self._ids("tags")["Fiction"]
+        self.assertEqual(self.wdb.rename_entity("tags", "Fiction", "Art, fiction"), 2)
+        ids = self._ids("tags")
+        self.assertEqual(ids["Art"], source)
+        self.assertEqual(self._tags(self.two), ["Art", "fiction"])
+
+    def test_split_first_part_merges_into_an_existing_row(self):
+        short = self._ids("tags")["Short"]
+        self.assertEqual(self.wdb.rename_entity("tags", "Fiction", "short, New"), 2)
+        ids = self._ids("tags")
+        self.assertEqual(ids["Short"], short)
+        self.assertEqual(sorted(ids), ["New", "Short"])
+        self.assertEqual(self._tags(self.one), ["Short", "New"])
+
+    def test_split_that_changes_nothing_reports_zero(self):
+        self._clear_dirty()
+        self.assertEqual(
+            self.wdb.rename_entity(
+                "tags", "Fiction", "Fiction, Short", restrict_to_book_ids=[self.one]
+            ),
+            0,
+        )
+        self.assertEqual(self._dirty(), [])
+        # Only the book without the extra tag changes.
+        self.assertEqual(self.wdb.rename_entity("tags", "Fiction", "Fiction, Short"), 1)
+        self.assertEqual(self._dirty(), [self.two])
+
+    def test_author_split_uses_ampersands(self):
+        source = self._ids("authors")["Ann Author"]
+        changed = self.wdb.rename_entity("authors", "Ann Author", "Bob Bee & & Doe, Cy")
+        self.assertEqual(changed, 2)
+        self.assertEqual(self._ids("authors")["Bob Bee"], source)
+        # A created author row stores its comma in Calibre's piped form.
+        self.assertEqual(self._authors(self.one), ["Bob Bee", "Doe| Cy"])
+        row = self.wdb.conn.execute(
+            "SELECT author_sort, path FROM books WHERE id = ?", (self.one,)
+        ).fetchone()
+        self.assertTrue(row["author_sort"].endswith(" & Doe, Cy"))
+        self.assertEqual(row["path"], f"Bob Bee/One ({self.one})")
+        self.assertTrue(os.path.isdir(self.wdb.book_dir_path(self.one)))
+
+    def test_scoped_author_split_leaves_other_books_alone(self):
+        changed = self.wdb.rename_entity(
+            "authors", "Ann Author", "Bob Bee & Cy Dee", restrict_to_book_ids=[self.two]
+        )
+        self.assertEqual(changed, 1)
+        self.assertEqual(self._authors(self.one), ["Ann Author"])
+        self.assertEqual(self._authors(self.two), ["Bob Bee", "Cy Dee"])
+        self.assertEqual(
+            self.wdb.conn.execute(
+                "SELECT author_sort FROM books WHERE id = ?", (self.two,)
+            ).fetchone()[0],
+            "Bee, Bob & Dee, Cy",
+        )
+
+    def test_custom_split_keeps_the_original_row(self):
+        self.wdb.set_custom_column(self.one, "#genre", ["Old", "Other"])
+        self.wdb.set_custom_column(self.two, "#people", ["Ann, A"])
+        genre = int(self.wdb._custom_column_meta("genre")["id"])
+        people = int(self.wdb._custom_column_meta("people")["id"])
+        for column, label, old, new, expected in (
+            (genre, "#genre", "Old", ", New  One, Two", {"New One", "Two", "Other"}),
+            (people, "#people", "Ann, A", "Bee, B & Cee, C", {"Bee, B", "Cee, C"}),
+        ):
+            with self.subTest(label=label):
+                table = f"custom_column_{column}"
+                source = self._ids(table, "value")[old]
+                self.assertEqual(self.wdb.rename_entity(label, old, new), 1)
+                ids = self._ids(table, "value")
+                self.assertEqual(set(ids), expected)
+                self.assertIn(
+                    source, {ids["New One"]} if label == "#genre" else {ids["Bee, B"]}
+                )
+
+    def test_single_value_fields_are_never_split(self):
+        self.wdb.set_custom_column(self.one, "#arc", "Arc", series_index=1.0)
+        self.wdb.rename_entity("series", "Saga", "Saga, the & More")
+        self.wdb.rename_entity("publishers", "Press", "Press, Inc & Co")
+        self.wdb.rename_entity("#arc", "Arc", "Arc, One")
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(db.get_book(self.one)["series"], "Saga, the & More")
+            self.assertEqual(db.get_book(self.two)["publisher"], "Press, Inc & Co")
+            self.assertEqual(db.field(self.one, "#arc"), "Arc, One")
+
+    def test_split_multi_false_keeps_the_literal_name(self):
+        self.wdb.rename_entity("tags", "Fiction", "Modern Art, New", split_multi=False)
+        self.wdb.rename_entity("authors", "Ann Author", "Bob & Cy", split_multi=False)
+        self.assertEqual(self._tags(self.two), ["Modern Art, New"])
+        self.assertEqual(self._authors(self.two), ["Bob & Cy"])
+
+    def test_blank_new_name_changes_nothing(self):
+        self.wdb.set_custom_column(self.one, "#genre", ["Old"])
+        self._clear_dirty()
+        before = list(self.wdb.conn.iterdump())
+        for kind, old, blanks in (
+            ("tags", "Fiction", ("", "  ", " , , ")),
+            ("authors", "Ann Author", ("  ", " & ")),
+            ("series", "Saga", ("  ",)),
+            ("publishers", "Press", ("  ",)),
+            ("#genre", "Old", ("  ", ",")),
+        ):
+            for blank in blanks:
+                for scope in (None, [self.one], [self.two]):
+                    with self.subTest(kind=kind, new=blank, scope=scope):
+                        self.assertEqual(
+                            self.wdb.rename_entity(
+                                kind, old, blank, restrict_to_book_ids=scope
+                            ),
+                            0,
+                        )
+        self.assertEqual(list(self.wdb.conn.iterdump()), before)
+        # A missing source or a non-string name is still an error.
+        for kind in ("tags", "#genre"):
+            with self.assertRaisesRegex(ValueError, "row matching"):
+                self.wdb.rename_entity(kind, "Missing", "  ")
+            with self.assertRaises(ValueError):
+                self.wdb.rename_entity(kind, "Old", None)
+
+    def test_single_rename_keeps_whitespace_variants_apart(self):
+        ids = self._ids("tags")
+        self.wdb.rename_entity("tags", "Fiction", "Modern Art")
+        self.wdb.rename_entity("tags", "Short", "Modern  Art")
+        self.assertEqual(
+            self._ids("tags"),
+            {"Modern Art": ids["Fiction"], "Modern  Art": ids["Short"]},
+        )

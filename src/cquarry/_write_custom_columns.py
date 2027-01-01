@@ -9,7 +9,12 @@ import sqlite3
 from collections.abc import Iterable
 from typing import Any, Literal
 
-from cquarry._write_tx import _normalize_pubdate, _normalize_ws, _reject_boolean_numbers
+from cquarry._write_tx import (
+    _normalize_pubdate,
+    _normalize_ws,
+    _reject_boolean_numbers,
+    _split_names,
+)
 from cquarry.helpers import normalize_rating
 from cquarry.search import BOOL_FALSE_WORDS, BOOL_TRUE_WORDS
 
@@ -152,129 +157,88 @@ class _CustomColumnsMixin:
                 for book_id in books:
                     self._touch_book(book_id)
                 return len(books)
-            parts = [new]
+            names = [value] if (value := _normalize_ws(new)) else []
             if split_multi and meta["is_multiple"] and datatype == "text":
                 separator = "&" if (meta.get("display") or {}).get("is_names") else ","
-                parts = new.split(separator)
-            spellings: dict[str, str] = {}
-            for part in parts:
-                if value := _normalize_ws(part):
-                    spellings.setdefault(value.lower(), value)
-            values = list(spellings.values())
-            if not values:
-                raise ValueError("Entity names must not be empty")
+                names = _split_names(new, separator)
+            if not names:
+                return 0
+            if len(names) > 1:
+                return self._rename_to_several(
+                    label,
+                    (table, "value", links, "value"),
+                    source_id,
+                    old,
+                    names,
+                    books,
+                )
+            value = names[0]
             if datatype == "enumeration":
-                self._validate_enum(meta, values[0])
-            resolved = {
-                value: self._resolve_entity_row(
-                    table, "value", value, columns="id, value"
+                self._validate_enum(meta, value)
+            target = self._resolve_entity_row(
+                table, "value", value, columns="id, value"
+            )
+            same = target is not None and target["id"] == source_id
+            if same and value == source["value"]:
+                return 0
+            if len(books) == len(linked) and (target is None or same):
+                self.conn.execute(
+                    f"UPDATE {table} SET value = ? WHERE id = ?", (value, source_id)
                 )
-                for value in values
-            }
-            if len(values) == 1:
-                value = values[0]
-                target = resolved[value]
-                same = target is not None and target["id"] == source_id
-                if same and value == source["value"]:
-                    return 0
-                if len(books) == len(linked) and (target is None or same):
-                    self.conn.execute(
-                        f"UPDATE {table} SET value = ? WHERE id = ?", (value, source_id)
-                    )
-                    for book_id in books:
-                        self._touch_book(book_id)
-                    return len(books)
-                if same:
-                    raise ValueError(
-                        "A case-only rename of a shared item requires all linked books"
-                    )
-            targets: set[int] = set()
-            recased = False
-            for value, row in resolved.items():
-                if row is None:
-                    # Another spelling in the same split may have just inserted this item.
-                    row = self._resolve_entity_row(
-                        table, "value", value, columns="id, value"
-                    )
-                if (
-                    row is not None
-                    and row["id"] == source_id
-                    and row["value"] != value
-                    and len(books) == len(linked)
-                ):
-                    # A split spelling that nocase-resolves to the source
-                    # row re-cases it, exactly like the single-value
-                    # branch (issue #250): "sci-fi" -> "Sci-Fi, Fantasy"
-                    # must not leave the row storing the old spelling. A
-                    # partial scope keeps the shared spelling, as
-                    # _split_tag_item does (issue #327).
-                    recased = True
-                    self.conn.execute(
-                        f"UPDATE {table} SET value = ? WHERE id = ?",
-                        (value, source_id),
-                    )
-                    for book_id in linked:
-                        self._touch_book(book_id)
-                target_id = (
-                    row["id"]
-                    if row is not None
-                    else self.conn.execute(
-                        f"INSERT INTO {table} (value) VALUES (?)", (value,)
-                    ).lastrowid
+                for book_id in books:
+                    self._touch_book(book_id)
+                return len(books)
+            if same:
+                raise ValueError(
+                    "A case-only rename of a shared item requires all linked books"
                 )
-                targets.add(target_id)
+            target_id = (
+                target["id"]
+                if target is not None
+                else self.conn.execute(
+                    f"INSERT INTO {table} (value) VALUES (?)", (value,)
+                ).lastrowid
+            )
             changed = 0
             for book_id in books:
                 before = self.conn.total_changes
                 if meta["is_multiple"]:
-                    self.conn.executemany(
+                    self.conn.execute(
                         f"INSERT OR IGNORE INTO {links}(book, value) VALUES (?, ?)",
-                        (
-                            (book_id, target)
-                            for target in targets
-                            if target != source_id
-                        ),
+                        (book_id, target_id),
                     )
-                    if source_id not in targets:
-                        self.conn.execute(
-                            f"DELETE FROM {links} WHERE book = ? AND value = ?",
-                            (book_id, source_id),
-                        )
+                    self.conn.execute(
+                        f"DELETE FROM {links} WHERE book = ? AND value = ?",
+                        (book_id, source_id),
+                    )
                 else:
-                    target = next(iter(targets))
                     # Pre-delete a colliding (book, target) row so the
                     # repoint cannot fight the link table's UNIQUE
                     # (issue #250, matching builtin rename_entity).
                     self.conn.execute(
                         f"DELETE FROM {links} WHERE book = ? AND value = ?",
-                        (book_id, target),
+                        (book_id, target_id),
                     )
                     self.conn.execute(
                         f"UPDATE {links} SET value = ? WHERE book = ? AND value = ?",
-                        (target, book_id, source_id),
+                        (target_id, book_id, source_id),
                     )
                 if self.conn.total_changes != before:
                     self._touch_book(book_id)
                     changed += 1
-                elif recased:
-                    changed += 1
-            if datatype == "series" and any(
-                row is not None for row in resolved.values()
-            ):
+            if datatype == "series" and target is not None:
                 if use_series_preference:
                     self._renumber_series_items(
                         links,
                         "value",
-                        next(iter(targets)),
+                        target_id,
                         books,
                         self._series_write_preference(),
                     )
                 else:
                     # Leaving colliding indices would silently reorder the
                     # series (issue #250).
-                    self._renumber_series_items(
-                        links, "value", next(iter(targets)), books
-                    )
+                    self._renumber_series_items(links, "value", target_id, books)
             self._prune_unlinked(table, links, "value", source_id)
             return changed
 
