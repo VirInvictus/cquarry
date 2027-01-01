@@ -781,7 +781,7 @@ def _compiled_regex(query: str) -> re.Pattern[str]:
     invalid pattern re-raises its ParseException on every call."""
     try:
         return re.compile(query, re.IGNORECASE | re.UNICODE)
-    except re.error as e:
+    except (re.error, ValueError, RecursionError) as e:
         raise ParseException(f"Invalid regular expression {query!r}: {e}") from e
 
 
