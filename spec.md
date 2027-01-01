@@ -637,7 +637,7 @@ the routed bindery OPF-085 item): `find_invalid_uuids` (empty or unparseable uui
 `find_sentinel_pubdates` (the `0101-01-01`/`0100-01-01` undefined-date sentinels), and
 `find_bad_language_codes` (a linked code that is not three lowercase ASCII letters;
 shape check only, so a valid rare code never false-positives). `check_library_disk(db,
-*, name_ignores=(), extension_ignores=(), parity=False)` (cquarry ≥ 1.24) is the
+*, name_ignores=(), extension_ignores=(), parity=False, listdir=None)` (cquarry ≥ 1.24) is the
 family's extra-side disk walk, upstream `check_library`'s categories (extra
 titles/authors, malformed paths and formats, extra formats/files/covers, failed folders)
 in one tree pass; by default the missing side is deliberately not re-answered

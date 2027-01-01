@@ -24,7 +24,7 @@ import contextlib
 import os
 import re
 import uuid
-from collections.abc import Collection, Iterable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from typing import TYPE_CHECKING, Any, Literal
@@ -674,6 +674,7 @@ def check_library_disk(
     *,
     name_ignores: set[str] | list[str] | tuple[str, ...] = (),
     extension_ignores: set[str] | list[str] | tuple[str, ...] = (),
+    listdir: Callable[[str], Iterable[str]] | None = None,
     parity: bool = False,
 ) -> dict[str, list[dict[str, Any]]]:
     """The extra-side disk checks of upstream's ``check_library`` (1.24).
@@ -708,7 +709,14 @@ def check_library_disk(
     ``is_case_sensitive``).
     With ``parity=True``, return all twelve Calibre categories and apply
     case-sensitive glob matching to ignored names.
+
+    To reuse a listing, supply a listdir callback accepting an absolute
+    directory path and returning its entry names. Raise OSError for
+    unreadable directories to preserve failed_folders. File type checks
+    still use the disk.
     """
+    if listdir is None:
+        listdir = os.listdir
     root = os.path.dirname(os.path.abspath(db.db_path))
     rows = db.get_all_books()
     row_by_id = {b["id"]: b for b in rows}
@@ -791,7 +799,7 @@ def check_library_disk(
     book_dirs: list[tuple[str, str, int, dict[str, Any]]] = []
 
     try:
-        author_dirs = sorted(os.listdir(root))
+        author_dirs = sorted(listdir(root))
     except OSError as error:
         out["failed_folders"].append(
             {"book_id": 0, "title_dir": "", "path": ".", "error": str(error)}
@@ -836,7 +844,7 @@ def check_library_disk(
             continue
         found_titles = False
         try:
-            for title_dir in sorted(os.listdir(auth_path)):
+            for title_dir in sorted(listdir(auth_path)):
                 if ignored(title_dir):
                     continue
                 rel = auth_dir + "/" + title_dir
@@ -907,7 +915,7 @@ def check_library_disk(
             book_path = _book_directory(root, rel)
             filenames = {
                 f
-                for f in os.listdir(book_path)
+                for f in listdir(book_path)
                 if not ignored(f)
                 and (
                     os.path.splitext(f)[1].lower() not in ext_ignores

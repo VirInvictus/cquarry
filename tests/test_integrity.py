@@ -588,6 +588,27 @@ class TestCheckLibraryDisk(unittest.TestCase):
             out = check_library_disk(self.db, parity=True)
         self.assertEqual([entry["book_id"] for entry in out["missing_formats"]], [1])
 
+    def test_shared_listing_matches_live_walk_without_relisting(self):
+        from unittest.mock import patch
+
+        listing = {path: tuple(os.listdir(path)) for path, _, _ in os.walk(self.temp_dir)}
+        for parity in (False, True):
+            with self.subTest(parity=parity):
+                expected = check_library_disk(self.db, parity=parity)
+                with patch("cquarry.integrity.os.listdir", side_effect=AssertionError):
+                    actual = check_library_disk(
+                        self.db, parity=parity, listdir=listing.__getitem__
+                    )
+                self.assertEqual(actual, expected)
+
+    def test_shared_listing_reports_failed_folder(self):
+        def unavailable(path):
+            raise OSError("listing failed")
+
+        out = check_library_disk(self.db, parity=True, listdir=unavailable)
+        self.assertEqual(out["failed_folders"][0]["path"], ".")
+        self.assertEqual(out["failed_folders"][0]["error"], "listing failed")
+
     def test_unreadable_root_reports_the_os_error(self):
         from unittest.mock import patch
 
