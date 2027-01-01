@@ -1,3 +1,14 @@
+## v3.19.1 (2027-01-01): Re-key an author's sort name on rename
+
+- **Author renames (#517).** Renaming an author in place now builds a new sort
+  key from the new name, as Calibre does. "Ann Author" renamed to "Bob Bee"
+  used to keep sorting under "Author, Ann". Each book's `author_sort` follows.
+- **Hand-set keys.** A sort key you set by hand is replaced when that author is
+  renamed. Set it again with `set_author_sort_name()`. Renaming into an
+  existing author still keeps that author's key.
+
+Suite: 2227 tests + 901 subtests.
+
 ## v3.19.0 (2027-01-01): Match Calibre's rename rules for blank and multi-part names
 
 - **Changed default (#511).** `rename_entity()` now splits a new name that has
