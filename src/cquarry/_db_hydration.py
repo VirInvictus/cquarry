@@ -694,7 +694,7 @@ class _HydrationMixin:
         # size sums only the kept rows.
         try:
             fmt_rows = cur.execute(
-                "SELECT format, uncompressed_size FROM data WHERE book = ?",
+                "SELECT format, uncompressed_size + 0 AS uncompressed_size FROM data WHERE book = ?",
                 (book_id,),
             ).fetchall()
         except sqlite3.OperationalError as exc:
