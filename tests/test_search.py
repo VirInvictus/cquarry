@@ -427,6 +427,24 @@ class TestMatching(unittest.TestCase):
         with self.assertRaises(ParseException):
             self.s("title:~([unclosed")
 
+    def test_every_regex_compile_failure_is_a_parse_error(self):
+        # Issue #510: re raises more than re.error for a bad pattern.
+        for pattern in ("x(?a)y", "(?a)(?u)x", "(?a)x", "a{99999999999999}"):
+            for query in (
+                f'title:"~{pattern}"',
+                f'tags:"~{pattern}"',
+                f'"~{pattern}"',
+                f'identifiers:"~{pattern}:x"',
+            ):
+                with (
+                    self.subTest(query=query),
+                    self.assertRaisesRegex(ParseException, "regular expression"),
+                ):
+                    self.s(query)
+        # Unquoted parentheses are grouping, so this is three search terms
+        # and never reaches the regex compiler.
+        self.assertEqual(self.s("title:~x(?a)y"), set())
+
     def test_vl_reference_and_recursion(self):
         self.assertEqual(self.s("vl:Fantasy"), {1, 2})
         self.assertEqual(self.s("vl:Epic"), {1})
