@@ -1,12 +1,15 @@
-"""Merging books: annotations (issue #513)."""
+"""Merging books and their annotations (issue #513)."""
 
 import json
 import os
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
+from unittest import mock
 
 from cquarry.db import CalibreDB
 from cquarry.write import WritableCalibreDB, create_library
@@ -91,13 +94,16 @@ class _MergeCase(unittest.TestCase):
             return wdb.merge_book_annotations(dest_id, src_ids, **options)
 
     def _snapshot(self):
-        """Every row of every user table and every library file."""
+        """Every row of every user table, and every file but cquarry's own
+        journal and staging leftovers."""
         with self._wdb() as wdb:
             rows = list(wdb.conn.iterdump())
         files = {
             os.path.relpath(path, self.library): path.read_bytes()
             for path in Path(self.library).rglob("*")
-            if path.is_file() and not path.name.startswith("metadata.db")
+            if path.is_file()
+            and not path.name.startswith("metadata.db")
+            and not path.parent.name.startswith(".cquarry-")
         }
         return rows, files
 
@@ -326,6 +332,539 @@ class TestMergeBookAnnotations(_MergeCase):
             self._merge(99, two)
         with self.assertRaises(TypeError):
             self._merge(two, True)
+
+
+def _jpeg(name):
+    return b"\xff\xd8\xff\xe0" + name.encode()
+
+
+class _BookMergeCase(_MergeCase):
+    def setUp(self):
+        super().setUp()
+        self.kept = self._book("Kept", EPUB=b"kept epub")
+        self.other = self._book("Other", EPUB=b"other epub", PDF=b"other pdf")
+
+    def _merge_books(self, *src_ids, dest=None, **options):
+        with self._wdb() as wdb:
+            return wdb.merge_books(
+                dest or self.kept, src_ids or [self.other], **options
+            )
+
+    def _files(self, book_id):
+        with CalibreDB(self.db_path) as db:
+            folder = Path(self.library, db.get_book(book_id)["path"])
+        return {
+            path.relative_to(folder).as_posix(): path.read_bytes()
+            for path in folder.rglob("*")
+            if path.is_file() and path.name != "metadata.opf"
+        }
+
+    def _add_files(self, book_id, **files):
+        """Write loose files into a book's folder; ``__`` stands for ``/``."""
+        with self._wdb() as wdb:
+            folder = Path(wdb.book_dir_path(book_id))
+        for name, data in files.items():
+            path = folder / name.replace("__", "/")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        return folder
+
+    def _rich(self):
+        """Give the source something for every step of a merge."""
+        self._add_files(self.other, data__notes=b"n", loose=b"l")
+        with self._wdb() as wdb:
+            wdb.set_cover(self.other, _jpeg("other"))
+            wdb.add_tag(self.other, "Fiction")
+            wdb.set_comments(self.other, "<p>Other</p>")
+        self._annotate(self.other, _highlight("h"), fmt="PDF")
+
+
+class TestMergeBooks(_BookMergeCase):
+    def test_merges_everything_and_trashes_the_source(self):
+        self._rich()
+        report = self._merge_books()
+        self.assertEqual(
+            self._files(self.kept),
+            {
+                "Kept - Ann Author.epub": b"kept epub",
+                "Kept - Ann Author.pdf": b"other pdf",
+                "cover.jpg": _jpeg("other"),
+                "data/notes": b"n",
+                "loose": b"l",
+            },
+        )
+        with CalibreDB(self.db_path) as db:
+            row = db.get_book(self.kept, include_comments=True)
+            self.assertIsNone(db.get_book(self.other))
+        self.assertEqual(
+            (row["title"], row["tags"], row["comments"], row["has_cover"]),
+            ("Kept", ["Fiction"], "<p>Other</p>", 1),
+        )
+        self.assertEqual(
+            [a["uuid"] for a in self._payloads(self.kept, fmt="PDF")], ["h"]
+        )
+        self.assertTrue(Path(self.library, ".caltrash", "b", str(self.other)).is_dir())
+        self.assertEqual(
+            report["formats"],
+            {
+                "added": [{"book": self.other, "format": "PDF"}],
+                "skipped": [
+                    {
+                        "book": self.other,
+                        "format": "EPUB",
+                        "reason": "kept_book_has_it",
+                    }
+                ],
+            },
+        )
+        self.assertEqual(
+            (report["cover"], report["removed"]), (self.other, [self.other])
+        )
+        self.assertEqual((report["problems"], report["warnings"]), ([], []))
+
+    def test_extra_files_follow_upstream_conflict_names(self):
+        # Calibre's test_merging_extra_files.
+        third = self._book("Third")
+        self._add_files(self.kept, one=b"1:one", sub__one=b"1:sub/one")
+        self._add_files(
+            self.other, one=b"2:one", sub__one=b"2:sub/one", two__two=b"2:two/two"
+        )
+        self._add_files(third, one=b"3:one", sub__one=b"3:sub/one", three=b"3:three")
+        self._merge_books(self.other, third)
+        self.assertEqual(
+            {k: v.decode() for k, v in self._files(self.kept).items() if b":" in v},
+            {
+                "one": "1:one",
+                "sub/one": "1:sub/one",
+                "merge conflict/one": "2:one",
+                "sub/merge conflict/one": "2:sub/one",
+                "two/two": "2:two/two",
+                "three": "3:three",
+                "merge conflict 1/one": "3:one",
+                "sub/merge conflict 1/one": "3:sub/one",
+            },
+        )
+
+    def test_a_file_in_the_place_of_a_folder(self):
+        self._add_files(self.kept, notes=b"a file", x__y=b"a folder")
+        self._add_files(self.other, notes__a=b"1", x=b"2")
+        self._merge_books()
+        files = self._files(self.kept)
+        self.assertEqual(files["merge conflict/notes/a"], b"1")
+        self.assertEqual(files["merge conflict/x"], b"2")
+
+    def test_kept_book_wins_and_gaps_are_filled(self):
+        third = self._book("Third")
+        with self._wdb() as wdb:
+            wdb.create_custom_column("shelf", "Shelf", "text")
+            wdb.create_custom_column("marks", "Marks", "text", is_multiple=True)
+            wdb.create_custom_column("saga", "Saga", "series")
+            wdb.create_custom_column("read", "Read", "bool")
+            wdb.set_tags(self.kept, ["SF"])
+            wdb.set_tags(self.other, ["SF", "Art"])
+            wdb.set_comments(self.kept, "<p>A</p>")
+            wdb.set_comments(self.other, "<p>B</p>")
+            wdb.set_comments(third, "<p>A</p>")
+            wdb.set_identifier(self.kept, "isbn", "1")
+            wdb.set_identifier(self.other, "isbn", "2")
+            wdb.set_identifier(self.other, "goodreads", "3")
+            wdb.set_series(self.other, "Saga", 4)
+            wdb.set_series(third, "Later", 9)
+            wdb.set_rating(third, 4.5)
+            wdb.set_custom_column(self.kept, "#shelf", "Mine")
+            wdb.set_custom_column(self.other, "#shelf", "Theirs")
+            wdb.set_custom_column(self.kept, "#marks", ["a"])
+            wdb.set_custom_column(self.other, "#marks", ["a", "b"])
+            wdb.set_custom_column(third, "#saga", "Cycle", series_index=2.5)
+            wdb.set_custom_column(self.other, "#read", False)
+        report = self._merge_books(self.other, third)
+        with CalibreDB(self.db_path) as db:
+            row = db.get_book(self.kept, include_comments=True)
+            found = {
+                label: db.field(self.kept, label)
+                for label in ("#shelf", "#marks", "#saga", "#saga_index", "#read")
+            }
+        self.assertEqual(sorted(row["tags"]), ["Art", "SF"])
+        self.assertEqual(row["comments"], "<p>A</p>\n\n<p>B</p>")
+        self.assertEqual(row["identifiers"], {"isbn": "1", "goodreads": "3"})
+        self.assertEqual(
+            (row["series"], row["series_index"], row["rating"]), ("Saga", 4.0, 9)
+        )
+        self.assertEqual(
+            found,
+            {
+                "#shelf": "Mine",
+                "#marks": ["a", "b"],
+                "#saga": "Cycle",
+                "#saga_index": 2.5,
+                "#read": 0,
+            },
+        )
+        self.assertEqual(report["fields"]["#saga"], {"old": None, "new": "Cycle"})
+        self.assertNotIn("#shelf", report["fields"])
+
+    def test_unknown_title_and_authors_take_the_sources_with_sort_keys(self):
+        with self._wdb() as wdb:
+            unknown = wdb.add_book("Unknown", ["Unknown"])
+            wdb.set_title_sort(self.other, "By Hand")
+            wdb.set_author_sort(self.other, "Hand, By")
+        self._add_files(self.other, data__notes=b"n")
+        self._merge_books(dest=unknown)
+        with CalibreDB(self.db_path) as db:
+            row = db.get_book(unknown)
+        self.assertEqual(
+            (row["title"], row["title_sort"], row["authors"], row["author_sort"]),
+            ("Other", "By Hand", ["Ann Author"], "Hand, By"),
+        )
+        # The folder moved with what the merge had just put in it.
+        self.assertEqual(row["path"], f"Ann Author/Other ({unknown})")
+        self.assertEqual(
+            self._files(unknown),
+            {
+                "Other - Ann Author.epub": b"other epub",
+                "Other - Ann Author.pdf": b"other pdf",
+                "data/notes": b"n",
+            },
+        )
+
+    def test_a_loose_file_never_takes_a_renamed_formats_place(self):
+        # The title fill renames the kept MOBI to the loose file's name.
+        with self._wdb() as wdb:
+            unknown = wdb.add_book("Unknown", ["Unknown"])
+            wdb.add_format_file(unknown, "MOBI", self._source("m", b"kept mobi"))
+        for name in ("Other - Ann Author.mobi", "other - ann author.MOBI"):
+            self._add_files(self.other, **{name: name.encode()})
+        self._merge_books(dest=unknown)
+        files = self._files(unknown)
+        self.assertEqual(files["Other - Ann Author.mobi"], b"kept mobi")
+        self.assertLessEqual(
+            {b"Other - Ann Author.mobi", b"other - ann author.MOBI"},
+            set(files.values()),
+        )
+
+    def test_covers(self):
+        third = self._book("Third")
+        with self._wdb() as wdb:
+            for book_id in (self.kept, self.other, third):
+                wdb.set_cover(book_id, _jpeg(str(book_id)))
+        self._add_files(self.kept, **{"data__cover-001.jpg": b"used"})
+        options = {"sources": "keep", "save_alternate_covers": True}
+        report = self._merge_books(self.other, third, dry_run=True, **options)
+        self.assertEqual(
+            (report["cover"], [(f["book"], f["written_as"]) for f in report["files"]]),
+            (None, [(self.other, "data/cover-002.jpg"), (third, "data/cover-003.jpg")]),
+        )
+        self._merge_books(self.other, third, replace_cover=True, **options)
+        files = self._files(self.kept)
+        self.assertEqual(files["cover.jpg"], _jpeg(str(self.other)))
+        self.assertEqual(files["data/cover-002.jpg"], _jpeg(str(self.kept)))
+        self.assertEqual(files["data/cover-003.jpg"], _jpeg(str(third)))
+
+    def test_original_formats_come_along(self):
+        with self._wdb() as wdb:
+            wdb.save_original_format(self.other, "PDF")
+        self._merge_books()
+        files = self._files(self.kept)
+        self.assertEqual(files["Kept - Ann Author.original_pdf"], b"other pdf")
+        with self._wdb() as wdb, self.assertRaises(ValueError):
+            wdb.add_format_file(
+                self.kept, "ORIGINAL_MOBI", self._source("x", b"x"), replace=False
+            )
+
+    def test_source_choices(self):
+        self._rich()
+        others = {"permanent": self.other, "keep": self._book("Extra", PDF=b"p")}
+        self._add_files(others["keep"], data__more=b"m")
+        before = self._files(others["keep"])
+        for sources, book_id in others.items():
+            report = self._merge_books(book_id, sources=sources)
+            self.assertEqual(report["removed"], [] if sources == "keep" else [book_id])
+        self.assertEqual(self._files(others["keep"]), before)
+        # Kept sources still give up copies of their files, unlike Calibre.
+        self.assertEqual(self._files(self.kept)["data/more"], b"m")
+        self.assertFalse(Path(self.library, ".caltrash", "b").exists())
+        self.assertFalse(
+            Path(self.library, "Ann Author", f"Other ({self.other})").exists()
+        )
+
+    def test_without_metadata(self):
+        self._rich()
+        report = self._merge_books(metadata=False)
+        self.assertEqual((report["fields"], report["cover"]), ({}, None))
+        self.assertIn("data/notes", self._files(self.kept))
+        self.assertEqual(len(self._payloads(self.kept, fmt="PDF")), 1)
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(db.get_book(self.kept)["tags"], [])
+
+    def test_dry_run_matches_the_merge_and_writes_nothing(self):
+        self._rich()
+        before = self._snapshot()
+        planned = self._merge_books(dry_run=True)
+        self.assertEqual(self._snapshot(), before)
+        self.assertEqual(self._merge_books(), planned)
+
+    def test_rejects_bad_options(self):
+        for options in (
+            {"sources": "bin"},
+            {"uncarried": "ignore"},
+            {"metadata": False, "replace_cover": True},
+        ):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                self._merge_books(**options)
+        with self.assertRaises(ValueError):
+            self._merge_books(self.kept)
+
+
+class TestMergeBooksRefusals(_BookMergeCase):
+    def _refuses(self, text, *, droppable):
+        """The merge writes nothing, and the same problem shows in a dry run."""
+        before = self._snapshot()
+        with self.assertRaisesRegex(ValueError, text):
+            self._merge_books()
+        report = self._merge_books(dry_run=True)
+        self.assertEqual(len(report["problems"]), 1)
+        self.assertRegex(report["problems"][0]["reason"], text)
+        dropped = self._merge_books(dry_run=True, uncarried="drop")
+        self.assertEqual(len(dropped["warnings"]), 1 if droppable else 0)
+        self.assertEqual(len(dropped["problems"]), 0 if droppable else 1)
+        self.assertEqual(self._snapshot(), before)
+
+    def test_annotations_in_another_edition(self):
+        self._annotate(self.other, _highlight("h"))
+        self._refuses("file_differs", droppable=True)
+        self.assertEqual(self._merge_books(uncarried="drop")["removed"], [self.other])
+
+    def test_kept_sources_lose_nothing_so_nothing_is_refused(self):
+        self._annotate(self.other, _highlight("h"))
+        report = self._merge_books(sources="keep")
+        self.assertEqual((report["problems"], len(report["warnings"])), ([], 1))
+
+    def test_kept_format_without_a_usable_file(self):
+        folder = self._add_files(self.kept)
+        (folder / "Kept - Ann Author.epub").write_bytes(b"")
+        self._refuses("missing or empty", droppable=False)
+
+    def test_occupied_trash_folder(self):
+        os.makedirs(os.path.join(self.library, ".caltrash", "b", str(self.other)))
+        self._refuses("already occupied", droppable=False)
+
+    def test_untracked_file_at_the_format_path(self):
+        self._add_files(self.kept, **{"Kept - Ann Author.pdf": b"untracked"})
+        self._refuses("Untracked file", droppable=False)
+
+    def test_unreadable_cover(self):
+        with self._wdb() as wdb:
+            wdb.set_cover(self.other, _jpeg("x"))
+        self._add_files(self.other, **{"cover.jpg": b"not an image"})
+        self._refuses("not a JPEG or PNG", droppable=True)
+
+    def test_value_the_column_does_not_accept(self):
+        with self._wdb() as wdb:
+            wdb.create_custom_column(
+                "state", "State", "enumeration", display={"enum_values": ["a", "b"]}
+            )
+            wdb.set_custom_column(self.other, "#state", "a")
+            wdb.set_custom_column_metadata("#state", display={"enum_values": ["b"]})
+        self._refuses("not a permitted value", droppable=True)
+
+    def test_column_that_is_not_editable(self):
+        with self._wdb() as wdb:
+            wdb.create_custom_column("shelf", "Shelf", "text")
+            wdb.set_custom_column(self.other, "#shelf", "x")
+            wdb.set_custom_column_metadata("#shelf", editable=False)
+        self._refuses("not editable", droppable=True)
+
+    @unittest.skipIf(sys.platform == "win32", "symlinks need a privilege on Windows")
+    def test_linked_file(self):
+        folder = self._add_files(self.other)
+        os.symlink(self._source("target", b"x"), folder / "link")
+        self._refuses("it is a link", droppable=True)
+
+    def test_other_file_changes_in_the_batch(self):
+        for book_id in (self.kept, self.other):
+            with (
+                self.subTest(book=book_id),
+                self._wdb() as wdb,
+                self.assertRaisesRegex(ValueError, "separate batch"),
+                wdb.batch(),
+            ):
+                wdb.set_cover(book_id, _jpeg("x"))
+                wdb.merge_books(self.kept, [self.other])
+
+    def test_failure_at_any_step_changes_nothing(self):
+        self._rich()
+        before = self._snapshot()
+        for step in (
+            "_add_format_file",
+            "set_cover",
+            "set_comments",
+            "add_tag",
+            "_merge_annotation_rows",
+            "remove_book",
+            "_touch_book",
+            "_commit_file_changes",
+        ):
+            with (
+                self.subTest(step=step),
+                self._wdb() as wdb,
+                mock.patch.object(wdb, step, side_effect=RuntimeError("stop")),
+                self.assertRaisesRegex(RuntimeError, "stop"),
+            ):
+                wdb.merge_books(self.kept, [self.other])
+            self.assertEqual(self._snapshot(), before)
+
+    def test_failure_while_copying_files_changes_nothing(self):
+        from cquarry import _write_merge
+
+        self._rich()
+        before = self._snapshot()
+        publish = _write_merge._publish_no_clobber
+        calls = []
+
+        def second_fails(source, target):
+            calls.append(target)
+            if len(calls) == 2:
+                raise OSError("disk full")
+            publish(source, target)
+
+        with (
+            self._wdb() as wdb,
+            mock.patch.object(_write_merge, "_publish_no_clobber", second_fails),
+            self.assertRaisesRegex(OSError, "disk full"),
+        ):
+            wdb.merge_books(self.kept, [self.other])
+        self.assertEqual(self._snapshot(), before)
+        # The empty data folder the copy created is gone too.
+        with self._wdb() as wdb:
+            self.assertFalse(Path(wdb.book_dir_path(self.kept), "data").exists())
+
+
+class TestMergeBooksCrashes(_BookMergeCase):
+    """The process dies at a checkpoint; recovery settles on one side."""
+
+    def _crash(self, point, *, first=""):
+        code = (
+            "import sys; from cquarry.write import WritableCalibreDB\n"
+            "db, kept, other = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])\n"
+            "with WritableCalibreDB(db) as wdb, wdb.batch():\n"
+            f"    {first or 'pass'}\n"
+            "    wdb.merge_books(kept, [other])\n"
+        )
+        source = os.path.join(os.path.dirname(os.path.dirname(__file__)), "src")
+        env = dict(os.environ, CQUARRY_TEST_CRASH_AFTER=point, PYTHONPATH=source)
+        done = subprocess.run(
+            [sys.executable, "-c", code, self.db_path, str(self.kept), str(self.other)],
+            env=env,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(done.returncode, 97, done.stderr)
+
+    def _recover(self):
+        with self._wdb() as wdb:
+            wdb.recover_interrupted()
+
+    def _forget_commit_marker(self):
+        """Put the journals in the window between SQLite's commit and the marker."""
+        for path in Path(self.library, ".cquarry-journal").glob("*.json"):
+            record = json.loads(path.read_text())
+            record.pop("committed", None)
+            path.write_text(json.dumps(record))
+
+    def _check_checkpoints(self, points, *, held):
+        with self._wdb() as wdb:
+            wdb.backup_metadata(all_books=True)
+        copy = os.path.join(self.temp_dir, "copy")
+        shutil.copytree(self.library, copy)
+        before = self._snapshot()
+        self._merge_books()
+        merged = self._files(self.kept)
+        for point in points:
+            with self.subTest(point=point):
+                shutil.rmtree(self.library)
+                shutil.copytree(copy, self.library)
+                self._crash(point)
+                with self._wdb() as wdb:
+                    reports = wdb.recover_interrupted()
+                self.assertEqual(list(Path(self.library).rglob(".cquarry-merge-*")), [])
+                waiting = {r.ops[0].kind for r in reports if r.verdict == "held"}
+                if point == "post_commit":
+                    self.assertEqual(waiting, set())
+                    self.assertEqual(self._files(self.kept), merged)
+                    with CalibreDB(self.db_path) as db:
+                        self.assertIsNone(db.get_book(self.other))
+                else:
+                    self.assertLessEqual(waiting, held)
+                    self.assertEqual(self._snapshot(), before)
+
+    def test_every_checkpoint_converges(self):
+        self._rich()
+        with self._wdb() as wdb:
+            wdb.remove_cover(self.other)
+        self._check_checkpoints(
+            ("journal_intent", "journal_installed", "pre_commit", "post_commit"),
+            held=set(),
+        )
+
+    def test_a_cover_record_waits_for_a_person(self):
+        # No row shows whether a cover write committed, so an early crash holds
+        # that one record. Nothing was written for it, and the rest recovers.
+        self._rich()
+        self._check_checkpoints(
+            ("journal_noted", "journal_installed", "pre_commit", "post_commit"),
+            held={"cover_write"},
+        )
+
+    def _copy_journal(self):
+        """Classify only the journal of the copied files."""
+        with self._wdb() as wdb:
+            (report,) = [
+                r
+                for r in wdb.recovery_status()
+                if r.ops and r.ops[0].kind == "file_create"
+            ]
+        return report
+
+    def test_rows_decide_when_the_marker_was_never_written(self):
+        self._add_files(self.other, data__notes=b"n", loose=b"l")
+        self._crash("post_commit")
+        self._forget_commit_marker()
+        self.assertEqual(self._copy_journal().verdict, "converged_after")
+        # Something else wrote the book since: never guess, never delete.
+        with closing(WritableCalibreDB(self.db_path)) as wdb:
+            wdb.conn.execute(
+                "UPDATE books SET last_modified = '2030-01-01 00:00:00+00:00' WHERE id = ?",
+                (self.kept,),
+            )
+            wdb.conn.commit()
+        self.assertEqual(self._copy_journal().verdict, "held")
+        self._recover()
+        self.assertEqual(self._files(self.kept)["data/notes"], b"n")
+
+    def test_an_earlier_edit_in_the_batch_never_misleads_recovery(self):
+        # The earlier edit moves the stamp the merge records as "before".
+        self._add_files(self.other, data__notes=b"n")
+        for point, marker, verdict in (
+            ("post_commit", False, "converged_after"),
+            ("pre_commit", True, "held"),
+        ):
+            with self.subTest(point=point):
+                self._crash(point, first="wdb.set_comments(kept, 'x')")
+                if not marker:
+                    self._forget_commit_marker()
+                self.assertEqual(self._copy_journal().verdict, verdict)
+            self.doCleanups()
+            self.setUp()
+            self._add_files(self.other, data__notes=b"n")
+
+    def test_a_changed_copy_is_held_after_a_rollback(self):
+        self._add_files(self.other, data__notes=b"n")
+        self._crash("pre_commit")
+        folder = self._add_files(self.kept, data__notes=b"edited since")
+        self.assertEqual(self._copy_journal().verdict, "held")
+        self._recover()
+        self.assertEqual((folder / "data/notes").read_bytes(), b"edited since")
 
 
 if __name__ == "__main__":

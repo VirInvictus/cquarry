@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 3.20.0
+**Version:** 3.21.0
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -610,6 +610,14 @@ included. Bookmarks merge by title, and a clash at another position is
 renamed, so none replaces or deletes another. The report names everything
 left behind and why. Two deviations are recorded in §5.25.
 
+**Merging books (≥ 3.21.0, issue #513).** `merge_books()` merges other books
+into one the caller names, by Calibre 9.22's rules, and moves the others to the
+trash. It never looks for duplicates or picks the book to keep. The whole merge
+is planned before the first write, so a dry run and a real run return the same
+report, and a refusal writes nothing. It refuses to remove a book holding
+content it cannot carry unless the caller accepts the loss. Everything lands in
+one batch. Deviations are in §5.25.
+
 **OPF exchange (≥ 2.7.0).** Render OPF 2.0 from the read-only catalogue
 or parse a supplied document. Parsing lists unconsumed metadata as
 `unrecognized`. The opt-in writer applies metadata, writes
@@ -877,7 +885,9 @@ classification compares the record with the real files and the committed rows; t
 rows each batch itself writes witness the commit window (`books.path` for repairs and
 relayouts, `data` rows for format work, the `books` row for staging and removals, a
 pre-update `books.last_modified` stamp for cover ops), so the window between the
-commit and the durable marker cannot misclassify. Converged-before transactions are
+commit and the durable marker cannot misclassify. Extra files copied by a book merge
+have no row, so their record keeps the kept book's `last_modified` from before the merge
+and as read at commit time; any other value holds (3.21.0). Converged-before transactions are
 restored to their recorded prior state (a staged directory is removed only after every
 recorded digest verifies; unrecorded or changed bytes hold instead of being deleted).
 Converged-after queue journals replay their uninstalled ops forward through the same
@@ -1174,11 +1184,15 @@ These are recorded differences, not bugs. Most are dependency- or GUI-bound, and
     (`"'n Boeke"` sorts as `"'n Boeke"`, not `"Boeke, 'n"`).
     Upstream's corners read as its own quote-handling bug, so recording
     this beats mimicking it; `tests/test_helpers.py` pins the corners.
-25. **Merging the annotations of several books** (dated 2027-01-01, issue
+25. **Merging books and their annotations** (dated 2027-01-01, issue
     #513). `merge_book_annotations()` reports annotations it cannot carry;
     Calibre drops them without a message. It does not copy last-read
     positions, which Calibre merges with the rest, because cquarry only
-    reads positions.
+    reads positions. `merge_books()` refuses to remove a book when content
+    would be lost, unless told to drop it. It copies extra files and
+    annotations in every mode; Calibre skips both when the other books are
+    kept, and skips extra files in a formats-only merge. Only the English
+    "Unknown" counts as a missing title or author.
 
 ## 6. Downstream consumers
 

@@ -1,3 +1,21 @@
+## v3.21.0 (2027-01-01): Merge duplicate books into one record
+
+- **New `merge_books(dest_id, src_ids)` (#513).** Merges other books into the
+  one you name, by Calibre 9.22's rules, then moves the others to the trash.
+  Missing formats are added, tags are combined, comments are appended, and
+  empty fields are filled. The kept book wins every conflict. Extra files,
+  highlights, and bookmarks come along.
+- **It will not lose content silently.** The merge stops before writing when a
+  book to be removed has something that cannot be carried, such as highlights
+  made in a different edition. Pass `uncarried="drop"` to go ahead anyway.
+- **All or nothing.** A failed merge leaves every book, file, and annotation as
+  it was. `dry_run=True` returns the full report without writing.
+- **Crash recovery.** Copied extra files are journaled, so
+  `recover_interrupted()` removes them after an unfinished merge. As before, a
+  cover that was waiting to be written is held for you to acknowledge.
+
+Suite: 2269 tests + 930 subtests.
+
 ## v3.20.0 (2027-01-01): Carry highlights and bookmarks between merged books
 
 - **New `merge_book_annotations(dest_id, src_ids)` (#513).** Removing a
