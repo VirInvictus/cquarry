@@ -2190,7 +2190,9 @@ class _BooksMixin:
         ``"trash"`` moves it into the library-local ``.caltrash/b/<id>/``
         (upstream's own trash layout, recoverable by hand), ``"permanent"``
         deletes it outright, and ``None`` (default) leaves the files for the
-        caller to sweep. File removal happens only after the rows COMMIT:
+        caller to sweep. File removal refuses a directory shared by another
+        catalogue row, while rows-only removal can repair such a catalogue.
+        File removal happens only after the rows COMMIT:
         inside a ``batch()`` it is deferred to the outermost commit, so a
         rollback that resurrects the rows never leaves them fileless.
         """
@@ -2227,6 +2229,13 @@ class _BooksMixin:
             # path) must exist to resolve it, and the fs step only runs
             # after a commit anyway.
             book_dir = self._book_dir_path(book_id) if delete_files else None
+            if book_dir is not None and (
+                shared := self._shared_book_folder_ids(book_id)
+            ):
+                raise ValueError(
+                    f"Book {book_id}'s folder is shared with book(s) {shared}; "
+                    "remove only the catalogue row to repair it"
+                )
             if delete_files == "trash" and book_dir is not None:
                 self._queue_trash_opf(book_id, book_dir)
             # The book's formats, captured before the cascade drops the data

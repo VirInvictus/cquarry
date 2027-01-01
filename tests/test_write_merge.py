@@ -629,6 +629,65 @@ class TestMergeBooksRefusals(_BookMergeCase):
         self.assertEqual(len(dropped["problems"]), 0 if droppable else 1)
         self.assertEqual(self._snapshot(), before)
 
+    def _share_folder(self, first, second):
+        with self._wdb() as wdb, wdb.batch():
+            wdb.conn.execute(
+                "UPDATE books SET path = (SELECT path FROM books WHERE id = ?) "
+                "WHERE id = ?",
+                (first, second),
+            )
+
+    def test_refuses_shared_source_with_destination(self):
+        self._share_folder(self.kept, self.other)
+        self._refuses("shared", droppable=False)
+
+    def test_refuses_shared_source_with_unrelated_book(self):
+        third = self._book("Retained", EPUB=b"retained epub")
+        self._share_folder(third, self.other)
+        before = self._snapshot()
+        for mode in ("trash", "permanent"):
+            with self.subTest(mode=mode):
+                report = self._merge_books(
+                    metadata=False, sources=mode, dry_run=True, uncarried="drop"
+                )
+                self.assertEqual(len(report["problems"]), 1)
+                self.assertEqual(report["problems"][0]["book"], self.other)
+                self.assertIn("shared", report["problems"][0]["reason"])
+                self.assertIn(str(third), report["problems"][0]["reason"])
+                with self.assertRaisesRegex(ValueError, "shared"):
+                    self._merge_books(metadata=False, sources=mode, uncarried="drop")
+                self.assertEqual(self._snapshot(), before)
+
+    def test_shared_folder_uses_both_separator_spellings(self):
+        with self._wdb() as wdb, wdb.batch():
+            kept_path = wdb.conn.execute(
+                "SELECT path FROM books WHERE id = ?", (self.kept,)
+            ).fetchone()[0]
+            wdb.conn.execute(
+                "UPDATE books SET path = ? WHERE id = ?",
+                (kept_path.replace("/", "\\"), self.other),
+            )
+        self._refuses("shared", droppable=False)
+
+    def test_remove_book_refuses_files_of_a_shared_folder(self):
+        self._share_folder(self.kept, self.other)
+        before = self._snapshot()
+        with self._wdb() as wdb:
+            for mode in ("trash", "permanent"):
+                with (
+                    self.subTest(mode=mode),
+                    self.assertRaisesRegex(ValueError, "shared"),
+                ):
+                    wdb.remove_book(self.other, delete_files=mode)
+        self.assertEqual(self._snapshot(), before)
+        # A rows-only repair is still allowed and leaves the retained files.
+        kept_files = self._files(self.kept)
+        with self._wdb() as wdb:
+            wdb.remove_book(self.other)
+        self.assertEqual(self._files(self.kept), kept_files)
+        with CalibreDB(self.db_path) as db:
+            self.assertIsNone(db.get_book(self.other))
+
     def test_annotations_in_another_edition(self):
         self._annotate(self.other, _highlight("h"))
         self._refuses("file_differs", droppable=True)
