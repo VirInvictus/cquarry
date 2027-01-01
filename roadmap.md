@@ -155,6 +155,8 @@ Standing rules for any lane, unchanged by the reopen:
 
 | Author sort on rename | An author renamed in place gets a new sort key from the new name, as in Calibre (#517) | 2027-01-01 | v3.19.1 |
 
+| Annotations of merged books | `merge_book_annotations()` copies highlights and bookmarks to the book being kept, and reports what cannot move (#513) | 2027-01-01 | v3.20.0 |
+
 ## The parity program (defined 2026-09-29)
 
 The ecosystem's working answer to "fully 1:1 parity with the Calibre application": every

@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 3.19.1
+**Version:** 3.20.0
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -601,6 +601,15 @@ The newest timestamp wins, native SQLite triggers update both indexes,
 and changes queue `annotations_dirtied`. Reading positions retain their
 existing read-only interface.
 
+**Annotations of merged books (≥ 3.20.0, issue #513).** Removing a book
+deletes its annotations. `merge_book_annotations()` first copies them to the
+book being kept, by Calibre 9.22's rules. Each reader's annotations in a
+format are merged with that reader's own, and only when both books hold the
+byte-identical file. Highlights merge by UUID, newest first, deletions
+included. Bookmarks merge by title, and a clash at another position is
+renamed, so none replaces or deletes another. The report names everything
+left behind and why. Two deviations are recorded in §5.25.
+
 **OPF exchange (≥ 2.7.0).** Render OPF 2.0 from the read-only catalogue
 or parse a supplied document. Parsing lists unconsumed metadata as
 `unrecognized`. The opt-in writer applies metadata, writes
@@ -1165,6 +1174,11 @@ These are recorded differences, not bugs. Most are dependency- or GUI-bound, and
     (`"'n Boeke"` sorts as `"'n Boeke"`, not `"Boeke, 'n"`).
     Upstream's corners read as its own quote-handling bug, so recording
     this beats mimicking it; `tests/test_helpers.py` pins the corners.
+25. **Merging the annotations of several books** (dated 2027-01-01, issue
+    #513). `merge_book_annotations()` reports annotations it cannot carry;
+    Calibre drops them without a message. It does not copy last-read
+    positions, which Calibre merges with the rest, because cquarry only
+    reads positions.
 
 ## 6. Downstream consumers
 
