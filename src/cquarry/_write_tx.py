@@ -396,6 +396,7 @@ class _TxMixin:
     def _open_recovery_journals(self) -> dict[int, Any]:
         """One durable intent per pre-commit file change (issue #303)."""
         from cquarry._write_books import _FormatSwap
+        from cquarry._write_merge import _ExtraFileCopies
         from cquarry._write_opf import _OpfWrite
         from cquarry._write_paths import _PathRepair
         from cquarry._write_recovery import (
@@ -489,10 +490,13 @@ class _TxMixin:
                     renames=[list(pair) for pair in change.renames],
                     new_stem=change.new_stem,
                 )
-            if op is None:
+            ops = [op] if op is not None else []
+            if isinstance(change, _ExtraFileCopies):
+                ops = change.recovery_ops(self.conn)
+            if not ops:
                 continue
             try:
-                journal = RecoveryJournal.create(self.db_path, library_uuid, [op])
+                journal = RecoveryJournal.create(self.db_path, library_uuid, ops)
                 # Registered BEFORE any staging work (issue #303 review):
                 # a failure in the backup copy below must abort a record
                 # the abort pass knows about, or its in-flight bytes block

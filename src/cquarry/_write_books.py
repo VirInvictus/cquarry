@@ -449,19 +449,27 @@ class _BooksMixin:
             for change in self._pending_file_changes
         )
 
-    def _preflight_format_install(self, book_id: int, fmt: str, source: str) -> None:
+    def _preflight_format_install(
+        self, book_id: int, fmt: str, source: str, *, original: bool = False
+    ) -> str | None:
         """The read-only half of add_format_file's refusals (issue #253).
 
         Dry-run plans run this instead of the verb itself: the layout
         work, source-file, pathless-destination, and untracked-target
         preconditions surface at plan time without touching disk or
         rows. Validate catalogued replacements in the same way as apply.
+        Returns the path a new format would take. ``original`` admits the
+        ORIGINAL_ formats a book merge brings over.
         """
         fmt = fmt.strip().upper()
         # The same format-code validation add_format_file applies
         # (issue #253 review): a plan must not carry a code the live
         # loop refuses.
-        if not fmt or not fmt.replace("_", "").isalnum() or fmt.startswith("ORIGINAL_"):
+        if (
+            not fmt
+            or not fmt.replace("_", "").isalnum()
+            or (fmt.startswith("ORIGINAL_") and not original)
+        ):
             raise ValueError(f"Invalid format: {fmt!r}")
         if self._has_deferred_layout_work(book_id, fmt) or any(
             isinstance(change, _PathRepair) and change.book_id == book_id
@@ -476,7 +484,7 @@ class _BooksMixin:
             (book_id, fmt),
         ).fetchone():
             self._replacement_target(book_id, fmt, source_path)
-            return
+            return None
         book = self.conn.execute(
             "SELECT path, title FROM books WHERE id = ?", (book_id,)
         ).fetchone()
@@ -499,6 +507,7 @@ class _BooksMixin:
         target = _format_file_path(directory, name, fmt)
         if os.path.lexists(target):
             raise ValueError(f"Untracked file occupies the format path: {target}")
+        return target
 
     def _replacement_target(
         self, book_id: int, fmt: str, source: Path
@@ -552,6 +561,31 @@ class _BooksMixin:
         fmt = fmt.strip().upper()
         if not fmt or not fmt.replace("_", "").isalnum() or fmt.startswith("ORIGINAL_"):
             raise ValueError(f"Invalid format: {fmt!r}")
+        return self._add_format_file(
+            book_id,
+            fmt,
+            source,
+            replace=replace,
+            preserve_original=preserve_original,
+            expected_digest=expected_digest,
+            expected_source_digest=expected_source_digest,
+            adopt_untracked=adopt_untracked,
+        )
+
+    def _add_format_file(
+        self,
+        book_id: int,
+        fmt: str,
+        source: str | os.PathLike[str],
+        *,
+        replace: bool = False,
+        preserve_original: bool = False,
+        expected_digest: str | None = None,
+        expected_source_digest: str | None = None,
+        adopt_untracked: bool = False,
+    ) -> bool:
+        """:meth:`add_format_file` for a checked code. A book merge also brings
+        over ORIGINAL_ formats, which the public verb refuses."""
         self._ensure_no_pending(book_id)
         self._ensure_fts_attached()
         with (

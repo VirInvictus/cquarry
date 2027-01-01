@@ -92,7 +92,7 @@ for release history.
     setter's partial SQL writes never ride the batch's commit while the pass stays usable. The
     nested-batch poisoning semantics are unchanged (a batch-level exception still poisons),
     and the batch-wrapped composite verbs (rename_entity, set_cover, the format/trash verbs,
-    add_book, copy_book_from_library, merge_book_annotations, create_custom_column, set_link_map,
+    add_book, copy_book_from_library, merge_books, merge_book_annotations, create_custom_column, set_link_map,
     set_author_sort_name, remove_entity_everywhere) keep whole-verb atomicity with poisoning:
     a caught failure THERE still loses the pass, by design. A raw commit mid-pass (the
     caller's contract violation) makes the next `_begin` reopen the transaction, so a
@@ -583,7 +583,9 @@ for release history.
 - **Write recovery (3.3.0/3.5.0, issue #303; containment 3.6.0, issue #355).** Journals
   fail closed on forged records and symlinked paths; classification takes the strictest
   per-op verdict; ambiguous crash windows (same-size swaps, marker-absent cover journals)
-  hold for a person. Nothing runs automatically, and `acknowledge_held()` is the one
+  hold for a person. A book merge's extra files (3.21.0, issue #513) are witnessed by the
+  kept book's `last_modified`, read at commit time so later edits in the batch cannot
+  mislead it; a stamp matching neither side holds. Nothing runs automatically, and `acknowledge_held()` is the one
   sanctioned escape.
 - **Preservation receipts (3.4.0, issue #304; atomicity 3.6.0, issue #357).** Append-only
   JSONL ledgers of canonical, digest-stable receipts. Import checks predecessor and

@@ -157,6 +157,8 @@ Standing rules for any lane, unchanged by the reopen:
 
 | Annotations of merged books | `merge_book_annotations()` copies highlights and bookmarks to the book being kept, and reports what cannot move (#513) | 2027-01-01 | v3.20.0 |
 
+| Merging books | `merge_books()` merges duplicates into one record by Calibre's rules, in one recoverable batch, and refuses to lose content silently (#513) | 2027-01-01 | v3.21.0 |
+
 ## The parity program (defined 2026-09-29)
 
 The ecosystem's working answer to "fully 1:1 parity with the Calibre application": every
@@ -211,8 +213,8 @@ snapshot, and process-bound behavior.
 
 ## Still gated (reopen conditions unchanged by the program)
 
-- [ ] **`merge_books(book, duplicate, policy)`**: waits for the acquisition-importer lane
-  to pull it (standing gate). Size M.
+- [x] **`merge_books()`**: shipped in v3.21.0 (#513), opened by decision instead of waiting
+  for the acquisition-importer lane.
 - [ ] **pypi environment tag-deployment policy**: UI-only on GitHub today (Settings ->
   Environments -> pypi -> Deployment branches and tags); the REST API creates
   branch-type policies only, and any branch policy rejects tag deployments outright
@@ -330,8 +332,8 @@ shipped in v2.8.0; the native OPF sidecar writer shipped in v2.7.0.
   entries (workspace automation plus the `calibre-parity-diff` script, seeded at
   v9.15.0). The 9.15 audit found no parity changes and led to the snapshot
   retry hardening shipped in v1.31.0. Parity with 9.21 landed in v2.10.1 to v2.12.0.
-  The 9.22 audit's fixes landed in v3.18.1 and v3.19.0; copy-to-library and book
-  merging with annotations stay open as #513.
+  The 9.22 audit's fixes landed in v3.18.1 to v3.19.1, and book merging with
+  annotations (#513) in v3.20.0 and v3.21.0.
 - The 2026-09-29 restructure draws its upstream evidence from a full-surface taxonomy
   pass over the reference clone (tool set `src/calibre/linux.py:23-54`, conversion
   `ebooks/conversion/`, devices `devices/`, 1,094 recipes `recipes/`, GPM

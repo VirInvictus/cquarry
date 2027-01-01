@@ -95,7 +95,8 @@ class RecoveryOp:
     """One serializable destructive operation (issue #303: data, not closures)."""
 
     kind: str  # "format_swap" | "path_repair" (phase 1); phase 2 adds:
-    # "opf_write" | "format_create" | "book_stage" (pre-commit changes), and
+    # "opf_write" | "format_create" | "book_stage" | "file_create" (pre-commit
+    # changes; a book merge's extra files), and
     # the post-commit queue: "relayout" | "cover_write" | "cover_remove" |
     # "format_remove" | "format_sweep" | "format_restore" | "trash_cleanup" |
     # "book_restore" | "original_save" | "original_restore" | "book_removal"
@@ -135,9 +136,10 @@ class RecoveryOp:
     consumed_rel: str | None = None  # trash cleanup's consumed file
     stage_rel: str | None = None  # journal payload file (bytes a replay needs)
     original_fmt: str | None = None  # ORIGINAL_<FMT> of a save/restore
-    witness_value: str | None = None  # retained for v1 journal compatibility
+    # file_create: the book's last_modified before and after the batch
+    witness_value: str | None = None
     files: list = field(default_factory=list)  # book_stage [fmt, name, sha256, size]
-    created_dirs: list = field(default_factory=list)  # format_create parents
+    created_dirs: list = field(default_factory=list)  # format/file_create parents
     stage: str = "intent"
 
     def to_dict(self) -> dict[str, Any]:
@@ -806,6 +808,8 @@ def _classify_op(
         return _classify_opf(root, db, op, committed)
     if op.kind == "format_create":
         return _classify_create(root, db, op)
+    if op.kind == "file_create":
+        return _classify_file_create(root, db, op, committed)
     if op.kind == "book_stage":
         return _classify_stage(db, op, committed)
     if op.kind == "relayout":
@@ -1057,6 +1061,36 @@ def _classify_create(root: str, db: Any, op: RecoveryOp) -> tuple[str, str]:
     return "held", "the created file matches neither recorded digest"
 
 
+def _classify_file_create(
+    root: str, db: Any, op: RecoveryOp, committed: bool
+) -> tuple[str, str]:
+    """An extra file copied by a book merge (issue #513).
+
+    No row names such a file, so the merge stamps the book's last_modified
+    and the record keeps the value from each side of the commit. A third value
+    means something else wrote the book since, and nothing is removed."""
+    if committed:
+        return "converged_after", ""
+    before, divider, after = (op.witness_value or "").partition("|")
+    if not op.target_rel or not op.new_sha256 or not divider:
+        return "held", "record is missing its creation fields"
+    try:
+        target = _contained_join(root, op.target_rel)
+    except ValueError as error:
+        return "held", str(error)
+    row = db.conn.execute(
+        "SELECT last_modified FROM books WHERE id = ?", (op.book_id,)
+    ).fetchone()
+    current = str(row[0]) if row is not None else None
+    if before == after or current not in (before, after):
+        return "held", "the book's last_modified matches neither recorded value"
+    if current == after:
+        return "converged_after", ""
+    if file_sha256_or_none(target) in (None, op.new_sha256):
+        return "converged_before", ""
+    return "held", "the copied file does not match its recorded digest"
+
+
 def _classify_stage(
     db: Any, op: RecoveryOp, committed: bool = False
 ) -> tuple[str, str]:
@@ -1214,7 +1248,7 @@ def _restore_op(root: str, op: RecoveryOp) -> str | None:
             return _restore_opf(root, op)
         if op.kind == "book_stage":
             return _restore_stage(root, op)
-        if op.kind == "format_create":
+        if op.kind in ("format_create", "file_create"):
             return _restore_create(root, op)
         return None  # queue kinds: the work never started
     except (OSError, ValueError) as error:
