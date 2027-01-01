@@ -688,6 +688,32 @@ class TestMergeBooksRefusals(_BookMergeCase):
         with CalibreDB(self.db_path) as db:
             self.assertIsNone(db.get_book(self.other))
 
+    def test_shared_folder_refuses_when_the_sources_are_kept(self):
+        self._share_folder(self.kept, self.other)
+        before = self._snapshot()
+        with self.assertRaisesRegex(ValueError, "shared"):
+            self._merge_books(sources="keep", uncarried="drop")
+        self.assertEqual(self._snapshot(), before)
+
+    def test_shared_folder_ignores_case(self):
+        with self._wdb() as wdb, wdb.batch():
+            wdb.conn.execute(
+                "UPDATE books SET path = (SELECT upper(path) FROM books WHERE id = ?) "
+                "WHERE id = ?",
+                (self.kept, self.other),
+            )
+        self._refuses("shared", droppable=False)
+
+    def test_last_book_in_a_shared_folder_can_be_trashed(self):
+        self._share_folder(self.kept, self.other)
+        kept_files = self._files(self.kept)
+        with self._wdb() as wdb, wdb.batch():
+            wdb.remove_book(self.other)
+            wdb.remove_book(self.kept, delete_files="trash")
+        trashed = Path(self.library, ".caltrash", "b", str(self.kept))
+        for name, data in kept_files.items():
+            self.assertEqual((trashed / name).read_bytes(), data)
+
     def test_annotations_in_another_edition(self):
         self._annotate(self.other, _highlight("h"))
         self._refuses("file_differs", droppable=True)

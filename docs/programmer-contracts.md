@@ -146,7 +146,7 @@ for release history.
   `"permanent"` rmtree's it. The fs step lands only after the rows COMMIT; inside a `batch()`
   it defers to the outermost commit via the `_pending_post_commit` FIFO queue, so a rollback
   never leaves resurrected rows fileless. Before queuing file removal, refuse a folder that
-  another catalogue row shares (rows-only removal is still allowed). A merge reports
+  another catalogue row shares (3.21.1, issue #521; rows-only removal is still allowed). A merge reports
   a shared source folder as a non-droppable problem before planning copies. New
   file-removing APIs must follow the same commit-then-fs rule.
 - **Deferred-path probes resolve live locations (2.19.3, issue #244).** Inside a batch, the
