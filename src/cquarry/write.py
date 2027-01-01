@@ -44,6 +44,7 @@ from cquarry._write_custom_columns import _CustomColumnsMixin
 from cquarry._write_entities import _EntitiesMixin
 from cquarry._write_extras import _ExtrasMixin
 from cquarry._write_library import clone_library, create_library, restore_database
+from cquarry._write_merge import _MergeMixin
 from cquarry._write_opf import _OpfWrite, _OpfWritesMixin
 from cquarry._write_paths import (
     _PathRepair,
@@ -98,6 +99,7 @@ class WritableCalibreDB(
     _BooksMixin,
     _PrefsMixin,
     _AnnotationWritesMixin,
+    _MergeMixin,
     _OpfWritesMixin,
 ):
     """Explicitly opt-in read/write handle for metadata.db.

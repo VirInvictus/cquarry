@@ -1,3 +1,18 @@
+## v3.20.0 (2027-01-01): Carry highlights and bookmarks between merged books
+
+- **New `merge_book_annotations(dest_id, src_ids)` (#513).** Removing a
+  duplicate book deletes its highlights and bookmarks. Call this first to copy
+  them to the book you keep. It follows Calibre 9.22: annotations move only
+  between byte-identical files, the newest version of a highlight wins, and a
+  bookmark whose title is taken becomes "Title (2)".
+- **Nothing is dropped silently.** The result lists the annotations that could
+  not move and why, so you can stop before removing the book. `dry_run=True`
+  returns the same report without writing.
+- **Not copied.** Last-read positions stay with the source book, and the source
+  books keep their own annotations.
+
+Suite: 2240 tests + 907 subtests.
+
 ## v3.19.1 (2027-01-01): Re-key an author's sort name on rename
 
 - **Author renames (#517).** Renaming an author in place now builds a new sort

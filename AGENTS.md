@@ -87,7 +87,7 @@ Read side (never imports a write module; `recovery.py` is the one exception):
 - `config.py`: Default paths, the saved database path, and `CALIBRE_RATING_SCALE`.
 
 Opt-in writers (none imports another):
-- `write.py`: `WritableCalibreDB` for `metadata.db`, assembled from `_write_tx.py`, `_write_entities.py`, `_write_custom_columns.py`, `_write_paths.py`, `_write_trash.py`, `_write_extras.py`, `_write_books.py`, `_write_prefs.py`, `_write_annotations.py`, and `_write_opf.py`.
+- `write.py`: `WritableCalibreDB` for `metadata.db`, assembled from `_write_tx.py`, `_write_entities.py`, `_write_custom_columns.py`, `_write_paths.py`, `_write_trash.py`, `_write_extras.py`, `_write_books.py`, `_write_prefs.py`, `_write_annotations.py`, `_write_merge.py`, and `_write_opf.py`.
 - `_write_library.py` and `_write_schema.py`: Library creation, cloning, and recovery over the v28 schema.
 - `_write_preview.py`: The `dry_run()` change-plan shapes.
 - `_write_recovery.py`: The crash-durable write journal.

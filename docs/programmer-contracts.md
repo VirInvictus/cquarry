@@ -92,7 +92,7 @@ for release history.
     setter's partial SQL writes never ride the batch's commit while the pass stays usable. The
     nested-batch poisoning semantics are unchanged (a batch-level exception still poisons),
     and the batch-wrapped composite verbs (rename_entity, set_cover, the format/trash verbs,
-    add_book, copy_book_from_library, create_custom_column, set_link_map,
+    add_book, copy_book_from_library, merge_book_annotations, create_custom_column, set_link_map,
     set_author_sort_name, remove_entity_everywhere) keep whole-verb atomicity with poisoning:
     a caught failure THERE still loses the pass, by design. A raw commit mid-pass (the
     caller's contract violation) makes the next `_begin` reopen the transaction, so a
