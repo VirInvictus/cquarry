@@ -145,8 +145,10 @@ for release history.
   moves the book directory into the library-local `.caltrash/b/<id>/` (upstream's own layout),
   `"permanent"` rmtree's it. The fs step lands only after the rows COMMIT; inside a `batch()`
   it defers to the outermost commit via the `_pending_post_commit` FIFO queue, so a rollback
-  never leaves resurrected rows fileless. New file-removing APIs must follow the same
-  commit-then-fs rule.
+  never leaves resurrected rows fileless. Before queuing file removal, refuse a folder that
+  another catalogue row shares (rows-only removal is still allowed). A merge reports
+  a shared source folder as a non-droppable problem before planning copies. New
+  file-removing APIs must follow the same commit-then-fs rule.
 - **Deferred-path probes resolve live locations (2.19.3, issue #244).** Inside a batch, the
   SQL rows name destinations the filesystem has not reached yet: a pending `_PathRepair`
   (pre-commit list) installs before anything appended after it, while a pending post-commit

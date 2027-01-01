@@ -615,8 +615,9 @@ into one the caller names, by Calibre 9.22's rules, and moves the others to the
 trash. It never looks for duplicates or picks the book to keep. The whole merge
 is planned before the first write, so a dry run and a real run return the same
 report, and a refusal writes nothing. It refuses to remove a book holding
-content it cannot carry unless the caller accepts the loss. Everything lands in
-one batch. Deviations are in §5.25.
+content it cannot carry unless the caller accepts the loss. It always refuses
+a source whose folder is shared by another catalogue row, before planning copies.
+Everything lands in one batch. Deviations are in §5.25.
 
 **OPF exchange (≥ 2.7.0).** Render OPF 2.0 from the read-only catalogue
 or parse a supplied document. Parsing lists unconsumed metadata as

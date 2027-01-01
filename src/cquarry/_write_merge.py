@@ -407,7 +407,8 @@ class _MergeMixin:
         cover, a linked file, a value a column does not accept. It then raises
         ValueError unless ``uncarried="drop"``. It always refuses when the kept
         book lists a format whose file is missing or empty while a source has a
-        good copy, and when a source's trash folder is occupied.
+        good copy, when a source's trash folder is occupied, or when a source
+        folder is shared with another catalogue row.
 
         Everything lands in one batch: a failure leaves every book, file, and
         annotation as it was. ``dry_run=True`` writes nothing and returns the
@@ -480,6 +481,21 @@ class _MergeMixin:
                 blocks = sources != "keep" and uncarried == "refuse"
             entry = {"book": book, "kind": kind, "name": name, "reason": reason}
             (plan.problems if blocks else plan.warnings).append(entry)
+
+        # A source whose directory belongs to another row is not safe to
+        # copy or remove. Report it before treating that row's files as extra
+        # merge content, regardless of whether the other row was selected.
+        for src_id in src_ids:
+            if shared := self._shared_book_folder_ids(src_id):
+                problem(
+                    src_id,
+                    "book",
+                    "folder",
+                    f"it is shared with book(s) {shared}",
+                    blocks=True,
+                )
+        if plan.problems:
+            return plan
 
         kept_files = self._format_files(dest_id)
         final_files = dict(kept_files)

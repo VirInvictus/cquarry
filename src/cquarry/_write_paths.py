@@ -1108,6 +1108,25 @@ class _PathsMixin:
             return None
         return _book_directory(os.path.dirname(self.db_path), row["path"])
 
+    def _shared_book_folder_ids(self, book_id: int) -> list[int]:
+        """Other catalogue rows sharing a non-empty book directory."""
+        row = self.conn.execute(
+            "SELECT path FROM books WHERE id = ?", (book_id,)
+        ).fetchone()
+        if row is None or not row["path"]:
+            return []
+        # Both separators resolve to the same path in _book_directory.
+        # Match case-insensitively, following the restore collision guard.
+        return [
+            other[0]
+            for other in self.conn.execute(
+                "SELECT id FROM books WHERE id != ? "
+                "AND replace(path, char(92), '/') = ? COLLATE NOCASE "
+                "ORDER BY id",
+                (book_id, row["path"].replace("\\", "/")),
+            )
+        ]
+
     def book_dir_path(self, book_id: int) -> str | None:
         """The book's absolute catalogued directory on the write handle.
 
