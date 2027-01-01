@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 3.21.0
+**Version:** 3.21.1
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -518,6 +518,9 @@ Format edits queue extraction and page rescans. Covers resolve as
 retain the native `.caltrash/b` and `.caltrash/f` layout. Whole-book
 restore rejects links and reads a fresh OPF for reconstructing rows.
 Original-format verbs preserve the original until its swap completes.
+Since 3.21.1 (issue #521), removing a book's files is refused when another
+book uses the same folder. Removing only the row is allowed, which is how
+to repair such a library.
 
 **Shared metadata.** Authors resolve both comma and pipe spellings.
 Re-casing preserves their row-level sort values, and author changes
@@ -1193,7 +1196,9 @@ These are recorded differences, not bugs. Most are dependency- or GUI-bound, and
     would be lost, unless told to drop it. It copies extra files and
     annotations in every mode; Calibre skips both when the other books are
     kept, and skips extra files in a formats-only merge. Only the English
-    "Unknown" counts as a missing title or author.
+    "Unknown" counts as a missing title or author. Since 3.21.1 (issue
+    #521), `merge_books()` and file-removing `remove_book()` calls refuse
+    a folder that another book uses; Calibre has no such check.
 
 ## 6. Downstream consumers
 

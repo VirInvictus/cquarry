@@ -159,6 +159,8 @@ Standing rules for any lane, unchanged by the reopen:
 
 | Merging books | `merge_books()` merges duplicates into one record by Calibre's rules, in one recoverable batch, and refuses to lose content silently (#513) | 2027-01-01 | v3.21.0 |
 
+| Shared book folders | `remove_book()` and `merge_books()` refuse to move or delete a folder that another book uses (#521, #522) | 2027-01-01 | v3.21.1 |
+
 ## The parity program (defined 2026-09-29)
 
 The ecosystem's working answer to "fully 1:1 parity with the Calibre application": every

@@ -1,3 +1,17 @@
+## v3.21.1 (2027-01-01): Keep a book's files when another book shares its folder
+
+- **Removing a book (#521, #522).** In a damaged library, two books can point
+  to the same folder. Removing one with `delete_files="trash"` or
+  `"permanent"` also took the other book's files. `remove_book()` now raises
+  `ValueError` and changes nothing. Thanks to @M4aXim for the fix.
+- **Merging books (#521, #522).** `merge_books()` lists a shared folder under
+  `problems` and refuses, even with `uncarried="drop"` or `sources="keep"`. It
+  checks every book in the library, not only the ones being merged.
+- **Repairing such a library.** Call `remove_book(book_id)` without
+  `delete_files` to remove only the extra record. The files stay in place.
+
+Suite: 2276 tests + 934 subtests.
+
 ## v3.21.0 (2027-01-01): Merge duplicate books into one record
 
 - **New `merge_books(dest_id, src_ids)` (#513).** Merges other books into the
