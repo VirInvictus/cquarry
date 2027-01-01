@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 3.18.0
+**Version:** 3.18.1
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -598,7 +598,9 @@ existing targets, and copies only outside the source library.
 
 **Native library lifecycle (≥ 2.8.0).** Creation, cloning, and recovery
 live in the opt-in write module. A v28 library is staged before publishing
-its catalogue. Restoration scans OPFs without writing in preview mode.
+its catalogue. Restoration scans OPFs without writing in preview mode. It
+searches below a book folder whose OPF is missing or unreadable, except for
+that folder's `data` directory (≥ 3.18.1, issue #512).
 Recovery reports conflicting entity links as `conflicts` and unconsumed
 OPF metadata by book as `unrecognized_meta`. Applying it stages and
 validates a separate catalogue, preserves the

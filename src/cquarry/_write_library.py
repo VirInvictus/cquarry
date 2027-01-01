@@ -194,6 +194,16 @@ def _scan_books(library: Path) -> tuple[list[_RecoveredBook], list[dict]]:
                 # root; deeper hidden names keep the old two-level scan's
                 # eligibility.
                 continue
+            if (
+                path.name == "data"
+                and current != library
+                and _BOOK_DIR.fullmatch(current.name)
+            ):
+                # Never look for books among the data files of a book whose
+                # OPF is missing or unusable (issue #512). The library
+                # folder itself can be named like a book folder, but data/
+                # in it is an author.
+                continue
             match = _BOOK_DIR.fullmatch(path.name)
             if match is None:
                 pending.append(path)

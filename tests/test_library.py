@@ -364,6 +364,56 @@ class TestNativeLibrary(unittest.TestCase):
             self.assertIsNotNone(row)
             self.assertEqual(row["path"], "Nested Author/Corrupt (5)/Inner Book (1)")
 
+    def test_recovery_ignores_books_inside_a_data_folder(self):
+        # Issue #512: a book folder that cannot be recovered is still
+        # walked, but its data/ files are never books of their own.
+        with WritableCalibreDB(self.source) as wdb:
+            ids = [
+                wdb.add_book(title, ["Author"])
+                for title in ("No Backup", "Corrupt", "Hidden A", "Hidden B", "Kept")
+            ]
+            self.assertEqual(wdb.backup_metadata(ids)["written"], ids)
+        author = self.source.parent / "Author"
+        no_backup, corrupt, hidden_a, hidden_b, kept = (
+            author / f"{title} ({book})"
+            for title, book in zip(
+                ("No Backup", "Corrupt", "Hidden A", "Hidden B", "Kept"),
+                ids,
+                strict=True,
+            )
+        )
+        (no_backup / "metadata.opf").unlink()
+        (corrupt / "metadata.opf").write_bytes(b"<not an opf>")
+        for parent, hidden in ((no_backup, hidden_a), (corrupt, hidden_b)):
+            (parent / "data" / "deep").mkdir(parents=True)
+            hidden.rename(parent / "data" / "deep" / hidden.name)
+            (parent / "data" / "Notes (99)").mkdir()
+        # Only data/ is skipped; any other nested folder is still searched.
+        kept.rename(no_backup / kept.name)
+        report = restore_database(self.source.parent, dry_run=True)
+        self.assertEqual(report["recoverable"], 1)
+        self.assertEqual(sorted(e["book_id"] for e in report["errors"]), ids[:2])
+        self.source.write_bytes(b"damaged catalogue")
+        report = restore_database(self.source.parent)
+        self.assertEqual((report["restored"], report["failed"]), (1, 2))
+        with CalibreDB(self.source) as db:
+            self.assertEqual(
+                [book["id"] for book in db.get_all_books()],
+                [ids[4]],
+            )
+
+    def test_recovery_keeps_an_author_folder_named_data(self):
+        # A data folder outside a book folder is an ordinary author, even
+        # when the library folder itself is named like a book (#512).
+        library = self.root / "My Library (7)"
+        path = create_library(library)
+        with WritableCalibreDB(path) as wdb:
+            book = wdb.add_book("Real", ["data"])
+            self.assertEqual(wdb.backup_metadata([book])["written"], [book])
+        self.assertTrue((library / "data").is_dir())
+        report = restore_database(library, dry_run=True)
+        self.assertEqual((report["recoverable"], report["errors"]), (1, []))
+
     def test_reserved_label_refusal_and_legacy_rebuild_verbs(self):
         # Issue #146: creation is refused outright (upstream 9.21 parity).
         with self.assertRaisesRegex(ValueError, "reserved"):

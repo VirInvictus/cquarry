@@ -1,3 +1,16 @@
+## v3.18.1 (2027-01-01): Report every bad regex and keep restore out of book data folders
+
+- **Search (#510, #514).** A regex that Python cannot compile now always raises
+  `ParseException`. Conflicting flags, as in `title:"~(?a)x"`, used to raise a
+  plain `ValueError`, and a huge repeat count raised `OverflowError`. Thanks to
+  @aayushprsingh for the fix.
+- **Restore (#512).** `restore_database()` no longer looks for books inside the
+  `data` folder of a book whose `metadata.opf` is missing or unreadable. Files
+  stored there could come back as extra books. Other nested folders are still
+  searched, and an author named "data" is unaffected.
+
+Suite: 2210 tests + 872 subtests.
+
 ## v3.18.0 (2026-12-31): Share one directory listing between disk checks
 
 - **Disk checks (#504).** `check_library_disk()` accepts an optional

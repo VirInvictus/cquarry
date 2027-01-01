@@ -149,6 +149,8 @@ Standing rules for any lane, unchanged by the reopen:
 
 | Shared disk listing | One folder listing shared between a caller's checks and `check_library_disk()`, and matching cold and cached book sizes (#504, #505, #507) | 2026-12-31 | v3.18.0 |
 
+| Regex errors and restore scan | Every regex compile failure raises `ParseException`, and restore skips a broken book's `data` folder (#510, #512, #514) | 2027-01-01 | v3.18.1 |
+
 ## The parity program (defined 2026-09-29)
 
 The ecosystem's working answer to "fully 1:1 parity with the Calibre application": every
