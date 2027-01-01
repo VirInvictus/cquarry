@@ -128,6 +128,18 @@ def _normalize_ws(value: str) -> str:
     return _BREAKING_WHITESPACE_PAT.sub(" ", x).strip(" ")
 
 
+def _split_names(value: str, separator: str) -> list[str]:
+    """The distinct names a multi-valued new name stands for, in order.
+
+    Blank parts are dropped and the first spelling of a name wins.
+    """
+    names: dict[str, str] = {}
+    for part in value.split(separator):
+        if name := _normalize_ws(part):
+            names.setdefault(name.lower(), name)
+    return list(names.values())
+
+
 def _reject_boolean_numbers(*, message: str | None = None, **values: Any) -> None:
     for name, value in values.items():
         if isinstance(value, bool):

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "cquarry"
-version = "3.18.1"
+version = "3.19.0"
 description = "Zero-dependency library for Calibre databases: read-only access, Calibre search syntax, audits, citations, and preservation receipts, with separate opt-in modules for crash-durable library writes, notes, relations, and versioned book storage."
 readme = "README.md"
 requires-python = ">=3.14"

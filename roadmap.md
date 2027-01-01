@@ -151,6 +151,8 @@ Standing rules for any lane, unchanged by the reopen:
 
 | Regex errors and restore scan | Every regex compile failure raises `ParseException`, and restore skips a broken book's `data` folder (#510, #512, #514) | 2027-01-01 | v3.18.1 |
 
+| Rename parity | Split multi-part new names by default, keep the original row, and ignore blank names, as Calibre 9.22 does (#511) | 2027-01-01 | v3.19.0 |
+
 ## The parity program (defined 2026-09-29)
 
 The ecosystem's working answer to "fully 1:1 parity with the Calibre application": every
@@ -324,6 +326,8 @@ shipped in v2.8.0; the native OPF sidecar writer shipped in v2.7.0.
   entries (workspace automation plus the `calibre-parity-diff` script, seeded at
   v9.15.0). The 9.15 audit found no parity changes and led to the snapshot
   retry hardening shipped in v1.31.0. Parity with 9.21 landed in v2.10.1 to v2.12.0.
+  The 9.22 audit's fixes landed in v3.18.1 and v3.19.0; copy-to-library and book
+  merging with annotations stay open as #513.
 - The 2026-09-29 restructure draws its upstream evidence from a full-surface taxonomy
   pass over the reference clone (tool set `src/calibre/linux.py:23-54`, conversion
   `ebooks/conversion/`, devices `devices/`, 1,094 recipes `recipes/`, GPM

@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 3.18.1
+**Version:** 3.19.0
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -576,9 +576,16 @@ the same rename or merge as a call without a restriction.
 
 **Scoped item edits (≥ 2.5.0).** Builtin entities and editable normalized
 custom text, series, and enumeration items can be removed from a selected
-set of books. Remaining links preserve the shared item row. Renames retain
-literal input and return an affected-book count. Splitting multi-value
-names and preference-aware merge numbering are opt-in.
+set of books. Remaining links preserve the shared item row. Renames return
+an affected-book count. Preference-aware merge numbering is opt-in.
+
+**New names with several parts (≥ 3.19.0, issue #511).** A rename splits the
+new name of a multi-valued kind as Calibre does: tags and multi-text columns
+on commas, authors and name columns on ampersands. Blank parts are dropped.
+The first name renames the original row, so its ID, notes, and link survive,
+and the other names are added to the same books. `split_multi=False` stores
+one literal name. Series, publishers, and single-value columns are never
+split. A blank new name changes nothing and returns 0.
 
 **Annotation content (≥ 2.6.0).** The reader supports book-scoped collection
 and Markdown export, plus filtered annotation search and FTS5 snippets.
@@ -1090,7 +1097,9 @@ These are recorded differences, not bugs. Most are dependency- or GUI-bound, and
 12. **Entity case-change residuals.** (dated 2026-09-12; reversed and narrowed 2026-10-11, issue #6) The 2026-09-12 text claimed upstream's write default also reuses a case-different entity row as-is (`allow_case_change=False`). That misread the layer: upstream's `get_db_id` takes the flag from `many_one`/`many_many`, whose callers (`Writer.set_books` db/write.py:558, `set_field` cache.py:1970, the path the GUI's metadata edits ride) default it to **True**, and `change_case` then rewrites the row's name and dirties every linked book. Only the retired legacy `db.py` API wrapped writes with False. Since 1.28 cquarry matches the True default: `set_authors`, `set_series`, `set_publisher`, `add_tag`, and the text-family Pattern-A custom-column writers re-case a NOCASE hit that differs only by case to the requested spelling, touch + queue every book linked to the row, and report the change (authors: compared and stored in the display form, the row's `sort` deliberately NOT rewritten (upstream's `change_case` writes only the name column; its asort_map recompute is session memory that reverts on reopen, so a hand-tuned sort survives the re-case and `set_author_sort_name` remains the re-keying verb), each linked book's `author_sort` updated only when it matched the string recomputed from the stored sorts modulo case (upstream's strcmp rule), paths re-laid; custom enumerations are excluded because upstream's enum writer hardcodes False; languages are excluded because upstream keys them exactly). What remains: cquarry does not reproduce upstream's `fix_case_duplicates` healing (a table already holding two rows that differ only by case is collapsed by upstream's next many-one/many-many write; cquarry's setters can no longer create such rows, but never collapse pre-existing ones; reach for `rename_entity`'s merge), and the rename/removal verbs (`rename_entity`, `remove_entity_everywhere`) keep the exact-spelling-first resolution of the 1.19 contract rather than the setters' NOCASE-first shape.
    A partial scoped rename in 2.0.0 raises `ValueError` when a case-only
    change would recase the shared source row. A whole-library rename can
-   change that spelling.
+   change that spelling. When a rename splits into several names (3.19.0),
+   a later name that already exists keeps its stored spelling; Calibre
+   re-cases it.
 
 13. **`annotations:` matching** (dated 2026-09-09, updated 2026-12-12). A grammar query such as `annotations:notes` matches the concatenated annotation text. Use `search_annotations()` for FTS5 stemming and ranked annotation rows or `annotation_search_count()` for the count. The corresponding indexes are `annotations_fts` and `annotations_fts_stemmed`. From 3.13.4 (PR #396), genuinely absent required columns also degrade to empty results or zero; an invalid FTS query or a lock/I/O error propagates. A prepare-only EXPLAIN probe distinguishes absent SQL columns from identically worded FTS column failures. The opt-in writer can rebuild both with `reindex_annotations()`; since 2.17.0 (issue #160) its `book_ids` scopes the rebuild itself through the `*_docsize` shadows (library-wide when they are absent).
 14. **Count-operator scope on custom columns** (dated 2026-10-02, from the search audit). Upstream gates the multi-valued count operator (`#>N`/`#<N`/`#=N`) on the field metadata's `is_multiple`, so it works on every multi-valued field, including multi-valued enumeration columns. cquarry gates it on its own multi-valued datatypes (text-multi, hierarchical tags, identifiers); an enum custom column registers as plain text even when `is_multiple`, so `#enumcol:#>2` matches as literal text here. Multi-valued enum columns are rare; recorded rather than silently widened.
