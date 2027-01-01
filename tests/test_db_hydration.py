@@ -432,6 +432,17 @@ class TestCalibreDB(unittest.TestCase):
 class TestSingleEntityAndPaths(TestCalibreDB):
     """Phase 1 APIs: get_book / search_books / get_format_path."""
 
+    def test_get_book_matches_cached_size_for_nonnumeric_format_size(self):
+        self.conn.execute("UPDATE data SET uncompressed_size = 'x' WHERE book = 1")
+        self.conn.commit()
+        with CalibreDB(self.db_path) as db:
+            cold = db.get_book(1)
+            books = db.get_all_books()
+            self.assertEqual(cold["size"], 0)
+            self.assertEqual(books[0]["size"], cold["size"])
+            self.assertEqual(db.get_book(1)["size"], cold["size"])
+            self.assertEqual(books[1]["size"], 4096)
+
     def test_has_format_reads_catalogue_rows_case_insensitively(self):
         with CalibreDB(self.db_path) as db:
             self.assertTrue(db.has_format(1, "epub"))
