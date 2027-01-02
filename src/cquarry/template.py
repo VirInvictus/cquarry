@@ -59,7 +59,14 @@ _TOKEN_RE = re.compile(
     r"(?P<args>(?:'[^']*'|\"[^\"]*\"|[^()'\"{}])*)\)"
     r"|(?P<field>[^{}:]+)(?::(?P<spec>[^{}]*))?)\}"
 )
-_FUNCTION_CALL_RE = re.compile(r"(?:[^():%]*:)?\s*[^\W\d]\w*\s*\(")
+# A prefix may contain multiple colon-delimited format components; each
+# component excludes the delimiter, so the repetition cannot backtrack
+# over alternative ways to split the same prefix.
+_FUNCTION_CALL_RE = re.compile(r"(?:[^():]*:)*\s*[^\W\d][\w.-]*\s*\(")
+# Only the previously recognized simple call syntax is ambiguous with date
+# literals. Never infer a date format from the newly caught complex calls.
+_DATE_LITERAL_CALL_RE = re.compile(r"(?:[^():%]*:)?\s*[^\W\d]\w*\s*\(")
+_DATE_FIELDS = {"pubdate", "timestamp", "last_modified"}
 _IDENTIFIER_SELECT_RE = re.compile(r"\s*select\s*\(([^()]+)\)\s*")
 
 
@@ -257,13 +264,27 @@ def evaluate_template(
             if _FUNCTION_CALL_RE.match(field):
                 unsupported = True
             elif spec and _FUNCTION_CALL_RE.match(spec):
-                # A date format can contain literal text around its directives.
-                if "%" in spec and isinstance(value, str) and _parses_iso(value):
+                # Preserve simple date literals such as year(%Y), including
+                # absent built-in dates. Complex calls are not date formats.
+                if (
+                    "%" in spec
+                    and _DATE_LITERAL_CALL_RE.match(spec)
+                    and (
+                        (isinstance(value, str) and _parses_iso(value))
+                        or (
+                            field.strip() in _DATE_FIELDS
+                            and (value is None or value == "")
+                        )
+                    )
+                ):
                     pieces.append(_render(value, spec))
                 elif field.strip() == "identifiers" and (
                     select := _IDENTIFIER_SELECT_RE.fullmatch(spec)
                 ):
-                    selected = value.get(select[1]) if isinstance(value, dict) else None
+                    key = select[1].strip()
+                    selected = (
+                        value.get(key) if key and isinstance(value, dict) else None
+                    )
                     pieces.append(selected if isinstance(selected, str) else "")
                 else:
                     unsupported = True
