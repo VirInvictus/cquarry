@@ -45,13 +45,12 @@ import stat
 import uuid
 from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, field
-from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from cquarry.db import CalibreDB
 
-from cquarry._internal import canonical_json, file_sha256
+from cquarry._internal import canonical_json, file_sha256, is_iso_datetime
 from cquarry.helpers import _contained_path, is_safe_book_path, safe_data_relpath
 
 SCHEMA_VERSION = 1
@@ -197,14 +196,6 @@ def _digest_ok(digest: str | None) -> bool:
     )
 
 
-def _iso_ok(value: str) -> bool:
-    try:
-        datetime.fromisoformat(value)
-    except ValueError:
-        return False
-    return True
-
-
 def _storage_ref_ok(ref: str | None) -> bool:
     # The real guard is relative-and-inside on every platform; credential
     # words are screened on facts/claims KEY names, never on paths -- real
@@ -281,10 +272,12 @@ def _validated_payload(payload: dict[str, Any]) -> EventReceipt | str:
     if payload.get("outcome") not in OUTCOMES:
         return f"unknown outcome {payload.get('outcome')!r}"
     started, completed = payload.get("started"), payload.get("completed")
-    if started is not None and (not isinstance(started, str) or not _iso_ok(started)):
+    if started is not None and (
+        not isinstance(started, str) or not is_iso_datetime(started)
+    ):
         return "started must be an ISO timestamp string or None"
     if completed is not None and (
-        not isinstance(completed, str) or not _iso_ok(completed)
+        not isinstance(completed, str) or not is_iso_datetime(completed)
     ):
         return "completed must be an ISO timestamp string or None"
     if payload["outcome"] == "completed" and completed is None:

@@ -45,6 +45,10 @@ _HTML_TAG_WITH_CALRES_RE = re.compile(
 _NOTE_BUILTIN_FIELDS = frozenset({"authors", "series", "publisher", "tags"})
 
 
+def _text_or_none(value: Any) -> str | None:
+    return value if isinstance(value, str) else None
+
+
 def _annotation_scope(
     book_id: int | None, book_ids: Iterable[int] | None, column: str
 ) -> tuple[list[str], list[Any]]:
@@ -1412,9 +1416,6 @@ class _AnnotationsMixin:
             if not isinstance(data, dict):
                 data = {}
 
-            def _str(value: Any) -> str | None:
-                return value if isinstance(value, str) else None
-
             out.append(
                 {
                     "book": row.get("book"),
@@ -1426,9 +1427,9 @@ class _AnnotationsMixin:
                     # `highlighted_text` (annotations.py/backend.py); the old
                     # bare `text` probe read None on every real highlight
                     # (issue #34.1).
-                    "text": _str(data.get("highlighted_text")),
-                    "notes": _str(data.get("notes")),
-                    "title": _str(data.get("title")),
+                    "text": _text_or_none(data.get("highlighted_text")),
+                    "notes": _text_or_none(data.get("notes")),
+                    "title": _text_or_none(data.get("title")),
                 }
             )
         return out
@@ -1492,9 +1493,6 @@ class _AnnotationsMixin:
             if not isinstance(data, dict):
                 data = {}
 
-            def _str(value: Any) -> str | None:
-                return value if isinstance(value, str) else None
-
             removed = bool(data.get("removed"))
             if removed and not include_removed:
                 continue
@@ -1513,9 +1511,9 @@ class _AnnotationsMixin:
                     "timestamp": row.get("timestamp"),
                     # Upstream stores a highlight's passage under
                     # `highlighted_text` (issue #34.1, see the decoded read).
-                    "text": _str(data.get("highlighted_text")),
-                    "notes": _str(data.get("notes")),
-                    "title": _str(data.get("title")),
+                    "text": _text_or_none(data.get("highlighted_text")),
+                    "notes": _text_or_none(data.get("notes")),
+                    "title": _text_or_none(data.get("title")),
                     "user_type": row.get("user_type"),
                     "user": row.get("user"),
                     "removed": removed,

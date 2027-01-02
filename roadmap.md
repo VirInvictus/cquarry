@@ -150,6 +150,7 @@ Standing rules for any lane, unchanged by the reopen:
 | Exact values and preservation | Literal custom-column item names, generator receipts, template handling, version metadata validation and replacement previews (#564–566, #568–569) | 2027-01-01 | v3.22.3 |
 | Export, removal and merge integrity | Preserve receipt scope, surface permanent-removal failures, and refuse invalid highlight text and linked covers (#570–573) | 2027-01-01 | v3.22.4 |
 | Shared folders and merge previews | File verbs refuse a folder another book uses, merged identifier types match in any case, and previews report occupied folders (#527, #533, #535, #541–542, #549) | 2027-01-02 | v3.22.5 |
+| Repeated work removed | One pass over the kept book's annotations, one receipt query per bag, cached tag names, and shared internal checks (#534, #555–556) | 2027-01-02 | v3.22.6 |
 
 ## The parity program (defined 2026-09-29)
 

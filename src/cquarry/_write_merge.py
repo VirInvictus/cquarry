@@ -13,12 +13,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from cquarry._internal import file_sha256
+from cquarry._internal import file_sha256, remove_empty_directory
 from cquarry._write_entities import _clean_identifier, _clean_identifier_type
 from cquarry._write_recovery import RecoveryOp
 from cquarry._write_tx import _reject_boolean_numbers
 from cquarry.annotations import _ANNOTATION_ID_FIELDS, _annotation_datetime
 from cquarry.helpers import (
+    SENTINEL_DATE_PREFIXES,
     _book_directory,
     _contained_path,
     _format_file_path,
@@ -100,13 +101,11 @@ class _ExtraFileCopies:
         journal: Any = None,
         op_index: int = 0,
     ) -> None:
-        from cquarry._write_paths import _remove_empty_directory
-
         def make_directory(path: Path) -> None:
             for parent in (*reversed(path.parents), path):
                 if parent.is_relative_to(self.library) and not parent.exists():
                     parent.mkdir()
-                    cleanup.callback(_remove_empty_directory, parent)
+                    cleanup.callback(remove_empty_directory, parent)
 
         book_dir = Path(_book_directory(os.fspath(self.library), self.directory))
         make_directory(book_dir)
@@ -235,7 +234,8 @@ class _FreeNames:
 
 
 def _has_undefined_date(value: object) -> bool:
-    return not value or str(value)[:10] <= "0101-01-01"
+    """Upstream's ``is_date_undefined``: the newest sentinel or anything earlier."""
+    return not value or str(value)[:10] <= max(SENTINEL_DATE_PREFIXES)
 
 
 def _union(current: Iterable[str], incoming: Iterable[str]) -> list[str]:
@@ -275,6 +275,21 @@ def _parse_annotation(raw: object) -> tuple[dict[str, Any], float] | None:
     ):
         return None
     return annotation, stamp
+
+
+def _annotation_state(
+    rows: Iterable[Any],
+) -> dict[tuple[str, str], tuple[dict[str, Any], float]]:
+    """One reader's stored annotations by type and identity. An unreadable
+    one keeps its place with no content."""
+    state = {}
+    for row in rows:
+        parsed = _parse_annotation(row["annot_data"])
+        state[row["annot_type"], row["annot_id"]] = (
+            parsed[0] if parsed else {},
+            float(row["timestamp"]),
+        )
+    return state
 
 
 def _same_file(left: str, right: str) -> bool:
@@ -523,9 +538,10 @@ class _MergeMixin:
 
         kept_files = self._format_files(dest_id)
         final_files = dict(kept_files)
+        source_files = {src_id: self._format_files(src_id) for src_id in src_ids}
         taken = ["cover.jpg", "cover.png", "metadata.opf"]
         for src_id in src_ids:
-            for fmt, path in self._format_files(src_id).items():
+            for fmt, path in source_files[src_id].items():
                 reason = None
                 if fmt in kept_files and kept_files[fmt] is None and path:
                     problem(
@@ -600,7 +616,9 @@ class _MergeMixin:
         ):
             problem(dest_id, "book", "folder", "it does not exist", blocks=True)
 
-        plan.annotations = self._plan_annotation_merge(dest_id, src_ids, final_files)
+        plan.annotations = self._plan_annotation_merge(
+            dest_id, src_ids, final_files, source_files
+        )
         for entry in plan.annotations.uncarried:
             problem(entry["book"], "annotations", entry["format"], entry["reason"])
         if sources == "trash":
@@ -965,16 +983,8 @@ class _MergeMixin:
         file it will be installed from.
         """
         from cquarry._write_books import _FormatSwap
-        from cquarry._write_paths import _PathRepair
 
-        if self._has_deferred_layout_work(book_id) or any(
-            isinstance(change, _PathRepair) and change.book_id == book_id
-            for change in self._pending_file_changes
-        ):
-            raise ValueError(
-                f"Merge annotations before changing the files of book {book_id}, "
-                "or in a separate batch"
-            )
+        self._refuse_queued_file_work(book_id)
         pending = {
             change.fmt: os.fspath(change.source)
             for change in self._pending_file_changes
@@ -996,15 +1006,33 @@ class _MergeMixin:
             files[row["fmt"]] = path if usable else None
         return files
 
+    def _refuse_queued_file_work(self, book_id: int) -> None:
+        from cquarry._write_paths import _PathRepair
+
+        if self._has_deferred_layout_work(book_id) or any(
+            isinstance(change, _PathRepair) and change.book_id == book_id
+            for change in self._pending_file_changes
+        ):
+            raise ValueError(
+                f"Merge annotations before changing the files of book {book_id}, "
+                "or in a separate batch"
+            )
+
     def _plan_annotation_merge(
-        self, dest_id: int, sources: list[int], dest_files: Mapping[str, str | None]
+        self,
+        dest_id: int,
+        sources: list[int],
+        dest_files: Mapping[str, str | None],
+        source_files: Mapping[int, Mapping[str, str | None]] | None = None,
     ) -> _AnnotationMerge:
         """Work out a merge without writing. ``dest_files`` maps each format
-        ``dest_id`` has, or is about to have, to its file."""
+        ``dest_id`` has, or is about to have, to its file. ``source_files``
+        gives the same for each source, when the caller has it already."""
         plan = _AnnotationMerge()
         if not self._table_exists("annotations"):
             return plan
         merged: dict[_GroupKey, dict] = {}
+        stored: dict[_GroupKey, list] | None = None
         for src_id in sources:
             groups: dict[_GroupKey, list] = {}
             unreadable: dict[_GroupKey, int] = {}
@@ -1017,7 +1045,13 @@ class _MergeMixin:
                     unreadable[key] = unreadable.get(key, 0) + 1
                 else:
                     groups.setdefault(key, []).append(parsed)
-            src_files = self._format_files(src_id)
+            src_files: Mapping[str, str | None] = {}
+            if source_files is not None:
+                src_files = source_files[src_id]
+            elif groups:
+                src_files = self._format_files(src_id)
+            else:
+                self._refuse_queued_file_work(src_id)
             reasons: dict[str, str | None] = {}
             for key, incoming in groups.items():
                 fmt = key[0]
@@ -1042,7 +1076,9 @@ class _MergeMixin:
                         )
                     continue
                 if key not in merged:
-                    merged[key] = self._annotation_state(dest_id, key)
+                    if stored is None:
+                        stored = self._grouped_annotation_rows(dest_id)
+                    merged[key] = _annotation_state(stored.get(key, []))
                 current = merged[key]
                 kept, renamed = _keep_all_bookmarks(incoming, current)
                 rows = []
@@ -1087,21 +1123,12 @@ class _MergeMixin:
             (book_id,),
         ).fetchall()
 
-    def _annotation_state(
-        self, book_id: int, key: _GroupKey
-    ) -> dict[tuple[str, str], tuple[dict[str, Any], float]]:
-        """One reader's stored annotations by type and identity. An unreadable
-        one keeps its place with no content."""
-        state = {}
+    def _grouped_annotation_rows(self, book_id: int) -> dict[_GroupKey, list]:
+        groups: dict[_GroupKey, list] = {}
         for row in self._annotation_rows(book_id):
-            if (row["format"].upper(), row["user_type"], row["user"]) != key:
-                continue
-            parsed = _parse_annotation(row["annot_data"])
-            state[row["annot_type"], row["annot_id"]] = (
-                parsed[0] if parsed else {},
-                float(row["timestamp"]),
-            )
-        return state
+            key = (row["format"].upper(), row["user_type"], row["user"])
+            groups.setdefault(key, []).append(row)
+        return groups
 
     @staticmethod
     def _uncarried_reason(

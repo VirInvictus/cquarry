@@ -390,6 +390,52 @@ class TestMergeBookAnnotations(_MergeCase):
         self._annotate(two, _bookmark("x"))
         self.assertEqual(self._merge(one, two)["carried"][0]["renamed"], {"x": "x (2)"})
 
+    def _reads(self, dest, *sources):
+        """The report, and the books whose annotations and formats were read."""
+        with (
+            self._wdb() as wdb,
+            mock.patch.object(
+                wdb, "_annotation_rows", wraps=wdb._annotation_rows
+            ) as rows,
+            mock.patch.object(wdb, "_format_files", wraps=wdb._format_files) as files,
+        ):
+            report = wdb.merge_book_annotations(dest, sources, dry_run=True)
+        read = [[call.args[0] for call in m.call_args_list] for m in (rows, files)]
+        return report, *read
+
+    def test_the_kept_books_annotations_are_read_once(self):
+        one, two = self._book("One", EPUB=b"same"), self._book("Two", EPUB=b"same")
+        three = self._book("Three", EPUB=b"same")
+        for user in range(4):
+            self._annotate(one, _highlight("old"), user=f"reader {user}")
+            self._annotate(two, _highlight("new"), user=f"reader {user}")
+            self._annotate(three, _highlight("new", month=2), user=f"reader {user}")
+        report, rows, files = self._reads(one, two, three)
+        self.assertEqual((report["written"], len(report["carried"])), (8, 8))
+        self.assertEqual(rows.count(one), 1)
+        self.assertCountEqual(files, [one, two, three])
+
+    def test_nothing_to_carry_reads_nothing_more(self):
+        one, two = self._book("One", EPUB=b"kept"), self._book("Two", EPUB=b"other")
+        bare = self._book("Bare", EPUB=b"kept")
+        self._annotate(one, _highlight("old"))
+        self._annotate(two, _highlight("new"))
+        report, rows, files = self._reads(one, two, bare)
+        self.assertEqual(report["uncarried"][0]["reason"], "file_differs")
+        self.assertNotIn(one, rows)
+        self.assertNotIn(bare, files)
+
+    def test_another_readers_bad_row_does_not_stop_a_merge(self):
+        one, two = self._book("One", EPUB=b"same"), self._book("Two", EPUB=b"same")
+        self._annotate(one, _highlight("old"), user="someone else")
+        self._annotate(two, _highlight("new"))
+        with self._wdb() as wdb:
+            wdb.conn.execute(
+                "UPDATE annotations SET timestamp = 'x' WHERE book = ?", (one,)
+            )
+            wdb.conn.commit()
+        self.assertEqual(self._merge(one, two)["written"], 1)
+
     def test_format_added_in_the_same_batch(self):
         one, two = self._book("One"), self._book("Two", EPUB=b"same")
         self._annotate(two, _highlight("h", "Kept"))
@@ -737,6 +783,26 @@ class TestMergeBooks(_BookMergeCase):
                     ),
                     (book["title_sort"], book["author_sort"]),
                 )
+
+    def test_dates_up_to_the_sentinel_count_as_missing(self):
+        # Upstream's is_date_undefined, not only the two stored sentinels.
+        with self._wdb() as wdb:
+            wdb.set_pubdate(self.other, "2001-02-03")
+        for stored, fills in (
+            (None, True),
+            ("0101-01-01T00:00:00+00:00", True),
+            ("0100-06-01T00:00:00+00:00", True),
+            ("0001-01-01T00:00:00+00:00", True),
+            ("0101-01-02T00:00:00+00:00", False),
+            ("1850-01-01T00:00:00+00:00", False),
+        ):
+            with self.subTest(stored=stored), self._wdb() as wdb:
+                wdb.conn.execute(
+                    "UPDATE books SET pubdate = ? WHERE id = ?", (stored, self.kept)
+                )
+                wdb.conn.commit()
+                report = wdb.merge_books(self.kept, [self.other], dry_run=True)
+                self.assertEqual("pubdate" in report["fields"], fills)
 
     def test_covers(self):
         third = self._book("Third")

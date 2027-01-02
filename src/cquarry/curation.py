@@ -14,6 +14,7 @@ author IDs, whatever the batch size.
 
 from __future__ import annotations
 
+import functools
 import re
 import unicodedata
 from collections import Counter
@@ -645,12 +646,16 @@ def find_similar_entities(
                 [_fold(part) for part in hierarchy_components(text, separator)]
             )
 
+    @functools.cache
+    def last_part(i: int) -> _Name:
+        return _Name(levels[i][-1])
+
     def compare(i: int, j: int) -> tuple[str, float] | None:
         a, b = names[i], names[j]
         if kind == "tags":
             x, y = levels[i], levels[j]
             if x[:-1] == y[:-1]:
-                a, b = _Name(x[-1]), _Name(y[-1])
+                a, b = last_part(i), last_part(j)
             elif x == y[: len(x)] or y == x[: len(y)]:
                 return None
         found = _compare_names(a, b, threshold)

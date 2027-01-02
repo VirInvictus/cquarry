@@ -24,7 +24,11 @@ from cquarry._write_paths import (
     _TrashCleanup,
     construct_book_path,
 )
-from cquarry._write_tx import _normalize_pubdate, _reject_boolean_numbers
+from cquarry._write_tx import (
+    _format_code,
+    _normalize_pubdate,
+    _reject_boolean_numbers,
+)
 from cquarry.helpers import (
     _book_directory,
     _contained_path,
@@ -37,10 +41,8 @@ _COLLISION_SUFFIX = re.compile(r"\.collision-[1-9]\d*$")
 
 
 def _trash_format_code(fmt: str) -> str:
-    code = fmt.strip().upper() if isinstance(fmt, str) else ""
-    if not code.replace("_", "").isalnum():
-        raise ValueError(f"Invalid trash format code: {fmt!r}")
-    return code
+    code = fmt if isinstance(fmt, str) else ""
+    return _format_code(code, allow_original=True, error="Invalid trash format code:")
 
 
 def _read_trash_opf(opf_path: str) -> dict[str, Any]:

@@ -140,6 +140,18 @@ def _split_names(value: str, separator: str) -> list[str]:
     return list(names.values())
 
 
+def _format_code(
+    fmt: str, *, allow_original: bool = False, error: str = "Invalid format:"
+) -> str:
+    """The stored form of a format code, refusing one no file can carry."""
+    code = fmt.strip().upper()
+    if not code.replace("_", "").isalnum() or (
+        code.startswith("ORIGINAL_") and not allow_original
+    ):
+        raise ValueError(f"{error} {code!r}")
+    return code
+
+
 def _reject_boolean_numbers(*, message: str | None = None, **values: Any) -> None:
     for name, value in values.items():
         if isinstance(value, bool):

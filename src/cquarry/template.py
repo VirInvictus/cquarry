@@ -34,6 +34,7 @@ from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 
+from cquarry._internal import is_iso_datetime
 from cquarry.helpers import (
     SENTINEL_DATE_PREFIXES,
     normalize_rating,
@@ -68,14 +69,6 @@ _FUNCTION_CALL_RE = re.compile(r"(?:[^():]*:)*\s*[^\W\d][\w.-]*\s*\(")
 _DATE_LITERAL_CALL_RE = re.compile(r"(?:[^():%]*:)?\s*[^\W\d]\w*\s*\(")
 _DATE_FIELDS = {"pubdate", "timestamp", "last_modified"}
 _IDENTIFIER_SELECT_RE = re.compile(r"\s*select\s*\(([^()]+)\)\s*")
-
-
-def _parses_iso(value: str) -> bool:
-    try:
-        datetime.fromisoformat(value)
-    except ValueError:
-        return False
-    return True
 
 
 def evaluate_template(
@@ -126,7 +119,7 @@ def evaluate_template(
         return (
             isinstance(value, str)
             and value.startswith(SENTINEL_DATE_PREFIXES)
-            and _parses_iso(value)
+            and is_iso_datetime(value)
         )
 
     def _render(value: Any, spec: str | None) -> str:
@@ -260,17 +253,21 @@ def evaluate_template(
         else:
             field = token.group("field")
             spec = token.group("spec")
-            value = _field_value(field)
-            if _FUNCTION_CALL_RE.match(field):
+            # One unsupported call blanks the result, so later fields need no
+            # value. Functions still run above, for the errors they raise.
+            if unsupported or _FUNCTION_CALL_RE.match(field):
                 unsupported = True
-            elif spec and _FUNCTION_CALL_RE.match(spec):
+                end = token.end()
+                continue
+            value = _field_value(field)
+            if spec and _FUNCTION_CALL_RE.match(spec):
                 # Preserve simple date literals such as year(%Y), including
                 # absent built-in dates. Complex calls are not date formats.
                 if (
                     "%" in spec
                     and _DATE_LITERAL_CALL_RE.match(spec)
                     and (
-                        (isinstance(value, str) and _parses_iso(value))
+                        (isinstance(value, str) and is_iso_datetime(value))
                         or (
                             field.strip() in _DATE_FIELDS
                             and (value is None or value == "")

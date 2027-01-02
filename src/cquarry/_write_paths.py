@@ -14,7 +14,7 @@ from typing import Any, ClassVar
 
 from cquarry._atomic_files import _atomic_output
 from cquarry._db_hydration import _TRASH_DIR_NAME
-from cquarry._internal import file_sha256_or_none
+from cquarry._internal import file_sha256_or_none, remove_empty_directory
 from cquarry._write_preview import FileOperation
 from cquarry._write_recovery import (
     RecoveryOp,
@@ -110,11 +110,6 @@ def _place_bytes(data: bytes, dest: str) -> None:
     """Write bytes into place atomically (the cover path)."""
     with _atomic_output(dest, sync_directory=True) as temp, open(temp, "wb") as fout:
         fout.write(data)
-
-
-def _remove_empty_directory(path: Path) -> None:
-    with contextlib.suppress(OSError):
-        path.rmdir()
 
 
 def _check_relayout_destination(old: Path | None, new: Path) -> bool:
@@ -229,7 +224,7 @@ class _PathRepair:
                 if old.parent not in (new.parent, self.root):
                     # Undo runs before cleanup. On rollback the old parent again
                     # contains the book, so the attempted rmdir leaves it intact.
-                    cleanup.callback(_remove_empty_directory, old.parent)
+                    cleanup.callback(remove_empty_directory, old.parent)
 
         if journal is not None:
             # The intent record already carries the full manifest; the
@@ -974,7 +969,7 @@ def _apply_relayout_core(
             undo.callback(os.replace, dest, src)
         undo.pop_all()
     if old.parent not in (new.parent, Path(root)):
-        _remove_empty_directory(old.parent)
+        remove_empty_directory(old.parent)
 
 
 def _remove_book_dir_path(root: str, book_id: int, book_dir: str, mode: str) -> None:
