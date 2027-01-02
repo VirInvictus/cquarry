@@ -594,7 +594,14 @@ class _MergeMixin:
             directory = self._book_dir_path(book_id)
             if not rows[book_id]["has_cover"] or directory is None:
                 return None
-            path = os.path.join(directory, "cover.jpg")
+            try:
+                path = _contained_path(directory, "cover.jpg")
+            except ValueError:
+                if book_id != plan.dest_id:
+                    problem(book_id, "cover", "cover.jpg", "it is a link")
+                # Never use a linked kept cover as an alternate, either.
+                # A planned replacement checks both target names below.
+                return None
             return (book_id, path) if os.path.isfile(path) else None
 
         original = current = cover_of(plan.dest_id)
@@ -616,6 +623,15 @@ class _MergeMixin:
                 alternates.append(found)
         if current is not original:
             plan.cover = current
+            directory = self._book_dir_path(plan.dest_id)
+            if directory is not None:
+                for filename in ("cover.jpg", "cover.png"):
+                    try:
+                        _contained_path(directory, filename)
+                    except ValueError as error:
+                        problem(
+                            plan.dest_id, "cover", filename, str(error), blocks=True
+                        )
         if alternates and not names._can_hold("data"):
             problem(
                 plan.dest_id,

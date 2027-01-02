@@ -909,6 +909,74 @@ class TestMergeBooksRefusals(_BookMergeCase):
         self._add_files(self.kept, **{"Kept - Ann Author.pdf": b"untracked"})
         self._refuses("Untracked file", droppable=False)
 
+    @unittest.skipIf(sys.platform == "win32", "symlinks need a privilege on Windows")
+    def test_linked_source_cover_is_not_carried(self):
+        outside = Path(self._source("outside.jpg", _jpeg("outside")))
+        with self._wdb() as wdb:
+            wdb.set_cover(self.other, _jpeg("source"))
+        source = self._add_files(self.other) / "cover.jpg"
+        source.unlink()
+        source.symlink_to(outside)
+        expected = {
+            "book": self.other,
+            "kind": "cover",
+            "name": "cover.jpg",
+            "reason": "it is a link",
+        }
+        # The linked cover cannot be the primary cover, nor an alternate
+        # once the kept book has a regular cover.
+        for alternate in (False, True):
+            with self.subTest(alternate=alternate):
+                if alternate:
+                    with self._wdb() as wdb:
+                        wdb.set_cover(self.kept, _jpeg("kept"))
+                before = self._snapshot()
+                options = {"save_alternate_covers": alternate}
+                report = self._merge_books(dry_run=True, **options)
+                self.assertEqual(report["problems"], [expected])
+                self.assertIsNone(report["cover"])
+                self.assertEqual(report["files"], [])
+                with self.assertRaisesRegex(ValueError, "it is a link"):
+                    self._merge_books(**options)
+                self.assertEqual(self._snapshot(), before)
+                report = self._merge_books(sources="keep", **options)
+                self.assertEqual(report["warnings"], [expected])
+                self.assertIsNone(report["cover"])
+                self.assertEqual(report["files"], [])
+                self.assertEqual(outside.read_bytes(), _jpeg("outside"))
+        report = self._merge_books(sources="permanent", uncarried="drop")
+        self.assertEqual(report["warnings"], [expected])
+        self.assertEqual(self._files(self.kept)["cover.jpg"], _jpeg("kept"))
+        self.assertEqual(outside.read_bytes(), _jpeg("outside"))
+
+    @unittest.skipIf(sys.platform == "win32", "symlinks need a privilege on Windows")
+    def test_linked_destination_cover_blocks_preview_and_live_write(self):
+        outside = Path(self._source("outside.jpg", _jpeg("outside")))
+        with self._wdb() as wdb:
+            wdb.set_cover(self.other, _jpeg("source"))
+        for name in ("cover.jpg", "cover.png"):
+            with self.subTest(name=name):
+                target = self._add_files(self.kept) / name
+                target.symlink_to(outside)
+                before = self._snapshot()
+                options = {"sources": "keep", "uncarried": "drop"}
+                report = self._merge_books(dry_run=True, **options)
+                self.assertEqual(len(report["problems"]), 1)
+                problem = report["problems"][0]
+                self.assertEqual(
+                    (problem["book"], problem["kind"], problem["name"]),
+                    (self.kept, "cover", name),
+                )
+                self.assertIn("Linked path", problem["reason"])
+                with self.assertRaisesRegex(
+                    ValueError, "merge would lose or overwrite"
+                ):
+                    self._merge_books(**options)
+                self.assertEqual(self._snapshot(), before)
+                self.assertTrue(target.is_symlink())
+                self.assertEqual(outside.read_bytes(), _jpeg("outside"))
+                target.unlink()
+
     def test_unreadable_cover(self):
         with self._wdb() as wdb:
             wdb.set_cover(self.other, _jpeg("x"))
