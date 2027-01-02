@@ -1,3 +1,23 @@
+## v3.22.2 (2027-01-01): Preserve curation evidence, OPF recovery, reading order, and extra files
+
+- **Author precedents (#551, #560).** Validate and collect exclusion IDs in one
+  pass, so iterators and generators exclude the same books as lists.
+- **OPF parsing (#550, #561).** Unknown XML encodings use the documented
+  invalid-OPF error path. Trash summaries can still list entries with unreadable
+  metadata, and supported encodings remain readable.
+- **EPUB CFI reading order (#543, #562).** Sort strict ranges at their start when
+  the legacy parser cannot read their local endpoints. Existing Calibre ranges
+  and sort-key shapes remain unchanged.
+- **Merge previews (#540, #563).** Report unreadable source extra files and
+  directories as blocking problems before writing, regardless of source policy.
+
+A huge thank-you to @M4aXim for another four careful contributions, following
+four fixes in v3.22.1 earlier today. Eight upstreamed fixes across both releases,
+with focused regression tests and attention to library integrity. Your work is
+very much appreciated.
+
+Suite: 2298 tests + 1027 subtests.
+
 ## v3.22.1 (2027-01-01): Merge safety, BagIt validation, and scoped full-text reads
 
 - **Alternate cover planning (#526, #536).** Refuse an unavailable destination

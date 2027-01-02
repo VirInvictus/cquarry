@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 3.22.1
+**Version:** 3.22.2
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -622,6 +622,7 @@ content it cannot carry unless the caller accepts the loss. It always refuses
 a source whose folder is shared by another catalogue row, before planning copies.
 It also refuses a shared destination when the plan installs files or re-lays
 the title or author path. A row-only change to the destination can still proceed.
+Unreadable source extra files and subdirectories block the plan in every source mode.
 Everything lands in one batch. Deviations are in §5.25.
 
 **OPF exchange (≥ 2.7.0).** Render OPF 2.0 from the read-only catalogue
