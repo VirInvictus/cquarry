@@ -363,6 +363,51 @@ class TestVerifyBag(unittest.TestCase):
         ):
             self.assertIn(expected, codes)
 
+    def test_inventory_never_digests_tag_files(self):
+        self._tag("bag-info.txt", "Note: original\n")
+        names = ("bagit.txt", "bag-info.txt", "manifest-sha256.txt")
+        self._tag(
+            "tagmanifest-sha256.txt",
+            "".join(
+                f"{hashlib.sha256((self.bag / name).read_bytes()).hexdigest()}  {name}\n"
+                for name in names
+            ),
+        )
+        self.assertTrue(verify_bag(self.bag).valid)
+        self._tag("bag-info.txt", "Note: modified\n")
+        self.assertEqual(
+            _codes(verify_bag(self.bag)), [("BAG-DIGEST-MISMATCH", "bag-info.txt")]
+        )
+        self.assertEqual(verify_bag(self.bag, inventory=True).findings, ())
+        (self.bag / "bag-info.txt").unlink()
+        for options in ({}, {"inventory": True}):
+            with self.subTest(**options):
+                self.assertEqual(
+                    _codes(verify_bag(self.bag, **options)),
+                    [("BAG-MISSING-TAG", "bag-info.txt")],
+                )
+
+    def test_inventory_of_an_old_bag_without_an_oxum(self):
+        bag = _write_bag(self.root / "old", {"data/a.txt": b"alpha"}, version="0.97")
+        self.assertEqual(verify_bag(bag, inventory=True).findings, ())
+        (bag / "data/new.txt").write_bytes(b"added")
+        self.assertEqual(
+            _codes(verify_bag(bag, inventory=True)),
+            [("BAG-EXTRA-PAYLOAD", "data/new.txt")],
+        )
+
+    def test_inventory_refuses_links_in_the_payload(self):
+        outside = self.root / "outside.txt"
+        outside.write_bytes(b"alpha")
+        (self.bag / "data/a.txt").unlink()
+        try:
+            (self.bag / "data/a.txt").symlink_to(outside)
+        except OSError:
+            self.skipTest("symlinks are not available")
+        full = _codes(verify_bag(self.bag))
+        self.assertEqual(_codes(verify_bag(self.bag, inventory=True)), full)
+        self.assertEqual({path for _code, path in full}, {"data/a.txt"})
+
     def test_each_check_names_itself(self):
         self.assertEqual(verify_bag(self.bag).check, "full")
         self.assertEqual(verify_bag(self.bag, fast=True).check, "fast")

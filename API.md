@@ -4,7 +4,7 @@ The full per-method reference, including the complete
 [search grammar](#search-grammar). The [README](README.md) has the quick-starts
 and a short note on quoting and regex.
 
-**Version:** 3.23.4
+**Version:** 3.23.5
 
 All book ID arguments on `CalibreDB` reject booleans, including IDs inside collections. `get_book()`, `book_to_opf()`, `get_book_dossier()`, and `composite_value()` accept numeric strings consistently on cold and warm handles.
 
@@ -546,10 +546,16 @@ check reads image headers via `get_image_size()`. Every id list is sorted.
 | `IntegrityCheckResult` | Frozen result | `check`, `category`, and `findings`. The `book_ids` property lists every book named by a finding. |
 | `IntegrityFinding` | Frozen finding | `check`, `book_ids`, and `detail`, a sorted tuple of `(name, value)` pairs. `detail` is empty when the check's description already says everything. |
 
-Since 3.23.0 (issue #558), these checks fill `detail` with the stored values:
+These checks fill `detail` (the last four since 3.23.0, issue #558):
 
 | Check | `detail` |
 | --- | --- |
+| `low_res_covers` | `width` and `height` in pixels |
+| `failed_text_extraction` | `format`, and `error`: the stored message |
+| `duplicate_books` | `title` and `author`, the shared match key |
+| `duplicate_groups` | `rule`, `key`, and `canonical_id` |
+| `series_gaps` | `series`, and `missing`: the absent whole numbers |
+| `library_disk` | `kind`, `path`, and `title_dir`, plus `error` when a folder could not be read |
 | `bad_language_codes` | `codes`, and `suggested` in the same order: the code each one stands for, or None when the language map does not know it |
 | `invalid_uuids` | `uuid`, and `reason`: `"empty"` or `"malformed"` |
 | `missing_format_files` | `formats`, and `paths` in the same order, relative to the library |
@@ -832,9 +838,9 @@ The separate, explicitly safe profile; the Calibre-parity exports stay verbatim.
 
 | Member | Returns | Description |
 |--------|---------|-------------|
-| `make_receipt(**fields)` | `EventReceipt` | Total construction: unknown actions/outcomes/algorithms, bad digests, escaping or credential-shaped fields (at any depth, since 3.6.0), non-ISO timestamps, malformed invariants, non-receipt object entries, and unserializable payloads raise; an idempotency key and event id are minted when absent. |
+| `make_receipt(*, library_uuid, record_uuid, action, outcome, objects=(), predecessors=(), started=None, completed=None, tool=None, facts=None, claims=None, invariants=(), approval_plan_digest=None, recovery_ref=None, idempotency_key=None, event_id=None, superseded_by=None)` | `EventReceipt` | Total construction: unknown actions/outcomes/algorithms, bad digests, escaping or credential-shaped fields (at any depth, since 3.6.0), non-ISO timestamps, malformed invariants, non-receipt object entries, and unserializable payloads raise; an idempotency key and event id are minted when absent. |
 | `supersedes(original, *, correction, **builder_kwargs)` | `EventReceipt` | A correction receipt naming the event it supersedes; identity and action inherit, and `builder_kwargs` pass to `make_receipt()` and win. History is append-only. |
-| `PreservationStore(path)` | store | The append-only JSONL ledger at the caller-configured path. `append()` refuses duplicates, missing predecessors, foreign events, self- or dangling-superseding receipts, and unknown schema versions; `read()` reports torn lines (torn UTF-8, NaN constants, and unhashable ids included since 3.6.0), foreign lines, and duplicates as coverage; `chain_digest()` gives tamper evidence; `export_events()`/`import_events()` move canonical JSONL without executing anything, and `import_events()` checks predecessor and supersede order before the first append, so a refusal anywhere leaves the ledger untouched (3.6.0). |
+| `PreservationStore(path)` | store | The append-only JSONL ledger at the caller-configured path. `append(receipt, *, library_uuid=None)` returns the event ID and refuses duplicates, missing predecessors, foreign events, self- or dangling-superseding receipts, and unknown schema versions; `read(*, library_uuid=None, record_uuid=None)` reports torn lines (torn UTF-8, NaN constants, and unhashable ids included since 3.6.0), foreign lines, and duplicates as coverage; `chain_digest(*, library_uuid)` gives tamper evidence; `export_events(*, library_uuid)` and `import_events(blob, *, library_uuid)` move canonical JSONL without executing anything, and `import_events()` checks predecessor and supersede order before the first append, so a refusal anywhere leaves the ledger untouched (3.6.0). |
 | `PreservationStore.verify(*, library_uuid, db=None, fixity_mode="full")` | `LedgerVerification` | One structured pass over the ledger returning a frozen `LedgerVerification` (`path`, `library_uuid`, `valid`, `receipt_count`, `chain_digest`, `findings`, `fixity_checked`, `fixity_mode`, `fixity_objects_skipped`, `.to_dict()`). Every defect is collected, never first-error: `LEDGER-TORN`, `LEDGER-SCHEMA`, `LEDGER-DUPLICATE-EVENT`, `LEDGER-IDEMPOTENCY-REUSE`, `LEDGER-MISSING-PREDECESSOR`, `LEDGER-FORWARD-REF`, `LEDGER-PREDECESSOR-CYCLE` (once per cycle, across every predecessor edge), `LEDGER-SUPERSEDE-SELF`, `LEDGER-SUPERSEDE-DANGLING`, `LEDGER-SUPERSEDE-DUPLICATE`, `FIXITY-UNSAFE-REF` (lexically unsafe OR escaping the library through a link), `FIXITY-MISSING`, `FIXITY-MISMATCH`, `FIXITY-SIZE-MISMATCH` (stat mode), `FIXITY-UNREADABLE`. `LEDGER-FOREIGN` is informational and never breaks validity. Each finding is a frozen `LedgerFinding(code, line, event_id, detail)`. With `db` given, each ACTIVE object's bytes are checked through link-refusing containment (read-only; the ledger and database untouched): only the latest non-superseded verified receipt per object with both a digest and a storage reference is consulted, so a replaced format or superseded correction no longer fails fixity against history, and the skipped count rides `fixity_objects_skipped`; `fixity_mode="stat"` (issue #393) verifies containment, presence, and recorded byte size via lstat alone with no payload byte read, recorded on `fixity_mode` so a structural pass is never mistaken for cryptographic fixity. `valid` means no defect-class findings; findings branch on codes, never prose. |
 | `check_plan(receipt, plan_digest)` | `str` or None | None when the receipt carries this plan's approval; otherwise the stale-plan or missing-approval reason. |
 | `receipt_digest(payload)` | `str` | SHA-256 over the canonical serialization; tamper evidence only. |
@@ -904,7 +910,7 @@ raise `VersionRepoError` with that reason.
 | Member | Returns | Description |
 |--------|---------|-------------|
 | `initialize_repository(root)` | `Path` | Create the root, refusing a non-directory, a non-empty directory, and any directory inside a Calibre library. |
-| `VersionRepo(root)` | repo | `acquire(*, book_uuid, fmt, source_path, role, provenance="verified", ...)` (single-pass: the source streams into staging while it is hashed, #415; the format token, book UUID, and receipt digests are validated, #407/#408), `set_role(version_id, role, *, note="")` (terminal `master`/`rejected`; malformed manifests raise), `manifest(version_id)`, `history(book_uuid)` (newest first, `version_id` ascending on ties, #408), `verify(*, book_uuid=None)` (every active object byte-checked; book-scoped runs never flag other books' objects as prune candidates, #407), `diff(version_id_a, version_id_b)`, `retention_plan(*, book_uuid=None)` (DRY RUN ONLY, `shared_with_versions` lists each other version once in sorted order, per-object sharing, #408), `restore_plan(version_id, target_dir)`, `restore(version_id, target_dir)` (digest-verified new files; a mid-copy failure leaves nothing behind, #407/#408). |
+| `VersionRepo(root)` | repo | `acquire(*, book_uuid, fmt, source_path, role, provenance="verified", library_uuid=None, predecessor=None, receipt_digests=(), note="")` (single-pass: the source streams into staging while it is hashed, #415; the format token, book UUID, and receipt digests are validated, #407/#408), `set_role(version_id, role, *, note="")` (terminal `master`/`rejected`; malformed manifests raise), `manifest(version_id)`, `history(book_uuid)` (newest first, `version_id` ascending on ties, #408), `verify(*, book_uuid=None)` (every active object byte-checked; book-scoped runs never flag other books' objects as prune candidates, #407), `diff(version_id_a, version_id_b)`, `retention_plan(*, book_uuid=None)` (DRY RUN ONLY, `shared_with_versions` lists each other version once in sorted order, per-object sharing, #408), `restore_plan(version_id, target_dir)`, `restore(version_id, target_dir)` (digest-verified new files; a mid-copy failure leaves nothing behind, #407/#408). |
 | `manifest_digest(manifest)` | `str` | SHA-256 over the canonical form minus `created`. |
 | `VersionRepoError` | error | Every refusal carries its reason. |
 | `ROLES` / `PROVENANCES` / `VERSIONS_SCHEMA_VERSION` / `REPOSITORY_SCHEMA_VERSION` | constants | The vocabularies. |
@@ -956,7 +962,7 @@ Pure-stdlib EPUB CFI reading-order sort keys and chapter-grouped Markdown/plain-
 | `format_annotation_timestamp(ts, *, local=False)` | `str` | Format an ISO-8601 annotation timestamp as `YYYY-MM-DD HH:MM` (UTC by default; `local=True` converts to system local time). |
 | `render_highlight_as_text(hl, lines, render_timestamp=format_annotation_timestamp, *, as_markdown=False, link_prefix=None)` | `None` | Append one highlight to `lines`. A link prefix adds a Markdown link when the location resolves. |
 | `render_bookmark_as_text(bookmark, lines, render_timestamp=format_annotation_timestamp, *, as_markdown=False, link_prefix=None)` | `None` | Append one bookmark to `lines`. A link prefix adds a Markdown link for an EPUB CFI. |
-| `ChapterGroup` | `Class` | Group annotations by `toc_family_titles` into a chapter tree. Fill it with `add_annot(annot)`, reach a child with `group_for_title(title)`, and render via `render_as_text(lines, as_markdown=True, link_prefix=None)`. |
+| `ChapterGroup` | `Class` | Group annotations by `toc_family_titles` into a chapter tree. Fill it with `add_annot(annot)`, reach a child with `group_for_title(title)`, and render via `render_as_text(lines, as_markdown=True, link_prefix=None)`. `render_timestamp(ts)` formats one date, and a subclass may override it. Each node has `title`, `level`, `subgroups` (title to child), and `annotations`. |
 | `annotations_to_markdown(annots, *, as_markdown=True, link_prefix=None, sort_by_cfi=True, include_removed=False)` | `str` | High-level renderer returning chapter-grouped Markdown or plain text. |
 
 
@@ -1204,8 +1210,9 @@ with WritableCalibreDB(path) as writer:
 ```
 
 `ChangePlan.books` maps IDs to `FieldDiff(old, new)` or
-`SetDiff(added, removed, old_order, new_order)`. Preferences and
-custom-column definitions have their own maps. `file_ops` describes
+`SetDiff(added, removed, old_order, new_order)`. `ChangePlan.preferences`
+maps preference keys, and `ChangePlan.custom_columns` maps custom-column
+labels, to a `FieldDiff`. `file_ops` describes
 planned paths in execution order, one frozen `FileOperation`
 (`action`, `book_id`, `source`, `destination`, `format`,
 `source_sha256`, `expected_target_sha256`) per entry,

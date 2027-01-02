@@ -21,6 +21,7 @@ Every id list is sorted.
 from __future__ import annotations
 
 import contextlib
+import functools
 import os
 import re
 import uuid
@@ -1235,22 +1236,37 @@ class IntegrityReport:
 
 
 class _ScopedRows:
-    """The reads the per-book predicates use, limited to the selected books."""
+    """The reads the per-book predicates use, limited to the selected books.
+
+    Each read is filtered once; one instance serves one integrity run (#592).
+    """
 
     def __init__(self, db: CalibreDB, scope: frozenset[int]) -> None:
         self._db = db
         self._scope = scope
         self.db_path = db.db_path
 
-    def get_all_books(self) -> list[dict[str, Any]]:
+    @functools.cached_property
+    def _rows(self) -> list[dict[str, Any]]:
         return [b for b in self._db.get_all_books() if b["id"] in self._scope]
 
-    def format_path_index(self) -> dict[str, int]:
+    @functools.cached_property
+    def _paths(self) -> dict[str, int]:
         index = self._db.format_path_index()
         return {path: book for path, book in index.items() if book in self._scope}
 
-    def get_text_extractions(self) -> list[dict[str, Any]]:
+    @functools.cached_property
+    def _extractions(self) -> list[dict[str, Any]]:
         return [r for r in self._db.get_text_extractions() if r["book"] in self._scope]
+
+    def get_all_books(self) -> list[dict[str, Any]]:
+        return self._rows
+
+    def format_path_index(self) -> dict[str, int]:
+        return self._paths
+
+    def get_text_extractions(self) -> list[dict[str, Any]]:
+        return self._extractions
 
 
 _FLAG_CHECKS = {

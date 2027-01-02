@@ -1503,7 +1503,7 @@ class _PathsMixin:
         replays only what a crash left undone.
         """
         pending = self._pending_post_commit
-        journals = getattr(self, "_queue_recovery_journals", None) or {}
+        journals = self._queue_recovery_journals
         completed = 0
         try:
             for entry in list(pending):
@@ -1539,10 +1539,9 @@ class _PathsMixin:
                 for key in list(journals):
                     if key not in live:
                         del journals[key]
-                if hasattr(self, "_queue_journaled_upto"):
-                    self._queue_journaled_upto = max(
-                        0, self._queue_journaled_upto - completed
-                    )
+                self._queue_journaled_upto = max(
+                    0, self._queue_journaled_upto - completed
+                )
 
     def _relayout_directories(
         self, old_rel: str, new_rel: str, renames: list[tuple[str, str]], new_stem: str

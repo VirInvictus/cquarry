@@ -60,6 +60,7 @@ from cquarry._write_preview import (
     _dry_run,
 )
 from cquarry._write_recovery import (
+    RecoveryJournal,
     RecoveryMixin,
     RecoveryOp,
     RecoveryPendingError,
@@ -139,7 +140,6 @@ class WritableCalibreDB(
     def _init_write_state(self) -> None:
         self._dry_run_active = False
         self._preview_touched: set[int] | None = None
-        self._dirtied_supported: bool | None = None
         self._batch_depth = 0
         # Directories created by add_book inside the current outermost
         # batch(); a failed outermost exit removes them all so earlier
@@ -163,6 +163,11 @@ class WritableCalibreDB(
         # broke causal chains mixing renames with covers/removals.
         self._pending_post_commit: list[_QueuedOperation] = []
         self._pending_file_changes: list[_FormatSwap | _PathRepair | _OpfWrite] = []
+        # Every recovery journal still open, the queue's own journals keyed
+        # by entry identity, and how much of the queue already has one.
+        self._recovery_journals: list[RecoveryJournal] = []
+        self._queue_recovery_journals: dict[int, RecoveryJournal | None] = {}
+        self._queue_journaled_upto = 0
         self._last_format_install_receipts: tuple[FormatInstallReceipt, ...] = ()
         # full-text-search.db attach state: None = not tried yet, True =
         # attached as fts_db, False = absent or unusable for this

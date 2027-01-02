@@ -1647,12 +1647,6 @@ class _BooksMixin:
                 # crash before it leaves a staged directory recovery can
                 # verify digest-by-digest and remove -- and only recorded
                 # bytes, anything else holds.
-                library_uuid = None
-                with contextlib.suppress(sqlite3.Error):
-                    uuid_row = self.conn.execute(
-                        "SELECT uuid FROM library_id"
-                    ).fetchone()
-                    library_uuid = uuid_row[0] if uuid_row else None
                 staged_files = []
                 for fmt, src, ext, _size in fmt_entries:
                     stem = _construct_file_name(title, first_author, len(ext) + 1)
@@ -1675,7 +1669,7 @@ class _BooksMixin:
                     )
                 stage_journal = RecoveryJournal.create(
                     self.db_path,
-                    library_uuid,
+                    self._library_uuid(),
                     [
                         RecoveryOp(
                             kind="book_stage",
@@ -1685,8 +1679,6 @@ class _BooksMixin:
                         )
                     ],
                 )
-                if not hasattr(self, "_recovery_journals"):
-                    self._recovery_journals = []
                 self._recovery_journals.append(stage_journal)
                 os.makedirs(candidate)
                 book_dir = candidate

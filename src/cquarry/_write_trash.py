@@ -67,9 +67,7 @@ def _reject_trash_symlinks(trash_dir: str) -> None:
     for root, dirs, files in os.walk(trash_dir, onerror=refuse_unreadable):
         for name in dirs + files:
             path = os.path.join(root, name)
-            if os.path.islink(path) or (
-                hasattr(os.path, "isjunction") and os.path.isjunction(path)
-            ):
+            if os.path.islink(path) or os.path.isjunction(path):
                 raise ValueError(
                     f"Refusing to restore trash entry {trash_dir!r}: it "
                     f"contains a symlink or junction at "

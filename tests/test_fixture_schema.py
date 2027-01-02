@@ -2,6 +2,7 @@
 unique names (issue #337)."""
 
 import ast
+import re
 import sqlite3
 import unittest
 from collections import Counter
@@ -12,6 +13,33 @@ from _write_fixtures import _ADD_BOOK_SCHEMA, _BATCH3_SCHEMA, _WRITE_SCHEMA
 
 from cquarry._write_schema import initialize_schema
 from cquarry.write import register_udfs
+
+
+def _triggers(conn):
+    return {
+        name: (table, " ".join(sql.split()))
+        for name, table, sql in conn.execute(
+            "SELECT name, tbl_name, sql FROM sqlite_master WHERE type = 'trigger'"
+        )
+        if name.startswith("fkc_")
+    }
+
+
+def _collations(conn, table, columns):
+    """Each column's own collation, which only an index on it reveals."""
+    found = {}
+    for column in columns:
+        conn.execute(f"CREATE INDEX probe ON {table}({column})")
+        found[column] = conn.execute("PRAGMA index_xinfo(probe)").fetchone()[4]
+        conn.execute("DROP INDEX probe")
+    return found
+
+
+def _checks(conn, table):
+    (sql,) = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+    ).fetchone()
+    return ["".join(check.split()) for check in re.findall(r"CHECK\s*\([^)]*\)+", sql)]
 
 
 def _tables(conn):
@@ -32,7 +60,12 @@ def _tables(conn):
             if index[2]:
                 info = conn.execute(f"PRAGMA index_xinfo({index[1]})")
                 unique.add(tuple((row[2], row[4]) for row in info if row[5]))
-        out[table] = columns, unique
+        out[table] = (
+            columns,
+            unique,
+            _collations(conn, table, columns),
+            _checks(conn, table),
+        )
     return out
 
 
@@ -42,6 +75,7 @@ class TestFixtureSchema(unittest.TestCase):
             register_udfs(conn)
             initialize_schema(conn)
             expected = _tables(conn)
+            triggers = _triggers(conn)
         for label, schema in (
             ("write", _WRITE_SCHEMA),
             ("add_book", _ADD_BOOK_SCHEMA),
@@ -50,11 +84,18 @@ class TestFixtureSchema(unittest.TestCase):
             with closing(sqlite3.connect(":memory:")) as conn:
                 conn.executescript(schema)
                 actual = _tables(conn)
+                actual_triggers = _triggers(conn)
             for table in actual.keys() & expected.keys():
-                columns, unique = actual[table]
-                want, want_unique = expected[table]
+                columns, unique, collations, checks = actual[table]
+                want, want_unique, want_collations, want_checks = expected[table]
                 with self.subTest(schema=label, table=table):
                     self.assertEqual(unique, want_unique)
+                    self.assertEqual(collations, want_collations)
+                    self.assertEqual(checks, want_checks)
+                    self.assertEqual(
+                        {n: t for n, t in actual_triggers.items() if t[0] == table},
+                        {n: t for n, t in triggers.items() if t[0] == table},
+                    )
                     self.assertEqual(columns.keys(), want.keys())
                     for name, (not_null, has_default) in columns.items():
                         self.assertEqual(not_null, want[name][0], name)

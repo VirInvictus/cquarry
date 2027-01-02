@@ -21,8 +21,8 @@ from cquarry.db import CalibreDB
 from cquarry.helpers import (
     _contained_path,
     _publish_no_clobber,
+    _read_preferences_map,
     db_uri_ro,
-    read_preferences_map,
 )
 from cquarry.integrity import _looks_like_ebook_file
 from cquarry.opf import parse_opf
@@ -138,7 +138,7 @@ def clone_library(
     destination = _directory(dest_dir).resolve()
     if destination == source_dir or destination.is_relative_to(source_dir):
         raise ValueError("Clone destination must be outside the source library")
-    prefs = read_preferences_map(source.conn)
+    prefs = _read_preferences_map(source.conn)
     prefs.pop("field_metadata", None)
     columns = sorted(
         (

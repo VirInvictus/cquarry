@@ -1,8 +1,8 @@
 """Private cross-module helpers for the v2.22-v3.4 module wave (#366).
 
 The one canonical-JSON serializer and the one streamed file digest behind
-every digest in the package, plus small checks that several modules share. This module imports nothing from cquarry, so
-both read-side and write-side modules route through it and the read/write
+every digest in the package, plus small checks that several modules share.
+This module imports nothing from cquarry, so both read-side and write-side modules route through it and the read/write
 fence stays untouched.
 """
 
@@ -29,6 +29,39 @@ def canonical_json(value: Any, *, ensure_ascii: bool = False) -> str:
         separators=(",", ":"),
         ensure_ascii=ensure_ascii,
         allow_nan=False,
+    )
+
+
+def text_sha256(text: str, *, field: str = "text") -> str:
+    """The SHA-256 of a text's UTF-8 form.
+
+    A lone surrogate has none, and raises ``ValueError`` naming ``field``
+    instead of a raw codec error (#385, #413, #582).
+    """
+    try:
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+    except UnicodeEncodeError as error:
+        raise ValueError(f"{field} is not encodable as UTF-8: {error}") from error
+
+
+def require_int(value: Any, name: str, *, min_value: int | None = None) -> int:
+    """Return ``value`` if it is an integer, and refuse a boolean."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an integer, got {type(value).__name__}")
+    if min_value is not None and value < min_value:
+        raise ValueError(f"{name} must be >= {min_value}")
+    return value
+
+
+def annotation_cfis(kind: str, data: Any) -> tuple[str, ...]:
+    """The CFI strings a decoded ``annot_data`` payload anchors to."""
+    if not isinstance(data, dict):
+        return ()
+    keys = {"highlight": ("start_cfi", "end_cfi"), "bookmark": ("pos",)}.get(
+        kind, ("start_cfi", "end_cfi", "pos", "cfi")
+    )
+    return tuple(
+        data[key] for key in keys if isinstance(data.get(key), str) and data[key]
     )
 
 

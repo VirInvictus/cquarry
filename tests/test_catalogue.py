@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
+from unittest import mock
 
 from cquarry.catalogue import (
     CatalogueDiffPolicy,
@@ -174,6 +175,60 @@ class TestCatalogueEvidence(unittest.TestCase):
         missing = diff_catalogues(after, self.capture(include_sidecars=True))
         self.assertIn("reading_positions", missing.unknown_coverage)
         self.assertFalse(missing.verified)
+
+    def test_scoped_sql_matches_the_unfiltered_scan(self):
+        # Issue #592: a scoped capture filters in SQL, with the same digests.
+        with WritableCalibreDB(self.path) as writer:
+            writer.create_custom_column("stars", "Stars", "int")
+            writer.create_custom_column("saga", "Saga", "series")
+            for book in (self.a, self.b):
+                writer.set_custom_column(book, "stars", book)
+                writer.set_custom_column(book, "saga", "Cycle", series_index=2.0)
+                writer.set_identifier(book, "isbn", f"978{book}")
+        with closing(sqlite3.connect(self.root / "full-text-search.db")) as conn, conn:
+            conn.executescript(
+                "CREATE TABLE books_text (id INTEGER PRIMARY KEY, book INTEGER,"
+                " format TEXT, text_hash TEXT);"
+                "CREATE TABLE dirtied_formats (book INTEGER, format TEXT);"
+            )
+            for book in (self.a, self.b):
+                conn.execute(
+                    "INSERT INTO books_text (book, format, text_hash)"
+                    " VALUES (?, 'EPUB', 'x')",
+                    (book,),
+                )
+                conn.execute("INSERT INTO dirtied_formats VALUES (?, 'PDF')", (book,))
+        for scope in ([self.a], [self.b, self.a], [self.a, 999], []):
+            options = {
+                "book_ids": scope,
+                "detail_book_ids": [b for b in scope if b != 999],
+                "include_sidecars": True,
+            }
+            with (
+                self.subTest(scope=scope),
+                mock.patch(
+                    "cquarry.catalogue._scoped", lambda _scope, _column: ("", ())
+                ),
+            ):
+                unfiltered = self.capture(**options)
+            with self.subTest(scope=scope), CalibreDB(self.path) as db:
+                queries = []
+                db.conn.set_trace_callback(queries.append)
+                scoped = capture_catalogue(db, **options)
+                db.conn.set_trace_callback(None)
+                self.assertEqual(scoped, unfiltered)
+                reads = [
+                    q
+                    for q in queries
+                    if q.startswith("SELECT")
+                    and any(
+                        f"FROM {table}" in q
+                        for table in ("books", "data", "annotations", "custom_column_")
+                    )
+                ]
+                self.assertGreater(len(reads), 10)
+                for query in reads:
+                    self.assertIn("IN (SELECT value FROM json_each(", query)
 
 
 class TestCustomColumnStorage(unittest.TestCase):

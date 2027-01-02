@@ -39,7 +39,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from cquarry._internal import canonical_json
+from cquarry._internal import canonical_json, text_sha256
 from cquarry.helpers import _contained_path, db_uri_ro
 
 SCHEMA_VERSION = 1
@@ -615,7 +615,6 @@ class RelationStore:
         Wall-clock fields (created, decided) are stripped before
         hashing: two stores holding the same claims -- reviewed at
         different moments -- digest identically."""
-        import hashlib
 
         graph = self.graph(max_nodes=10**9)
         # graph() projects in SQL (created, id) order, but identical
@@ -637,4 +636,4 @@ class RelationStore:
                 row.pop("decided", None)
             rows.sort(key=lambda r, k=keys: tuple(r[key] for key in k))
         payload = canonical_json(graph)
-        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        return text_sha256(payload, field="relationship graph")

@@ -47,7 +47,7 @@ from pathlib import Path
 from typing import Any
 
 from cquarry._atomic_files import _atomic_output
-from cquarry._internal import file_sha256
+from cquarry._internal import file_sha256, text_sha256
 from cquarry.helpers import _contained_path, is_safe_file_name
 
 VERSIONS_SCHEMA_VERSION = 1
@@ -122,12 +122,6 @@ def _valid_manifest_objects(manifest: dict[str, Any]) -> bool:
     )
 
 
-def _manifest_sidecar_digest(text: str) -> str:
-    import hashlib
-
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
 def _repository_path(root: Path, *parts: str) -> Path:
     try:
         _contained_path(os.fspath(root), *parts)
@@ -158,10 +152,8 @@ def manifest_digest(manifest: dict[str, Any]) -> str:
     """SHA-256 over the manifest's canonical form minus the wall-clock
     ``created`` field -- two manifests that agree on everything but
     their creation moment are the same claim."""
-    import hashlib
-
     body = {k: v for k, v in manifest.items() if k != "created"}
-    return hashlib.sha256(_canonical(body).encode("utf-8")).hexdigest()
+    return text_sha256(_canonical(body), field="manifest")
 
 
 def _now() -> str:
@@ -496,7 +488,7 @@ class VersionRepo:
                 f"could not store manifest {path.name}: {error}"
             ) from error
         try:
-            _atomic_write(sidecar, f"{_manifest_sidecar_digest(text)} {path.name}\n")
+            _atomic_write(sidecar, f"{text_sha256(text)} {path.name}\n")
         except OSError as error:
             raise VersionRepoError(
                 f"manifest {path.name} was stored but its digest sidecar could not be written: {error}"
@@ -621,7 +613,7 @@ class VersionRepo:
             if (
                 not re.fullmatch(r"[0-9a-f]{64}", expected_digest)
                 or rest.strip() != path.name
-                or _manifest_sidecar_digest(manifest_text) != expected_digest
+                or text_sha256(manifest_text) != expected_digest
             ):
                 findings.append({"code": "MANIFEST-DIGEST-MISMATCH", "path": path.name})
         for storage_ref, digests in sorted(scoped.items()):

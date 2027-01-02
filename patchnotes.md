@@ -1,3 +1,34 @@
+## v3.23.5 (2027-01-02): Read only the selected books, and tidy internals
+
+Results and digests are unchanged. The work is in what gets read.
+
+- **Integrity checks (#592).** `run_integrity_checks()` with `book_ids` filters the
+  library once. It used to do so again for every check.
+- **Annotation observations (#592).** `observe_annotations()` with `book_ids` no
+  longer loads the whole library first. For a large share of it, format paths are
+  read together.
+- **Catalogue evidence (#592).** `capture_catalogue()` with `book_ids` selects those
+  books in SQL instead of reading every row, including each annotation, and then
+  dropping most of them.
+- **Export planning (#592).** `plan_export()` loads the library in one pass when a
+  tenth of it or more is selected. Below that, single reads are faster: loading
+  20,000 books to plan an export of 3 took 12 times as long.
+- **Composite columns (#592).** The custom columns a template names are worked out
+  once per template, not once per book.
+- **Internals (#596, #597).** The writer sets up its recovery state when it opens.
+  Text digests, integer checks, and CFI extraction each have one implementation.
+  Two unused private parameters are gone, and the undocumented
+  `helpers.read_preferences_map()` is now private.
+- **Clearer errors (#596).** Digest calls such as `receipt_digest()` raise a plain
+  `ValueError` for a lone surrogate, not a raw codec error.
+- **Tests (#591).** Shared fixtures take their foreign-key triggers from the real
+  v28 schema, and collations and checks are compared with it. New cases cover
+  inventory checks, dated and numeric merge conflicts, and integrity details.
+- **Docs (#594).** `API.md` lists every integrity `detail` and the full signatures
+  of the receipt and version calls. The roadmap now has v1.6.1 and v1.9.0.
+
+Suite: 2401 tests + 1325 subtests.
+
 ## v3.23.4 (2027-01-02): Fix merge previews, CFI ranges, and quiet wrong answers
 
 - **Unreadable covers (#584).** `merge_books()` raised `PermissionError` when a
@@ -1486,7 +1517,7 @@ This major release removes the names deprecated during the 2.x line. Nothing els
 
 ## v2.18.0 (2026-12-20): Audit enhancements, split test suites, and package metadata
 
-- `WritableCalibreDB.backup_to()` takes `leash=` (issue #186) and the
+- `CalibreDB.backup_to()` takes `leash=` (issue #186) and the
   lock-escape snapshot leash counts from the constructor's start with a
   short busy timeout and a measured elapsed-time message (issue #187) --
   shipped in 2.17.2; 2.18.0 makes the explicit `leash=None` opt-out

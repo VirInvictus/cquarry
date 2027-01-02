@@ -17,13 +17,18 @@ old-to-new map (:mod:`cquarry.locators`, Bindery's job).
 
 from __future__ import annotations
 
-import hashlib
 import json
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from cquarry._internal import canonical_json
+from cquarry._internal import (
+    annotation_cfis,
+    canonical_json,
+    file_sha256,
+    text_sha256,
+)
+from cquarry.fulltext import _scoped_books
 from cquarry.reading_state import SourceCoverage, _cover
 
 if TYPE_CHECKING:
@@ -178,15 +183,7 @@ class ObservationSet:
                 "observations": [o.to_dict() for o in self.observations],
             },
         )
-        try:
-            return hashlib.sha256(body.encode("utf-8")).hexdigest()
-        except UnicodeEncodeError as error:
-            # Stored text should be clean UTF-8; a lone surrogate in a
-            # stored annotation surfaces here as the contract error, not
-            # a raw codec traceback (#385's rule, #413's missed sites).
-            raise ValueError(
-                f"the observed annotations are not encodable as UTF-8: {error}"
-            ) from error
+        return text_sha256(body, field="observed annotation text")
 
     def to_dict(self) -> dict[str, Any]:
         """Return the set as JSON-compatible data."""
@@ -268,34 +265,6 @@ _KNOWN_FIELDS = {
 }
 
 
-def _witness(text: str) -> str:
-    try:
-        return hashlib.sha256(text.encode("utf-8")).hexdigest()
-    except UnicodeEncodeError as error:
-        # Stored text should be clean UTF-8; a lone surrogate surfaces
-        # as the contract error, not a raw codec traceback (#413).
-        raise ValueError(
-            f"annotation text is not encodable as UTF-8: {error}"
-        ) from error
-
-
-def _locator_cfis(kind: str, data: dict[str, Any]) -> tuple[str, ...]:
-    if kind == "highlight":
-        return tuple(
-            data[key]
-            for key in ("start_cfi", "end_cfi")
-            if isinstance(data.get(key), str) and data[key]
-        )
-    if kind == "bookmark":
-        pos = data.get("pos")
-        return (pos,) if isinstance(pos, str) and pos else ()
-    return tuple(
-        data[key]
-        for key in ("start_cfi", "end_cfi", "pos", "cfi")
-        if isinstance(data.get(key), str) and data[key]
-    )
-
-
 def _created(row: dict[str, Any]) -> str | None:
     raw = row.get("timestamp")
     if raw is None:
@@ -364,7 +333,7 @@ def _observation(
         # counts the drop into the set's text_truncated coverage.
         note = note[:_MAX_TEXT]
     if note is not None:
-        _witness(note)
+        text_sha256(note, field="annotation text")
     excerpt: CapturedExcerpt | None = None
     if include_text:
         text = data.get("highlighted_text") if kind == "highlight" else None
@@ -372,7 +341,7 @@ def _observation(
             stored = text[:_MAX_TEXT]
             excerpt = CapturedExcerpt(
                 text=stored,
-                witness_digest=_witness(stored),
+                witness_digest=text_sha256(stored, field="annotation text"),
                 start_cfi=(
                     data.get("start_cfi")
                     if isinstance(data.get("start_cfi"), str)
@@ -395,7 +364,7 @@ def _observation(
             row_id=row.get("id"),
         ),
         kind=kind,
-        locator=_locator_cfis(kind, data),
+        locator=annotation_cfis(kind, data),
         style={str(k): str(v) for k, v in style.items()} if style else None,
         note=note,
         excerpt=excerpt,
@@ -421,9 +390,9 @@ def observe_annotations(
     ``ValueError``. A missing or unreadable annotations table is recorded
     coverage, never an empty answer (#285).
     """
-    known: dict[int, str] = {row["id"]: row["uuid"] or "" for row in db.get_all_books()}
     if book_ids is None:
-        scope = tuple(sorted(known))
+        uuids = {row["id"]: row["uuid"] or "" for row in db.get_all_books()}
+        scope = tuple(sorted(uuids))
     else:
         # Materialize once: a generator input exhausted itself in the
         # validation loop and silently answered an empty scope (#385).
@@ -434,13 +403,10 @@ def observe_annotations(
             if isinstance(b, bool) or not isinstance(b, int):
                 raise TypeError("book_ids must be integers")
         scope = tuple(sorted({int(b) for b in requested}))
-        unknown = [book for book in scope if book not in known]
+        uuids = _scoped_books(db, scope)
+        unknown = [book for book in scope if book not in uuids]
         if unknown:
             raise ValueError(f"no book with id {unknown[0]}")
-    scope_set = set(scope)
-    uuids: dict[int, str] = {
-        book: name for book, name in known.items() if book in scope_set
-    }
     digests: dict[tuple[int, str], str | None] = {}
     coverage = [
         _cover(
@@ -458,6 +424,10 @@ def observe_annotations(
     reader_read = 0
     if coverage[0].status == "available" and scope:
         annotation_rows = db.get_annotations(book_ids=list(scope))
+        annotated = {row.get("book") for row in annotation_rows}
+        formats = (
+            db.get_formats_bulk(scope) if db._bulk_read_pays(len(annotated)) else {}
+        )
         reader_read = len(annotation_rows)
         for row in annotation_rows:
             if user_type is not None and row.get("user_type") != user_type:
@@ -469,7 +439,14 @@ def observe_annotations(
             key = (book, fmt)
             if key not in digests:
                 try:
-                    digests[key] = db.format_hash(book, fmt)
+                    stored = formats.get(book, {}).get(fmt)
+                    digests[key] = (
+                        # The bulk read skips unsafe rows, so the single
+                        # read still decides those.
+                        file_sha256(stored["path"])
+                        if stored
+                        else db.format_hash(book, fmt)
+                    )
                 except FileNotFoundError, OSError, ValueError:
                     digests[key] = None
             if include_text:

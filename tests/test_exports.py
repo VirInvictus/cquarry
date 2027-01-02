@@ -123,6 +123,28 @@ class TestExportComponents(unittest.TestCase):
         self.assertTrue(plan[0].destination.is_file())
 
 
+class TestExportReads(unittest.TestCase):
+    """Issue #592: one library read for a large share, none for a small one."""
+
+    def test_the_selection_size_decides_the_read(self):
+        from cquarry.export import plan_export
+        from cquarry.write import WritableCalibreDB, create_library
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = create_library(root / "lib")
+        with WritableCalibreDB(path) as wdb, wdb.batch():
+            books = [wdb.add_book(f"Book {n}", ["Ann"]) for n in range(25)]
+        plans = {}
+        for count, bulk in ((1, False), (2, False), (3, True), (25, True)):
+            with self.subTest(count=count), CalibreDB(path) as db:
+                plans[count] = plan_export(db, books[:count], root / "out")
+                self.assertEqual(db._books_cache is not None, bulk)
+        for count, plan in plans.items():
+            self.assertEqual(plan, plans[25][: len(plan)], count)
+        with CalibreDB(path) as db, self.assertRaisesRegex(ValueError, "No book"):
+            plan_export(db, [*books, 999], root / "out")
+
+
 class TestModuleExports(unittest.TestCase):
     def test_every_public_module_declares_all(self):
         for name in _MODULES:
@@ -135,6 +157,20 @@ class TestModuleExports(unittest.TestCase):
                         entry.startswith("_"),
                         f"{name} declares private {entry!r} in __all__",
                     )
+
+    def test_every_public_definition_is_exported(self):
+        # Issue #597: one helper had a public name but was not in __all__.
+        for name in _MODULES:
+            module = importlib.import_module(name)
+            tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
+            defined = {
+                node.name
+                for node in tree.body
+                if isinstance(node, (ast.FunctionDef, ast.ClassDef))
+                and not node.name.startswith("_")
+            }
+            with self.subTest(module=name):
+                self.assertEqual(defined - set(module.__all__), set())
 
     def test_documented_types_are_exported(self):
         self.assertIn("cquarry.catalogue", _MODULES)

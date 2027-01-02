@@ -65,7 +65,7 @@ from cquarry.config import (
 )
 
 
-def read_preferences_map(conn) -> dict[str, Any]:
+def _read_preferences_map(conn) -> dict[str, Any]:
     """Decode Calibre's ``preferences`` table into one ``{key: value}`` map.
 
     Each ``val`` JSON-decodes when it can and degrades to the raw string
@@ -369,26 +369,26 @@ _BOOK_ID_PATH_TEMPLATE = " ({})"  # backend.py BOOK_ID_PATH_TEMPLATE
 _FILENAME_ILLEGAL = frozenset('\\|?*<>":+/') | {chr(i) for i in range(32)}
 
 
-def _ascii_filename(text: str, substitute: str = "_") -> str:
+def _ascii_filename(text: str) -> str:
     """Sanitize one path component the way upstream's ``ascii_filename`` +
     ``sanitize_file_name`` chain does, with NFKD diacritic decomposition
     before ASCII encoding (issue #35: ``Le Carré`` -> ``Le Carre`` rather
     than ``Le Carr_``)."""
     decomposed = unicodedata.normalize("NFKD", text)
     stripped = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
-    one = stripped.encode("ascii", "replace").decode("ascii").replace("?", substitute)
-    one = "".join(substitute if ch in _FILENAME_ILLEGAL else ch for ch in one)
+    one = stripped.encode("ascii", "replace").decode("ascii").replace("?", "_")
+    one = "".join("_" if ch in _FILENAME_ILLEGAL else ch for ch in one)
     one = re.sub(r"\s", " ", one).strip()
     bname, ext = os.path.splitext(one)
     one = re.sub(r"^\.+$", "_", bname)
-    one = one.replace("..", substitute)
+    one = one.replace("..", "_")
     one += ext
     # Windows dislikes components ending in a period or space, and Unix
     # hides leading periods; upstream applies both guards unconditionally.
     if one and one[-1] in (".", " "):
-        one = one[:-1] + substitute
+        one = one[:-1] + "_"
     if one.startswith("."):
-        one = substitute + one[1:]
+        one = "_" + one[1:]
     return one
 
 

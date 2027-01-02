@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from cquarry.helpers import db_uri_ro, read_preferences_map
+from cquarry.helpers import _read_preferences_map, db_uri_ro
 
 if TYPE_CHECKING:
     from cquarry.write import WritableCalibreDB
@@ -301,7 +301,7 @@ def _preferences(connection: sqlite3.Connection) -> dict:
         is None
     ):
         return {}
-    return read_preferences_map(connection)
+    return _read_preferences_map(connection)
 
 
 def _native_pages(conn: sqlite3.Connection, book_id: int) -> dict | None:

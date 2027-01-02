@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import json
 import os
 import re
@@ -45,6 +46,12 @@ _UNSET = object()
 _COMPOSITE_SINGLE_LIMIT = 2
 
 _COMPOSITE_CUSTOM_REF_RE = re.compile(r"#[A-Za-z0-9_]+")
+
+
+@functools.lru_cache(maxsize=128)
+def _template_custom_refs(template: str) -> tuple[str, ...]:
+    """The distinct custom references in a template, in order."""
+    return tuple(dict.fromkeys(_COMPOSITE_CUSTOM_REF_RE.findall(template)))
 
 
 def _hierarchy_separators(categories: Any, separators: Any) -> dict[str, str]:
@@ -502,7 +509,7 @@ class _SearchProviderMixin:
     def _resolve_template_custom(self, book_id: int, template: str) -> dict[str, Any]:
         custom: dict[str, Any] = {}
         by_label = self._custom_by_label()
-        for ref in dict.fromkeys(_COMPOSITE_CUSTOM_REF_RE.findall(template)):
+        for ref in _template_custom_refs(template):
             low = ref.lower()
             bare = low[1:]
             if bare in by_label or (

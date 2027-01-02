@@ -115,6 +115,7 @@ class TestCorruptPrefsAndDegradation(unittest.TestCase):
 
     def _build(self, prefs, with_identifiers=True, with_comments=True):
         self.temp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.temp_dir, True)
         self.db_path = os.path.join(self.temp_dir, "metadata.db")
         conn = sqlite3.connect(self.db_path)
         tables = [
@@ -158,10 +159,7 @@ class TestCorruptPrefsAndDegradation(unittest.TestCase):
         conn.commit()
         conn.close()
         self.db = CalibreDB(self.db_path)
-
-    def tearDown(self):
-        self.db.close()
-        shutil.rmtree(self.temp_dir)
+        self.addCleanup(self.db.close)
 
     def test_corrupt_virtual_libraries_degrades_to_empty(self):
         self._build({"virtual_libraries": "not json {"})
@@ -194,6 +192,7 @@ class TestCustomColumnIdCastAndComposite(unittest.TestCase):
 
     def _make(self, col_id, datatype="text", storage=True):
         self.temp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.temp_dir, True)
         self.db_path = os.path.join(self.temp_dir, "metadata.db")
         conn = sqlite3.connect(self.db_path)
         conn.execute(
@@ -224,9 +223,6 @@ class TestCustomColumnIdCastAndComposite(unittest.TestCase):
             )
         conn.commit()
         conn.close()
-
-    def tearDown(self):
-        shutil.rmtree(self.temp_dir)
 
     def test_numeric_text_id_still_resolves(self):
         self._make("2")

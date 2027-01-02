@@ -498,6 +498,17 @@ class _HydrationMixin:
         # Same shallow-copy contract as the cached return above (issue #36).
         return list(self._books_cache)
 
+    def _bulk_read_pays(self, selected: int) -> bool:
+        """Whether one whole-library read beats a few reads per selected book.
+
+        Measured on 20,000 books, the two cost the same when about a tenth of
+        the library is selected (#592). Below that, a full read is the slow one.
+        """
+        if self._books_cache is not None:
+            return True
+        total = self.conn.execute("SELECT COUNT(*) FROM books").fetchone()[0]
+        return selected * 10 >= total
+
     def _page_counts(self) -> dict[int, int]:
         """Book-id -> page-count map, native table first, custom column second.
 

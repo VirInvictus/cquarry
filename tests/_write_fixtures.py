@@ -3,11 +3,14 @@ split test files import these instead of redefining them. Not a test
 module; nothing here is collected."""
 
 import os
+import re
 import shutil
 import sqlite3
 import tempfile
+from contextlib import closing
 
-from cquarry.write import WritableCalibreDB
+from cquarry._write_schema import initialize_schema
+from cquarry.write import WritableCalibreDB, register_udfs
 
 
 def _make_simple_db(db_path: str, *, with_dirtied: bool = False) -> None:
@@ -53,7 +56,25 @@ def _make_simple_db(db_path: str, *, with_dirtied: bool = False) -> None:
     conn.close()
 
 
-_WRITE_SCHEMA = """
+def _with_v28_triggers(schema):
+    """Add the real foreign-key triggers for the tables this schema has (#591)."""
+    with closing(sqlite3.connect(":memory:")) as conn:
+        register_udfs(conn)
+        initialize_schema(conn)
+        triggers = conn.execute(
+            "SELECT tbl_name, sql FROM sqlite_master "
+            "WHERE type = 'trigger' AND name LIKE 'fkc_%' ORDER BY name"
+        ).fetchall()
+    tables = set(re.findall(r"CREATE TABLE (\w+)", schema))
+    return schema + "".join(
+        f"{sql};\n"
+        for table, sql in triggers
+        # An entity's trigger reads its link table, and the reverse.
+        if {table, *re.findall(r"\bFROM (\w+)", sql)} <= tables
+    )
+
+
+_WRITE_SCHEMA = _with_v28_triggers("""
 CREATE TABLE books (
     id INTEGER PRIMARY KEY, title TEXT NOT NULL COLLATE NOCASE DEFAULT 'Unknown',
     sort TEXT COLLATE NOCASE, author_sort TEXT COLLATE NOCASE,
@@ -109,78 +130,7 @@ CREATE TRIGGER series_update_trg AFTER UPDATE OF name ON series
 WHEN NEW.name <> OLD.name BEGIN
     UPDATE series SET sort = title_sort(NEW.name) WHERE id = NEW.id;
 END;
-CREATE TRIGGER fkc_insert_books_authors_link BEFORE INSERT ON books_authors_link
-BEGIN
-    SELECT CASE
-        WHEN (SELECT id FROM books WHERE id = NEW.book) IS NULL
-        THEN RAISE(ABORT, 'Foreign key violation: book not in books')
-        WHEN (SELECT id FROM authors WHERE id = NEW.author) IS NULL
-        THEN RAISE(ABORT, 'Foreign key violation: author not in authors')
-    END;
-END;
-CREATE TRIGGER fkc_insert_books_tags_link BEFORE INSERT ON books_tags_link
-BEGIN
-    SELECT CASE
-        WHEN (SELECT id FROM books WHERE id = NEW.book) IS NULL
-        THEN RAISE(ABORT, 'Foreign key violation: book not in books')
-        WHEN (SELECT id FROM tags WHERE id = NEW.tag) IS NULL
-        THEN RAISE(ABORT, 'Foreign key violation: tag not in tags')
-    END;
-END;
-CREATE TRIGGER fkc_insert_books_series_link BEFORE INSERT ON books_series_link
-BEGIN
-    SELECT CASE
-        WHEN (SELECT id FROM books WHERE id = NEW.book) IS NULL
-        THEN RAISE(ABORT, 'Foreign key violation: book not in books')
-        WHEN (SELECT id FROM series WHERE id = NEW.series) IS NULL
-        THEN RAISE(ABORT, 'Foreign key violation: series not in series')
-    END;
-END;
-CREATE TRIGGER fkc_insert_books_publishers_link BEFORE INSERT ON books_publishers_link
-BEGIN
-    SELECT CASE
-        WHEN (SELECT id FROM books WHERE id = NEW.book) IS NULL
-        THEN RAISE(ABORT, 'Foreign key violation: book not in books')
-        WHEN (SELECT id FROM publishers WHERE id = NEW.publisher) IS NULL
-        THEN RAISE(ABORT, 'Foreign key violation: publisher not in publishers')
-    END;
-END;
-CREATE TRIGGER fkc_insert_books_ratings_link BEFORE INSERT ON books_ratings_link
-BEGIN
-    SELECT CASE
-        WHEN (SELECT id FROM books WHERE id = NEW.book) IS NULL
-        THEN RAISE(ABORT, 'Foreign key violation: book not in books')
-        WHEN (SELECT id FROM ratings WHERE id = NEW.rating) IS NULL
-        THEN RAISE(ABORT, 'Foreign key violation: rating not in ratings')
-    END;
-END;
-CREATE TRIGGER fkc_insert_books_languages_link BEFORE INSERT ON books_languages_link
-BEGIN
-    SELECT CASE
-        WHEN (SELECT id FROM books WHERE id = NEW.book) IS NULL
-        THEN RAISE(ABORT, 'Foreign key violation: book not in books')
-        WHEN (SELECT id FROM languages WHERE id = NEW.lang_code) IS NULL
-        THEN RAISE(ABORT, 'Foreign key violation: language not in languages')
-    END;
-END;
-CREATE TRIGGER fkc_update_books_authors_link_a BEFORE UPDATE OF book ON books_authors_link
-BEGIN
-    SELECT CASE
-        WHEN (SELECT id FROM books WHERE id = NEW.book) IS NULL
-        THEN RAISE(ABORT, 'Foreign key violation: book not in books')
-    END;
-END;
-CREATE TRIGGER fkc_delete_on_authors BEFORE DELETE ON authors
-WHEN EXISTS (SELECT id FROM books_authors_link WHERE author = OLD.id)
-BEGIN
-    SELECT RAISE(ABORT, 'Invalid catalogue reference');
-END;
-CREATE TRIGGER fkc_delete_on_tags BEFORE DELETE ON tags
-WHEN EXISTS (SELECT id FROM books_tags_link WHERE tag = OLD.id)
-BEGIN
-    SELECT RAISE(ABORT, 'Invalid catalogue reference');
-END;
-"""
+""")
 
 
 _ADD_BOOK_SCHEMA = (
@@ -279,7 +229,7 @@ class _WriteSideFixture:
 _JPEG_1295 = bytes.fromhex("ffd8ffe000104a46494600010100000100010000ffd9")
 
 
-_BATCH3_SCHEMA = """
+_BATCH3_SCHEMA = _with_v28_triggers("""
 CREATE TABLE books (
     id INTEGER PRIMARY KEY, title TEXT NOT NULL COLLATE NOCASE DEFAULT 'Unknown',
     sort TEXT COLLATE NOCASE, author_sort TEXT COLLATE NOCASE,
@@ -323,70 +273,4 @@ BEGIN
     DELETE FROM comments WHERE book = OLD.id;
     DELETE FROM metadata_dirtied WHERE book = OLD.id;
 END;
-CREATE TRIGGER fkc_insert_books_authors_link BEFORE INSERT ON books_authors_link
-WHEN NOT EXISTS (SELECT id FROM books WHERE id = NEW.book)
-    OR NOT EXISTS (SELECT id FROM authors WHERE id = NEW.author)
-BEGIN
-    SELECT RAISE(ABORT, 'Invalid catalogue reference');
-END;
-CREATE TRIGGER fkc_delete_on_authors BEFORE DELETE ON authors
-WHEN EXISTS (SELECT id FROM books_authors_link WHERE author = OLD.id)
-BEGIN
-    SELECT RAISE(ABORT, 'Invalid catalogue reference');
-END;
-CREATE TRIGGER fkc_insert_books_tags_link BEFORE INSERT ON books_tags_link
-WHEN NOT EXISTS (SELECT id FROM books WHERE id = NEW.book)
-    OR NOT EXISTS (SELECT id FROM tags WHERE id = NEW.tag)
-BEGIN
-    SELECT RAISE(ABORT, 'Invalid catalogue reference');
-END;
-CREATE TRIGGER fkc_delete_on_tags BEFORE DELETE ON tags
-WHEN EXISTS (SELECT id FROM books_tags_link WHERE tag = OLD.id)
-BEGIN
-    SELECT RAISE(ABORT, 'Invalid catalogue reference');
-END;
-CREATE TRIGGER fkc_insert_books_series_link BEFORE INSERT ON books_series_link
-WHEN NOT EXISTS (SELECT id FROM books WHERE id = NEW.book)
-    OR NOT EXISTS (SELECT id FROM series WHERE id = NEW.series)
-BEGIN
-    SELECT RAISE(ABORT, 'Invalid catalogue reference');
-END;
-CREATE TRIGGER fkc_delete_on_series BEFORE DELETE ON series
-WHEN EXISTS (SELECT id FROM books_series_link WHERE series = OLD.id)
-BEGIN
-    SELECT RAISE(ABORT, 'Invalid catalogue reference');
-END;
-CREATE TRIGGER fkc_insert_books_publishers_link BEFORE INSERT ON books_publishers_link
-WHEN NOT EXISTS (SELECT id FROM books WHERE id = NEW.book)
-    OR NOT EXISTS (SELECT id FROM publishers WHERE id = NEW.publisher)
-BEGIN
-    SELECT RAISE(ABORT, 'Invalid catalogue reference');
-END;
-CREATE TRIGGER fkc_delete_on_publishers BEFORE DELETE ON publishers
-WHEN EXISTS (SELECT id FROM books_publishers_link WHERE publisher = OLD.id)
-BEGIN
-    SELECT RAISE(ABORT, 'Invalid catalogue reference');
-END;
-CREATE TRIGGER fkc_insert_books_ratings_link BEFORE INSERT ON books_ratings_link
-WHEN NOT EXISTS (SELECT id FROM books WHERE id = NEW.book)
-    OR NOT EXISTS (SELECT id FROM ratings WHERE id = NEW.rating)
-BEGIN
-    SELECT RAISE(ABORT, 'Invalid catalogue reference');
-END;
-CREATE TRIGGER fkc_delete_on_ratings BEFORE DELETE ON ratings
-WHEN EXISTS (SELECT id FROM books_ratings_link WHERE rating = OLD.id)
-BEGIN
-    SELECT RAISE(ABORT, 'Invalid catalogue reference');
-END;
-CREATE TRIGGER fkc_insert_books_languages_link BEFORE INSERT ON books_languages_link
-WHEN NOT EXISTS (SELECT id FROM books WHERE id = NEW.book)
-    OR NOT EXISTS (SELECT id FROM languages WHERE id = NEW.lang_code)
-BEGIN
-    SELECT RAISE(ABORT, 'Invalid catalogue reference');
-END;
-CREATE TRIGGER fkc_delete_on_languages BEFORE DELETE ON languages
-WHEN EXISTS (SELECT id FROM books_languages_link WHERE lang_code = OLD.id)
-BEGIN
-    SELECT RAISE(ABORT, 'Invalid catalogue reference');
-END;
-"""
+""")
