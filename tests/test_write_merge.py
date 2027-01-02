@@ -262,6 +262,128 @@ class TestMergeBookAnnotations(_MergeCase):
         )
         self.assertEqual(len(report["uncarried"]), 3)
 
+    def test_malformed_live_highlight_text_is_uncarried_by_both_merge_apis(self):
+        # Use raw rows: public annotation import already validates text values.
+        for api in ("merge_book_annotations", "merge_books"):
+            with self.subTest(api=api):
+                kept = self._book(f"{api} kept", EPUB=b"identical")
+                source = self._book(f"{api} source", EPUB=b"identical")
+                missing = _highlight("missing")
+                del missing["highlighted_text"]
+                valid = [
+                    missing,
+                    _highlight("empty", "", notes=""),
+                    _highlight(
+                        "text", "Cafe\u0301", notes="note", extra={"kept": True}
+                    ),
+                    _highlight("deleted", None, removed=True, notes=["old notes"]),
+                    _bookmark("bookmark"),
+                ]
+                malformed = []
+                for i, value in enumerate(
+                    (None, 0, False, [], {}, 7, ["bad"], {"key": 1})
+                ):
+                    malformed.extend(
+                        (
+                            _highlight(f"bad-text-{i}", value),
+                            _highlight(f"bad-notes-{i}", "text", notes=value),
+                        )
+                    )
+                for payload in valid + malformed:
+                    kind = payload["type"]
+                    identity = payload["uuid" if kind == "highlight" else "title"]
+                    self._raw_annotation(source, kind, identity, json.dumps(payload))
+
+                before = self._snapshot()
+                unreadable = {
+                    "book": source,
+                    "format": "EPUB",
+                    "user_type": "local",
+                    "user": "viewer",
+                    "reason": "unreadable",
+                    "count": len(malformed),
+                }
+                with self._wdb() as wdb:
+                    merge = getattr(wdb, api)
+                    if api == "merge_books":
+                        # The default cannot remove a source containing unreadable
+                        # rows. An explicitly kept source can carry usable rows.
+                        refused = merge(kept, [source], dry_run=True)
+                        self.assertEqual(
+                            refused["annotations"]["uncarried"], [unreadable]
+                        )
+                        self.assertEqual(
+                            refused["problems"],
+                            [
+                                {
+                                    "book": source,
+                                    "kind": "annotations",
+                                    "name": "EPUB",
+                                    "reason": "unreadable",
+                                }
+                            ],
+                        )
+                        with self.assertRaisesRegex(ValueError, "unreadable"):
+                            merge(kept, [source])
+                        options = {"sources": "keep"}
+                    else:
+                        options = {}
+                    planned = merge(kept, [source], dry_run=True, **options)
+                    self.assertEqual(self._snapshot(), before)
+                    annotations = (
+                        planned["annotations"] if api == "merge_books" else planned
+                    )
+                    self.assertEqual(annotations["written"], len(valid))
+                    self.assertEqual(annotations["uncarried"], [unreadable])
+                    self.assertEqual(merge(kept, [source], **options), planned)
+
+                self.assertCountEqual(self._payloads(kept), valid)
+                self.assertCountEqual(self._payloads(source), valid + malformed)
+                if api == "merge_books":
+                    # Only an explicit drop may remove the unreadable source.
+                    with self._wdb() as wdb:
+                        dropped = wdb.merge_books(
+                            kept, [source], uncarried="drop", dry_run=True
+                        )
+                        self.assertEqual(
+                            dropped["annotations"]["uncarried"], [unreadable]
+                        )
+                        self.assertEqual(dropped["problems"], [])
+                        self.assertEqual(
+                            dropped["warnings"],
+                            [
+                                {
+                                    "book": source,
+                                    "kind": "annotations",
+                                    "name": "EPUB",
+                                    "reason": "unreadable",
+                                }
+                            ],
+                        )
+                        self.assertEqual(
+                            wdb.merge_books(kept, [source], uncarried="drop"), dropped
+                        )
+                    with CalibreDB(self.db_path) as db:
+                        self.assertIsNone(db.get_book(source))
+                with self._wdb() as wdb:
+                    indexed = dict(
+                        wdb.conn.execute(
+                            "SELECT annot_id, searchable_text FROM annotations "
+                            "WHERE book = ?",
+                            (kept,),
+                        )
+                    )
+                self.assertEqual(
+                    indexed,
+                    {
+                        "missing": "",
+                        "empty": "",
+                        "text": "Café\n\x1f\nnote",
+                        "deleted": "",
+                        "bookmark": "bookmark",
+                    },
+                )
+
     def test_an_unreadable_stored_bookmark_keeps_its_title(self):
         one, two = self._book("One", EPUB=b"same"), self._book("Two", EPUB=b"same")
         self._raw_annotation(one, "bookmark", "x", "{not json")
