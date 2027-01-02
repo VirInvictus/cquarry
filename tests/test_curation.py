@@ -79,6 +79,26 @@ class TestCuration(unittest.TestCase):
             (record,) = author_precedents(db, ["A"], exclude_ids=[self.ids[0]])
             self.assertEqual(record.book_count, 3)
 
+    def test_exclude_ids_accept_single_pass_iterables(self):
+        excluded = self._add("a", "First", ["A"], ["Excluded"])
+        retained = self._add("b", "Second", ["A"], ["Retained"])
+        with CalibreDB(self.path) as db:
+            ids = [excluded, excluded, 999999]
+            expected = author_precedents(db, ["A"], exclude_ids=ids)
+            (record,) = expected
+            self.assertEqual(record.book_count, 1)
+            self.assertEqual([t.tag for t in record.tags], ["Retained"])
+            self.assertEqual([e.book_id for e in record.examples], [retained])
+            for values in ((i for i in ids), iter(ids)):
+                self.assertEqual(
+                    author_precedents(db, ["A"], exclude_ids=values), expected
+                )
+            for invalid in (True, "1", 1.5):
+                with self.subTest(invalid=invalid), self.assertRaises(TypeError):
+                    author_precedents(
+                        db, ["A"], exclude_ids=(i for i in [excluded, invalid])
+                    )
+
     def test_fractional_series_placement_and_conflicts(self):
         for key, index in (
             ("one", 1),

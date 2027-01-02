@@ -389,12 +389,14 @@ def author_precedents(
         # A bare string frozensets into characters, excluding nothing
         # meaningful (#363).
         raise TypeError("exclude_ids must be an iterable of ids, not a string")
+    excluded: set[int] = set()
     for book_id in exclude_ids:
         if isinstance(book_id, bool) or not isinstance(book_id, int):
             raise TypeError("exclude_ids must be integers")
+        excluded.add(book_id)
     return _Library(db).precedents(
         authors,
-        frozenset(exclude_ids),
+        frozenset(excluded),
         _limit("max_tags", max_tags),
         _limit("max_examples", max_examples),
     )
