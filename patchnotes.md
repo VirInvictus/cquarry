@@ -1,3 +1,22 @@
+## v3.22.1 (2027-01-01): Merge safety, BagIt validation, and scoped full-text reads
+
+- **Alternate cover planning (#526, #536).** Refuse an unavailable destination
+  for alternate cover files before choosing a numbered name. The preview
+  reports a blocking problem and applying the merge leaves the library unchanged.
+- **Shared destination folders (#528, #537).** Refuse merge plans that would
+  install or move files in a folder shared by another book. Row-only changes
+  remain available; the refusal applies regardless of the source-removal policy.
+- **BagIt metadata (#530, #538).** Validate folded tag fields, refusing malformed
+  payload counts and orphan continuations in both verification modes while
+  retaining valid folded descriptions and BagIt 0.97 compatibility.
+- **Full-text evidence (#529, #539).** Read only selected book IDs, UUIDs, and
+  formats on cold handles instead of hydrating the entire catalogue. Warm and
+  cold reports agree and existing content verification remains unchanged.
+
+Thanks to @M4aXim for all four contributions.
+
+Suite: 2290 tests + 998 subtests.
+
 ## v3.22.0 (2027-01-01): Select identifiers safely in composite searches
 
 - **Select a single identifier (#524).** Use `{identifiers:select(lcc)}`

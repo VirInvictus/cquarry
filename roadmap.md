@@ -161,6 +161,7 @@ Standing rules for any lane, unchanged by the reopen:
 
 | Shared book folders | `remove_book()` and `merge_books()` refuse to move or delete a folder that another book uses (#521, #522) | 2027-01-01 | v3.21.1 |
 | Identifier composites | Select one identifier key and render unsupported calls empty in composite templates (#524) | 2027-01-01 | v3.22.0 |
+| Merge safety and evidence | Refuse blocked alternate-cover and shared destination plans; validate folded BagIt fields; scope cold full-text reads (#526, #528–530) | 2027-01-01 | v3.22.1 |
 
 ## The parity program (defined 2026-09-29)
 
