@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from cquarry._internal import remove_empty_directory
 from cquarry.helpers import (
     _WINDOWS_RESERVED_NAMES,
     _ascii_filename,
@@ -337,10 +338,6 @@ def _write_plan(
     root = Path(destination).expanduser().resolve()
     source_library = Path(db.db_path).parent.absolute()
 
-    def remove_empty(path):
-        with contextlib.suppress(OSError):
-            path.rmdir()
-
     with contextlib.ExitStack() as rollback:
         for entry in plan:
             target = _export_target(root, library, entry.destination.relative_to(root))
@@ -352,7 +349,7 @@ def _write_plan(
                         if not parent.is_dir():
                             raise
                     else:
-                        rollback.callback(remove_empty, parent)
+                        rollback.callback(remove_empty_directory, parent)
             with tempfile.TemporaryDirectory(
                 prefix=".cquarry-export-", dir=target.parent
             ) as tmp:

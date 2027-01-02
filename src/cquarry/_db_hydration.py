@@ -733,6 +733,19 @@ class _HydrationMixin:
             b["comments"] = self.get_comments(book_id).get(book_id, "")
         return b
 
+    def _book_uuids(self, book_ids: Iterable[int]) -> list[Any]:
+        """The stored UUIDs of these books, in one query."""
+        try:
+            rows = self.conn.execute(
+                "SELECT uuid FROM books WHERE id IN (SELECT value FROM json_each(?))",
+                (json.dumps(list(book_ids)),),
+            ).fetchall()
+        except sqlite3.OperationalError as exc:
+            if not _is_schema_error(exc):
+                raise
+            return []  # schema predates the uuid column
+        return [row["uuid"] for row in rows if row["uuid"]]
+
     def get_book_by_uuid(self, uuid: str) -> dict[str, Any] | None:
         """Fetch one hydrated book by its per-book ``uuid`` (1.24).
 

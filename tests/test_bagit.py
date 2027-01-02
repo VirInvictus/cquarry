@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from cquarry.bagit import export_bag, verify_bag
+from cquarry.bagit import _events_for, export_bag, verify_bag
 from cquarry.db import CalibreDB
 from cquarry.preservation import PreservationStore, make_receipt
 from cquarry.write import WritableCalibreDB, create_library
@@ -224,6 +224,28 @@ class TestExportBag(unittest.TestCase):
             [json.loads(line) for line in exported.splitlines()], receipts[:-1]
         )
         self.assertEqual(ledger.read_text("utf-8"), data)
+
+    def test_receipts_need_one_query_for_any_number_of_books(self):
+        store = PreservationStore(str(self.root / "ledger.jsonl"))
+        store.append(
+            make_receipt(
+                library_uuid=self.db.get_library_uuid(),
+                record_uuid=self.db.get_book(self.second)["uuid"],
+                action="repair",
+                outcome="completed",
+                completed="2026-12-31T00:00:00+00:00",
+            )
+        )
+        counts = []
+        for book_ids in ((self.second,), (self.first, self.second)):
+            with CalibreDB(self.db.db_path) as db:
+                statements = []
+                db.conn.set_trace_callback(statements.append)
+                events, _torn = _events_for(db, store, book_ids)
+                db.conn.set_trace_callback(None)
+            self.assertEqual(len(events), 1)
+            counts.append(sum("FROM books" in text for text in statements))
+        self.assertEqual(counts, [1, 1])
 
     def test_preservation_events_cover_the_exported_books_only(self):
         library_uuid = self.db.get_library_uuid()

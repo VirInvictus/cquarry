@@ -1,15 +1,19 @@
 """Private cross-module helpers for the v2.22-v3.4 module wave (#366).
 
 The one canonical-JSON serializer and the one streamed file digest behind
-every digest in the package. This module imports nothing from cquarry, so
+every digest in the package, plus small checks that several modules share. This module imports nothing from cquarry, so
 both read-side and write-side modules route through it and the read/write
 fence stays untouched.
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
+import os
+from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 
@@ -28,7 +32,7 @@ def canonical_json(value: Any, *, ensure_ascii: bool = False) -> str:
     )
 
 
-def file_sha256(path: str) -> str:
+def file_sha256(path: str | os.PathLike[str]) -> str:
     """The SHA-256 of a file's bytes, streamed.
 
     ``hashlib.file_digest`` reads in chunks internally, so hand-rolled
@@ -39,9 +43,24 @@ def file_sha256(path: str) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def file_sha256_or_none(path: str) -> str | None:
+def file_sha256_or_none(path: str | os.PathLike[str]) -> str | None:
     """Stream a file digest, returning None when the file cannot be read."""
     try:
         return file_sha256(path)
     except OSError:
         return None
+
+
+def is_iso_datetime(value: str) -> bool:
+    """Whether ``value`` is an ISO 8601 date or datetime."""
+    try:
+        datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
+
+
+def remove_empty_directory(path: Path) -> None:
+    """Remove ``path`` if it is an empty directory, and ignore it otherwise."""
+    with contextlib.suppress(OSError):
+        path.rmdir()

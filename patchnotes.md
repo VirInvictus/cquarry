@@ -1,3 +1,26 @@
+## v3.22.6 (2027-01-02): Cut repeated work in merges, bags, and tag comparison
+
+Results are unchanged in this release. It removes work that was done more than
+once.
+
+- **Similar tags (#555).** `find_similar_entities()` prepares each tag at most
+  twice instead of once per comparison. For a library with 86 tags that is 171
+  preparations instead of 6,574.
+- **Merging annotations (#534, #555).** `merge_books()` and
+  `merge_book_annotations()` read the kept book's annotations once instead of
+  once per reader and format, and look up each source book's files once.
+- **BagIt receipts (#555).** `export_bag()` finds the exported books' receipts
+  with one query instead of loading every book in full.
+- **Composite templates (#555).** After an unsupported call, which leaves the
+  composite empty, later fields are no longer looked up. Malformed templates
+  still raise `TemplateError`.
+- **Shared helpers (#556).** Format codes, ISO dates, empty folders, and file
+  digests each have one internal check instead of several copies. The
+  undefined-date rule for merges now uses the shared sentinel constant and still
+  matches Calibre: any date up to 0101-01-01 counts as missing.
+
+Suite: 2344 tests + 1139 subtests.
+
 ## v3.22.5 (2027-01-02): Protect shared book folders and keep merge previews honest
 
 - **Shared book folders (#549).** In a damaged library, two books can point to

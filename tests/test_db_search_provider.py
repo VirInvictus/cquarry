@@ -837,6 +837,24 @@ class TestCompositeTemplate(unittest.TestCase):
                         "",
                     )
 
+    def test_an_unsupported_call_stops_field_lookups_only(self):
+        from cquarry.template import TemplateError, evaluate_template
+
+        class Row(dict):
+            def get(self, name, default=None):
+                read.append(name)
+                return super().get(name, default)
+
+        read = []
+        row = Row(title="Sample", publisher="Tor")
+        template = "{publisher} {uppercase(title)} {title} {publisher:>9}"
+        self.assertEqual(evaluate_template(template, row), "")
+        self.assertEqual(read, ["publisher"])
+        # A malformed rest is still an error, not a blank.
+        for rest in ("{", "}", "{title", "{ifempty(title)}"):
+            with self.subTest(rest=rest), self.assertRaises(TemplateError):
+                evaluate_template("{title:uppercase()} " + rest, row)
+
     def test_identifier_select_trims_outer_whitespace_only(self):
         from cquarry.template import evaluate_template
 

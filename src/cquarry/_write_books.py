@@ -16,7 +16,7 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from cquarry._internal import file_sha256
+from cquarry._internal import file_sha256, remove_empty_directory
 from cquarry._write_entities import _clean_identifier
 from cquarry._write_paths import (
     _construct_file_name,
@@ -32,7 +32,6 @@ from cquarry._write_paths import (
     _QueuedRemoval,
     _reject_extension_name,
     _reject_unsafe_format_parts,
-    _remove_empty_directory,
 )
 from cquarry._write_prefs import _unframe_conversion_blob
 from cquarry._write_recovery import (
@@ -42,7 +41,12 @@ from cquarry._write_recovery import (
     pending_book_ids,
 )
 from cquarry._write_trash import _trash_format_code
-from cquarry._write_tx import _normalize_pubdate, _normalize_ws, _reject_boolean_numbers
+from cquarry._write_tx import (
+    _format_code,
+    _normalize_pubdate,
+    _normalize_ws,
+    _reject_boolean_numbers,
+)
 from cquarry.helpers import (
     _book_directory,
     _contained_path,
@@ -69,10 +73,6 @@ class FormatInstallReceipt:
     sha256: str
 
 
-def _sha256(path: Path) -> str:
-    return file_sha256(str(path))
-
-
 def _planned_source_sha256(source: Path, expected: str | None) -> str:
     if expected is not None and (
         not isinstance(expected, str)
@@ -80,7 +80,7 @@ def _planned_source_sha256(source: Path, expected: str | None) -> str:
         or any(character not in "0123456789abcdefABCDEF" for character in expected)
     ):
         raise ValueError("expected_source_digest must be a 64-digit SHA-256 hex digest")
-    digest = _sha256(source)
+    digest = file_sha256(source)
     if expected is not None and digest != expected.lower():
         raise ValueError(f"the source does not match the expected SHA-256: {source}")
     return digest
@@ -117,10 +117,10 @@ class _FormatSwap:
             for parent in reversed(self.target.parent.parents):
                 if parent.is_relative_to(self.library) and not parent.exists():
                     parent.mkdir()
-                    cleanup.callback(_remove_empty_directory, parent)
+                    cleanup.callback(remove_empty_directory, parent)
             if not self.target.parent.exists():
                 self.target.parent.mkdir()
-                cleanup.callback(_remove_empty_directory, self.target.parent)
+                cleanup.callback(remove_empty_directory, self.target.parent)
         elif not self.target.is_file():
             raise ValueError(
                 f"the catalogued format is no longer a regular file: {self.target}"
@@ -148,14 +148,14 @@ class _FormatSwap:
             raise ValueError(
                 f"the replacement changed size after planning: {self.source}"
             )
-        digest = _sha256(staged)
+        digest = file_sha256(staged)
         if digest != self.source_sha256:
             raise ValueError(
                 f"the replacement digest changed after planning: {self.source}"
             )
         if (
             self.expected_digest is not None
-            and _sha256(self.target) != self.expected_digest
+            and file_sha256(self.target) != self.expected_digest
         ):
             raise ValueError(
                 f"the catalogued format changed after planning: {self.target}"
@@ -461,16 +461,9 @@ class _BooksMixin:
         Returns the path a new format would take. ``original`` admits the
         ORIGINAL_ formats a book merge brings over.
         """
-        fmt = fmt.strip().upper()
-        # The same format-code validation add_format_file applies
-        # (issue #253 review): a plan must not carry a code the live
-        # loop refuses.
-        if (
-            not fmt
-            or not fmt.replace("_", "").isalnum()
-            or (fmt.startswith("ORIGINAL_") and not original)
-        ):
-            raise ValueError(f"Invalid format: {fmt!r}")
+        # The same check add_format_file applies (issue #253 review): a plan
+        # must not carry a code the live loop refuses.
+        fmt = _format_code(fmt, allow_original=original)
         if self._has_deferred_layout_work(book_id, fmt) or any(
             isinstance(change, _PathRepair) and change.book_id == book_id
             for change in self._pending_file_changes
@@ -561,9 +554,7 @@ class _BooksMixin:
         pin it across review and installation. ``expected_digest`` describes
         the existing destination and is accepted for replacements only.
         """
-        fmt = fmt.strip().upper()
-        if not fmt or not fmt.replace("_", "").isalnum() or fmt.startswith("ORIGINAL_"):
-            raise ValueError(f"Invalid format: {fmt!r}")
+        fmt = _format_code(fmt)
         return self._add_format_file(
             book_id,
             fmt,
@@ -881,9 +872,7 @@ class _BooksMixin:
                     preserve_original=preserve_original,
                 )
 
-        fmt = fmt.strip().upper()
-        if not fmt or not fmt.replace("_", "").isalnum() or fmt.startswith("ORIGINAL_"):
-            raise ValueError(f"cannot replace format {fmt!r}")
+        fmt = _format_code(fmt, error="cannot replace format")
         self._ensure_no_pending(book_id)
         replacement = Path(source).resolve(strict=True)
         if not replacement.is_file() or not (size := replacement.stat().st_size):
@@ -1371,8 +1360,7 @@ class _BooksMixin:
             # alphanumeric plus underscore, exactly what add_format_file
             # and the trash verbs enforce downstream, so a dry-run plan or
             # a live book can never carry a format like "EP:UB" or "A B".
-            if not fmt or not fmt.replace("_", "").isalnum():
-                raise ValueError(f"Invalid format: {fmt!r}")
+            fmt = _format_code(fmt, allow_original=True)
             if fmt in seen_fmts:
                 raise ValueError(f"Duplicate format seed: {fmt}")
             seen_fmts.add(fmt)
@@ -1672,7 +1660,7 @@ class _BooksMixin:
                         [
                             fmt,
                             os.path.basename(_format_file_path(candidate, stem, ext)),
-                            _sha256(Path(src)),
+                            file_sha256(src),
                             os.path.getsize(src),
                         ]
                     )

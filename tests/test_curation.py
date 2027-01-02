@@ -390,6 +390,16 @@ class TestSimilarEntities(unittest.TestCase):
             ):
                 _found(names, kind)
 
+    def test_tags_are_analysed_at_most_twice_each(self):
+        names = [f"History {number}" for number in range(60)]
+        names += [f"Fiction.Fantasy {number}" for number in range(20)]
+        build = curation._Name.__init__
+        with mock.patch.object(
+            curation._Name, "__init__", autospec=True, side_effect=build
+        ) as built:
+            _found([*names, "Fiction.Epic Fantasy", "Fiction.Epic Fantasie"], "tags")
+        self.assertLessEqual(built.call_count, 2 * (len(names) + 2))
+
     def test_comparisons_grow_with_names_not_pairs(self):
         # Every fragment is common here, the worst case for the lookup.
         syllables = ["ba", "ke", "di", "fo", "gu", "la", "me", "ni", "po", "ru"]

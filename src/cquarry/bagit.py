@@ -25,7 +25,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from cquarry._internal import canonical_json
+from cquarry._internal import canonical_json, remove_empty_directory
 from cquarry.config import VERSION
 from cquarry.export import ExportFile, _write_plan, plan_export
 from cquarry.helpers import is_safe_book_path
@@ -201,11 +201,7 @@ def _events_for(
         raise ValueError("The library has no UUID, so its receipts are unknown")
     coverage = store.read(library_uuid=library_uuid)
     by_id = {receipt["event_id"]: receipt for receipt in coverage.receipts}
-    books = {
-        str(book["uuid"]).casefold()
-        for book in map(db.get_book, book_ids)
-        if book and book["uuid"]
-    }
+    books = {str(value).casefold() for value in db._book_uuids(book_ids)}
     wanted: set[str] = set()
     pending = [
         event_id
@@ -241,12 +237,7 @@ def _discard_payload(plan: Iterable[ExportFile], payload_root: Path) -> None:
             if parent.is_relative_to(payload_root)
         )
     for directory in sorted(directories, key=lambda d: len(d.parts), reverse=True):
-        _remove_empty(directory)
-
-
-def _remove_empty(directory: Path) -> None:
-    with contextlib.suppress(OSError):
-        directory.rmdir()
+        remove_empty_directory(directory)
 
 
 def export_bag(
@@ -292,7 +283,7 @@ def export_bag(
 
     with contextlib.ExitStack() as rollback:
         for directory in reversed(missing):
-            rollback.callback(_remove_empty, directory)
+            rollback.callback(remove_empty_directory, directory)
         _write_plan(db, plan, payload_root)
         rollback.callback(_discard_payload, plan, payload_root)
 
@@ -325,7 +316,7 @@ def export_bag(
             target = root / name
             if not target.parent.exists():
                 target.parent.mkdir()
-                rollback.callback(_remove_empty, target.parent)
+                rollback.callback(remove_empty_directory, target.parent)
             with open(target, "xb") as stream:
                 rollback.callback(target.unlink)
                 stream.write(data)
