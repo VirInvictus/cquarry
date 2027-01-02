@@ -597,6 +597,15 @@ class _MergeMixin:
                 alternates.append(found)
         if current is not original:
             plan.cover = current
+        if alternates and not names._can_hold("data"):
+            problem(
+                plan.dest_id,
+                "file",
+                "data",
+                "it cannot hold alternate cover files",
+                blocks=True,
+            )
+            return
         number = 0
         for book_id, path in alternates:
             written = None

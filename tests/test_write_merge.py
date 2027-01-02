@@ -560,6 +560,60 @@ class TestMergeBooks(_BookMergeCase):
         self.assertEqual(files["data/cover-002.jpg"], _jpeg(str(self.kept)))
         self.assertEqual(files["data/cover-003.jpg"], _jpeg(str(third)))
 
+    def test_blocked_alternate_cover_parent_refuses_without_changes(self):
+        with self._wdb() as wdb:
+            wdb.set_cover(self.kept, _jpeg("kept"))
+            wdb.set_cover(self.other, _jpeg("other"))
+        self._add_files(self.kept, data=b"loose data")
+        before = self._snapshot()
+        code = (
+            "import json, sys\n"
+            "from cquarry.write import WritableCalibreDB\n"
+            "db, kept, other, mode, dry_run = sys.argv[1:]\n"
+            "with WritableCalibreDB(db) as wdb:\n"
+            "    try:\n"
+            "        report = wdb.merge_books(int(kept), [int(other)], "
+            "save_alternate_covers=True, sources=mode, uncarried='drop', "
+            "dry_run=dry_run == 'True')\n"
+            "        print(json.dumps(report))\n"
+            "    except ValueError as error:\n"
+            "        print(json.dumps({'error': str(error)}))\n"
+        )
+        source = str(Path(__file__).resolve().parents[1] / "src")
+        for mode in ("trash", "keep"):
+            for dry_run in (True, False):
+                with self.subTest(mode=mode, dry_run=dry_run):
+                    done = subprocess.run(
+                        [
+                            sys.executable,
+                            "-c",
+                            code,
+                            self.db_path,
+                            str(self.kept),
+                            str(self.other),
+                            mode,
+                            str(dry_run),
+                        ],
+                        env=dict(os.environ, PYTHONPATH=source),
+                        timeout=10,
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                    )
+                    report = json.loads(done.stdout)
+                    if dry_run:
+                        self.assertEqual(len(report["problems"]), 1)
+                        self.assertEqual(report["problems"][0]["book"], self.kept)
+                        self.assertEqual(report["problems"][0]["name"], "data")
+                        self.assertIn(
+                            "alternate cover", report["problems"][0]["reason"]
+                        )
+                    else:
+                        self.assertIn("cannot hold alternate cover", report["error"])
+                    self.assertEqual(self._snapshot(), before)
+        self.assertEqual(self._merge_books(dry_run=True)["problems"], [])
+        self.assertEqual(self._snapshot(), before)
+
     def test_original_formats_come_along(self):
         with self._wdb() as wdb:
             wdb.save_original_format(self.other, "PDF")
