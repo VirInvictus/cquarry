@@ -712,6 +712,81 @@ class TestMergeBooksRefusals(_BookMergeCase):
                     self._merge_books(metadata=False, sources=mode, uncarried="drop")
                 self.assertEqual(self._snapshot(), before)
 
+    def _refuses_shared_destination(self, dest, source, third, **options):
+        before = self._snapshot()
+        for mode in ("keep", "trash", "permanent"):
+            with self.subTest(mode=mode):
+                report = self._merge_books(
+                    source,
+                    dest=dest,
+                    dry_run=True,
+                    sources=mode,
+                    uncarried="drop",
+                    **options,
+                )
+                conflicts = [
+                    p
+                    for p in report["problems"]
+                    if p["book"] == dest and "shared" in p["reason"]
+                ]
+                self.assertEqual(len(conflicts), 1)
+                self.assertIn(str(third), conflicts[0]["reason"])
+                with self.assertRaisesRegex(ValueError, "shared"):
+                    self._merge_books(
+                        source, dest=dest, sources=mode, uncarried="drop", **options
+                    )
+                self.assertEqual(self._snapshot(), before)
+
+    def test_refuses_cover_write_to_shared_destination(self):
+        source = self._book("Cover source")
+        third = self._book("Retained")
+        with self._wdb() as wdb:
+            wdb.set_cover(self.kept, _jpeg("kept"))
+            wdb.set_cover(source, _jpeg("source"))
+        self._share_folder(self.kept, third)
+        with self._wdb() as wdb, wdb.batch():
+            wdb.conn.execute("UPDATE books SET has_cover = 1 WHERE id = ?", (third,))
+
+        self._refuses_shared_destination(self.kept, source, third, replace_cover=True)
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(Path(db.get_cover_path(third)).read_bytes(), _jpeg("kept"))
+
+    def test_refuses_format_and_extra_files_in_shared_destination(self):
+        third = self._book("Retained")
+        self._share_folder(self.kept, third)
+        self._refuses_shared_destination(self.kept, self.other, third, metadata=False)
+        source = self._book("Extra source")
+        self._add_files(source, loose=b"extra")
+        self._refuses_shared_destination(self.kept, source, third, metadata=False)
+
+    def test_refuses_relayout_of_shared_destination(self):
+        with self._wdb() as wdb:
+            dest = wdb.add_book("Unknown", ["Ann Author"])
+        third = self._book("Retained")
+        source = self._book("New title")
+        self._share_folder(dest, third)
+        self._refuses_shared_destination(dest, source, third)
+
+        with self._wdb() as wdb:
+            dest = wdb.add_book("Kept title", ["Unknown"])
+        third = self._book("Retained again")
+        self._share_folder(dest, third)
+        self._refuses_shared_destination(dest, source, third)
+
+    def test_row_only_merge_into_shared_destination_is_allowed(self):
+        source = self._book("Tags source")
+        third = self._book("Retained")
+        self._share_folder(self.kept, third)
+        with self._wdb() as wdb:
+            wdb.add_tag(source, "Fiction")
+        before = self._files(third)
+        report = self._merge_books(source, sources="keep", dry_run=True)
+        self.assertEqual(report["problems"], [])
+        self._merge_books(source, sources="keep")
+        self.assertEqual(self._files(third), before)
+        with CalibreDB(self.db_path) as db:
+            self.assertIn("Fiction", db.get_book(self.kept)["tags"])
+
     def test_shared_folder_uses_both_separator_spellings(self):
         with self._wdb() as wdb, wdb.batch():
             kept_path = wdb.conn.execute(

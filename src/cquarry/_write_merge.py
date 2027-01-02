@@ -408,7 +408,8 @@ class _MergeMixin:
         ValueError unless ``uncarried="drop"``. It always refuses when the kept
         book lists a format whose file is missing or empty while a source has a
         good copy, when a source's trash folder is occupied, or when a source
-        folder is shared with another catalogue row.
+        folder is shared with another catalogue row. A shared kept folder
+        also blocks any plan that installs or moves files there.
 
         Everything lands in one batch: a failure leaves every book, file, and
         annotation as it was. ``dry_run=True`` writes nothing and returns the
@@ -550,6 +551,21 @@ class _MergeMixin:
                     )
                 else:
                     plan.files.append((src_id, relpath, path, names.take(relpath)))
+        # A row-only merge may repair a damaged catalogue, but writing or
+        # moving files in a shared destination could modify another book.
+        if (
+            plan.formats
+            or plan.files
+            or plan.cover
+            or {"title", "authors"}.intersection(plan.fields)
+        ) and (shared := self._shared_book_folder_ids(dest_id)):
+            problem(
+                dest_id,
+                "book",
+                "folder",
+                f"it is shared with book(s) {shared}",
+                blocks=True,
+            )
         if (
             (plan.files or plan.cover)
             and not plan.formats

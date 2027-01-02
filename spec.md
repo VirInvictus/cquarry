@@ -620,6 +620,8 @@ is planned before the first write, so a dry run and a real run return the same
 report, and a refusal writes nothing. It refuses to remove a book holding
 content it cannot carry unless the caller accepts the loss. It always refuses
 a source whose folder is shared by another catalogue row, before planning copies.
+It also refuses a shared destination when the plan installs files or re-lays
+the title or author path. A row-only change to the destination can still proceed.
 Everything lands in one batch. Deviations are in §5.25.
 
 **OPF exchange (≥ 2.7.0).** Render OPF 2.0 from the read-only catalogue

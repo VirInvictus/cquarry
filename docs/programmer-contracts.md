@@ -147,7 +147,9 @@ for release history.
   it defers to the outermost commit via the `_pending_post_commit` FIFO queue, so a rollback
   never leaves resurrected rows fileless. Before queuing file removal, refuse a folder that
   another catalogue row shares (3.21.1, issue #521; rows-only removal is still allowed). A merge reports
-  a shared source folder as a non-droppable problem before planning copies. New
+  a shared source folder as a non-droppable problem before planning copies.
+  A merge that installs or moves files also refuses a shared destination folder;
+  row-only changes to that destination remain allowed. New
   file-removing APIs must follow the same commit-then-fs rule.
 - **Deferred-path probes resolve live locations (2.19.3, issue #244).** Inside a batch, the
   SQL rows name destinations the filesystem has not reached yet: a pending `_PathRepair`
