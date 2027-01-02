@@ -34,6 +34,7 @@ is an explicit future evaluation, not a silent format invention.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -41,13 +42,23 @@ import shutil
 import stat
 import tempfile
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from cquarry._atomic_files import _atomic_output
-from cquarry._internal import file_sha256, text_sha256
+from cquarry._internal import file_sha256, remove_empty_directory, text_sha256
+from cquarry.bagit import (
+    BagExport,
+    _check_bag,
+    _empty_bag_root,
+    _export_algorithms,
+    _file_digests,
+    _payload_name,
+    _write_tags,
+)
+from cquarry.export import ExportFile
 from cquarry.helpers import _contained_path, is_safe_file_name
 
 VERSIONS_SCHEMA_VERSION = 1
@@ -77,6 +88,7 @@ __all__ = [
     "VERSIONS_SCHEMA_VERSION",
     "VersionRepo",
     "VersionRepoError",
+    "export_version_bag",
     "initialize_repository",
     "manifest_digest",
 ]
@@ -166,6 +178,16 @@ def _atomic_write(path: Path, text: str) -> None:
         f.write(text)
 
 
+def _refuse_library_path(resolved: Path, what: str) -> None:
+    for candidate in (resolved, *resolved.parents):
+        if (candidate / "metadata.db").is_file():
+            raise VersionRepoError(
+                f"refusing {what} inside a Calibre library "
+                f"({candidate} holds metadata.db); the root must sit "
+                "outside the library tree"
+            )
+
+
 def initialize_repository(root: str | Path) -> Path:
     """Create the repository root. Refuses a non-directory, a non-empty
     directory, a linked root, a directory that IS a Calibre library
@@ -182,14 +204,7 @@ def initialize_repository(root: str | Path) -> Path:
         raise VersionRepoError(
             f"refusing to initialize inside the non-empty directory {root}"
         )
-    resolved = root.resolve()
-    for candidate in (resolved, *resolved.parents):
-        if (candidate / "metadata.db").is_file():
-            raise VersionRepoError(
-                f"refusing a repository inside a Calibre library "
-                f"({candidate} holds metadata.db); the root must sit "
-                "outside the library tree"
-            )
+    _refuse_library_path(root.resolve(), "a repository")
     try:
         root.mkdir(parents=True, exist_ok=True)
     except OSError as error:
@@ -470,6 +485,86 @@ class VersionRepo:
         }
         self._write_manifest_and_sidecar(version_id, manifest)
         return manifest
+
+    def acquire_from_bag(
+        self,
+        bag_dir: str | os.PathLike[str],
+        *,
+        book_uuid: str,
+        role: str,
+        fmt: str | None = None,
+        provenance: str = "verified",
+        library_uuid: str | None = None,
+        predecessor: str | None = None,
+        receipt_digests: tuple[str, ...] = (),
+        note: str = "",
+    ) -> dict[str, Any]:
+        """Acquire one payload file of a BagIt bag as a new version (#595).
+
+        The bag must pass the full :func:`cquarry.bagit.verify_bag` check
+        first, and the stored bytes are compared with its manifests again, so
+        a file that changes in between is refused. ``fmt`` picks the payload
+        file with that extension. Without it the bag must hold one payload
+        file, whose extension becomes the format. The other arguments are
+        those of :meth:`acquire`. The bag is never changed.
+        """
+        self._require()
+        try:
+            result, listed = _check_bag(bag_dir)
+        except OSError as error:
+            raise VersionRepoError(f"the bag could not be read: {error}") from error
+        if not result.valid:
+            shown = "; ".join(
+                f"{f.code} {f.path}: {f.detail}" for f in result.findings[:3]
+            )
+            raise VersionRepoError(
+                f"the bag is not valid ({shown}); nothing was recorded"
+            )
+        wanted = None if fmt is None else f".{fmt}".lower()
+        names = [n for n in listed if wanted is None or n.lower().endswith(wanted)]
+        if len(names) != 1:
+            kind = "" if fmt is None else f"{fmt} "
+            raise VersionRepoError(
+                f"the bag has {len(names)} {kind}payload files, and one version "
+                f"takes one file; pass fmt to choose. The bag holds: "
+                f"{', '.join(list(listed)[:10]) or 'nothing'}"
+            )
+        (name,) = names
+        if fmt is None:
+            fmt = Path(name).suffix[1:].upper()
+            if not fmt:
+                raise VersionRepoError(
+                    f"{name!r} has no extension to take a format from; pass fmt"
+                )
+        object_root = _repository_path(self.root, "objects")
+        try:
+            object_root.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(
+                dir=object_root, prefix=".cquarry-"
+            ) as staging:
+                staged = os.path.join(staging, "payload")
+                shutil.copyfile(Path(result.path, *name.split("/")), staged)
+                if _file_digests(staged, listed[name])[1] != listed[name]:
+                    raise VersionRepoError(
+                        f"{name!r} changed after the bag was verified; "
+                        "nothing was recorded"
+                    )
+                return self.acquire(
+                    book_uuid=book_uuid,
+                    fmt=fmt,
+                    source_path=staged,
+                    role=role,
+                    provenance=provenance,
+                    library_uuid=library_uuid,
+                    predecessor=predecessor,
+                    receipt_digests=receipt_digests,
+                    note=note,
+                )
+        except OSError as error:
+            raise VersionRepoError(
+                f"{name!r} could not be copied from the bag ({error}); "
+                "nothing was recorded"
+            ) from error
 
     def _write_manifest_and_sidecar(
         self, version_id: str, manifest: dict[str, Any]
@@ -965,3 +1060,79 @@ class VersionRepo:
                     break  # something external landed inside; stop pruning
             raise
         return written
+
+
+def export_version_bag(
+    repo: VersionRepo,
+    version_id: str,
+    destination: str | os.PathLike[str],
+    *,
+    algorithms: Iterable[str] = ("sha256",),
+) -> BagExport:
+    """Write one version as a BagIt 1.0 bag in a new or empty directory (#595).
+
+    The payload is ``data/<digest start>.<format>``, verified against the
+    version's manifest as it is copied. ``bag-info.txt`` names the book, the
+    version, and its role, and ``metadata/version.json`` is the whole manifest.
+    No Calibre library is needed, and a destination inside one or inside the
+    repository is refused. ``bagit.txt`` is written last, and a failed export
+    removes what it wrote. In the result, each file's ``book_id`` is 0.
+    """
+    chosen = _export_algorithms(algorithms)
+    manifest = repo.manifest(version_id)
+    try:
+        root = _empty_bag_root(destination)
+    except OSError as error:
+        raise VersionRepoError(str(error)) from error
+    _refuse_library_path(root, "a bag")
+    if root.is_relative_to(repo.root.resolve()):
+        raise VersionRepoError(f"refusing a bag inside the repository: {root}")
+    plan = repo.restore_plan(version_id, root / "data")["objects"]
+    if not plan:
+        raise VersionRepoError(f"the version {version_id!r} holds no objects")
+    tags = {"metadata/version.json": _manifest_text(manifest).encode()}
+    info = [
+        f"{label}: {' '.join(str(value).split())}"
+        for label, value in (
+            ("Calibre-Library-UUID", manifest.get("library_uuid")),
+            ("Calibre-Book-UUID", manifest.get("book_uuid")),
+            ("Version-ID", version_id),
+            ("Version-Role", manifest.get("role")),
+        )
+        if value
+    ]
+    # Restored names end in a digest; a bag's files should open in a reader.
+    targets = {
+        row["to"]: root / "data" / f"{row['digest'][:12]}.{row['format'].lower()}"
+        for row in plan
+        if row["available"]
+    }
+    sources = {
+        _payload_name(root, targets[row["to"]]): _contained_object_path(
+            repo.root, row["from"]
+        )
+        for row in plan
+        if row["available"]
+    }
+    missing = [path for path in (root, *root.parents) if not path.exists()]
+    with contextlib.ExitStack() as rollback:
+        for directory in reversed(missing):
+            rollback.callback(remove_empty_directory, directory)
+        rollback.callback(remove_empty_directory, root / "data")
+        for target in targets.values():
+            rollback.callback(target.unlink, missing_ok=True)
+        for restored in repo.restore(version_id, root / "data"):
+            rollback.callback(restored.unlink, missing_ok=True)
+            os.replace(restored, targets[restored.as_posix()])
+        payload = {name: root / name for name in sources}
+        total = _write_tags(root, payload, chosen, info, tags, rollback)
+        rollback.pop_all()
+    return BagExport(
+        path=root,
+        algorithms=chosen,
+        files=tuple(
+            ExportFile(0, root / name, source) for name, source in sources.items()
+        ),
+        payload_bytes=total,
+        tag_files=tuple(root / name for name in sorted(tags)),
+    )

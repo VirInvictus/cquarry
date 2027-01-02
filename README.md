@@ -208,7 +208,7 @@ The [full search grammar](https://github.com/VirInvictus/cquarry/blob/main/API.m
 | `cquarry.preservation` | Append-only event receipts with ledger and file verification |
 | `cquarry.relations` | Reads the catalogue of works, editions, and their relationships |
 | `cquarry.citations` | CSL-JSON and BibTeX records with stable keys |
-| `cquarry.versionrepo` | Content-addressed storage for past versions of a file (opt-in writer) |
+| `cquarry.versionrepo` | Content-addressed storage for past versions of a file, which can move in and out as BagIt archives (opt-in writer) |
 
 ### Opt-in writers and recovery
 

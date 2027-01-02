@@ -4,7 +4,7 @@ The full per-method reference, including the complete
 [search grammar](#search-grammar). The [README](README.md) has the quick-starts
 and a short note on quoting and regex.
 
-**Version:** 3.23.5
+**Version:** 3.24.0
 
 All book ID arguments on `CalibreDB` reject booleans, including IDs inside collections. `get_book()`, `book_to_opf()`, `get_book_dossier()`, and `composite_value()` accept numeric strings consistently on cold and warm handles.
 
@@ -911,6 +911,8 @@ raise `VersionRepoError` with that reason.
 |--------|---------|-------------|
 | `initialize_repository(root)` | `Path` | Create the root, refusing a non-directory, a non-empty directory, and any directory inside a Calibre library. |
 | `VersionRepo(root)` | repo | `acquire(*, book_uuid, fmt, source_path, role, provenance="verified", library_uuid=None, predecessor=None, receipt_digests=(), note="")` (single-pass: the source streams into staging while it is hashed, #415; the format token, book UUID, and receipt digests are validated, #407/#408), `set_role(version_id, role, *, note="")` (terminal `master`/`rejected`; malformed manifests raise), `manifest(version_id)`, `history(book_uuid)` (newest first, `version_id` ascending on ties, #408), `verify(*, book_uuid=None)` (every active object byte-checked; book-scoped runs never flag other books' objects as prune candidates, #407), `diff(version_id_a, version_id_b)`, `retention_plan(*, book_uuid=None)` (DRY RUN ONLY, `shared_with_versions` lists each other version once in sorted order, per-object sharing, #408), `restore_plan(version_id, target_dir)`, `restore(version_id, target_dir)` (digest-verified new files; a mid-copy failure leaves nothing behind, #407/#408). |
+| `VersionRepo.acquire_from_bag(bag_dir, *, book_uuid, role, fmt=None, provenance="verified", library_uuid=None, predecessor=None, receipt_digests=(), note="")` | `dict` | Store one payload file of a BagIt bag as a new version (since 3.24.0, issue #595). The bag must pass the full `verify_bag()` check, and the copied bytes are compared with its manifests again. `fmt` picks the file with that extension. Without it the bag must hold one payload file, and its extension in upper case becomes the format. Any bag that verifies is accepted, including one whose only digests are MD5. The other arguments are those of `acquire()`. Every refusal raises `VersionRepoError` and records nothing. |
+| `export_version_bag(repo, version_id, destination, *, algorithms=("sha256",))` | `BagExport` | Write one version as a BagIt 1.0 bag in a new or empty directory (since 3.24.0, issue #595), without a Calibre library. Each file is `data/<first 12 digits of its SHA-256>.<format>`. `bag-info.txt` gives `Calibre-Book-UUID`, `Calibre-Library-UUID` when known, `Version-ID`, and `Version-Role`, and `metadata/version.json` is the whole manifest. A missing or damaged object, a destination that is not empty, and one inside a library or the repository raise `VersionRepoError`. An unknown algorithm raises `ValueError`. A failed export removes what it wrote. In `files`, `book_id` is 0. |
 | `manifest_digest(manifest)` | `str` | SHA-256 over the canonical form minus `created`. |
 | `VersionRepoError` | error | Every refusal carries its reason. |
 | `ROLES` / `PROVENANCES` / `VERSIONS_SCHEMA_VERSION` / `REPOSITORY_SCHEMA_VERSION` | constants | The vocabularies. |
@@ -1179,7 +1181,7 @@ if not result.valid:
 |--------|---------|-------------|
 | `export_bag(db, book_ids, destination, *, algorithms=("sha256",), include_preservation=None, **export_options)` | `BagExport` | Write a BagIt 1.0 bag to a new or empty directory outside the library. `export_options` are those of `plan_export()`. A non-empty destination raises `FileExistsError`; an unknown algorithm, a selection with no files, or a name a manifest cannot list raises `ValueError`. Pass a `PreservationStore` to add the exported books' receipts, and the events they name, as `metadata/preservation-events.jsonl`. |
 | `verify_bag(bag_dir, *, fast=False, inventory=False)` | `BagVerification` | Check a BagIt 0.97 or 1.0 bag, read-only. `fast=True` skips the checksums and needs `Payload-Oxum`. `inventory=True` (since 3.23.0, issue #531) also skips them, but checks `Payload-Oxum` only when the bag has one. Neither opens a payload file. Both options must be booleans (`TypeError` otherwise); passing both as true raises `ValueError`. Defects are findings. Missing or non-directory paths raise. |
-| `BAG_ALGORITHMS` | `tuple[str, ...]` | The algorithms `export_bag()` can write: `sha256` and `sha512`. Verification also reads MD5, SHA-1, SHA-224, and SHA-384. |
+| `BAG_ALGORITHMS` | `tuple[str, ...]` | The algorithms `export_bag()` and `export_version_bag()` can write: `sha256` and `sha512`. Verification also reads MD5, SHA-1, SHA-224, and SHA-384. |
 
 | Type | Attributes |
 | --- | --- |

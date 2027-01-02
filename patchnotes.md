@@ -1,3 +1,18 @@
+## v3.24.0 (2027-01-02): Move versions between the repository and BagIt bags
+
+- **Exporting a version (#595).** `cquarry.versionrepo.export_version_bag()` writes
+  one stored version as a BagIt bag, with its manifest and its book, version, and
+  role in `bag-info.txt`. It needs no Calibre library. A destination that is not
+  empty, or is inside a library or the repository, is refused, and a failed export
+  removes what it wrote.
+- **Importing from a bag (#595).** `VersionRepo.acquire_from_bag()` stores one file
+  from a BagIt bag as a new version. The bag must pass the full `verify_bag()`
+  check first, and the copied bytes are compared with its manifests again. If
+  either check fails, nothing is recorded. Pass `fmt` when the bag holds more than
+  one file, as bags from `export_bag()` usually do.
+
+Suite: 2410 tests + 1335 subtests.
+
 ## v3.23.5 (2027-01-02): Read only the selected books, and tidy internals
 
 Results and digests are unchanged. The work is in what gets read.
