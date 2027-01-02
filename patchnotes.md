@@ -1,3 +1,26 @@
+## v3.22.3 (2027-01-01): Preserve exact values, receipts, and original files
+
+- **Custom-column items (#564).** Literal renames and removals preserve meaningful
+  internal whitespace, including existing catalogue spellings, while multi-item
+  splitting retains its documented behavior.
+- **Preservation receipts (#546, #565).** Materialize evidence iterables once so
+  generators retain objects and invariants. Incomplete historical ledger rows
+  no longer prevent valid appends or imports; verification still reports defects
+  and known event identities remain reserved.
+- **Composite templates (#566).** Preserve other tokens when a built-in date is
+  absent, refuse unsupported complex calls, and trim identifier-selector keys.
+- **Version repositories (#568).** Validate manifest metadata before storing
+  objects, report malformed object records through the existing refusal paths,
+  and refuse linked repository roots.
+- **Format replacement preview (#569).** Refuse an untracked original file
+  before changing the catalogue; already catalogued originals remain intact.
+
+Special thanks to @M4aXim for five more well-tested contributions. That's 13
+fixes across three releases today. Your attention to data integrity and edge
+cases is a tremendous help to cquarry and the people who rely on it.
+
+Suite: 2317 tests + 1084 subtests.
+
 ## v3.22.2 (2027-01-01): Preserve curation evidence, OPF recovery, reading order, and extra files
 
 - **Author precedents (#551, #560).** Validate and collect exclusion IDs in one
