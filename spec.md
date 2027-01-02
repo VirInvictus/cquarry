@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 3.23.2
+**Version:** 3.23.3
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -520,7 +520,9 @@ restore rejects links and reads a fresh OPF for reconstructing rows.
 Original-format verbs preserve the original until its swap completes.
 Since 3.21.1 (issue #521), removing a book's files is refused when another
 book uses the same folder. Removing only the row is allowed, which is how
-to repair such a library.
+to repair such a library. Since 3.23.3 (issue #587), removing or moving a
+folder is also refused when another book's folder is inside it, and
+`merge_books()` refuses such a source.
 
 **Shared metadata.** Authors resolve both comma and pipe spellings.
 Re-casing preserves their row-level sort values, and author changes
@@ -923,6 +925,13 @@ verbs refuse to run while an unresolved journal names their book
 Forged records and symlinked journal paths hold instead of steering recovery I/O
 (#355). A multi-op journal always takes the strictest per-op verdict, and an
 uncommitted same-size swap holds (3.6.0, #356).
+
+Since 3.23.3 a path repair that only respells its folder (a backslash, or letter case on a
+case-insensitive disk) converges by its path row (#586). Recovery holds a record whose
+remaining work would move, delete, or overwrite files in a folder another book now uses
+(#589). It keeps a trashed format until an identical file is back in the book folder. A
+rolled-back batch also removes the cover bytes and OPF backup staged beside its record,
+except an OPF backup whose sidecar could not be restored.
 `acknowledge_held(tx_id)` is the one
 sanctioned human escape, retiring the record's bytes on disk unchanged. Nothing runs
 automatically on open, reads never require recovery, the recovery verbs refuse
@@ -1227,7 +1236,9 @@ These are recorded differences, not bugs. Most are dependency- or GUI-bound, and
     a folder that another book uses; Calibre has no such check. Since
     3.22.5 (issue #549) the verbs that replace or delete a format or
     cover refuse such a folder too, and so does saving or restoring an
-    original. Row-only repairs and adding a new format still work.
+    original. Since 3.23.3 (issues #587, #589) so do the data-file verbs,
+    and work on a whole folder refuses one that contains another book's.
+    Row-only repairs and adding a new format still work.
 
 ## 6. Downstream consumers
 

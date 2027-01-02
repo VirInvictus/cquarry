@@ -199,6 +199,34 @@ class TestSharedBookFolder(unittest.TestCase):
             "remove_cover": lambda w: w.remove_cover(one),
         }
 
+    def _data_verbs(self):
+        one = self.one
+        return {
+            "add": lambda w: w.add_data_file(one, "new.txt", b"new"),
+            "replace": lambda w: w.add_data_file(one, "a.txt", b"new", replace=True),
+            "rename": lambda w: w.rename_data_file(one, "a.txt", "b.txt"),
+            "remove": lambda w: w.remove_data_files(one, ["a.txt"]),
+        }
+
+    def test_data_file_verbs_refuse_every_spelling(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.add_data_file(self.one, "a.txt", b"shared")
+        for path in (self.path, self.path.replace("/", "\\"), self.path.upper()):
+            self._share(path)
+            before = self._state()
+            for name, verb in self._data_verbs().items():
+                with (
+                    self.subTest(path=path, verb=name),
+                    WritableCalibreDB(self.db_path) as wdb,
+                    self.assertRaisesRegex(ValueError, r"shared with book\(s\)"),
+                ):
+                    verb(wdb)
+                self.assertEqual(self._state(), before)
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.remove_book(self.two)
+            for verb in self._data_verbs().values():
+                self.assertTrue(verb(wdb))
+
     def test_file_verbs_refuse_every_spelling(self):
         for path in (self.path, self.path.replace("/", "\\"), self.path.upper()):
             self._share(path)
@@ -291,3 +319,90 @@ class TestSharedBookFolder(unittest.TestCase):
             self.assertTrue(
                 os.path.isfile(wdb.catalogued_format_path(self.one, "EPUB"))
             )
+
+
+class TestNestedBookFolder(unittest.TestCase):
+    """Work on a whole folder refuses when another book's is inside (#587)."""
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.db_path = create_library(self.root / "library")
+        source = self.root / "book.epub"
+        with WritableCalibreDB(self.db_path) as wdb:
+            source.write_bytes(b"outer")
+            self.outer = wdb.add_book("Outer", ["Ann"], formats=[source])
+            source.write_bytes(b"inner")
+            self.inner = wdb.add_book("Inner", ["Ann"], formats=[source])
+            self.keep = wdb.add_book("Keep", ["Zed"])
+        self._nest("Ann")
+
+    def _nest(self, path):
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.conn.execute(
+                "UPDATE books SET path = ? WHERE id = ?", (path, self.outer)
+            )
+            wdb.conn.commit()
+
+    def _state(self):
+        files = {
+            str(p.relative_to(self.root)): p.read_bytes()
+            for p in (self.root / "library").rglob("*")
+            if p.is_file() and not p.name.startswith("metadata.db")
+        }
+        with WritableCalibreDB(self.db_path) as wdb:
+            return files, [tuple(r) for r in wdb.conn.execute("SELECT * FROM books")]
+
+    def test_folder_verbs_refuse_and_change_nothing(self):
+        outer = self.outer
+        verbs = {
+            "permanent": lambda w: w.remove_book(outer, delete_files="permanent"),
+            "trash": lambda w: w.remove_book(outer, delete_files="trash"),
+            "title": lambda w: w.update_title(outer, "Renamed"),
+            "authors": lambda w: w.set_authors(outer, ["Bob"]),
+            "path": lambda w: w.update_path(outer),
+            "merge": lambda w: w.merge_books(self.keep, [outer]),
+            "merge_keep": lambda w: w.merge_books(self.keep, [outer], sources="keep"),
+            "merge_into_nested": lambda w: w.merge_books(self.inner, [outer]),
+        }
+        for path in ("Ann", "ANN"):
+            self._nest(path)
+            before = self._state()
+            for name, verb in verbs.items():
+                with self.subTest(path=path, verb=name):
+                    with (
+                        WritableCalibreDB(self.db_path) as wdb,
+                        self.assertRaisesRegex(
+                            ValueError, r"contains the folder of book\(s\)"
+                        ),
+                    ):
+                        verb(wdb)
+                    self.assertEqual(self._state(), before)
+
+    def test_backslash_spelling_is_nested_too(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.conn.execute(
+                "UPDATE books SET path = replace(path, '/', char(92)) WHERE id = ?",
+                (self.inner,),
+            )
+            wdb.conn.commit()
+            with self.assertRaisesRegex(ValueError, "contains the folder"):
+                wdb.remove_book(self.outer, delete_files="permanent")
+
+    def test_dry_run_reports_the_nested_folder(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            report = wdb.merge_books(self.keep, [self.outer], dry_run=True)
+        self.assertEqual(
+            [(p["book"], p["kind"], p["name"]) for p in report["problems"]],
+            [(self.outer, "book", "folder")],
+        )
+
+    def test_unrelated_and_row_only_work_is_allowed(self):
+        files = self._state()[0]
+        with WritableCalibreDB(self.db_path) as wdb:
+            # "Ann" is not inside "Anne", and the nested book owns its folder.
+            other = wdb.add_book("Other", ["Anne"])
+            wdb.remove_book(other, delete_files="permanent")
+            wdb.remove_book(self.outer)
+            self.assertEqual(self._state()[0], files)
+            wdb.remove_book(self.inner, delete_files="permanent")
+        self.assertFalse((self.root / "library/Ann" / f"Inner ({self.inner})").exists())

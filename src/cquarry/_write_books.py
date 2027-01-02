@@ -2241,7 +2241,7 @@ class _BooksMixin:
             book_dir = self._book_dir_path(book_id) if delete_files else None
             if book_dir is not None:
                 self._refuse_shared_book_folder(
-                    book_id, "remove only the catalogue row to repair it"
+                    book_id, "remove only the catalogue row to repair it", whole=True
                 )
             if delete_files == "trash" and book_dir is not None:
                 self._queue_trash_opf(book_id, book_dir)
