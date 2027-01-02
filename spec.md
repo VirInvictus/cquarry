@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 3.23.0
+**Version:** 3.23.1
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -1087,7 +1087,9 @@ is wrong. The result names the check that ran. Names that differ
 only in Unicode normalization match, unless more than one file fits.
 
 `fetch.txt` is ignored, so nothing is ever downloaded, and tag files must be
-UTF-8. Tag files are read strictly: only a 0.97 bag may pad its colons, and an
+UTF-8. Tag files are read strictly: only a 0.97 bag may pad its colons, but both
+versions require a nonempty label and a colon on each non-continuation field.
+The fast and inventory options must be booleans. An
 `md5sum`-style `*` before a path counts as part of the name. The RFC requires
 a percent sign in a path to be written as `%25`. `bagit-python` 1.9.0 does
 not decode that, so it rejects a bag with `%` in a file name.
