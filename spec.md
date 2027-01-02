@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 3.21.1
+**Version:** 3.22.0
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -1120,6 +1120,11 @@ These are recorded differences, not bugs. Most are dependency- or GUI-bound, and
 7. **Date parsing and comparison leniency** (dated 2026-09-09). cquarry parses dates with `datetime.fromisoformat` and compares calendar dates at the query's stated precision; upstream parses with `dateutil` (more input shapes accepted) and compares datetime instants against local-time `now`, so `today`/`Ndaysago` boundaries can differ by hours around midnight when timestamps carry times. cquarry also accepts a few query shapes upstream rejects (e.g. `field:="Quoted Value"`). Dependency-bound (no `dateutil` in the stdlib) and result-compatible for the day-precision queries users actually write.
 
 8. **Composite custom columns beyond the scoped template subset match nothing in search** (dated 2026-09-09; amended 2026-12-01, v1.32.0, issue #35). Since v1.32.0, composite custom columns register `#label` in `custom_locations()` (`DT_TEXT`, or `DT_TEXT_MULTI` when `is_multiple`) and evaluate their stored `display.composite_template` lazily per book through the scoped `cquarry.template` evaluator (`{field}`, `{field:format}`, `ifempty`/`strcat`/`list_union`/`switch`, with `#ref` resolution and a cycle guard), answering both `#label:query` and bare-term `all:` sweeps. Templates outside the §7 scoped commitment (`program:`, `python:`, nested/unbalanced braces) still degrade safely to empty rather than raising.
+   Since v3.22.0 (#524), `{identifiers:select(key)}` returns only the value
+   for that exact identifier key, or empty text if the key is absent.
+   Unsupported calls in `{function(...)}` and `{field:function(...)}` forms
+   render the whole template empty. Presence searches like `#lcc:true`
+   therefore require a nonempty value for the selected identifier.
 9. **Boolean (tristate) fidelity.** (dated 2026-09-12) cquarry bool CUSTOM columns accept upstream's full yes/no/checked/unchecked/blank/empty vocabulary plus `_` variants, but treat the field as twostate; `cover` is NOT one of them (>= 1.26; upstream types cover as a numeric field with exactly true/false special-cased, so `cover:1` works and `cover:yes` raises. 1.18-1.25 wrongly ran cover through the full vocabulary): `None`/absent and `False` both match the whole false-side vocabulary. Upstream's `bools_are_tristate` pref splits them (`empty`/`blank`/`false` for None; `no`/`unchecked`, and, a genuine upstream quirk, `true` for False) and adds a translated yes/no vocabulary cquarry does not carry (English only). Same results for `true`/`false` queries; the tristate distinctions collapse.
 10. **Lexer strictness.** (dated 2026-09-12; extended 2026-12-01, issue #30) upstream's scanner silently truncates unparsable tails (a stray `re.Scanner` artifact) and absorbs a quoted word only after a bare `location:` suffix; cquarry raises `ParseException` on unparsable tails and absorbs quoted queries after operator-suffixed locations too (`author:="Asimov"` works here, and mis-lexes upstream). Since the 2026-12-01 extension the attach covers every match-kind, relational, and count prefix (`~`, `^`, `\`, `=.`, `=..`, `>`, `<`, `>=`, `<=`, `!=`, `#=`-family) as well as `=` and `:`: `title:~"foo bar"`, `tags:=."Sci Fi"`, and `pubdate:>"2020-01-01"` are single tokens here, where upstream drops the operator entirely and runs a plain contains over the quoted words. The operator survives the attach (§5.16 records the result-set consequence for `=`; the other prefixes had NO result at all before the fix; the quoted words rode an implicit AND against `all:` and matched nothing). A quoted word after a NON-operator suffix (`title:a:b"c d"`) still splits into an implicit AND, exactly like upstream, and a space between the operator and the quote still splits (`tags:=foo "bar"`). cquarry is stricter and louder by design; queries that relied on upstream's silent truncation error here.
 11. **Benign extensions.** (dated 2026-09-12, consolidated) small superset behaviors kept deliberately: the `lang` and `ids` location aliases, the bare `timestamp` token, case-insensitive virtual-library and saved-search name resolution, `search:=Name` prefix tolerance, and tolerance of corrupt/unknown `user_categories`/`grouped_search_terms` preference payloads (degraded to empty rather than raising). None change results for upstream-valid queries.
@@ -1226,9 +1231,10 @@ Search the consumer before changing an API.
   tier itself remains pure stdlib that never opens the sidecar for writing.
 - Evaluating GPM templates or Calibre's template language. **Amended 2026-12-01 (issue
   #35, Brandon's recorded decision):** the blanket decline moves to a SCOPED commitment.
-  `cquarry.template` evaluates the minimal read-only subset ({field}, {field:format},
-  ifempty/strcat/list_union/switch) and nothing more; Python expressions, prefixed
-  functions, and nested-function forms stay out of scope, and the evaluator never
-  writes.
+  `cquarry.template` evaluates the minimal read-only subset (`{field}`,
+  `{field:format}`, `ifempty`, `strcat`, `list_union`, `switch`).
+  Since v3.22.0 (#524), the subset includes `{identifiers:select(key)}`.
+  Python expressions, other field functions, and nested-function forms
+  remain outside the read-only evaluator's scope.
 - Thread safety. `CalibreDB` is designed for single-threaded, short-lived use. Concurrent access from multiple threads is not supported and not tested.
 - Async I/O. All database access is synchronous `sqlite3`.

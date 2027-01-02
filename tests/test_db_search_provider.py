@@ -745,6 +745,33 @@ class TestCompositeTemplate(unittest.TestCase):
             self.db.composite_value(1, "{title} by unknown"), "Old Book by unknown"
         )
 
+    def test_field_functions_are_distinct_from_format_specs(self):
+        from cquarry.template import TemplateError, evaluate_template
+
+        row = {
+            "title": "Dune",
+            "pubdate": "2024-06-15T00:00:00",
+            "identifiers": {"lcc": "QA76.73", "storygraph": "other"},
+        }
+        for template, expected in (
+            ("{identifiers:select(lcc)}", "QA76.73"),
+            ("{identifiers:select(LCC)}", ""),
+            ("{identifiers:select(isbn)}", ""),
+            ("{title:select(lcc)}", ""),
+            ("{title:uppercase()}", ""),
+            ("Prefix {title:>10:uppercase()}", ""),
+            ("{title} {uppercase(title)}", ""),
+            ("{title:>6}", "  Dune"),
+            ("{title:(<6}", "Dune(("),
+            ("{pubdate:%Y (%m)}", "2024 (06)"),
+            ("{pubdate:year(%Y)}", "year(2024)"),
+        ):
+            with self.subTest(template=template):
+                self.assertEqual(evaluate_template(template, row), expected)
+        self.assertEqual(evaluate_template("{identifiers:select(lcc)}", {}), "")
+        with self.assertRaises(TemplateError):
+            evaluate_template("{title:uppercase()} {", row)
+
     def test_multivalued_joins_with_commas(self):
         self.assertEqual(self.db.composite_value(1, "{tags}"), "Fic, Sci")
 
@@ -1023,6 +1050,33 @@ class TestCompositeSearchWiring(unittest.TestCase):
         self.assertEqual(self.db.search("#summary:false"), set())
         # Bare-term sweep reaches composite values (Chilton/Indie literal from ifempty).
         self.assertEqual(self.db.search("Indie"), {2})
+
+    def test_identifier_composite_search_uses_only_the_selected_key(self):
+        with contextlib.closing(sqlite3.connect(self.db_path)) as conn:
+            conn.executescript(
+                """
+                CREATE TABLE identifiers (book INTEGER, type TEXT, val TEXT);
+                INSERT INTO identifiers VALUES
+                    (1, 'lcc', 'QA76.73'), (2, 'storygraph', 'other');
+                INSERT INTO custom_columns
+                    (id, label, name, datatype, display) VALUES
+                    (7, 'lcc', 'LCC', 'composite',
+                     '{"composite_template": "{identifiers:select(lcc)}"}'),
+                    (8, 'upper', 'Uppercase', 'composite',
+                     '{"composite_template": "Prefix {title:uppercase()}"}');
+                """
+            )
+        self.db.refresh()
+        for query, expected in (
+            ("#lcc:true", {1}),
+            ("#lcc:false", {2}),
+            ("#lcc:=QA76.73", {1}),
+            ("#lcc:storygraph", set()),
+            ("#upper:true", set()),
+            ("#upper:Prefix", set()),
+        ):
+            with self.subTest(query=query):
+                self.assertEqual(self.db.search(query), expected)
 
     def test_braces_in_book_metadata_remain_searchable_in_composites(self):
         with contextlib.closing(sqlite3.connect(self.db_path)) as conn:

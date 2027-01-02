@@ -1,3 +1,14 @@
+## v3.22.0 (2027-01-01): Select identifiers safely in composite searches
+
+- **Select a single identifier (#524).** Use `{identifiers:select(lcc)}`
+  in a composite column to show the LCC value. `#lcc:true` finds only books
+  with an LCC, and `#lcc:false` finds the rest.
+- **Unsupported template calls render empty (#524).** A call such as
+  `{title:uppercase()}` leaves the composite empty, preventing false
+  matches on the original title or surrounding literal text.
+
+Suite: 2278 tests + 951 subtests.
+
 ## v3.21.1 (2027-01-01): Keep a book's files when another book shares its folder
 
 - **Removing a book (#521, #522).** In a damaged library, two books can point
