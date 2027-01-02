@@ -163,6 +163,7 @@ Standing rules for any lane, unchanged by the reopen:
 | Identifier composites | Select one identifier key and render unsupported calls empty in composite templates (#524) | 2027-01-01 | v3.22.0 |
 | Merge safety and evidence | Refuse blocked alternate-cover and shared destination plans; validate folded BagIt fields; scope cold full-text reads (#526, #528–530) | 2027-01-01 | v3.22.1 |
 | Curation and file fidelity | Preserve single-pass exclusions, handle unreadable OPF encodings, sort strict CFI ranges, and refuse unreadable extras in merges (#540, #543, #550–551) | 2027-01-01 | v3.22.2 |
+| Exact values and preservation | Literal custom-column item names, generator receipts, template handling, version metadata validation and replacement previews (#564–566, #568–569) | 2027-01-01 | v3.22.3 |
 
 ## The parity program (defined 2026-09-29)
 
