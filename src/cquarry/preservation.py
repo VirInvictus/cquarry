@@ -43,7 +43,7 @@ import json
 import os
 import stat
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
@@ -414,14 +414,14 @@ def make_receipt(
     record_uuid: str,
     action: str,
     outcome: str,
-    objects: tuple[EventObject, ...] | list[EventObject] = (),
+    objects: Iterable[EventObject] = (),
     predecessors: tuple[str, ...] | list[str] = (),
     started: str | None = None,
     completed: str | None = None,
     tool: dict[str, str] | None = None,
     facts: dict[str, Any] | None = None,
     claims: dict[str, Any] | None = None,
-    invariants: tuple[tuple[str, str, str], ...] = (),
+    invariants: Iterable[tuple[str, str, str] | list[str]] = (),
     approval_plan_digest: str | None = None,
     recovery_ref: str | None = None,
     idempotency_key: str | None = None,
@@ -437,6 +437,8 @@ def make_receipt(
     ``ValueError``. An idempotency key and event id are minted when the
     caller has none.
     """
+    objects = tuple(objects)
+    invariants = tuple(invariants)
     for obj in objects:
         # A non-receipt entry is a caller bug: refuse it instead of
         # silently dropping the object from the record (#357).
@@ -641,7 +643,11 @@ class PreservationStore:
             raise ValueError("the event belongs to a different library")
         existing = self.read(library_uuid=library_uuid)
         seen_events = {r["event_id"] for r in existing.receipts}
-        seen_keys = {r["idempotency_key"] for r in existing.receipts}
+        seen_keys = {
+            key
+            for r in existing.receipts
+            if isinstance(key := r.get("idempotency_key"), str)
+        }
         if payload["event_id"] in seen_events:
             raise ValueError(f"duplicate event id {payload['event_id']!r}")
         if payload["idempotency_key"] in seen_keys:
@@ -662,7 +668,9 @@ class PreservationStore:
                     f"superseded event {superseded_target!r} does not exist"
                 )
         already_superseded = {
-            r["superseded_by"] for r in existing.receipts if r["superseded_by"]
+            target
+            for r in existing.receipts
+            if isinstance(target := r.get("superseded_by"), str)
         }
         if superseded_target is not None and superseded_target in already_superseded:
             raise ValueError(f"event {superseded_target!r} is already superseded")
@@ -1242,7 +1250,11 @@ class PreservationStore:
         # would reject mid-import, after earlier receipts had persisted.
         existing = self.read(library_uuid=library_uuid)
         store_ids = {r["event_id"] for r in existing.receipts}
-        store_keys = {r["idempotency_key"] for r in existing.receipts}
+        store_keys = {
+            key
+            for r in existing.receipts
+            if isinstance(key := r.get("idempotency_key"), str)
+        }
         for receipt in staged:
             if receipt.event_id in store_ids:
                 raise ValueError(f"duplicate event id {receipt.event_id!r}")
@@ -1254,7 +1266,9 @@ class PreservationStore:
             store_keys.add(receipt.idempotency_key)
         known_events = {r["event_id"] for r in existing.receipts}
         superseded = {
-            r["superseded_by"] for r in existing.receipts if r["superseded_by"]
+            target
+            for r in existing.receipts
+            if isinstance(target := r.get("superseded_by"), str)
         }
         for receipt in staged:
             for predecessor in receipt.predecessors:
