@@ -1,3 +1,26 @@
+## v3.23.0 (2027-01-02): Explain integrity findings, merge conflicts, and bag inventories
+
+- **Integrity findings (#558).** `run_integrity_checks()` now says why it made a
+  finding. `detail` holds the bad language codes with suggested replacements,
+  the unusable UUID and whether it is empty or malformed, the undefined
+  publication date, or the missing formats with their paths. These four checks
+  used to return an empty `detail`.
+  A UUID stored as bytes is now reported as malformed instead of raising
+  `TypeError`.
+- **Remediation names (#558).** Each `IntegrityCheck` has a `remediation` tuple
+  that names the `WritableCalibreDB` methods that could settle the finding. The
+  names are plain strings, and the integrity module still cannot write.
+- **Merge conflicts (#557).** The `merge_books()` report has a new `conflicts`
+  list, in a dry run and a real one. It shows each single value a source loses,
+  such as a rating, publisher, or custom column, beside the value that won. The
+  kept book still wins, as in Calibre.
+- **Bag inventories (#531).** `verify_bag(inventory=True)` checks that a bag is
+  complete without reading its payload and without needing the optional
+  `Payload-Oxum`. A result now names its check in `check`, and only a full check
+  can be `valid`.
+
+Suite: 2358 tests + 1163 subtests.
+
 ## v3.22.6 (2027-01-02): Cut repeated work in merges, bags, and tag comparison
 
 Results are unchanged in this release. It removes work that was done more than

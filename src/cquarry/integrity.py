@@ -41,7 +41,7 @@ from cquarry.helpers import (
     normalize_author_display,
     unpipe_author,
 )
-from cquarry.search import _fold
+from cquarry.search import _fold, canonical_language
 
 if TYPE_CHECKING:
     from cquarry.db import CalibreDB
@@ -143,6 +143,16 @@ def find_missing_cover_files(db: CalibreDB) -> list[int]:
     return sorted(out)
 
 
+def _missing_format_files(db: CalibreDB) -> dict[int, list[str]]:
+    """``{book_id: [path, ...]}`` for catalogued format files absent on disk."""
+    pathless = {b["id"] for b in _books(db) if not b["path"]}
+    out: dict[int, list[str]] = {}
+    for path, book in db.format_path_index().items():
+        if book not in pathless and not os.path.exists(path):
+            out.setdefault(book, []).append(path)
+    return out
+
+
 def find_missing_format_files(db: CalibreDB) -> list[int]:
     """Books with a catalogued format whose file is absent on disk.
 
@@ -156,14 +166,7 @@ def find_missing_format_files(db: CalibreDB) -> list[int]:
     queries each, 200k queries on a 50k-book library. Books with an empty
     ``books.path`` are skipped: there is nowhere to look, so the check
     cannot be contradicted (the same rule as the cover check)."""
-    pathless = {b["id"] for b in _books(db) if not b["path"]}
-    out: set[int] = set()
-    for path, book in db.format_path_index().items():
-        if book in pathless:
-            continue
-        if not os.path.exists(path):
-            out.add(book)
-    return sorted(out)
+    return sorted(_missing_format_files(db))
 
 
 def find_deprecated_formats(
@@ -506,6 +509,17 @@ def find_identifierless(db: CalibreDB) -> list[int]:
     return sorted(b["id"] for b in db.get_all_books() if not b["identifiers"])
 
 
+def _uuid_fault(value: Any) -> str | None:
+    """Why a stored book UUID is unusable, or None when it is fine."""
+    if not value:
+        return "empty"
+    try:
+        uuid.UUID(value)
+    except ValueError, AttributeError, TypeError:
+        return "malformed"
+    return None
+
+
 def find_invalid_uuids(db: CalibreDB) -> list[int]:
     """Books whose ``uuid`` is empty or does not parse as a UUID.
 
@@ -513,14 +527,7 @@ def find_invalid_uuids(db: CalibreDB) -> list[int]:
     pre-``uuid``-column schemas to ``""``, and hand-built rows can carry
     any garbage, so an unparseable id is reported as seen rather than
     assumed away."""
-    out: list[int] = []
-    for b in _books(db):
-        value = b.get("uuid") or ""
-        try:
-            uuid.UUID(value)
-        except ValueError, AttributeError:
-            out.append(b["id"])
-    return sorted(out)
+    return sorted(b["id"] for b in _books(db) if _uuid_fault(b.get("uuid")))
 
 
 def find_sentinel_pubdates(db: CalibreDB) -> list[int]:
@@ -537,6 +544,22 @@ def find_sentinel_pubdates(db: CalibreDB) -> list[int]:
     )
 
 
+def _is_language_code(code: Any) -> bool:
+    return (
+        isinstance(code, str)
+        and len(code) == 3
+        and code.isascii()
+        and code.isalpha()
+        and code.islower()
+    )
+
+
+def _suggested_language(code: Any) -> str | None:
+    """The code a bad one stands for, when the language map knows it."""
+    found = canonical_language(code) if isinstance(code, str) else None
+    return found if _is_language_code(found) else None
+
+
 def find_bad_language_codes(db: CalibreDB) -> list[int]:
     """Books linked to a language code that is not an ISO 639-2 code.
 
@@ -545,20 +568,11 @@ def find_bad_language_codes(db: CalibreDB) -> list[int]:
     the data-quality smell the OPF linters flag. Shape check only: the
     code must be exactly three ASCII letters (no registry, so a valid
     but rare code never false-positives)."""
-    out: list[int] = []
-    for b in _books(db):
-        if any(
-            not (
-                isinstance(code, str)
-                and len(code) == 3
-                and code.isascii()
-                and code.isalpha()
-                and code.islower()
-            )
-            for code in b.get("languages") or []
-        ):
-            out.append(b["id"])
-    return sorted(out)
+    return sorted(
+        b["id"]
+        for b in _books(db)
+        if not all(map(_is_language_code, b.get("languages") or []))
+    )
 
 
 def find_failed_text_extraction(db: CalibreDB) -> dict[int, dict[str, str]]:
@@ -1025,61 +1039,127 @@ def check_library_disk(
 
 @dataclass(frozen=True)
 class IntegrityCheck:
-    """One named check. ``default`` checks run when none are selected."""
+    """One named check. ``default`` checks run when none are selected.
+
+    ``remediation`` names the :class:`~cquarry.write.WritableCalibreDB` methods
+    that can settle some or all of what the check reports. They are names only,
+    because this module never writes, and a person still decides whether and how
+    to use one. It is empty when no method can.
+    """
 
     name: str
     category: Literal["metadata", "sidecar", "disk"]
     description: str
     default: bool = True
+    remediation: tuple[str, ...] = ()
 
 
 INTEGRITY_CHECKS: tuple[IntegrityCheck, ...] = (
-    IntegrityCheck("untagged", "metadata", "Books with no tags"),
-    IntegrityCheck("unrated", "metadata", "Books with no rating"),
-    IntegrityCheck("authorless", "metadata", "Books with no author, or only Unknown"),
-    IntegrityCheck("formatless", "metadata", "Books with no catalogued format"),
-    IntegrityCheck("coverless", "metadata", "Books without the cover flag"),
-    IntegrityCheck("identifierless", "metadata", "Books with no identifiers"),
-    IntegrityCheck("invalid_uuids", "metadata", "Books with an unusable UUID"),
     IntegrityCheck(
-        "sentinel_pubdates", "metadata", "Books with an undefined publication date"
+        "untagged",
+        "metadata",
+        "Books with no tags",
+        remediation=("set_tags", "add_tag"),
     ),
     IntegrityCheck(
-        "bad_language_codes", "metadata", "Books with a malformed language code"
+        "unrated", "metadata", "Books with no rating", remediation=("set_rating",)
+    ),
+    IntegrityCheck(
+        "authorless",
+        "metadata",
+        "Books with no author, or only Unknown",
+        remediation=("set_authors",),
+    ),
+    IntegrityCheck(
+        "formatless",
+        "metadata",
+        "Books with no catalogued format",
+        remediation=("add_format_file",),
+    ),
+    IntegrityCheck(
+        "coverless",
+        "metadata",
+        "Books without the cover flag",
+        remediation=("set_cover",),
+    ),
+    IntegrityCheck(
+        "identifierless",
+        "metadata",
+        "Books with no identifiers",
+        remediation=("set_identifier",),
+    ),
+    IntegrityCheck("invalid_uuids", "metadata", "Books with an unusable UUID"),
+    IntegrityCheck(
+        "sentinel_pubdates",
+        "metadata",
+        "Books with an undefined publication date",
+        remediation=("set_pubdate",),
+    ),
+    IntegrityCheck(
+        "bad_language_codes",
+        "metadata",
+        "Books with a malformed language code",
+        remediation=("set_languages",),
     ),
     IntegrityCheck(
         "deprecated_formats",
         "metadata",
         "Books held only in the caller's deprecated formats",
         default=False,
+        remediation=("add_format_file", "remove_format"),
     ),
     IntegrityCheck(
-        "duplicate_books", "metadata", "Books sharing a title and first author"
+        "duplicate_books",
+        "metadata",
+        "Books sharing a title and first author",
+        remediation=("merge_books",),
     ),
     IntegrityCheck(
         "duplicate_groups",
         "metadata",
         "Ranked duplicates by title and first author",
         default=False,
-    ),
-    IntegrityCheck("series_gaps", "metadata", "Series with missing whole numbers"),
-    IntegrityCheck(
-        "failed_text_extraction", "sidecar", "Formats Calibre could not index"
+        remediation=("merge_books",),
     ),
     IntegrityCheck(
-        "missing_cover_files", "disk", "Flagged covers absent on disk", default=False
+        "series_gaps",
+        "metadata",
+        "Series with missing whole numbers",
+        remediation=("set_series_index", "set_series"),
+    ),
+    IntegrityCheck(
+        "failed_text_extraction",
+        "sidecar",
+        "Formats Calibre could not index",
+        remediation=("fts_reindex_book", "replace_format_file"),
+    ),
+    IntegrityCheck(
+        "missing_cover_files",
+        "disk",
+        "Flagged covers absent on disk",
+        default=False,
+        remediation=("set_cover", "set_has_cover"),
     ),
     IntegrityCheck(
         "missing_format_files",
         "disk",
         "Catalogued formats absent on disk",
         default=False,
+        remediation=("remove_format",),
     ),
     IntegrityCheck(
-        "low_res_covers", "disk", "Covers below the minimum size", default=False
+        "low_res_covers",
+        "disk",
+        "Covers below the minimum size",
+        default=False,
+        remediation=("set_cover",),
     ),
     IntegrityCheck(
-        "library_disk", "disk", "Files the catalogue does not know", default=False
+        "library_disk",
+        "disk",
+        "Files the catalogue does not know",
+        default=False,
+        remediation=("add_format_file", "set_has_cover"),
     ),
 )
 
@@ -1088,8 +1168,9 @@ INTEGRITY_CHECKS: tuple[IntegrityCheck, ...] = (
 class IntegrityFinding:
     """One problem and every book it involves.
 
-    ``detail`` holds sorted ``(name, value)`` pairs of JSON-compatible values,
-    and is empty for a check that only flags the book.
+    ``detail`` holds sorted ``(name, value)`` pairs of JSON-compatible values
+    that say why the finding was made. It is empty when the check's description
+    already says everything, such as a book with no tags.
     """
 
     check: str
@@ -1172,8 +1253,28 @@ _FLAG_CHECKS = {
     "sentinel_pubdates": find_sentinel_pubdates,
     "bad_language_codes": find_bad_language_codes,
     "missing_cover_files": find_missing_cover_files,
-    "missing_format_files": find_missing_format_files,
 }
+
+
+def _shown(value: Any) -> Any:
+    """A stored value as JSON can hold it; a damaged row may hold bytes."""
+    return repr(value) if isinstance(value, bytes) else value
+
+
+def _flag_detail(name: str, book: dict[str, Any]) -> dict[str, Any]:
+    """The stored values that made a flag check report this book, if any."""
+    if name == "invalid_uuids":
+        value = book.get("uuid") or ""
+        return {"reason": _uuid_fault(value), "uuid": _shown(value)}
+    if name == "sentinel_pubdates":
+        return {"pubdate": book["pubdate"]}
+    if name == "bad_language_codes":
+        bad = tuple(c for c in book["languages"] if not _is_language_code(c))
+        return {
+            "codes": tuple(map(_shown, bad)),
+            "suggested": tuple(map(_suggested_language, bad)),
+        }
+    return {}
 
 
 def _integrity_findings(
@@ -1184,8 +1285,16 @@ def _integrity_findings(
     deprecated_formats: Collection[str],
 ) -> Iterator[tuple[tuple[int, ...], dict[str, Any]]]:
     if name in _FLAG_CHECKS:
-        for book_id in _FLAG_CHECKS[name](rows):
-            yield (book_id,), {}
+        flagged = _FLAG_CHECKS[name](rows)
+        by_id = {b["id"]: b for b in _books(rows)} if flagged else {}
+        for book_id in flagged:
+            yield (book_id,), _flag_detail(name, by_id[book_id])
+    elif name == "missing_format_files":
+        root = os.path.normcase(os.path.dirname(os.path.abspath(rows.db_path)))
+        for book_id, paths in sorted(_missing_format_files(rows).items()):
+            files = sorted(os.path.relpath(p, root).replace(os.sep, "/") for p in paths)
+            formats = tuple(file.rpartition(".")[2].upper() for file in files)
+            yield (book_id,), {"formats": formats, "paths": tuple(files)}
     elif name == "deprecated_formats":
         for book_id in find_deprecated_formats(rows, tuple(deprecated_formats)):
             yield (book_id,), {}

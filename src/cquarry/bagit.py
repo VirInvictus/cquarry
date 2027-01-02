@@ -23,7 +23,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from cquarry._internal import canonical_json, remove_empty_directory
 from cquarry.config import VERSION
@@ -95,7 +95,7 @@ class BagVerification:
     """What one :func:`verify_bag` pass found.
 
     ``ok`` means nothing was wrong in what the pass checked. ``valid`` also
-    requires the checksums, so it is always False for a fast pass.
+    requires the checksums, so it is always False for a fast or inventory pass.
     """
 
     path: str
@@ -105,6 +105,14 @@ class BagVerification:
     payload_files: int
     payload_bytes: int
     findings: tuple[BagFinding, ...]
+    inventory: bool = False
+
+    @property
+    def check(self) -> Literal["full", "fast", "inventory"]:
+        """Which check this was. Only a full one reads the payload."""
+        if self.inventory:
+            return "inventory"
+        return "fast" if self.fast else "full"
 
     @property
     def ok(self) -> bool:
@@ -112,7 +120,7 @@ class BagVerification:
 
     @property
     def valid(self) -> bool:
-        return self.ok and not self.fast
+        return self.ok and self.check == "full"
 
     def to_dict(self) -> dict[str, Any]:
         """JSON-compatible record."""
@@ -120,6 +128,7 @@ class BagVerification:
             "path": self.path,
             "version": self.version,
             "fast": self.fast,
+            "check": self.check,
             "ok": self.ok,
             "valid": self.valid,
             "algorithms": list(self.algorithms),
@@ -562,7 +571,7 @@ def _manifests(bag: _Bag, *, tag: bool) -> Iterator[tuple[str, str]]:
 
 
 def verify_bag(
-    bag_dir: str | os.PathLike[str], *, fast: bool = False
+    bag_dir: str | os.PathLike[str], *, fast: bool = False, inventory: bool = False
 ) -> BagVerification:
     """Check a bag against its own manifests, reading nothing outside it.
 
@@ -571,9 +580,16 @@ def verify_bag(
     total size and count in ``Payload-Oxum``. It cannot see changed bytes, so
     its result is never ``valid``.
 
+    ``inventory=True`` is the fast check for a bag that may not have the
+    optional ``Payload-Oxum``: a missing one is not a finding, and a wrong one
+    still is. Use it to see whether an incoming bag is complete before the
+    full check reads every byte. It cannot be combined with ``fast``.
+
     Defects come back as findings, in a stable order. Only a missing or
-    non-directory ``bag_dir`` raises.
+    non-directory ``bag_dir`` raises, apart from passing both options.
     """
+    if fast and inventory:
+        raise ValueError("Choose either fast or inventory")
     root = Path(bag_dir).expanduser()
     if not root.exists():
         raise FileNotFoundError(f"No bag at {root}")
@@ -631,7 +647,7 @@ def verify_bag(
                     (manifest, algorithm, entries[listed])
                 )
 
-    for name in () if fast else sorted(claims):
+    for name in () if fast or inventory else sorted(claims):
         checkable = [c for c in claims[name] if c[1] in _READABLE_ALGORITHMS]
         actual = bag.digests(name, (c[1] for c in checkable)) if checkable else None
         for manifest, algorithm, digest in checkable if actual else ():
@@ -646,4 +662,5 @@ def verify_bag(
         payload_files=len(payload),
         payload_bytes=sum(bag.files[name] for name in payload),
         findings=tuple(bag.findings),
+        inventory=inventory,
     )
