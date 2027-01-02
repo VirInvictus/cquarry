@@ -426,6 +426,40 @@ class TestVerifyBag(unittest.TestCase):
                     [("BAG-OXUM-MISMATCH", "bag-info.txt")],
                 )
 
+    def test_bagit_097_info_requires_label_and_colon_and_bool_options(self):
+        self._tag(
+            "bagit.txt",
+            "BagIt-Version: 0.97\nTag-File-Character-Encoding: UTF-8\n",
+        )
+        for malformed in (
+            "GARBAGE LINE WITHOUT COLON\nPayload-Oxum: 9.2\n",
+            ": value\nPayload-Oxum: 9.2\n",
+            "Payload-Oxum : 9.2\nno-colon-here\n",
+        ):
+            with self.subTest(text=malformed):
+                self._tag("bag-info.txt", malformed)
+                result = verify_bag(self.bag)
+                self.assertFalse(result.ok)
+                self.assertFalse(result.valid)
+                self.assertEqual(_codes(result), [("BAG-INVALID-TAG", "bag-info.txt")])
+
+        self._tag(
+            "bag-info.txt",
+            "External-Description \t : \t padded value\n\tfolded line\nPayload-Oxum :  9.2\n",
+        )
+        valid_res = verify_bag(self.bag)
+        self.assertTrue(valid_res.ok)
+        self.assertTrue(valid_res.valid)
+
+        for kwargs in (
+            {"fast": "no"},
+            {"fast": 1},
+            {"inventory": "yes"},
+            {"inventory": 1},
+        ):
+            with self.subTest(kwargs=kwargs), self.assertRaises(TypeError):
+                verify_bag(self.bag, **kwargs)
+
     def test_tag_manifest_checks(self):
         digest = hashlib.sha256((self.bag / "manifest-sha256.txt").read_bytes())
         line = f"{digest.hexdigest().upper()}  manifest-sha256.txt\n"

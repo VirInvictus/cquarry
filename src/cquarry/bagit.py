@@ -56,6 +56,7 @@ _MANIFEST_NAME = re.compile(r"(tag)?manifest-([A-Za-z0-9]+)\.txt")
 _MANIFEST_LINE = re.compile(r"([0-9A-Fa-f]+)[ \t]+(.+)", re.DOTALL)
 _OXUM = re.compile(r"([0-9]{1,30})\.([0-9]{1,30})")
 _INFO_LINE = re.compile(r"[^\s:](?:[^:]*[^\s:])?:(?:[ \t].*)?", re.DOTALL)
+_INFO_LINE_097 = re.compile(r"[^\s:](?:[^:]*[^\s:])?[ \t]*:.*", re.DOTALL)
 # str.splitlines() also breaks on characters that are legal in a filename.
 _LINE_END = re.compile(r"\r\n|\r|\n")
 
@@ -465,7 +466,8 @@ class _Bag:
                     return
                 fields[-1].append(line.lstrip(" \t"))
             elif line.strip():
-                if version != "0.97" and not _INFO_LINE.fullmatch(line):
+                pattern = _INFO_LINE_097 if version == "0.97" else _INFO_LINE
+                if not pattern.fullmatch(line):
                     self.report(
                         "BAG-INVALID-TAG", name, f"malformed line {line[:80]!r}"
                     )
@@ -588,6 +590,10 @@ def verify_bag(
     Defects come back as findings, in a stable order. Only a missing or
     non-directory ``bag_dir`` raises, apart from passing both options.
     """
+    if not isinstance(fast, bool):
+        raise TypeError("fast must be a bool")
+    if not isinstance(inventory, bool):
+        raise TypeError("inventory must be a bool")
     if fast and inventory:
         raise ValueError("Choose either fast or inventory")
     root = Path(bag_dir).expanduser()
