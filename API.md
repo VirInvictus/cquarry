@@ -4,7 +4,7 @@ The full per-method reference, including the complete
 [search grammar](#search-grammar). The [README](README.md) has the quick-starts
 and a short note on quoting and regex.
 
-**Version:** 3.23.0
+**Version:** 3.23.1
 
 All book ID arguments on `CalibreDB` reject booleans, including IDs inside collections. `get_book()`, `book_to_opf()`, `get_book_dossier()`, and `composite_value()` accept numeric strings consistently on cold and warm handles.
 
@@ -1168,7 +1168,7 @@ if not result.valid:
 | Member | Returns | Description |
 |--------|---------|-------------|
 | `export_bag(db, book_ids, destination, *, algorithms=("sha256",), include_preservation=None, **export_options)` | `BagExport` | Write a BagIt 1.0 bag to a new or empty directory outside the library. `export_options` are those of `plan_export()`. A non-empty destination raises `FileExistsError`; an unknown algorithm, a selection with no files, or a name a manifest cannot list raises `ValueError`. Pass a `PreservationStore` to add the exported books' receipts, and the events they name, as `metadata/preservation-events.jsonl`. |
-| `verify_bag(bag_dir, *, fast=False, inventory=False)` | `BagVerification` | Check a BagIt 0.97 or 1.0 bag, read-only. `fast=True` skips the checksums and needs `Payload-Oxum`. `inventory=True` (since 3.23.0, issue #531) also skips them, but checks `Payload-Oxum` only when the bag has one. Neither opens a payload file, and passing both raises `ValueError`. Defects are findings. Otherwise only a missing or non-directory path raises. |
+| `verify_bag(bag_dir, *, fast=False, inventory=False)` | `BagVerification` | Check a BagIt 0.97 or 1.0 bag, read-only. `fast=True` skips the checksums and needs `Payload-Oxum`. `inventory=True` (since 3.23.0, issue #531) also skips them, but checks `Payload-Oxum` only when the bag has one. Neither opens a payload file. Both options must be booleans (`TypeError` otherwise); passing both as true raises `ValueError`. Defects are findings. Missing or non-directory paths raise. |
 | `BAG_ALGORITHMS` | `tuple[str, ...]` | The algorithms `export_bag()` can write: `sha256` and `sha512`. Verification also reads MD5, SHA-1, SHA-224, and SHA-384. |
 
 | Type | Attributes |

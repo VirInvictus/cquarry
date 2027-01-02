@@ -1,3 +1,16 @@
+## v3.23.1 (2027-01-02): Validate BagIt 0.97 metadata and verification options
+
+- **Bag information (#583).** BagIt 0.97 bag-info fields now require a
+  nonempty label and colon, while retaining its padded-colon and folded
+  continuation compatibility. Malformed fields become findings.
+- **Verification options (#583).** `verify_bag()` refuses non-boolean
+  `fast` and `inventory` values with `TypeError` instead of putting
+  arbitrary values into the verification result.
+
+Thanks to @PolishLithuanianCommonwealth for the fix and regression tests (#598).
+
+Suite: 2359 tests + 1170 subtests.
+
 ## v3.23.0 (2027-01-02): Explain integrity findings, merge conflicts, and bag inventories
 
 - **Integrity findings (#558).** `run_integrity_checks()` now says why it made a

@@ -587,8 +587,9 @@ def verify_bag(
     still is. Use it to see whether an incoming bag is complete before the
     full check reads every byte. It cannot be combined with ``fast``.
 
-    Defects come back as findings, in a stable order. Only a missing or
-    non-directory ``bag_dir`` raises, apart from passing both options.
+    Defects come back as findings, in a stable order. A missing or
+    non-directory ``bag_dir`` raises. Non-boolean options raise TypeError,
+    and passing both options as True raises ValueError.
     """
     if not isinstance(fast, bool):
         raise TypeError("fast must be a bool")
