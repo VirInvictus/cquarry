@@ -717,16 +717,26 @@ class _MergeMixin:
                 return None
             return (book_id, path) if os.path.isfile(path) else None
 
+        def header_of(cover: tuple[int, str]) -> bytes | None:
+            try:
+                with open(cover[1], "rb") as stream:
+                    return stream.read(16)
+            except OSError:
+                problem(cover[0], "cover", "cover.jpg", "cannot read file", blocks=True)
+                return None
+
         original = current = cover_of(plan.dest_id)
         alternates = []
         for src_id in plan.sources:
             found = cover_of(src_id)
             if found is None:
                 continue
-            with open(found[1], "rb") as stream:
-                if sniff_image_format(stream.read(16)) is None:
-                    problem(src_id, "cover", "cover.jpg", "it is not a JPEG or PNG")
-                    continue
+            header = header_of(found)
+            if header is None:
+                continue
+            if sniff_image_format(header) is None:
+                problem(src_id, "cover", "cover.jpg", "it is not a JPEG or PNG")
+                continue
             if current is None or replace_cover:
                 if save_alternates and current is not None:
                     alternates.append(current)
@@ -734,6 +744,8 @@ class _MergeMixin:
                 replace_cover = False
             elif save_alternates:
                 alternates.append(found)
+        if original in alternates:
+            header_of(original)  # Copying it later must not be the first read.
         if current is not original:
             plan.cover = current
             directory = self._book_dir_path(plan.dest_id)
@@ -786,7 +798,9 @@ class _MergeMixin:
         held = {_clean_identifier_type(kind) for kind in before["identifiers"]}
         for src_id in plan.sources:
             row = rows[src_id]
-            if (row["title"] or "").strip() and after["title"] in (None, "", "Unknown"):
+            if after["title"] in (None, "", "Unknown") and not _missing_name(
+                row["title"]
+            ):
                 after["title"] = row["title"]
                 # A blank sort key falls back to the one the title would get.
                 after["title_sort"] = (
@@ -938,7 +952,12 @@ class _MergeMixin:
             if datatype == "series":
                 indices = {b: reader.field(b, label + "_index") for b in rows}
                 index = next(
-                    (i for _type, name, _value, i in plan.columns if name == label),
+                    # A filled series with no stored index is written as 1.
+                    (
+                        1.0 if i is None else i
+                        for _type, name, _value, i in plan.columns
+                        if name == label
+                    ),
                     indices[plan.dest_id],
                 )
                 compare_series(label, values, indices, chosen, index)

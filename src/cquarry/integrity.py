@@ -41,7 +41,7 @@ from cquarry.helpers import (
     normalize_author_display,
     unpipe_author,
 )
-from cquarry.search import _fold, canonical_language
+from cquarry.search import _LANG_2TO3, _LANG_MAP, _fold
 
 if TYPE_CHECKING:
     from cquarry.db import CalibreDB
@@ -554,10 +554,21 @@ def _is_language_code(code: Any) -> bool:
     )
 
 
+_KNOWN_LANGUAGES = frozenset({*_LANG_MAP.values(), *_LANG_2TO3.values()})
+
+
 def _suggested_language(code: Any) -> str | None:
-    """The code a bad one stands for, when the language map knows it."""
-    found = canonical_language(code) if isinstance(code, str) else None
-    return found if _is_language_code(found) else None
+    """The code a bad one stands for, when the language map knows it.
+
+    Not ``canonical_language()``: that reads a search term, so it drops a
+    leading ``=`` and returns an unknown name unchanged (#590).
+    """
+    if not isinstance(code, str):
+        return None
+    name = code.strip().lower()
+    if name in _KNOWN_LANGUAGES:
+        return name
+    return _LANG_MAP.get(name) or _LANG_2TO3.get(name)
 
 
 def find_bad_language_codes(db: CalibreDB) -> list[int]:

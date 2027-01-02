@@ -45,6 +45,16 @@ _HTML_TAG_WITH_CALRES_RE = re.compile(
 _NOTE_BUILTIN_FIELDS = frozenset({"authors", "series", "publisher", "tags"})
 
 
+def _check_limit(limit: Any) -> None:
+    """Refuse values SQLite would read as one row or no limit (#593)."""
+    if limit is None:
+        return
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        raise TypeError(f"limit must be an integer, got {type(limit).__name__}")
+    if limit < 0:
+        raise ValueError("limit must be >= 0")
+
+
 def _text_or_none(value: Any) -> str | None:
     return value if isinstance(value, str) else None
 
@@ -905,9 +915,15 @@ class _AnnotationsMixin:
         ``order_by`` accepts ``"pos_frac"`` or ``"epoch"`` (descending, the
         most-progressed / most-recent first) and ``limit`` caps the count
         -- the "where was I in THIS book" read. Rows default to
-        ``ORDER BY book, device``.
+        ``ORDER BY book, device``. Any other ``order_by`` raises ValueError,
+        and ``limit`` must be a non-negative integer.
         """
         _reject_boolean_book_id(book_id)
+        _check_limit(limit)
+        if order_by not in (None, "pos_frac", "epoch"):
+            raise ValueError(
+                f"Unknown order_by {order_by!r}. Available: 'pos_frac', 'epoch'"
+            )
         cur = self.conn.cursor()
         sql = (
             "SELECT id, book, format, user, device, cfi, epoch, pos_frac "
@@ -931,13 +947,13 @@ class _AnnotationsMixin:
             params.append(user)
         if conds:
             sql += " WHERE " + " AND ".join(conds)
-        if order_by in ("pos_frac", "epoch"):
+        if order_by is not None:
             sql += f" ORDER BY {order_by} DESC"
         else:
             sql += " ORDER BY book, device"
         if limit is not None:
             sql += " LIMIT ?"
-            params.append(int(limit))
+            params.append(limit)
         try:
             cur.execute(sql, tuple(params))
         except sqlite3.OperationalError as exc:
@@ -1300,10 +1316,11 @@ class _AnnotationsMixin:
         ``annot_data`` holds the raw JSON text and ``rank`` is the FTS5
         bm25 rank, best first. ``book_id`` scopes to one book,
         ``stemmed=False`` searches the unstemmed table, ``limit`` caps the
-        rows. Empty list on schemas without the required FTS tables or
-        annotation columns (the indexes arrived with Calibre 6), or on
-        an empty query.
+        rows and must be a non-negative integer. Empty list on schemas
+        without the required FTS tables or annotation columns (the indexes
+        arrived with Calibre 6), or on an empty query.
         """
+        _check_limit(limit)
         if not (query or "").strip():
             _reject_boolean_book_id(book_id)
             _checked_book_ids(book_ids)
@@ -1337,7 +1354,7 @@ class _AnnotationsMixin:
         sql += " ORDER BY rank"
         if limit is not None:
             sql += " LIMIT ?"
-            params.append(int(limit))
+            params.append(limit)
         try:
             rows = self.conn.execute(sql, params).fetchall()
         except sqlite3.OperationalError as e:

@@ -1,6 +1,7 @@
 """Passage locators verified against the exact bytes on disk (issue #306)."""
 
 import hashlib
+import json
 import os
 import sqlite3
 import tempfile
@@ -521,6 +522,34 @@ class TestFromSnapshot(unittest.TestCase):
         self.assertEqual(collapse_cfi(range_cfi), start)
         self.assertEqual(collapse_cfi(range_cfi, to_end=True), end)
 
+    def test_a_snapshot_keeps_offset_ranges(self):
+        cfi = "epubcfi(/6/4!/4/2,:0,:9)"
+        with closing(sqlite3.connect(self.path)) as conn, conn:
+            conn.execute(
+                "INSERT INTO annotations (book, format, user_type, user, timestamp,"
+                " annot_id, annot_type, annot_data)"
+                " VALUES (?, 'EPUB', 'local', 'viewer', 2.0, 'range', 'highlight', ?)",
+                (
+                    self.book,
+                    json.dumps(
+                        {
+                            "type": "highlight",
+                            "highlighted_text": "whole range",
+                            "start_cfi": cfi,
+                        }
+                    ),
+                ),
+            )
+        with CalibreDB(self.path) as db:
+            snapshot = snapshot_reading_state(
+                db, self.book, "EPUB", include_payload=True
+            )
+            found = {
+                locator.anchor.cfi: locator.quote.text
+                for locator in locators_from_snapshot(db, snapshot)
+            }
+        self.assertEqual(found.get(cfi), "whole range")
+
     def test_empty_snapshot_still_validates_quote_limit(self):
         empty = replace(self.snapshot, anchors=(), annotations_payload=())
         with CalibreDB(self.path) as db:
@@ -612,6 +641,37 @@ class TestLocators361Regressions(TestVerify):
             "/4/2\n",
         ):
             with self.assertRaises(ValueError, msg=bad):
+                make_locator(
+                    book_uuid="b",
+                    format="EPUB",
+                    representation_digest="a" * 64,
+                    anchor=EpubCfi(bad),
+                )
+
+    def test_ranges_without_a_step_in_each_endpoint_are_accepted(self):
+        # Issue #580: build_cfi_range() writes these.
+        point = "epubcfi(/6/4!/4/2%s)"
+        built = build_cfi_range(point % ":0", point % ":10")
+        self.assertEqual(built, "epubcfi(/6/4!/4/2,:0,:10)")
+        good = (built, "epubcfi(/6/4!/4/2,,:10)", "epubcfi(/6/4!/4,/2:1,/4:3)")
+        for cfi in good:
+            with self.subTest(cfi=cfi):
+                locator = make_locator(
+                    book_uuid="b",
+                    format="EPUB",
+                    representation_digest="a" * 64,
+                    anchor=EpubCfi(cfi),
+                )
+                self.assertEqual(locator.anchor.cfi, cfi)
+        for bad in (
+            "epubcfi(/6/4,:a,:10)",
+            "epubcfi(/6/4!/4/2,:0,:10)extra",
+            "epubcfi(/6/4!/4/2,:0,:10)\n",
+            "epubcfi(/6/4!/4/2,:0)",
+            "epubcfi(,:0,:10)",
+            "epubcfi()",
+        ):
+            with self.subTest(cfi=bad), self.assertRaises(ValueError):
                 make_locator(
                     book_uuid="b",
                     format="EPUB",

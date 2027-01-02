@@ -1,3 +1,33 @@
+## v3.23.4 (2027-01-02): Fix merge previews, CFI ranges, and quiet wrong answers
+
+- **Unreadable covers (#584).** `merge_books()` raised `PermissionError` when a
+  source cover could not be read, even in a dry run. If the kept book's cover
+  could not be read and was due to be saved as an alternate, the dry run found no
+  problem and the real merge failed. Both are now reported as problems that block
+  the merge.
+- **Merge details (#585).** A source titled "Unknown" no longer replaces the
+  title sort of a kept book that is also "Unknown". When a merge fills a custom
+  series from a source with no stored index, `conflicts` compares against 1, the
+  index the merge writes, instead of None.
+- **CFI ranges (#580).** `make_locator()` accepts every range that
+  `build_cfi_range()` writes, such as `epubcfi(/6/4!/4/2,:0,:10)`, and
+  `locators_from_snapshot()` no longer skips those highlights.
+- **Composite date templates (#581).** A prefixed or chained call with a `%`, such
+  as `{pubdate:year(%Y):uppercase()}`, now leaves the composite empty like other
+  unsupported calls. It used to render text that searches could match. Date
+  formats such as `{pubdate:year(%Y)}` are unchanged.
+- **Language suggestions (#590).** The `bad_language_codes` check now suggests
+  `eng` for `ENG`. It no longer suggests anything for a name the language map does
+  not know, or for one that starts with `=`.
+- **Argument checks (#593).** `get_last_read_positions()` raises `ValueError` for an
+  unknown `order_by` instead of sorting by book. There and in
+  `search_annotations()`, a negative `limit` raises `ValueError`, and a boolean or
+  non-integer one raises `TypeError`.
+- **Export names (#588).** With `asciiize=False`, a lone surrogate in a title or
+  author becomes `_` in the file name instead of raising `UnicodeEncodeError`.
+
+Suite: 2387 tests + 1274 subtests.
+
 ## v3.23.3 (2027-01-02): Keep file changes inside one book's folder
 
 These fixes matter for a damaged library, where two books point to the same

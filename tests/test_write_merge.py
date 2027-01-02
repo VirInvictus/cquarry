@@ -1030,6 +1030,47 @@ class TestMergeConflicts(_BookMergeCase):
             },
         )
 
+    def test_a_filled_series_without_an_index_counts_as_the_first(self):
+        # Issue #585: the merge writes 1 for a source index that is NULL.
+        third = self._book("Kept", MOBI=b"third")
+        with self._wdb() as wdb:
+            wdb.update_title(self.other, "Kept")
+            column = wdb.create_custom_column("saga", "Saga", "series")
+            for book in (self.other, third):
+                wdb.set_custom_column(book, "saga", "Cycle", series_index=1.0)
+            wdb.conn.execute(
+                f"UPDATE books_custom_column_{column}_link SET extra = NULL "
+                "WHERE book = ?",
+                (self.other,),
+            )
+            wdb.conn.commit()
+        options = {"dry_run": True}
+        report = self._merge_books(self.other, third, **options)
+        self.assertEqual(report["conflicts"], [])
+        with self._wdb() as wdb:
+            wdb.set_custom_series_index(third, "saga", 2.0)
+        self.assertEqual(
+            self._conflicts(self.other, third),
+            {
+                "#saga_index": {
+                    "kept": None,
+                    "chosen": 1.0,
+                    "incoming": [{"book": third, "value": 2.0}],
+                }
+            },
+        )
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(db.field(self.kept, "#saga_index"), 1.0)
+
+    def test_an_unknown_source_title_fills_nothing(self):
+        with self._wdb() as wdb:
+            wdb.update_title(self.kept, "Unknown")
+            wdb.update_title(self.other, "Unknown")
+            wdb.set_title_sort(self.other, "Custom Sort")
+        fields = self._merge_books()["fields"]
+        self.assertNotIn("title", fields)
+        self.assertNotIn("title_sort", fields)
+
     def test_custom_columns(self):
         with self._wdb() as wdb:
             wdb.update_title(self.other, "Kept")
@@ -1183,6 +1224,42 @@ class TestMergeBooksRefusals(_BookMergeCase):
             "data/notes",
             "cannot read file",
         )
+
+    def test_refuses_an_unreadable_source_cover(self):
+        # Issue #584. The kept book has a cover, so this one is not even used.
+        with self._wdb() as wdb:
+            wdb.set_cover(self.kept, _jpeg("kept"))
+            wdb.set_cover(self.other, _jpeg("other"))
+            folder = Path(wdb.book_dir_path(self.other))
+        self._refuses_unreadable_extra(
+            ("builtins.open", open), folder / "cover.jpg", "cover.jpg", "cannot read"
+        )
+
+    def test_refuses_an_unreadable_kept_cover_it_would_copy(self):
+        with self._wdb() as wdb:
+            wdb.set_cover(self.kept, _jpeg("kept"))
+            wdb.set_cover(self.other, _jpeg("other"))
+            cover = str(Path(wdb.book_dir_path(self.kept)) / "cover.jpg")
+        before, real = self._snapshot(), open
+
+        def denied(path, *args, **kwargs):
+            if path == cover:
+                raise PermissionError(13, "Permission denied", path)
+            return real(path, *args, **kwargs)
+
+        options = {"replace_cover": True, "save_alternate_covers": True}
+        with mock.patch("builtins.open", side_effect=denied):
+            report = self._merge_books(dry_run=True, **options)
+            with self.assertRaisesRegex(ValueError, "cannot read file"):
+                self._merge_books(**options)
+            # A cover that is only replaced never has to be read.
+            replaced = self._merge_books(dry_run=True, replace_cover=True)
+        self.assertEqual(
+            [(p["book"], p["kind"], p["name"]) for p in report["problems"]],
+            [(self.kept, "cover", "cover.jpg")],
+        )
+        self.assertEqual(replaced["problems"], [])
+        self.assertEqual(self._snapshot(), before)
 
     def _share_folder(self, first, second):
         with self._wdb() as wdb, wdb.batch():
