@@ -684,13 +684,12 @@ class TestObservations413Regressions(TestObservations):
         ' "notes": "", "style": {"kind": "color", "which": "yellow"},'
         ' "start_cfi": "epubcfi(/6/4!/4/2:0)", "end_cfi": "epubcfi(/6/4!/4/2:100)"}'
     )
-    # The note field rides the digest body but is never witnessed, so a
-    # surrogate there passes observe() and surfaces at digest time.
     _SURROGATE_NOTE = (
         '{"type": "highlight", "highlighted_text": "clean words",'
         ' "notes": "bad \\ud800 note", "style": {"kind": "color", "which": "yellow"},'
         ' "start_cfi": "epubcfi(/6/4!/4/2:0)", "end_cfi": "epubcfi(/6/4!/4/2:100)"}'
     )
+    _SURROGATE_LOCATOR = '{"type": "bookmark", "pos": "epubcfi(/6/4!/4/2:\\ud800)"}'
 
     def test_surrogate_text_raises_the_contract_error_not_the_codec(self):
         self._annot(
@@ -712,7 +711,7 @@ class TestObservations413Regressions(TestObservations):
         self.assertIn("UTF-8", str(caught.exception))
         self.assertNotIsInstance(caught.exception, UnicodeEncodeError)
 
-    def test_surrogate_digest_raises_the_contract_error(self):
+    def test_surrogate_note_raises_the_contract_error_not_the_codec(self):
         self._annot(
             [
                 (
@@ -727,7 +726,27 @@ class TestObservations413Regressions(TestObservations):
                 )
             ]
         )
-        observed = self._observe(include_text=True)
+        with self.assertRaises(ValueError) as caught:
+            self._observe(include_text=True)
+        self.assertIn("UTF-8", str(caught.exception))
+        self.assertNotIsInstance(caught.exception, UnicodeEncodeError)
+
+    def test_surrogate_digest_raises_the_contract_error(self):
+        self._annot(
+            [
+                (
+                    self.book,
+                    "EPUB",
+                    "local",
+                    "viewer",
+                    1.0,
+                    "a1",
+                    "bookmark",
+                    self._SURROGATE_LOCATOR,
+                )
+            ]
+        )
+        observed = self._observe()
         with self.assertRaises(ValueError):
             observed.digest()
 

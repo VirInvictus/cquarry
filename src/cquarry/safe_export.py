@@ -195,14 +195,19 @@ def render_safe_markdown(
                 lines.append(f"> {quote_line}")
             lines.append(_witness_line(excerpt))
         if observation.note is not None:
+            try:
+                note_witness = hashlib.sha256(
+                    observation.note.encode("utf-8")
+                ).hexdigest()
+            except UnicodeEncodeError as error:
+                raise ValueError(
+                    f"annotation note is not encodable as UTF-8: {error}"
+                ) from error
             lines.append("")
             lines.append("    note:")
             for note_line in escape_markdown_literal(observation.note).split("\n"):
                 lines.append(f"    {note_line}")
-            lines.append(
-                "    note witness: sha256-"
-                + hashlib.sha256(observation.note.encode("utf-8")).hexdigest()
-            )
+            lines.append(f"    note witness: sha256-{note_witness}")
     if not count:
         lines.append("(no observations)")
     body = "\n".join(lines).strip("\n")

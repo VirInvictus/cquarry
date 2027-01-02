@@ -560,5 +560,14 @@ class TestNoteHtml380Regressions(TestSafeNoteHtml):
         self.assertEqual(export.inline_bytes, 0)
 
 
+class TestMarkdown582Regressions(unittest.TestCase):
+    def test_surrogate_note_raises_contract_value_error(self):
+        obs = _observation(note="bad \ud800 note")
+        with self.assertRaises(ValueError) as caught:
+            render_safe_markdown([obs])
+        self.assertIn("UTF-8", str(caught.exception))
+        self.assertNotIsInstance(caught.exception, UnicodeEncodeError)
+
+
 if __name__ == "__main__":
     unittest.main()
