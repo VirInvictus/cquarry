@@ -772,6 +772,79 @@ class TestCompositeTemplate(unittest.TestCase):
         with self.assertRaises(TemplateError):
             evaluate_template("{title:uppercase()} {", row)
 
+    def test_date_format_with_parentheses_keeps_other_tokens(self):
+        from cquarry.template import evaluate_template
+
+        for field in ("pubdate", "timestamp", "last_modified"):
+            template = f"{{title}} ({{{field}:year(%Y)}})"
+            for value, expected in (
+                ("2024-06-15", "Sample (year(2024))"),
+                ("0101-01-01 00:00:00+00:00", "Sample ()"),
+                (None, "Sample ()"),
+                ("", "Sample ()"),
+            ):
+                with self.subTest(field=field, value=value):
+                    self.assertEqual(
+                        evaluate_template(template, {"title": "Sample", field: value}),
+                        expected,
+                    )
+
+    def test_custom_date_format_keeps_existing_value_based_detection(self):
+        from cquarry.template import evaluate_template
+
+        for date, expected in (
+            ("2024-06-15", "Sample (year(2024))"),
+            ("0101-01-01", "Sample ()"),
+        ):
+            with self.subTest(date=date):
+                self.assertEqual(
+                    evaluate_template(
+                        "{title} ({#some_date:year(%Y)})",
+                        {"title": "Sample"},
+                        {"#some_date": date},
+                    ),
+                    expected,
+                )
+
+    def test_unsupported_complex_calls_blank_the_whole_template(self):
+        from cquarry.template import TemplateError, evaluate_template
+
+        row = {"title": "Sample", "identifiers": {"lcc": "QA76"}, "pubdate": None}
+        for token in (
+            "{title:a:b:uppercase()}",
+            "{title:foo.bar()}",
+            "{title:foo-bar()}",
+            "{identifiers:%s:uppercase()}",
+            "{identifiers:a:b:select(lcc)}",
+            "{foo.bar(title)}",
+            "{foo-bar(title)}",
+            "{title:a:b:uppercase(%s)}",
+            "{unknown:uppercase(%s)}",
+        ):
+            with self.subTest(token=token):
+                self.assertEqual(evaluate_template("Prefix " + token, row), "")
+        with self.assertRaises(TemplateError):
+            evaluate_template("{title:a:b:uppercase()} {", row)
+        for date in (None, "", "2024-06-15", "0101-01-01"):
+            for token in (
+                "{pubdate:a:b:uppercase(%s)}",
+                "{pubdate:%s:uppercase()}",
+                "{pubdate:foo.bar(%Y)}",
+            ):
+                with self.subTest(date=date, token=token):
+                    self.assertEqual(
+                        evaluate_template("Prefix " + token, {**row, "pubdate": date}),
+                        "",
+                    )
+
+    def test_identifier_select_trims_outer_whitespace_only(self):
+        from cquarry.template import evaluate_template
+
+        row = {"identifiers": {"lcc": "QA76", " lcc ": "wrong", "": "wrong"}}
+        self.assertEqual(evaluate_template("{identifiers:select( lcc )}", row), "QA76")
+        self.assertEqual(evaluate_template("{identifiers:select( LCC )}", row), "")
+        self.assertEqual(evaluate_template("{identifiers:select(   )}", row), "")
+
     def test_multivalued_joins_with_commas(self):
         self.assertEqual(self.db.composite_value(1, "{tags}"), "Fic, Sci")
 
@@ -1077,6 +1150,42 @@ class TestCompositeSearchWiring(unittest.TestCase):
         ):
             with self.subTest(query=query):
                 self.assertEqual(self.db.search(query), expected)
+
+    def test_complex_calls_do_not_create_composite_search_matches(self):
+        columns = (
+            ("date_fmt", "{title} ({pubdate:year(%Y)})"),
+            ("selected", "{identifiers:select( lcc )}"),
+            ("chained", "Prefix {title:a:b:uppercase()}"),
+            ("dotted", "Prefix {title:foo.bar()}"),
+            ("hyphenated", "Prefix {title:foo-bar()}"),
+            ("percent", "Prefix {identifiers:%s:uppercase()}"),
+            ("chain_select", "Prefix {identifiers:a:b:select(lcc)}"),
+        )
+        with contextlib.closing(sqlite3.connect(self.db_path)) as conn:
+            conn.executescript(
+                """
+                CREATE TABLE identifiers (book INTEGER, type TEXT, val TEXT);
+                INSERT INTO identifiers VALUES (1, 'lcc', 'QA76');
+                UPDATE books SET pubdate = NULL WHERE id = 1;
+                UPDATE books SET pubdate = '' WHERE id = 2;
+                """
+            )
+            conn.executemany(
+                "INSERT INTO custom_columns (id, label, name, datatype, display) "
+                "VALUES (?, ?, ?, 'composite', ?)",
+                [
+                    (i, label, label, json.dumps({"composite_template": template}))
+                    for i, (label, template) in enumerate(columns, 7)
+                ],
+            )
+            conn.commit()
+        self.db.refresh()
+        self.assertEqual(self.db.search("#date_fmt:true"), {1, 2})
+        self.assertEqual(self.db.search("#selected:=QA76"), {1})
+        for label, _template in columns[2:]:
+            with self.subTest(label=label):
+                self.assertEqual(self.db.search(f"#{label}:true"), set())
+                self.assertEqual(self.db.search(f"#{label}:Prefix"), set())
 
     def test_braces_in_book_metadata_remain_searchable_in_composites(self):
         with contextlib.closing(sqlite3.connect(self.db_path)) as conn:
