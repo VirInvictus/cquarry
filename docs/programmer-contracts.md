@@ -546,6 +546,8 @@ for release history.
   no second definition. `_ScopedRows` narrows the rows, format index, and extraction rows
   for single-book checks, so a scoped disk check opens no other book's files. A new
   predicate that reads the database another way must be added to that view.
+  `IntegrityCheck.remediation` holds method names as strings, so the module still imports no
+  write module; a test checks that each name exists (3.23.0, issue #558).
 - **Shared folder listing (3.18.0, issue #504).** `LibraryListing` remembers folder entries and
   read errors, never safety verdicts: `check_library_disk()` still calls `_book_directory()` on
   every path before it reads the listing. Without a listing it uses `os.listdir()` and keeps
@@ -703,6 +705,7 @@ for release history.
   look up files the scan already found, which is what keeps links and `..`
   out. Keep it that way when adding a check.
 - Only a pass that compared checksums may be `valid` (RFC 8493, section
-  2.2.2). A new shortcut must leave `valid` False.
+  2.2.2). A new shortcut must leave `valid` False and have its own
+  `BagVerification.check` name.
 - Split tag files on LF, CR, and CRLF only. `str.splitlines()` also breaks on
   characters such as U+0085 that are legal in file names.

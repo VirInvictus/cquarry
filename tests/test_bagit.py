@@ -333,6 +333,42 @@ class TestVerifyBag(unittest.TestCase):
             _codes(verify_bag(self.bag, fast=True)),
         )
 
+    def test_inventory_needs_no_oxum_and_reads_no_payload(self):
+        (self.bag / "data/a.txt").write_bytes(b"alphb")
+        opened = []
+
+        def spy(path, *args, **kwargs):
+            opened.append(Path(path).relative_to(self.bag).as_posix())
+            return open(path, *args, **kwargs)
+
+        with mock.patch("cquarry.bagit.open", spy, create=True):
+            result = verify_bag(self.bag, inventory=True)
+        self.assertIn("bagit.txt", opened)
+        self.assertEqual([name for name in opened if name.startswith("data/")], [])
+        self.assertEqual(result.findings, ())
+        self.assertEqual((result.check, result.ok), ("inventory", True))
+        self.assertFalse(result.valid)
+        record = result.to_dict()
+        self.assertEqual((record["check"], record["fast"]), ("inventory", False))
+
+    def test_inventory_reports_what_the_lists_show(self):
+        (self.bag / "data/a.txt").unlink()
+        (self.bag / "data/new.txt").write_bytes(b"added")
+        self._tag("bag-info.txt", "Payload-Oxum: 1.1\n")
+        codes = _codes(verify_bag(self.bag, inventory=True))
+        for expected in (
+            ("BAG-MISSING-PAYLOAD", "data/a.txt"),
+            ("BAG-EXTRA-PAYLOAD", "data/new.txt"),
+            ("BAG-OXUM-MISMATCH", "bag-info.txt"),
+        ):
+            self.assertIn(expected, codes)
+
+    def test_each_check_names_itself(self):
+        self.assertEqual(verify_bag(self.bag).check, "full")
+        self.assertEqual(verify_bag(self.bag, fast=True).check, "fast")
+        with self.assertRaisesRegex(ValueError, "either fast or inventory"):
+            verify_bag(self.bag, fast=True, inventory=True)
+
     def test_oxum_is_read_strictly(self):
         self.assertEqual(
             _codes(verify_bag(self.bag, fast=True)),

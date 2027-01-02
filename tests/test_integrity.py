@@ -5,6 +5,7 @@ library style test_db.py uses, extended with cover files on disk (minimal
 PNGs, which get_image_size can sniff) and a gapped series.
 """
 
+import contextlib
 import json
 import os
 import shutil
@@ -1226,6 +1227,106 @@ class TestIntegrityRunner(unittest.TestCase):
             self._run(deprecated_formats="LIT")
         report = self._run(deprecated_formats=["LIT"])
         self.assertIn("deprecated_formats", [r.check for r in report.results])
+
+    def test_detail_gives_the_stored_values(self):
+        """Issue #558: a finding says which value caused it."""
+        root = os.path.dirname(self.path)
+        source = os.path.join(root, "source.epub")
+        with open(source, "wb") as handle:
+            handle.write(b"epub")
+        with WritableCalibreDB(self.path) as wdb:
+            wdb.add_format_file(self.first, "EPUB", source)
+            wdb.set_languages(self.tagged, ["fra"])
+            lost = wdb.catalogued_format_path(self.first, "EPUB")
+        os.unlink(lost)
+        with contextlib.closing(sqlite3.connect(self.path)) as conn, conn:
+            conn.create_function("title_sort", 1, lambda value: value)
+            conn.execute("UPDATE books SET uuid = '' WHERE id = ?", (self.first,))
+            conn.execute("UPDATE books SET uuid = 'nope' WHERE id = ?", (self.second,))
+            conn.execute(
+                "UPDATE books SET pubdate = '0101-01-01 00:00:00+00:00' WHERE id = ?",
+                (self.first,),
+            )
+            conn.execute(
+                "UPDATE books SET pubdate = '2001-01-01 00:00:00+00:00' WHERE id != ?",
+                (self.first,),
+            )
+            for number, code in enumerate(("English", "de", "xq"), 900):
+                conn.execute("INSERT INTO languages VALUES (?, ?, '')", (number, code))
+                conn.execute(
+                    "INSERT INTO books_languages_link (book, lang_code) VALUES (?, ?)",
+                    (self.tagged, number),
+                )
+        names = [
+            "invalid_uuids",
+            "sentinel_pubdates",
+            "bad_language_codes",
+            "missing_format_files",
+        ]
+        report = self._run(checks=names)
+        details = {
+            (finding.check, finding.book_ids): dict(finding.detail)
+            for result in report.results
+            for finding in result.findings
+        }
+        languages = details.pop(("bad_language_codes", (self.tagged,)))
+        self.assertEqual(
+            dict(zip(languages["codes"], languages["suggested"], strict=True)),
+            {"English": "eng", "de": "deu", "xq": None},
+        )
+        relative = os.path.relpath(lost, root).replace(os.sep, "/")
+        self.assertEqual(
+            details,
+            {
+                ("invalid_uuids", (self.first,)): {"reason": "empty", "uuid": ""},
+                ("invalid_uuids", (self.second,)): {
+                    "reason": "malformed",
+                    "uuid": "nope",
+                },
+                ("sentinel_pubdates", (self.first,)): {
+                    "pubdate": "0101-01-01 00:00:00+00:00"
+                },
+                ("missing_format_files", (self.first,)): {
+                    "formats": ("EPUB",),
+                    "paths": (os.path.normcase(relative).replace(os.sep, "/"),),
+                },
+            },
+        )
+        scoped = self._run(checks=names, book_ids=[self.first])
+        self.assertEqual(
+            [f for r in scoped.results for f in r.findings],
+            [
+                f
+                for r in report.results
+                for f in r.findings
+                if f.book_ids == (self.first,)
+            ],
+        )
+        self.assertEqual(json.loads(json.dumps(report.to_dict())), report.to_dict())
+
+    def test_detail_survives_damaged_values(self):
+        with contextlib.closing(sqlite3.connect(self.path)) as conn, conn:
+            conn.create_function("title_sort", 1, lambda value: value)
+            conn.execute("UPDATE books SET uuid = x'41' WHERE id = ?", (self.first,))
+            conn.execute("INSERT INTO languages VALUES (900, x'656e67', '')")
+            conn.execute(
+                "INSERT INTO books_languages_link (book, lang_code) VALUES (?, 900)",
+                (self.first,),
+            )
+        report = self._run(checks=["invalid_uuids", "bad_language_codes"])
+        json.dumps(report.to_dict())
+        uuids, languages = (dict(r.findings[0].detail) for r in report.results)
+        self.assertEqual(uuids, {"reason": "malformed", "uuid": "b'A'"})
+        self.assertEqual(languages, {"codes": ("b'eng'",), "suggested": (None,)})
+
+    def test_remediation_names_real_write_methods(self):
+        for check in INTEGRITY_CHECKS:
+            with self.subTest(check=check.name):
+                self.assertIsInstance(check.remediation, tuple)
+                for name in check.remediation:
+                    self.assertTrue(callable(getattr(WritableCalibreDB, name)))
+        unfixable = [c.name for c in INTEGRITY_CHECKS if not c.remediation]
+        self.assertEqual(unfixable, ["invalid_uuids"])
 
     def test_registry_covers_every_predicate(self):
         from cquarry import integrity

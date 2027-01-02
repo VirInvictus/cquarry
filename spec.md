@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 3.22.6
+**Version:** 3.23.0
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -631,6 +631,8 @@ the commit changes nothing, and a file operation that fails after it leaves the
 merge committed and the file work queued. `flush_pending_file_operations()`
 retries that work on the same handle, and `recover_interrupted()` finishes it
 after reopening. Running the merge again can fail because its sources are gone.
+Since 3.23.0 (issue #557), the report also lists, under `conflicts`, every single value
+a source loses to another book's. This changes no outcome: the kept book still wins.
 Deviations are in §5.25.
 
 **OPF exchange (≥ 2.7.0).** Render OPF 2.0 from the read-only catalogue
@@ -706,7 +708,8 @@ returns one frozen finding shape. The registry `INTEGRITY_CHECKS` names every pr
 Checks that read files run only when named. A scope limits single-book checks to the
 selected books, while duplicates, series gaps, and the disk walk are judged against the
 whole library and kept when they involve a selected book. The runner reports and never
-repairs.
+repairs. Since 3.23.0 (issue #558), a finding about a stored value carries that value in
+`detail`, and each check names the write methods that could settle it, as plain strings.
 
 ### 3.8 Analytics derivations (`analytics.py`, cquarry ≥ 1.8)
 
@@ -1077,7 +1080,10 @@ events they name.
 path written in a manifest: it scans the bag and looks names up in the scan.
 Links and special files are findings and are never followed or read. A full
 check hashes every listed file. A fast check compares names, sizes, and
-counts only, so its result can be `ok` but never `valid`. Names that differ
+counts only, so its result can be `ok` but never `valid`. It needs the optional
+`Payload-Oxum`. An inventory check (≥ 3.23.0, issue #531) is the same without that
+requirement, for bags made by other tools, and still reports a `Payload-Oxum` that
+is wrong. The result names the check that ran. Names that differ
 only in Unicode normalization match, unless more than one file fits.
 
 `fetch.txt` is ignored, so nothing is ever downloaded, and tag files must be

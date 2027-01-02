@@ -1,8 +1,10 @@
 """Merging books and their annotations (issue #513)."""
 
+import contextlib
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -929,6 +931,200 @@ class TestMergeBooks(_BookMergeCase):
                 self._merge_books(**options)
         with self.assertRaises(ValueError):
             self._merge_books(self.kept)
+
+
+class TestMergeConflicts(_BookMergeCase):
+    """Issue #557: the report lists single values a source loses."""
+
+    def _conflicts(self, *src_ids, **options):
+        planned = self._merge_books(*src_ids, dry_run=True, **options)["conflicts"]
+        self.assertEqual(json.loads(json.dumps(planned)), planned)
+        live = self._merge_books(*src_ids, **options)["conflicts"]
+        self.assertEqual(live, planned)
+        self.assertEqual(len({c["field"] for c in planned}), len(planned))
+        return {c.pop("field"): c for c in planned}
+
+    def test_builtin_values_that_lose_are_listed(self):
+        with self._wdb() as wdb:
+            for book, name, rating in ((self.kept, "K", 2), (self.other, "O", 4)):
+                wdb.set_publisher(book, name)
+                wdb.set_rating(book, rating)
+                wdb.set_identifier(book, "isbn", name)
+                wdb.set_tags(book, [name])
+                wdb.set_comments(book, name)
+            wdb.set_authors(self.other, ["Someone Else"])
+            wdb.set_series(self.kept, "Saga", 1)
+            wdb.set_series(self.other, "Cycle", 2)
+            wdb.set_pubdate(self.kept, "2001-01-01")
+            wdb.set_pubdate(self.other, "2002-02-02")
+        with CalibreDB(self.db_path) as db:
+            rows = {b: db.get_book(b) for b in (self.kept, self.other)}
+        found = self._conflicts()
+        self.assertEqual(
+            set(found),
+            {
+                "title",
+                "authors",
+                "publisher",
+                "rating",
+                "series",
+                "pubdate",
+                "identifiers:isbn",
+            },
+        )
+        for name in ("title", "authors", "publisher", "rating", "series", "pubdate"):
+            with self.subTest(field=name):
+                kept = rows[self.kept][name]
+                lost = {"book": self.other, "value": rows[self.other][name]}
+                if name == "series":
+                    lost["index"] = 2.0
+                self.assertEqual(
+                    found[name], {"kept": kept, "chosen": kept, "incoming": [lost]}
+                )
+
+    def test_equal_and_empty_values_are_not_conflicts(self):
+        with self._wdb() as wdb:
+            wdb.update_title(self.other, "Kept")
+            wdb.set_publisher(self.kept, "Only here")
+            wdb.set_series(self.other, "Only there", 3)
+            wdb.set_pubdate(self.kept, "2001-01-01 02:00:00+02:00")
+            wdb.set_pubdate(self.other, "2001-01-01 00:00:00+00:00")
+            wdb.set_identifier(self.kept, "isbn", "1")
+        with contextlib.closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute(
+                "INSERT INTO identifiers (book, type, val) VALUES (?, 'ISBN', '1')",
+                (self.other,),
+            )
+        self.assertEqual(self._conflicts(), {})
+
+    def test_a_later_source_loses_to_an_earlier_one(self):
+        third = self._book("Kept", MOBI=b"third")
+        with self._wdb() as wdb:
+            wdb.update_title(self.other, "Kept")
+            wdb.set_publisher(self.other, "First")
+            wdb.set_publisher(third, "Second")
+        self.assertEqual(
+            self._conflicts(self.other, third),
+            {
+                "publisher": {
+                    "kept": None,
+                    "chosen": "First",
+                    "incoming": [{"book": third, "value": "Second"}],
+                }
+            },
+        )
+
+    def test_an_index_conflicts_only_within_one_series(self):
+        with self._wdb() as wdb:
+            wdb.update_title(self.other, "Kept")
+            wdb.set_series(self.kept, "Saga", 1)
+            wdb.set_series(self.other, "Saga", 2)
+        self.assertEqual(
+            self._conflicts(),
+            {
+                "series_index": {
+                    "kept": 1.0,
+                    "chosen": 1.0,
+                    "incoming": [{"book": self.other, "value": 2.0}],
+                }
+            },
+        )
+
+    def test_custom_columns(self):
+        with self._wdb() as wdb:
+            wdb.update_title(self.other, "Kept")
+            wdb.create_custom_column("shelf", "Shelf", "text")
+            wdb.create_custom_column("marks", "Marks", "text", is_multiple=True)
+            wdb.create_custom_column("saga", "Saga", "series")
+            wdb.create_custom_column("read", "Read", "bool")
+            wdb.create_custom_column("count", "Count", "int")
+            wdb.create_custom_column("note", "Note", "comments")
+            wdb.create_custom_column("empty", "Empty", "text")
+            for book, shelf, read, count in (
+                (self.kept, "A", False, 0),
+                (self.other, "B", True, 5),
+            ):
+                wdb.set_custom_column(book, "shelf", shelf)
+                wdb.set_custom_column(book, "marks", [shelf])
+                wdb.set_custom_column(book, "read", read)
+                wdb.set_custom_column(book, "count", count)
+                wdb.set_custom_column(book, "note", shelf)
+                wdb.set_custom_column(book, "saga", "Cycle")
+                wdb.set_custom_series_index(book, "saga", count + 1)
+            wdb.set_custom_column(self.other, "empty", "filled")
+        found = self._conflicts()
+        self.assertEqual(
+            {
+                name: (c["chosen"], c["incoming"][0]["value"])
+                for name, c in found.items()
+            },
+            {
+                "#shelf": ("A", "B"),
+                "#read": (False, True),
+                "#count": (0, 5),
+                "#saga_index": (1.0, 6.0),
+            },
+        )
+
+    def test_a_blank_kept_title_that_wins_is_listed(self):
+        with contextlib.closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.create_function("title_sort", 1, lambda value: value)
+            conn.create_function("uuid4", 0, lambda: "x")
+            conn.execute("UPDATE books SET title = '  ' WHERE id = ?", (self.kept,))
+        report = self._merge_books(dry_run=True)
+        self.assertNotIn("title", report["fields"])
+        (conflict,) = report["conflicts"]
+        self.assertEqual((conflict["field"], conflict["kept"]), ("title", None))
+        self.assertEqual(conflict["incoming"], [{"book": self.other, "value": "Other"}])
+
+    def test_odd_rows_lose_nothing_silently(self):
+        def identifier(book, kind, value):
+            return (
+                "INSERT INTO identifiers (book, type, val) VALUES (?, ?, ?)",
+                (book, kind, value),
+            )
+
+        with self._wdb() as wdb:
+            wdb.update_title(self.other, "Kept")
+            wdb.set_authors(self.other, ["Unknown", "Jane Doe"])
+        with contextlib.closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.create_function("title_sort", 1, lambda value: value)
+            for statement in (
+                identifier(self.kept, "isbn", ""),
+                identifier(self.other, "isbn", "978"),
+                identifier(self.other, "doi", "1"),
+                identifier(self.other, "doi:", "2"),
+            ):
+                conn.execute(*statement)
+            # No offset means UTC, so these two are the same date.
+            for book, date in (
+                (self.kept, "2001-01-01 00:00:00"),
+                (self.other, "2001-01-01 00:00:00+00:00"),
+            ):
+                conn.execute("UPDATE books SET pubdate = ? WHERE id = ?", (date, book))
+        found = self._conflicts()
+        self.assertEqual(set(found), {"authors", "identifiers:isbn", "identifiers:doi"})
+        self.assertEqual(
+            found["authors"]["incoming"][0]["value"], ["Unknown", "Jane Doe"]
+        )
+        self.assertEqual(
+            found["identifiers:isbn"],
+            {
+                "kept": None,
+                "chosen": "",
+                "incoming": [{"book": self.other, "value": "978"}],
+            },
+        )
+        self.assertEqual(
+            (
+                found["identifiers:doi"]["chosen"],
+                found["identifiers:doi"]["incoming"][0]["value"],
+            ),
+            ("1", "2"),
+        )
+
+    def test_no_metadata_means_no_conflicts(self):
+        self.assertEqual(self._conflicts(metadata=False), {})
 
 
 class TestMergeBooksRefusals(_BookMergeCase):

@@ -151,6 +151,7 @@ Standing rules for any lane, unchanged by the reopen:
 | Export, removal and merge integrity | Preserve receipt scope, surface permanent-removal failures, and refuse invalid highlight text and linked covers (#570–573) | 2027-01-01 | v3.22.4 |
 | Shared folders and merge previews | File verbs refuse a folder another book uses, merged identifier types match in any case, and previews report occupied folders (#527, #533, #535, #541–542, #549) | 2027-01-02 | v3.22.5 |
 | Repeated work removed | One pass over the kept book's annotations, one receipt query per bag, cached tag names, and shared internal checks (#534, #555–556) | 2027-01-02 | v3.22.6 |
+| Explained findings, merge conflicts, and bag inventories | Integrity detail and remediation names, a `conflicts` list in merge reports, and a bag check that needs no Payload-Oxum (#531, #557–558) | 2027-01-02 | v3.23.0 |
 
 ## The parity program (defined 2026-09-29)
 

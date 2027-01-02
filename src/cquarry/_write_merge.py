@@ -4,19 +4,21 @@ from __future__ import annotations
 
 import contextlib
 import json
+import operator
 import os
 import shutil
 import sqlite3
 import tempfile
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
 from cquarry._internal import file_sha256, remove_empty_directory
 from cquarry._write_entities import _clean_identifier, _clean_identifier_type
 from cquarry._write_recovery import RecoveryOp
-from cquarry._write_tx import _reject_boolean_numbers
+from cquarry._write_tx import _reject_boolean_numbers, _same_instant
 from cquarry.annotations import _ANNOTATION_ID_FIELDS, _annotation_datetime
 from cquarry.helpers import (
     SENTINEL_DATE_PREFIXES,
@@ -149,6 +151,7 @@ class _BookMerge:
     formats: list[tuple[int, str, str]] = field(default_factory=list)
     skipped: list[dict[str, Any]] = field(default_factory=list)
     fields: dict[str, dict[str, Any]] = field(default_factory=dict)
+    conflicts: list[dict[str, Any]] = field(default_factory=list)
     values: dict[str, Any] = field(default_factory=dict)  # the fields, merged
     # Custom column writes: (datatype, label, value, series index). A
     # multi-value column lists only the values to add.
@@ -168,6 +171,7 @@ class _BookMerge:
                 "skipped": self.skipped,
             },
             "fields": self.fields,
+            "conflicts": self.conflicts,
             "cover": self.cover[0] if self.cover else None,
             "files": [
                 {"book": book, "relpath": relpath, "written_as": written}
@@ -236,6 +240,36 @@ class _FreeNames:
 def _has_undefined_date(value: object) -> bool:
     """Upstream's ``is_date_undefined``: the newest sentinel or anything earlier."""
     return not value or str(value)[:10] <= max(SENTINEL_DATE_PREFIXES)
+
+
+def _missing_name(name: str | None) -> bool:
+    return (name or "").strip() in ("", "Unknown")
+
+
+def _missing_value(value: object) -> bool:
+    return value in (None, "", [])
+
+
+def _same_date(left: str, right: str) -> bool:
+    def aware(value: str) -> str:
+        # The writer stores UTC, so a stored date without an offset is UTC.
+        with contextlib.suppress(ValueError, TypeError):
+            date = datetime.fromisoformat(value)
+            if date.tzinfo is None:
+                return date.replace(tzinfo=UTC).isoformat()
+        return value
+
+    return left == right or _same_instant(aware(left), aware(right))
+
+
+def _clean_identifiers(stored: Mapping[str, str]) -> dict[str, list[str]]:
+    """Every value stored under each identifier type as the writer spells it."""
+    found: dict[str, list[str]] = {}
+    for kind, value in stored.items():
+        with contextlib.suppress(ValueError):
+            kind, value = _clean_identifier(kind, value)
+            found.setdefault(kind, []).append(value or "")
+    return found
 
 
 def _union(current: Iterable[str], incoming: Iterable[str]) -> list[str]:
@@ -790,12 +824,124 @@ class _MergeMixin:
         for column in reader.get_custom_columns().values():
             if column["datatype"] != "composite" and not column["mark_for_delete"]:
                 self._plan_custom_field(plan, reader, column, before, after, problem)
+        self._plan_conflicts(plan, reader, rows, after)
         plan.values = after
         plan.fields = {
             name: {"old": before[name], "new": after[name]}
             for name in after
             if after[name] != before[name]
         }
+
+    def _plan_conflicts(self, plan, reader, rows, after) -> None:
+        """List the single values a source loses because another book's won."""
+
+        def compare(
+            name: str,
+            values: Mapping[int, Any],
+            chosen: Any,
+            missing: Callable[[Any], bool] = _missing_value,
+            same: Callable[[Any, Any], bool] = operator.eq,
+        ) -> None:
+            incoming = [
+                {"book": book_id, "value": values[book_id]}
+                for book_id in plan.sources
+                if not missing(values[book_id]) and not same(values[book_id], chosen)
+            ]
+            if incoming:
+                kept = values[plan.dest_id]
+                plan.conflicts.append(
+                    {
+                        "field": name,
+                        "kept": None if missing(kept) else kept,
+                        "chosen": chosen,
+                        "incoming": incoming,
+                    }
+                )
+
+        def compare_series(name: str, names: dict, indices: dict, chosen, index):
+            compare(name, names, chosen)
+            if plan.conflicts and plan.conflicts[-1]["field"] == name:
+                for entry in plan.conflicts[-1]["incoming"]:
+                    entry["index"] = indices[entry["book"]]
+            # Two indexes conflict only within one series.
+            inside = {
+                book_id: indices[book_id] if series and series == chosen else None
+                for book_id, series in names.items()
+            }
+            compare(f"{name}_index", inside, index)
+
+        def column(name: str) -> dict[int, Any]:
+            return {book_id: row[name] for book_id, row in rows.items()}
+
+        compare("title", column("title"), after["title"], _missing_name)
+        compare(
+            "authors",
+            {b: [unpipe_author(n) for n in row["authors"]] for b, row in rows.items()},
+            after["authors"],
+            lambda names: all(map(_missing_name, names)),
+        )
+        compare("publisher", column("publisher"), after["publisher"])
+        compare("rating", column("rating"), after["rating"], operator.not_)
+        compare_series(
+            "series",
+            column("series"),
+            column("series_index"),
+            after["series"],
+            after["series_index"],
+        )
+        compare(
+            "pubdate",
+            column("pubdate"),
+            after["pubdate"],
+            _has_undefined_date,
+            _same_date,
+        )
+        identifiers = {b: _clean_identifiers(reader.get_identifiers(b)) for b in rows}
+        for kind, held in _clean_identifiers(after["identifiers"]).items():
+            incoming = [
+                {"book": book_id, "value": value}
+                for book_id in plan.sources
+                for value in identifiers[book_id].get(kind, [])
+                if value and value not in held
+            ]
+            if incoming:
+                kept = identifiers[plan.dest_id].get(kind, [""])
+                plan.conflicts.append(
+                    {
+                        "field": f"identifiers:{kind}",
+                        "kept": kept[0] or None,
+                        "chosen": held[0],
+                        "incoming": incoming,
+                    }
+                )
+        for custom in reader.get_custom_columns().values():
+            datatype = custom["datatype"]
+            if (
+                datatype in ("composite", "comments")
+                or custom["mark_for_delete"]
+                or (datatype == "text" and custom["is_multiple"])
+            ):
+                continue
+            label = "#" + custom["label"]
+            values = {b: reader.field(b, label) for b in rows}
+            chosen = after.get(label, values[plan.dest_id])
+            if _missing_value(chosen):
+                continue  # A refused value is listed under problems instead.
+            if datatype == "series":
+                indices = {b: reader.field(b, label + "_index") for b in rows}
+                index = next(
+                    (i for _type, name, _value, i in plan.columns if name == label),
+                    indices[plan.dest_id],
+                )
+                compare_series(label, values, indices, chosen, index)
+            else:
+                compare(
+                    label,
+                    values,
+                    chosen,
+                    operator.not_ if datatype == "rating" else _missing_value,
+                    _same_date if datatype == "datetime" else operator.eq,
+                )
 
     def _plan_custom_field(self, plan, reader, column, before, after, problem) -> None:
         label = "#" + column["label"]
