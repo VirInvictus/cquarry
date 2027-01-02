@@ -92,8 +92,12 @@ def _export_component(
     if asciiize:
         value = _ascii_filename(value)
     else:
+        # A lone surrogate cannot be written in a UTF-8 file name (#588).
         value = "".join(
-            "_" if char in '<>:"/\\|?*' or ord(char) < 32 else char for char in value
+            "_"
+            if char in '<>:"/\\|?*' or char < " " or "\ud800" <= char <= "\udfff"
+            else char
+            for char in value
         )
     if lowercase:
         value = value.lower()

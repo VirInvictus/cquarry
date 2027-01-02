@@ -64,9 +64,10 @@ _TOKEN_RE = re.compile(
 # component excludes the delimiter, so the repetition cannot backtrack
 # over alternative ways to split the same prefix.
 _FUNCTION_CALL_RE = re.compile(r"(?:[^():]*:)*\s*[^\W\d][\w.-]*\s*\(")
-# Only the previously recognized simple call syntax is ambiguous with date
-# literals. Never infer a date format from the newly caught complex calls.
-_DATE_LITERAL_CALL_RE = re.compile(r"(?:[^():%]*:)?\s*[^\W\d]\w*\s*\(")
+# One name(...) with nothing but plain text after it can be a date literal,
+# such as year(%Y). A prefix, a second call, or a chained one is a function call
+# (#581), so the whole spec must match.
+_DATE_LITERAL_CALL_RE = re.compile(r"\s*[^\W\d]\w*\s*\([^()]*\)[^():]*")
 _DATE_FIELDS = {"pubdate", "timestamp", "last_modified"}
 _IDENTIFIER_SELECT_RE = re.compile(r"\s*select\s*\(([^()]+)\)\s*")
 
@@ -265,7 +266,7 @@ def evaluate_template(
                 # absent built-in dates. Complex calls are not date formats.
                 if (
                     "%" in spec
-                    and _DATE_LITERAL_CALL_RE.match(spec)
+                    and _DATE_LITERAL_CALL_RE.fullmatch(spec)
                     and (
                         (isinstance(value, str) and is_iso_datetime(value))
                         or (

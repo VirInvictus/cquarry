@@ -5,13 +5,16 @@ declared name starts with an underscore."""
 import ast
 import importlib
 import pkgutil
+import tempfile
 import unittest
 from importlib.util import resolve_name
 from pathlib import Path
+from unittest import mock
 
 import cquarry
 import cquarry.analytics
 import cquarry.opf
+from cquarry.db import CalibreDB
 
 # Discovered, so a new public module cannot land without __all__.
 _MODULES = [
@@ -75,6 +78,49 @@ class TestReadOnlyImports(unittest.TestCase):
                         _write_module(name),
                         f"{path.name}:{line} imports cquarry.{name}",
                     )
+
+
+class TestExportComponents(unittest.TestCase):
+    def test_lone_surrogates_become_underscores(self):
+        # Issue #588: one in a title raised a raw UnicodeEncodeError.
+        from cquarry.export import _export_component
+
+        for asciiize in (False, True):
+            for budget in (None, 3, 255):
+                with self.subTest(asciiize=asciiize, budget=budget):
+                    name = _export_component(
+                        "B\ud800ok\udfff",
+                        asciiize=asciiize,
+                        lowercase=False,
+                        replace_whitespace=False,
+                        byte_budget=budget,
+                    )
+                    self.assertEqual(name, "B_ok_"[:budget])
+
+    def test_a_planned_export_has_writable_names(self):
+        from cquarry.export import export_books
+        from cquarry.write import WritableCalibreDB, create_library
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = create_library(root / "lib")
+        source = root / "s.epub"
+        source.write_bytes(b"book")
+        with WritableCalibreDB(path) as wdb:
+            book = wdb.add_book("Book", ["Ann"], formats=[source])
+        with CalibreDB(path) as db:
+            # SQLite text cannot hold a surrogate, but a caller's row can.
+            row = {**db.get_book(book), "title": "Book\ud800 é"}
+            with mock.patch.object(db, "get_book", return_value=row):
+                plan = export_books(
+                    db,
+                    [book],
+                    root / "out",
+                    asciiize=False,
+                    template="{title}",
+                    write_opf=False,
+                )
+        self.assertEqual([entry.destination.name for entry in plan], ["Book_ é.epub"])
+        self.assertTrue(plan[0].destination.is_file())
 
 
 class TestModuleExports(unittest.TestCase):

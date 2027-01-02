@@ -155,6 +155,7 @@ Standing rules for any lane, unchanged by the reopen:
 | Strict BagIt metadata and options | Validate 0.97 tag fields and require boolean verification flags (#583, #598) | 2027-01-02 | v3.23.1 |
 | Annotation note encoding | Contract errors for unencodable note text at capture and safe Markdown rendering (#582, #600) | 2027-01-02 | v3.23.2 |
 | Nested and shared folder safety | Folder-wide work refuses a nested book folder, data-file calls refuse a shared one, recovery holds work in a folder another book uses, and backslash path repairs converge (#586, #587, #589) | 2027-01-02 | v3.23.3 |
+| Merge, CFI, and validation fixes | Unreadable covers block a merge, CFI 1.1 ranges build locators, chained date calls blank a composite, and language, limit, and export-name edge cases are corrected (#580, #581, #584, #585, #588, #590, #593) | 2027-01-02 | v3.23.4 |
 
 ## The parity program (defined 2026-09-29)
 

@@ -390,6 +390,33 @@ class TestAnnotationsFts(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.temp_dir)
 
+    def test_limits_and_order_are_validated(self):
+        # Issue #593: these used to answer with the wrong rows or order.
+        with CalibreDB(self.db_path) as db:
+            calls = {
+                "positions": lambda n: db.get_last_read_positions(limit=n),
+                "search": lambda n: db.search_annotations("heaven", limit=n),
+                "empty search": lambda n: db.search_annotations(" ", limit=n),
+            }
+            for name, call in calls.items():
+                for limit, error in (
+                    (True, TypeError),
+                    (1.5, TypeError),
+                    ("1", TypeError),
+                    (-1, ValueError),
+                ):
+                    with self.subTest(call=name, limit=limit):
+                        self.assertRaisesRegex(error, "limit", call, limit)
+                for limit in (None, 0, 5):
+                    call(limit)
+            self.assertEqual(db.search_annotations("heaven", limit=0), [])
+            for order in ("timestamp", "EPOCH", ""):
+                with (
+                    self.subTest(order_by=order),
+                    self.assertRaisesRegex(ValueError, "'pos_frac', 'epoch'"),
+                ):
+                    db.get_last_read_positions(order_by=order)
+
     def test_missing_fts_table_degrades_and_locks_propagate(self):
         # #381: the inverted guard made "no such table" raise and made
         # BUSY/IOERR degrade. Both arms are pinned here: drop the FTS

@@ -837,6 +837,33 @@ class TestCompositeTemplate(unittest.TestCase):
                         "",
                     )
 
+    def test_chained_and_prefixed_date_calls_blank_the_template(self):
+        # Issue #581: a "%" let these through as date formats.
+        from cquarry.template import evaluate_template
+
+        for spec in (
+            "year(%Y):uppercase()",
+            "a:uppercase(%Y)",
+            "year(%Y) month(%m)",
+            "year(%Y):x",
+            "upper(year(%Y))",
+        ):
+            for date in ("2024-06-15", "0101-01-01", "", None):
+                with self.subTest(spec=spec, date=date):
+                    template = f"Prefix {{pubdate:{spec}}}"
+                    self.assertEqual(evaluate_template(template, {"pubdate": date}), "")
+        for spec, expected in (
+            ("date(%Y-%m-%d)", "date(2024-06-15)"),
+            ("at(%H:%M)", "at(00:00)"),
+            ("year(%Y) AD", "year(2024) AD"),
+            ("prefix:%Y", "prefix:2024"),
+        ):
+            with self.subTest(spec=spec):
+                self.assertEqual(
+                    evaluate_template(f"{{pubdate:{spec}}}", {"pubdate": "2024-06-15"}),
+                    expected,
+                )
+
     def test_an_unsupported_call_stops_field_lookups_only(self):
         from cquarry.template import TemplateError, evaluate_template
 

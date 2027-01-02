@@ -1251,7 +1251,8 @@ class TestIntegrityRunner(unittest.TestCase):
                 "UPDATE books SET pubdate = '2001-01-01 00:00:00+00:00' WHERE id != ?",
                 (self.first,),
             )
-            for number, code in enumerate(("English", "de", "xq"), 900):
+            codes = ("English", "de", "xq", "ENG", " fra ", " xyz ", "=english", "")
+            for number, code in enumerate(codes, 900):
                 conn.execute("INSERT INTO languages VALUES (?, ?, '')", (number, code))
                 conn.execute(
                     "INSERT INTO books_languages_link (book, lang_code) VALUES (?, ?)",
@@ -1272,7 +1273,17 @@ class TestIntegrityRunner(unittest.TestCase):
         languages = details.pop(("bad_language_codes", (self.tagged,)))
         self.assertEqual(
             dict(zip(languages["codes"], languages["suggested"], strict=True)),
-            {"English": "eng", "de": "deu", "xq": None},
+            {
+                "English": "eng",
+                "de": "deu",
+                "xq": None,
+                "ENG": "eng",
+                " fra ": "fra",
+                # Unknown names and search terms get no suggestion (#590).
+                " xyz ": None,
+                "=english": None,
+                "": None,
+            },
         )
         relative = os.path.relpath(lost, root).replace(os.sep, "/")
         self.assertEqual(

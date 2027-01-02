@@ -575,7 +575,8 @@ for release history.
   the row reader cannot see is `unreadable`, never an available count with no rows behind
   it. A diff holds on unreadable sources, coverage regressions, and empty-UUID snapshots;
   `hold_required` is a verdict, never a gate.
-- **Passage locators (3.1.0, issue #306).** A locator pins one whole-string-parseable CFI
+- **Passage locators (3.1.0, issue #306).** A locator pins one whole-string-parseable CFI,
+  by Calibre's parser or the EPUB CFI 1.1 one (3.23.4, issue #580),
   against one representation digest; wrong types raise `TypeError`, malformed values raise
   `ValueError`. `verify_locator()` grades every dead end as a status with a reason: a
   resolver returning a non-answer or an unknown outcome is `unknown`, never verified, and

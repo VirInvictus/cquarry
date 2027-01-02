@@ -29,6 +29,7 @@ from cquarry._internal import canonical_json
 from cquarry.annotations import (
     _parse_epubcfi,
     _parse_path,
+    parse_cfi,
 )
 from cquarry.fulltext import _digests, _sidecar
 
@@ -256,7 +257,15 @@ def _cfi_parses(cfi: str) -> bool:
         return False
     if cfi.startswith("epubcfi("):
         parent, _start, _end, leftover = _parse_epubcfi(cfi)
-        return bool(parent) and not leftover
+        if parent and not leftover:
+            return True
+        # Calibre's parser needs a step in each endpoint of a range. EPUB CFI
+        # 1.1 does not, and build_cfi_range() writes ",:0,:10" (#580).
+        try:
+            parse_cfi(cfi)
+        except ValueError:
+            return False
+        return True
     path, leftover = _parse_path(cfi)
     return bool(path) and not leftover
 
