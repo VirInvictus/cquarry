@@ -4,7 +4,7 @@ The full per-method reference, including the complete
 [search grammar](#search-grammar). The [README](README.md) has the quick-starts
 and a short note on quoting and regex.
 
-**Version:** 3.21.1
+**Version:** 3.22.0
 
 All book ID arguments on `CalibreDB` reject booleans, including IDs inside collections. `get_book()`, `book_to_opf()`, `get_book_dossier()`, and `composite_value()` accept numeric strings consistently on cold and warm handles.
 
@@ -990,6 +990,10 @@ spellings-distinguishing comparisons here use `COLLATE BINARY`.
 ### Minimal composite templates (from `cquarry.template`, since 1.31.0)
 
 Scoped read-only evaluator for `{field}`, `{field:format}`, and core non-Python functions (`ifempty`, `strcat`, `list_union`, `switch`).
+Since 3.22.0 (#524), `{identifiers:select(key)}` renders only the value
+for that exact, case-sensitive identifier key. A missing key renders empty.
+An unsupported call in `{function(...)}` or `{field:function(...)}` form
+renders the entire template empty, including any surrounding text.
 
 | Member | Returns | Description |
 |--------|---------|-------------|

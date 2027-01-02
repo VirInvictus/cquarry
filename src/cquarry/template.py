@@ -10,12 +10,16 @@ wild):
   languages), or a custom column by ``#label``.
 - ``{field:format}`` -- Python format-spec applied to the value (numbers
   and dates; ``:>04d``-style specs work like Calibre's documented subset).
+- ``{identifiers:select(key)}`` -- the value of a single identifier, or
+  empty text if the exact key is absent.
 - ``{#col}`` -- custom column shorthand, same as ``{#col}`` by label.
 - Functions: ``ifempty(a, b)``, ``strcat(a, b, ...)``,
   ``list_union(a, b[, sep])``, ``switch(a, b, c, ...)`` (pairs; an odd tail
   is the else-value).
-- Everything else in a template is literal text.
+- Text outside replacements is copied verbatim.
 
+An unsupported call in ``{function(...)}`` or ``{field:function(...)}``
+form makes the template render empty.
 Multi-valued fields (authors, tags, formats, languages) render
 comma-joined. Unknown fields render as the empty string (upstream's
 behavior for missing columns). This is deliberately NOT the full GPM
@@ -55,6 +59,8 @@ _TOKEN_RE = re.compile(
     r"(?P<args>(?:'[^']*'|\"[^\"]*\"|[^()'\"{}])*)\)"
     r"|(?P<field>[^{}:]+)(?::(?P<spec>[^{}]*))?)\}"
 )
+_FUNCTION_CALL_RE = re.compile(r"(?:[^():%]*:)?\s*[^\W\d]\w*\s*\(")
+_IDENTIFIER_SELECT_RE = re.compile(r"\s*select\s*\(([^()]+)\)\s*")
 
 
 def _parses_iso(value: str) -> bool:
@@ -237,6 +243,7 @@ def evaluate_template(
         pieces.append(literal)
 
     pieces: list[str] = []
+    unsupported = False
     end = 0
     for token in _TOKEN_RE.finditer(template):
         _append_literal(template[end : token.start()])
@@ -244,9 +251,24 @@ def evaluate_template(
         if name:
             pieces.append(functions[name](_split_args(token.group("args"))))
         else:
-            pieces.append(
-                _render(_field_value(token.group("field")), token.group("spec"))
-            )
+            field = token.group("field")
+            spec = token.group("spec")
+            value = _field_value(field)
+            if _FUNCTION_CALL_RE.match(field):
+                unsupported = True
+            elif spec and _FUNCTION_CALL_RE.match(spec):
+                # A date format can contain literal text around its directives.
+                if "%" in spec and isinstance(value, str) and _parses_iso(value):
+                    pieces.append(_render(value, spec))
+                elif field.strip() == "identifiers" and (
+                    select := _IDENTIFIER_SELECT_RE.fullmatch(spec)
+                ):
+                    selected = value.get(select[1]) if isinstance(value, dict) else None
+                    pieces.append(selected if isinstance(selected, str) else "")
+                else:
+                    unsupported = True
+            else:
+                pieces.append(_render(value, spec))
         end = token.end()
     _append_literal(template[end:])
-    return "".join(pieces)
+    return "" if unsupported else "".join(pieces)
