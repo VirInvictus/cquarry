@@ -159,6 +159,7 @@ Standing rules for any lane, unchanged by the reopen:
 | Nested and shared folder safety | Folder-wide work refuses a nested book folder, data-file calls refuse a shared one, recovery holds work in a folder another book uses, and backslash path repairs converge (#586, #587, #589) | 2027-01-02 | v3.23.3 |
 | Merge, CFI, and validation fixes | Unreadable covers block a merge, CFI 1.1 ranges build locators, chained date calls blank a composite, and language, limit, and export-name edge cases are corrected (#580, #581, #584, #585, #588, #590, #593) | 2027-01-02 | v3.23.4 |
 | Scoped reads and shared helpers | Scoped integrity, observation, and catalogue calls read only the selected books, writer recovery state and digest helpers are consolidated, and v28 fixture parity covers triggers and collations (#591, #592, #594, #596, #597) | 2027-01-02 | v3.23.5 |
+| Version repository bags | Export one stored version as a BagIt bag, and acquire a version from a verified one (#595) | 2027-01-02 | v3.24.0 |
 
 ## The parity program (defined 2026-09-29)
 

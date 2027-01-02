@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 3.23.5
+**Version:** 3.24.0
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -1057,6 +1057,15 @@ digest-verified NEW files into an empty caller-named target and never
 touches the library; a live representation switch is a separate gated
 decision. The layout is deliberately minimal; an OCFL
 1.1 adapter is an explicit future evaluation, not a silent format.
+
+Since 3.24.0 (#595) one version can leave and enter a repository as a BagIt
+bag (§3.25). `export_version_bag()` writes a version's verified objects and its
+manifest to a new or empty directory, outside any Calibre library and the
+repository. `VersionRepo.acquire_from_bag()` takes one payload file from a bag
+that passes the full `verify_bag()` check. It compares the bytes it copied with
+the bag's manifests, so a file that changes after the check is refused before
+anything is recorded. The caller names the book and the role: nothing in the bag
+decides them, because a bag proves its bytes, not where they came from.
 
 ### 3.24 EPUB CFI tools and KOReader matching (cquarry ≥ 3.15)
 

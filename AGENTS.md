@@ -93,7 +93,7 @@ Opt-in writers (none imports another):
 - `_write_recovery.py`: The crash-durable write journal.
 - `writenotes.py`: The notes-sidecar tier, delegated through `calibre-debug`. `_writenotes_runner.py` runs only in Calibre's interpreter and is never imported here.
 - `writerelations.py`: Writer for the relationship catalogue.
-- `versionrepo.py`: The separately rooted version repository. Its root is refused inside a Calibre library.
+- `versionrepo.py`: The separately rooted version repository, and its BagIt export and verified import. Its root is refused inside a Calibre library.
 
 Shared and packaging:
 - `_atomic_files.py`: The atomic-write helper. `_internal.py`: Canonical JSON, SHA-256 digests, and small shared checks.

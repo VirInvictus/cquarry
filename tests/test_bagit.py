@@ -13,6 +13,7 @@ from unittest import mock
 from cquarry.bagit import _events_for, export_bag, verify_bag
 from cquarry.db import CalibreDB
 from cquarry.preservation import PreservationStore, make_receipt
+from cquarry.versionrepo import VersionRepo, VersionRepoError, initialize_repository
 from cquarry.write import WritableCalibreDB, create_library
 
 
@@ -61,6 +62,20 @@ class TestExportBag(unittest.TestCase):
         directory = self.library / self.db.get_book(self.first)["path"] / "data"
         directory.mkdir(exist_ok=True)
         (directory / name).write_bytes(b"extra")
+
+    def test_a_version_repository_takes_a_book_from_a_bag(self):
+        # Issue #595: the OPF travels too, so the format picks the book file.
+        export_bag(self.db, [self.first], self.bag, algorithms=("sha512",))
+        repo = VersionRepo(initialize_repository(self.root / "repo"))
+        book = self.db.get_book(self.first)["uuid"]
+        with self.assertRaisesRegex(VersionRepoError, "pass fmt"):
+            repo.acquire_from_bag(self.bag, book_uuid=book, role="accepted")
+        found = repo.acquire_from_bag(
+            self.bag, book_uuid=book, role="accepted", fmt="EPUB"
+        )
+        self.assertEqual(
+            found["objects"][0]["digest"], self.db.format_hash(self.first, "EPUB")
+        )
 
     def test_round_trip_needs_no_library(self):
         result = export_bag(

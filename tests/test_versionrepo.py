@@ -12,10 +12,12 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from cquarry.bagit import verify_bag
 from cquarry.versionrepo import (
     ROLES,
     VersionRepo,
     VersionRepoError,
+    export_version_bag,
     initialize_repository,
     manifest_digest,
 )
@@ -1029,6 +1031,216 @@ class TestManifestSidecars(_RepoCase):
             [],
         )
         self.assertTrue(report["valid"])
+
+
+class TestBagInterchange(_RepoCase):
+    """Issue #595: one version to a BagIt bag, and a verified bag back in."""
+
+    def setUp(self):
+        super().setUp()
+        self.version = self.repo.acquire(
+            book_uuid="book-1",
+            fmt="EPUB",
+            source_path=self.source,
+            role="master",
+            library_uuid="library-1",
+            receipt_digests=("a" * 64,),
+            note="first",
+        )
+        self.id = self.version["version_id"]
+        self.bag = self.td / "out" / "bag"
+
+    def _export(self, **options):
+        return export_version_bag(self.repo, self.id, self.bag, **options)
+
+    def _stored(self):
+        return sorted(
+            (p.relative_to(self.root).as_posix(), p.read_bytes())
+            for p in self.root.rglob("*")
+            if p.is_file()
+        )
+
+    def _outside(self):
+        return sorted(p for p in self.td.rglob("*") if self.root not in p.parents)
+
+    def _refused(self, pattern, bag=None, **options):
+        before = self._stored()
+        options = {"book_uuid": "book-1", "role": "held", **options}
+        with self.assertRaisesRegex(VersionRepoError, pattern):
+            self.repo.acquire_from_bag(bag or self.bag, **options)
+        self.assertEqual(self._stored(), before)
+        self.assertEqual(list(self.root.rglob(".cquarry-*")), [])
+
+    def test_round_trip_into_another_repository(self):
+        result = self._export(algorithms=("sha256", "sha512"))
+        self.assertTrue(verify_bag(self.bag).valid)
+        digest = self.version["objects"][0]["digest"]
+        (file,) = result.files
+        self.assertEqual(file.destination, self.bag / "data" / f"{digest[:12]}.epub")
+        self.assertEqual(file.destination.read_bytes(), b"original bytes")
+        self.assertEqual(result.payload_bytes, len(b"original bytes"))
+        self.assertEqual(
+            {p for p in self.bag.rglob("*") if p.is_file()},
+            {file.destination, *result.tag_files},
+        )
+        info = (self.bag / "bag-info.txt").read_text(encoding="utf-8")
+        for line in (
+            "Calibre-Library-UUID: library-1",
+            "Calibre-Book-UUID: book-1",
+            f"Version-ID: {self.id}",
+            "Version-Role: master",
+        ):
+            self.assertIn(line + "\n", info)
+        self.assertEqual(
+            json.loads((self.bag / "metadata/version.json").read_text("utf-8")),
+            self.version,
+        )
+        before = sorted((p, p.stat().st_mtime_ns) for p in self.bag.rglob("*"))
+        other = VersionRepo(initialize_repository(self.td / "other"))
+        found = other.acquire_from_bag(
+            self.bag, book_uuid="book-1", role="accepted", note="moved"
+        )
+        self.assertEqual(
+            (found["objects"][0]["digest"], found["objects"][0]["format"]),
+            (digest, "EPUB"),
+        )
+        self.assertEqual((found["role"], found["note"]), ("accepted", "moved"))
+        self.assertTrue(other.verify()["valid"])
+        self.assertEqual(other.history("book-1"), [found])
+        after = sorted((p, p.stat().st_mtime_ns) for p in self.bag.rglob("*"))
+        self.assertEqual(after, before)
+
+    def test_every_object_of_a_version_is_exported(self):
+        second = self.repo.acquire(
+            book_uuid="book-1",
+            fmt="PDF",
+            source_path=_file(self.td / "b.pdf", b"pdf bytes"),
+            role="held",
+        )
+        path = self.root / "versions" / f"{self.id}.json"
+        manifest = json.loads(path.read_text("utf-8"))
+        manifest["objects"] += second["objects"]
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        names = [f.destination.suffix for f in self._export().files]
+        self.assertEqual(sorted(names), [".epub", ".pdf"])
+        self._refused("2 payload files")
+        self._refused("0 MOBI payload files", fmt="MOBI")
+        found = self.repo.acquire_from_bag(
+            self.bag, book_uuid="book-1", role="held", fmt="pdf"
+        )
+        self.assertEqual(found["objects"][0]["digest"], second["objects"][0]["digest"])
+
+    def test_export_destinations_are_refused(self):
+        library = self.td / "Library"
+        library.mkdir()
+        _file(library / "metadata.db", b"sqlite")
+        occupied = self.td / "occupied"
+        occupied.mkdir()
+        _file(occupied / "x", b"x")
+        before = self._outside(), self._stored()
+        for target, reason in (
+            (library / "bag", "inside a Calibre library"),
+            (self.root / "bag", "inside the repository"),
+            (self.root, "not empty"),
+            (occupied, "not empty"),
+            (self.source, "not a directory"),
+        ):
+            with (
+                self.subTest(target=target.name),
+                self.assertRaisesRegex(VersionRepoError, reason),
+            ):
+                export_version_bag(self.repo, self.id, target)
+        with self.assertRaisesRegex(ValueError, "Unknown bag algorithms"):
+            self._export(algorithms=("md5",))
+        with self.assertRaisesRegex(VersionRepoError, "no such version"):
+            export_version_bag(self.repo, "0" * 32, self.bag)
+        self.assertEqual((self._outside(), self._stored()), before)
+
+    def test_a_failed_export_leaves_nothing(self):
+        import cquarry.bagit
+
+        real = open
+        written = []
+
+        def count(path, mode="r", *args, **kwargs):
+            if "x" in mode:
+                written.append(Path(path).name)
+                if len(written) > limit:
+                    raise OSError(28, "No space left on device")
+            return real(path, mode, *args, **kwargs)
+
+        before = self._outside()
+        for limit in range(5):
+            written.clear()
+            with (
+                self.subTest(limit=limit),
+                mock.patch.object(cquarry.bagit, "open", count, create=True),
+                self.assertRaises(OSError),
+            ):
+                self._export()
+            self.assertEqual(self._outside(), before)
+        self.bag.mkdir(parents=True)
+        before = self._outside()
+        with (
+            mock.patch("cquarry.versionrepo.os.replace", side_effect=OSError),
+            self.assertRaises(OSError),
+        ):
+            self._export()
+        self.assertEqual(self._outside(), before)
+
+    def test_a_damaged_object_is_not_exported(self):
+        stored = self.root / self.version["objects"][0]["storage_ref"]
+        stored.chmod(stat.S_IRUSR | stat.S_IWUSR)
+        stored.write_bytes(b"0riginal bytes")
+        before = self._outside()
+        with self.assertRaisesRegex(VersionRepoError, "did not verify"):
+            self._export()
+        stored.unlink()
+        with self.assertRaisesRegex(VersionRepoError, "missing from the repository"):
+            self._export()
+        self.assertEqual(self._outside(), before)
+
+    def test_an_invalid_bag_is_refused(self):
+        (file,) = self._export().files
+        self._refused("No bag at", bag=self.td / "absent")
+        file.destination.write_bytes(b"0riginal bytes")
+        self._refused("BAG-DIGEST-MISMATCH")
+        file.destination.unlink()
+        self._refused("BAG-MISSING-PAYLOAD")
+        try:
+            file.destination.symlink_to(self.source)
+        except OSError:
+            self.skipTest("symlinks are not available")
+        self._refused("BAG-UNSAFE-PATH")
+
+    def test_a_file_changed_after_the_check_is_refused(self):
+        from cquarry import versionrepo
+
+        (file,) = self._export().files
+        real = versionrepo._check_bag
+
+        def check_then_change(path):
+            found = real(path)
+            file.destination.write_bytes(b"swapped bytes!")
+            return found
+
+        with mock.patch.object(versionrepo, "_check_bag", check_then_change):
+            self._refused("changed after the bag was verified")
+
+    def test_the_other_arguments_are_those_of_acquire(self):
+        self._export()
+        self._refused("role 'nope'", role="nope")
+        self._refused("book_uuid", book_uuid=" ")
+        self._refused("different book", book_uuid="book-2", predecessor=self.id)
+        found = self.repo.acquire_from_bag(
+            self.bag, book_uuid="book-1", role="held", predecessor=self.id
+        )
+        self.assertEqual(found["predecessor"], self.id)
+        # The same bytes are stored once.
+        self.assertEqual(
+            found["objects"][0]["storage_ref"],
+            self.version["objects"][0]["storage_ref"],
+        )
 
 
 if __name__ == "__main__":

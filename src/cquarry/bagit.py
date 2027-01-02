@@ -19,7 +19,7 @@ import os
 import re
 import stat
 import unicodedata
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -250,6 +250,62 @@ def _discard_payload(plan: Iterable[ExportFile], payload_root: Path) -> None:
         remove_empty_directory(directory)
 
 
+def _empty_bag_root(destination: str | os.PathLike[str]) -> Path:
+    root = Path(destination).expanduser().resolve()
+    if root.exists() and not root.is_dir():
+        raise FileExistsError(f"Bag destination is not a directory: {root}")
+    if root.is_dir() and any(root.iterdir()):
+        raise FileExistsError(f"Bag destination is not empty: {root}")
+    return root
+
+
+def _write_tags(
+    root: Path,
+    payload: Mapping[str, Path],
+    chosen: tuple[str, ...],
+    info: Iterable[str],
+    tags: dict[str, bytes],
+    rollback: contextlib.ExitStack,
+) -> int:
+    """Write every tag file for a payload already in place, ``bagit.txt`` last.
+
+    ``tags`` holds the caller's own tag files and gains the rest. Each file
+    written is added to ``rollback``. Returns the payload's size.
+    """
+    total = 0
+    lines: dict[str, list[str]] = {name: [] for name in chosen}
+    for name in sorted(payload):
+        size, digests = _file_digests(os.fspath(payload[name]), chosen)
+        total += size
+        for algorithm in chosen:
+            lines[algorithm].append(f"{digests[algorithm]}  {_encode_path(name)}\n")
+    for algorithm in chosen:
+        tags[f"manifest-{algorithm}.txt"] = "".join(lines[algorithm]).encode()
+    lead = [
+        f"Bag-Software-Agent: cquarry {VERSION}",
+        f"Bagging-Date: {datetime.now(UTC).date().isoformat()}",
+        f"Payload-Oxum: {total}.{len(payload)}",
+    ]
+    tags["bag-info.txt"] = ("\n".join([*lead, *info]) + "\n").encode()
+    listed = {**tags, "bagit.txt": _DECLARATION}
+    for algorithm in chosen:
+        tags[f"tagmanifest-{algorithm}.txt"] = "".join(
+            f"{hashlib.new(algorithm, listed[name]).hexdigest()}  {name}\n"
+            for name in sorted(listed)
+        ).encode()
+    tags["bagit.txt"] = _DECLARATION
+
+    for name, data in tags.items():
+        target = root / name
+        if not target.parent.exists():
+            target.parent.mkdir()
+            rollback.callback(remove_empty_directory, target.parent)
+        with open(target, "xb") as stream:
+            rollback.callback(target.unlink)
+            stream.write(data)
+    return total
+
+
 def export_bag(
     db: CalibreDB,
     book_ids: Iterable[int],
@@ -272,12 +328,8 @@ def export_bag(
     """
     chosen = _export_algorithms(algorithms)
     book_ids = tuple(dict.fromkeys(book_ids))
-    root = Path(destination).expanduser().resolve()
+    root = _empty_bag_root(destination)
     payload_root = root / "data"
-    if root.exists() and not root.is_dir():
-        raise FileExistsError(f"Bag destination is not a directory: {root}")
-    if root.is_dir() and any(root.iterdir()):
-        raise FileExistsError(f"Bag destination is not empty: {root}")
     plan = plan_export(db, book_ids, payload_root, **export_options)
     if not plan:
         raise ValueError("The selected books have no files to put in a bag")
@@ -297,39 +349,9 @@ def export_bag(
         _write_plan(db, plan, payload_root)
         rollback.callback(_discard_payload, plan, payload_root)
 
-        total = 0
-        lines: dict[str, list[str]] = {name: [] for name in chosen}
-        for name in sorted(names):
-            size, digests = _file_digests(os.fspath(names[name].destination), chosen)
-            total += size
-            for algorithm in chosen:
-                lines[algorithm].append(f"{digests[algorithm]}  {_encode_path(name)}\n")
-        for algorithm in chosen:
-            tags[f"manifest-{algorithm}.txt"] = "".join(lines[algorithm]).encode()
-        info = [
-            f"Bag-Software-Agent: cquarry {VERSION}",
-            f"Bagging-Date: {datetime.now(UTC).date().isoformat()}",
-            f"Payload-Oxum: {total}.{len(names)}",
-        ]
-        if library_uuid:
-            info.append(f"Calibre-Library-UUID: {library_uuid}")
-        tags["bag-info.txt"] = ("\n".join(info) + "\n").encode()
-        listed = {**tags, "bagit.txt": _DECLARATION}
-        for algorithm in chosen:
-            tags[f"tagmanifest-{algorithm}.txt"] = "".join(
-                f"{hashlib.new(algorithm, listed[name]).hexdigest()}  {name}\n"
-                for name in sorted(listed)
-            ).encode()
-        tags["bagit.txt"] = _DECLARATION
-
-        for name, data in tags.items():
-            target = root / name
-            if not target.parent.exists():
-                target.parent.mkdir()
-                rollback.callback(remove_empty_directory, target.parent)
-            with open(target, "xb") as stream:
-                rollback.callback(target.unlink)
-                stream.write(data)
+        payload = {name: entry.destination for name, entry in names.items()}
+        info = [f"Calibre-Library-UUID: {library_uuid}"] if library_uuid else []
+        total = _write_tags(root, payload, chosen, info, tags, rollback)
         rollback.pop_all()
     return BagExport(
         path=root,
@@ -597,6 +619,13 @@ def verify_bag(
         raise TypeError("inventory must be a bool")
     if fast and inventory:
         raise ValueError("Choose either fast or inventory")
+    return _check_bag(bag_dir, fast=fast, inventory=inventory)[0]
+
+
+def _check_bag(
+    bag_dir: str | os.PathLike[str], *, fast: bool = False, inventory: bool = False
+) -> tuple[BagVerification, dict[str, dict[str, str]]]:
+    """The check, and the manifest digests listed for each payload file."""
     root = Path(bag_dir).expanduser()
     if not root.exists():
         raise FileNotFoundError(f"No bag at {root}")
@@ -661,7 +690,11 @@ def verify_bag(
             if actual[algorithm] != digest:
                 bag.report("BAG-DIGEST-MISMATCH", name, f"differs from {manifest}")
 
-    return BagVerification(
+    listed = {
+        name: {algorithm: digest for _manifest, algorithm, digest in claims[name]}
+        for name in sorted(payload & claims.keys())
+    }
+    result = BagVerification(
         path=bag.root,
         version=version,
         fast=fast,
@@ -671,3 +704,4 @@ def verify_bag(
         findings=tuple(bag.findings),
         inventory=inventory,
     )
+    return result, listed
