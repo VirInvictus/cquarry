@@ -1,3 +1,24 @@
+## v3.22.4 (2027-01-01): Report incomplete removals and refuse invalid merge content
+
+- **BagIt export (#570).** Ignore incorrectly shaped predecessor links when
+  collecting receipt chains, and refuse a non-directory destination before
+  planning. Existing destination data stays untouched.
+- **Permanent book removal (#532, #571).** Surface directory-removal errors
+  and retain the retry and recovery record; an already absent directory is an
+  idempotent success.
+- **Malformed highlights (#572).** Report stored highlight text and notes that
+  cannot be carried during merge planning. Valid highlights and tombstones
+  retain their existing behavior; previews reflect the apply outcome.
+- **Linked covers (#573).** Do not carry linked source covers, and refuse a
+  planned replacement involving a linked destination cover before writing.
+
+An especially big thank-you to @M4aXim for the extraordinary run of 17
+contributions across four releases today. These fixes and their thoughtful
+regression tests strengthen the reliability of the entire Calibre ecosystem.
+We appreciate the time and care you've put into cquarry.
+
+Suite: 2325 tests + 1090 subtests.
+
 ## v3.22.3 (2027-01-01): Preserve exact values, receipts, and original files
 
 - **Custom-column items (#564).** Literal renames and removals preserve meaningful
