@@ -1,6 +1,7 @@
 """BagIt export and offline verification (issue #462)."""
 
 import hashlib
+import json
 import os
 import shutil
 import tempfile
@@ -169,6 +170,60 @@ class TestExportBag(unittest.TestCase):
         ):
             export_bag(self.db, [self.first], self.bag)
         self.assertEqual(list(self.bag.iterdir()), [])
+
+    def test_export_rejects_regular_file_before_planning(self):
+        self.bag.write_bytes(b"keep me")
+        with (
+            mock.patch("cquarry.bagit.plan_export") as plan,
+            self.assertRaises(FileExistsError) as error,
+        ):
+            export_bag(self.db, [self.first], self.bag)
+        plan.assert_not_called()
+        self.assertEqual(
+            str(error.exception), f"Bag destination is not a directory: {self.bag}"
+        )
+        self.assertEqual(self.bag.read_bytes(), b"keep me")
+
+    def test_malformed_preservation_predecessors_do_not_name_events(self):
+        library_uuid = self.db.get_library_uuid()
+        book_uuid = self.db.get_book(self.first)["uuid"]
+        other_uuid = self.db.get_book(self.second)["uuid"]
+        ledger = self.root / "malformed.jsonl"
+        receipts = [
+            {"event_id": "number", "record_uuid": book_uuid, "predecessors": 123},
+            {"event_id": "string", "record_uuid": book_uuid, "predecessors": "x"},
+            {"event_id": "object", "record_uuid": book_uuid, "predecessors": {"x": 0}},
+            {
+                "event_id": "list",
+                "record_uuid": book_uuid,
+                "predecessors": ["parent", 123],
+            },
+            {
+                "event_id": "parent",
+                "record_uuid": other_uuid,
+                "predecessors": ["ancestor"],
+            },
+            {"event_id": "ancestor", "record_uuid": other_uuid},
+            {"event_id": "x", "record_uuid": other_uuid},
+        ]
+        for receipt in receipts:
+            receipt["library_uuid"] = library_uuid
+        data = "".join(json.dumps(receipt) + "\n" for receipt in receipts)
+        ledger.write_text(data, encoding="utf-8")
+
+        result = export_bag(
+            self.db,
+            [self.first],
+            self.bag,
+            include_preservation=PreservationStore(str(ledger)),
+        )
+
+        exported = (self.bag / "metadata/preservation-events.jsonl").read_text("utf-8")
+        self.assertEqual(result.event_count, 6)
+        self.assertEqual(
+            [json.loads(line) for line in exported.splitlines()], receipts[:-1]
+        )
+        self.assertEqual(ledger.read_text("utf-8"), data)
 
     def test_preservation_events_cover_the_exported_books_only(self):
         library_uuid = self.db.get_library_uuid()
