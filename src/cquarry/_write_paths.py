@@ -983,12 +983,11 @@ def _remove_book_dir_path(root: str, book_id: int, book_dir: str, mode: str) -> 
     the module constant (the same ".caltrash" the mixin attribute and the
     read side carry)."""
     book_dir = _book_directory(root, os.path.relpath(book_dir, root))
-    if not os.path.isdir(book_dir):
-        # Idempotent: a retried flush (an earlier pass's flush failure
-        # leaves its queue populated) must not move or rmtree a
-        # directory that is already gone.
-        return
     if mode == "trash":
+        if not os.path.isdir(book_dir):
+            # Idempotent: a retried flush must not move a directory
+            # that is already gone.
+            return
         trash_b = _contained_path(root, _TRASH_DIR_NAME, "b")
         dest = _contained_path(trash_b, str(book_id))
         os.makedirs(trash_b, exist_ok=True)
@@ -996,7 +995,13 @@ def _remove_book_dir_path(root: str, book_id: int, book_dir: str, mode: str) -> 
             raise ValueError(f"Book trash destination is already occupied: {dest}")
         _move_book_directory(Path(book_dir), Path(dest))
     else:  # permanent
-        shutil.rmtree(book_dir, ignore_errors=True)
+        # A missing directory is an idempotent success; other errors
+        # must reach the post-commit retry queue and recovery journal.
+        # rmtree ignores missing children (Python 3.13+), not the root.
+        try:
+            shutil.rmtree(book_dir)
+        except FileNotFoundError:
+            return
     # Upstream removes an emptied parent (the author directory) too.
     parent = os.path.dirname(book_dir)
     if parent != root:

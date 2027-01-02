@@ -790,6 +790,103 @@ class TestFormatQueueCrashMatrix(TestRecoveryBase):
         self.assertEqual(self._journals(), [])
 
 
+class TestPermanentRemovalRetry(TestRecoveryBase):
+    def _add_pdf(self, wdb):
+        pdf = Path(self.root) / "second.pdf"
+        pdf.write_bytes(b"PDF")
+        wdb.add_format_file(self.book, "PDF", str(pdf))
+        with CalibreDB(self.path) as fresh:
+            return Path(fresh.get_format_path(self.book, "PDF"))
+
+    def test_partial_removal_surfaces_and_can_retry(self):
+        from unittest.mock import patch
+
+        with WritableCalibreDB(self.path) as wdb:
+            pdf = self._add_pdf(wdb)
+            directory = self.target.parent
+
+            def fail_after_one_child(path, *, ignore_errors=False):
+                self.assertEqual(Path(path), directory)
+                self.target.unlink()
+                if not ignore_errors:
+                    raise PermissionError("cannot remove remaining files")
+
+            with (
+                patch("cquarry._write_paths.shutil.rmtree", fail_after_one_child),
+                self.assertRaisesRegex(PermissionError, "cannot remove remaining"),
+            ):
+                wdb.remove_book(self.book, delete_files="permanent")
+
+            with CalibreDB(self.path) as fresh:
+                self.assertIsNone(fresh.get_book(self.book))
+            self.assertFalse(self.target.exists())
+            self.assertTrue(pdf.is_file())
+            (pending,) = wdb.pending_file_operations()
+            self.assertEqual(pending.action, "removal")
+            self.assertEqual(pending.book_id, self.book)
+            self.assertTrue(wdb.recovery_status())
+            self.assertEqual(wdb.flush_pending_file_operations(), 1)
+            self.assertFalse(directory.exists())
+            self.assertEqual(wdb.pending_file_operations(), ())
+            self.assertEqual(wdb.recovery_status(), ())
+
+    def test_retry_after_directory_already_removed(self):
+        import shutil
+        from unittest.mock import patch
+
+        directory = self.target.parent
+        real_rmtree = shutil.rmtree
+
+        def fail_after_removal(path, *, ignore_errors=False):
+            self.assertEqual(Path(path), directory)
+            real_rmtree(path)
+            if not ignore_errors:
+                raise OSError("failure after removing directory")
+
+        with WritableCalibreDB(self.path) as wdb:
+            with (
+                patch("cquarry._write_paths.shutil.rmtree", fail_after_removal),
+                self.assertRaisesRegex(OSError, "failure after removing directory"),
+                wdb.batch(),
+            ):
+                wdb.remove_book(self.book, delete_files="permanent")
+
+            self.assertFalse(directory.exists())
+            self.assertEqual(len(wdb.pending_file_operations()), 1)
+            self.assertTrue(wdb.recovery_status())
+            self.assertEqual(wdb.flush_pending_file_operations(), 1)
+            self.assertEqual(wdb.pending_file_operations(), ())
+            self.assertEqual(wdb.recovery_status(), ())
+
+    @unittest.skipUnless(
+        os.name == "posix" and os.geteuid() != 0,
+        "requires POSIX permissions and an unprivileged process",
+    )
+    def test_permission_failure_surfaces_and_can_retry(self):
+        directory = self.target.parent
+        with WritableCalibreDB(self.path) as wdb:
+            pdf = self._add_pdf(wdb)
+            original_mode = directory.stat().st_mode
+            directory.chmod(0o555)
+            try:
+                if os.access(directory, os.W_OK):
+                    self.skipTest("filesystem does not enforce directory permissions")
+                with self.assertRaises(PermissionError):
+                    wdb.remove_book(self.book, delete_files="permanent")
+                with CalibreDB(self.path) as fresh:
+                    self.assertIsNone(fresh.get_book(self.book))
+                self.assertTrue(self.target.exists())
+                self.assertTrue(pdf.exists())
+                self.assertEqual(len(wdb.pending_file_operations()), 1)
+                self.assertTrue(wdb.recovery_status())
+            finally:
+                directory.chmod(original_mode)
+            self.assertEqual(wdb.flush_pending_file_operations(), 1)
+            self.assertFalse(directory.exists())
+            self.assertEqual(wdb.pending_file_operations(), ())
+            self.assertEqual(wdb.recovery_status(), ())
+
+
 class TestBookStagingCrashMatrix(TestRecoveryBase):
     """add_book's staged directory: the staging journal records every
     file and digest before bytes land; a rolled-back pass's staging is
