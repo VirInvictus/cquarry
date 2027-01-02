@@ -4,7 +4,7 @@ The full per-method reference, including the complete
 [search grammar](#search-grammar). The [README](README.md) has the quick-starts
 and a short note on quoting and regex.
 
-**Version:** 3.23.1
+**Version:** 3.23.2
 
 All book ID arguments on `CalibreDB` reject booleans, including IDs inside collections. `get_book()`, `book_to_opf()`, `get_book_dossier()`, and `composite_value()` accept numeric strings consistently on cold and warm handles.
 
@@ -780,7 +780,7 @@ annotation reads.
 
 | Member | Returns | Description |
 |--------|---------|-------------|
-| `observe_annotations(db, *, book_ids=None, user_type=None, user=None, include_text=False)` | `ObservationSet` | Canonical records for the annotation surface. The default carries metadata and locators only; `include_text=True` adds the bounded excerpt and the note. Unknown book ids raise `ValueError`. Since 3.13.1 (issue #385) `book_ids` may be any iterable including a generator (it used to exhaust itself in validation and answer an empty scope), and the returned `ObservationSet` records its capture shape (`include_text`, `user_type`, `user`). Since 3.13.9 (issue #413) a lone surrogate in stored text surfaces as the contract `ValueError` (from the witness and from `digest()`), never a raw `UnicodeEncodeError`. |
+| `observe_annotations(db, *, book_ids=None, user_type=None, user=None, include_text=False)` | `ObservationSet` | Canonical records for the annotation surface. The default carries metadata and locators only; `include_text=True` adds the bounded excerpt and the note. Unknown book ids raise `ValueError`. Since 3.13.1 (issue #385) `book_ids` may be any iterable including a generator (it used to exhaust itself in validation and answer an empty scope), and the returned `ObservationSet` records its capture shape (`include_text`, `user_type`, `user`). Since 3.13.9 (issue #413) a lone surrogate in stored text surfaces as the contract `ValueError` (from the witness and from `digest()`), never a raw `UnicodeEncodeError`. Since 3.23.2 (#582), captured notes are also checked before observations are returned. |
 | `compare_observations(before, after)` | `ObservationDiff` | Identity-keyed comparison. Removals from an incomplete `after` are `removed_partial`, never deletions; representation-digest changes are reported separately, each carrying its identity key. Note and excerpt comparisons need `include_text` snapshots. Since 3.13.1 (issue #385) the recorded capture shape drives the classification: differing `user`/`user_type` filters make out-of-filter absences `removed_partial`, never deletions, and the capture-mode `capture_scope` kind fires only on a recorded `include_text` change, so clearing the last note between two text-capturing snapshots reports `note`. Adding or clearing an excerpt between two text-capturing snapshots reports `excerpt`. |
 | `to_web_annotation(observation)` | `dict` | Conservative W3C projection (advisory only): id, type, motivation for the two known kinds, body values when present. Recorded CFIs ride as a `sourceLocator` extension without selector semantics; unknown kinds, styles, and fields are omitted, and no conformance is claimed. |
 
@@ -800,7 +800,7 @@ The separate, explicitly safe profile; the Calibre-parity exports stay verbatim.
 | Member | Returns | Description |
 |--------|---------|-------------|
 | `escape_markdown_literal(text)` | `str` | One untrusted run rendered literally: line-start structure, inline specials, GFM tables and tilde fences, wiki/transclusion shapes, HTML, control characters, and the invisible bidi/separator characters all lose their powers. |
-| `render_safe_markdown(observations, *, heading=None)` | `str` | A reading journal from observation records: escaped quotes with witness lines, escaped notes with their own witnesses. |
+| `render_safe_markdown(observations, *, heading=None)` | `str` | A reading journal from observation records: escaped quotes with witness lines, escaped notes with their own witnesses. A note that cannot encode as UTF-8 raises `ValueError` (since 3.23.2, issue #582). |
 | `render_safe_note_html(db, colname, item_id, *, max_attachment_bytes=2 MiB, max_total_attachment_bytes=16 MiB)` | `SafeNoteExport` or None | The safe companion to `export_note_html`: stored note HTML rebuilt from a tag allowlist, event handlers/script content/remote resources/link targets gone, bitmap `calres://` images (png/jpeg/gif/webp only) inlined only as bounded `data:` URIs charged per emission. `item_id` must be an integer and the caps positive integers. None when the note is absent, mirroring the parity exporter. |
 
 | Type | Attributes |

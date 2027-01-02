@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 3.23.1
+**Version:** 3.23.2
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -869,7 +869,9 @@ cleared last note between two text-capturing snapshots reports the honest
 The separate, explicitly safe profile; the parity exports stay verbatim by design.
 Markdown structure in quotes and notes is escaped (headings, fences, links,
 wiki/transclusion shapes, control characters made visible), and every quote and note
-keeps a SHA-256 witness so the literal bytes stay checkable. Stored note HTML is
+keeps a SHA-256 witness so the literal bytes stay checkable. An annotation note
+that cannot encode as UTF-8 raises a contract `ValueError`, both at text capture
+and when rendering a caller-supplied observation (#582, 3.23.2). Stored note HTML is
 rebuilt from a tag allowlist: event handlers, script/style content, remote resources,
 and link targets never survive; `calres://` attachments inline only as bounded
 `data:` URIs, and everything dropped is named in the export's coverage (#311). An enclosing

@@ -1,3 +1,15 @@
+## v3.23.2 (2027-01-02): Return clear errors for invalid annotation note text
+
+- **Annotation notes (#582).** Text capture rejects notes that cannot be
+  encoded as UTF-8 with a contract `ValueError`. The safe Markdown renderer
+  makes the same check for notes supplied by callers, rather than raising
+  a raw codec error. Valid text retains the same SHA-256 witness and
+  rendering; metadata-only observations still omit note contents.
+
+Thanks to @PolishLithuanianCommonwealth for the fix and regression tests (#600).
+
+Suite: 2361 tests + 1170 subtests.
+
 ## v3.23.1 (2027-01-02): Validate BagIt 0.97 metadata and verification options
 
 - **Bag information (#583).** BagIt 0.97 bag-info fields now require a
