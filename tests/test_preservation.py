@@ -115,6 +115,28 @@ class TestReceiptConstruction(unittest.TestCase):
         )
         self.assertEqual(receipt.digest(), relocated.digest())
 
+    def test_single_pass_evidence_is_preserved(self):
+        objects = [EventObject(object_id="o1"), EventObject(object_id="o2")]
+        invariants = [("first", "a", "b"), ("second", "c", "c")]
+        identity = {"event_id": "event", "idempotency_key": "key"}
+        expected = _receipt(objects=objects, invariants=invariants, **identity)
+        actual = _receipt(
+            objects=(obj for obj in objects),
+            invariants=iter(invariants),
+            **identity,
+        )
+        self.assertEqual(actual.objects, tuple(objects))
+        self.assertEqual(actual.invariants, tuple(invariants))
+        self.assertEqual(actual.digest(), expected.digest())
+
+    def test_single_pass_evidence_still_validates_entries(self):
+        for kwargs in (
+            {"objects": iter([EventObject(object_id="o"), "not an object"])},
+            {"invariants": iter([("first", "a", "b"), "abc"])},
+        ):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                _receipt(**kwargs)
+
     def test_idempotency_key_is_minted_when_absent(self):
         receipt = _receipt(idempotency_key="given")
         self.assertEqual(receipt.idempotency_key, "given")
@@ -182,6 +204,73 @@ class TestStore(unittest.TestCase):
         self.store.append(first, library_uuid=LIB)
         with self.assertRaises(ValueError):
             self.store.append(second, library_uuid=LIB)
+
+    def test_partial_ledger_does_not_block_append_or_import(self):
+        rows = [
+            {"event_id": "missing", "library_uuid": LIB},
+            {
+                "event_id": "unhashable",
+                "library_uuid": LIB,
+                "idempotency_key": ["invalid"],
+                "superseded_by": {"invalid": True},
+            },
+            {
+                "event_id": "wrong-type",
+                "library_uuid": LIB,
+                "idempotency_key": 1,
+                "superseded_by": 2,
+            },
+            {
+                "event_id": "partial-correction",
+                "library_uuid": LIB,
+                "idempotency_key": "reserved-key",
+                "superseded_by": "missing",
+            },
+        ]
+        original = "".join(json.dumps(row) + "\n" for row in rows).encode("utf-8")
+        path = Path(self.path)
+        path.parent.mkdir()
+        for method in ("append", "import"):
+            with self.subTest(method=method):
+                path.write_bytes(original)
+
+                def write(receipt, method=method):
+                    if method == "append":
+                        return self.store.append(receipt, library_uuid=LIB)
+                    return self.store.import_events(
+                        json.dumps(receipt.to_payload()), library_uuid=LIB
+                    )[0]
+
+                valid = _receipt(predecessors=("missing",))
+                self.assertEqual(write(valid), valid.digest())
+                after = path.read_bytes()
+                self.assertTrue(after.startswith(original))
+                self.assertEqual(
+                    self.store.read(library_uuid=LIB).receipts[-1],
+                    valid.to_payload(),
+                )
+                self.assertFalse(self.store.verify(library_uuid=LIB).valid)
+                for receipt, error in (
+                    (_receipt(event_id="missing"), "duplicate event id"),
+                    (
+                        _receipt(idempotency_key="reserved-key"),
+                        "duplicate idempotency key",
+                    ),
+                    (_receipt(superseded_by="missing"), "already superseded"),
+                ):
+                    with self.assertRaisesRegex(ValueError, error):
+                        write(receipt)
+                    self.assertEqual(path.read_bytes(), after)
+
+                # A later staged conflict must still abort the entire import.
+                conflict = _receipt(idempotency_key="reserved-key")
+                blob = "\n".join(
+                    json.dumps(receipt.to_payload())
+                    for receipt in (_receipt(), conflict)
+                )
+                with self.assertRaisesRegex(ValueError, "duplicate idempotency key"):
+                    self.store.import_events(blob, library_uuid=LIB)
+                self.assertEqual(path.read_bytes(), after)
 
     def test_torn_line_is_reported_not_hidden(self):
         self.store.append(_receipt(), library_uuid=LIB)
