@@ -117,6 +117,97 @@ class TestWritePreview(unittest.TestCase):
             self.assertEqual(plan.books[self.one]["formats"].added, ("PDF",))
             self.assertEqual(self._snapshot(), before)
 
+    def _replacement_paths(self, writer):
+        candidate = self.root / "candidate.epub"
+        candidate.write_bytes(b"replacement")
+        book_dir = Path(writer.book_dir_path(self.one))
+        current = next(book_dir.glob("*.epub"))
+        return candidate, current, current.with_suffix(".original_epub")
+
+    def _refuses_original(self, writer, candidate, message):
+        before = self._snapshot()
+        with (
+            self.assertRaisesRegex(ValueError, message),
+            writer.dry_run() as (preview, plan),
+        ):
+            preview.replace_format_file(
+                self.one, "EPUB", candidate, preserve_original=True
+            )
+        self.assertEqual(plan.file_ops, ())
+        self.assertEqual(self._snapshot(), before)
+        with self.assertRaisesRegex(ValueError, message):
+            writer.replace_format_file(
+                self.one, "EPUB", candidate, preserve_original=True
+            )
+        self.assertEqual(self._snapshot(), before)
+
+    def test_replace_format_preview_refuses_untracked_original(self):
+        with WritableCalibreDB(self.db_path) as writer:
+            candidate, _, original = self._replacement_paths(writer)
+            original.write_bytes(b"untracked")
+            self._refuses_original(
+                writer, candidate, "An untracked original already exists"
+            )
+
+    def test_replace_format_preview_refuses_linked_original(self):
+        with WritableCalibreDB(self.db_path) as writer:
+            candidate, _, original = self._replacement_paths(writer)
+            for target in (self.seed, self.root / "absent.epub"):
+                with self.subTest(target=target):
+                    try:
+                        original.symlink_to(target)
+                    except OSError, NotImplementedError:
+                        self.skipTest("symlinks unavailable")
+                    try:
+                        self._refuses_original(
+                            writer, candidate, "Linked path is not allowed"
+                        )
+                        self.assertTrue(original.is_symlink())
+                        self.assertEqual(original.readlink(), target)
+                        if target != self.seed:
+                            self.assertFalse(target.exists())
+                    finally:
+                        original.unlink()
+
+    def test_replace_format_original_appears_after_preflight(self):
+        with WritableCalibreDB(self.db_path) as writer:
+            candidate, current, original = self._replacement_paths(writer)
+            before = list(writer.conn.iterdump())
+            with (
+                self.assertRaisesRegex(
+                    ValueError, "An untracked original already exists"
+                ),
+                writer.batch(),
+            ):
+                writer.replace_format_file(
+                    self.one, "EPUB", candidate, preserve_original=True
+                )
+                original.write_bytes(b"late original")
+            self.assertEqual(list(writer.conn.iterdump()), before)
+            self.assertEqual(current.read_bytes(), self.seed.read_bytes())
+            self.assertEqual(original.read_bytes(), b"late original")
+
+    def test_replace_format_preview_keeps_catalogued_original(self):
+        with WritableCalibreDB(self.db_path) as writer:
+            candidate, current, original = self._replacement_paths(writer)
+            writer.replace_format_file(
+                self.one, "EPUB", candidate, preserve_original=True
+            )
+            self.assertEqual(original.read_bytes(), self.seed.read_bytes())
+            candidate.write_bytes(b"third version")
+            before = self._snapshot()
+            with writer.dry_run() as (preview, plan):
+                preview.replace_format_file(
+                    self.one, "EPUB", candidate, preserve_original=True
+                )
+            self.assertEqual([op.action for op in plan.file_ops], ["replace_format"])
+            self.assertEqual(self._snapshot(), before)
+            writer.replace_format_file(
+                self.one, "EPUB", candidate, preserve_original=True
+            )
+            self.assertEqual(current.read_bytes(), b"third version")
+            self.assertEqual(original.read_bytes(), self.seed.read_bytes())
+
     def test_native_pages_preview_reports_existing_and_new_rows(self):
         with WritableCalibreDB(self.db_path) as writer:
             writer.set_pages(self.one, 41, algorithm=1, format="EPUB", format_size=13)

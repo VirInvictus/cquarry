@@ -903,6 +903,10 @@ class _BooksMixin:
                 is None
             ):
                 original = Path(_format_file_path(directory, name, original_fmt))
+                if os.path.lexists(original):
+                    raise ValueError(
+                        f"An untracked original already exists: {original}"
+                    )
                 self.add_format(book_id, original_fmt, name, target.stat().st_size)
             self.set_format(book_id, fmt, name, size)
             # Older libraries have no pages table or predate these columns.
