@@ -30,6 +30,21 @@ SOURCE = """<package xmlns="http://www.idpf.org/2007/opf">
 
 
 class TestOPFContributors(unittest.TestCase):
+    def test_invalid_xml_encodings_raise_value_error(self):
+        with self.assertRaisesRegex(ValueError, "Invalid OPF:.*unknown encoding"):
+            parse_opf(b'<?xml version="1.0" encoding="nonexistent"?><package/>')
+        with self.assertRaisesRegex(ValueError, "Invalid OPF:"):
+            parse_opf(b"<package><metadata>")
+
+    def test_supported_xml_encodings(self):
+        for encoding in ("utf-8", "iso-8859-1", "utf-16"):
+            with self.subTest(encoding=encoding):
+                xml = (
+                    f'<?xml version="1.0" encoding="{encoding}"?>'
+                    "<package><metadata><title>Café</title></metadata></package>"
+                )
+                self.assertEqual(parse_opf(xml.encode(encoding))["title"], "Café")
+
     def test_order_role_and_legacy_projection(self):
         old = parse_opf(SOURCE)
         current = parse_opf(SOURCE, include_contributors=True)
