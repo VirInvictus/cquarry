@@ -149,7 +149,8 @@ for release history.
   another catalogue row shares (3.21.1, issue #521; rows-only removal is still allowed). A merge reports
   a shared source folder as a non-droppable problem before planning copies.
   A merge that installs or moves files also refuses a shared destination folder;
-  row-only changes to that destination remain allowed. Unreadable source extra files and
+  row-only changes to that destination remain allowed. Permanent-removal errors must surface
+  and retain the post-commit retry state; an already absent directory is success. Unreadable source extra files and
   directories are non-droppable merge-plan problems. New
   file-removing APIs must follow the same commit-then-fs rule.
 - **Deferred-path probes resolve live locations (2.19.3, issue #244).** Inside a batch, the
