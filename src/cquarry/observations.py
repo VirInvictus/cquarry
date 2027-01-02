@@ -363,6 +363,8 @@ def _observation(
         # unbounded field (#362; quotes were already bounded). The loop
         # counts the drop into the set's text_truncated coverage.
         note = note[:_MAX_TEXT]
+    if note is not None:
+        _witness(note)
     excerpt: CapturedExcerpt | None = None
     if include_text:
         text = data.get("highlighted_text") if kind == "highlight" else None
