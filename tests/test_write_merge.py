@@ -683,6 +683,49 @@ class TestMergeBooksRefusals(_BookMergeCase):
         self.assertEqual(len(dropped["problems"]), 0 if droppable else 1)
         self.assertEqual(self._snapshot(), before)
 
+    def _refuses_unreadable_extra(self, operation, target, relpath, reason):
+        before = self._snapshot()
+        original = operation[0]
+        real_call = operation[1]
+
+        def denied(path, *args, **kwargs):
+            if path == str(target):
+                raise PermissionError(13, "Permission denied", path)
+            return real_call(path, *args, **kwargs)
+
+        for mode in ("keep", "trash", "permanent"):
+            for uncarried in ("refuse", "drop"):
+                with self.subTest(mode=mode, uncarried=uncarried):
+                    options = {"sources": mode, "uncarried": uncarried}
+                    with mock.patch(original, side_effect=denied):
+                        report = self._merge_books(dry_run=True, **options)
+                        self.assertEqual(len(report["problems"]), 1)
+                        problem = report["problems"][0]
+                        self.assertEqual(problem["book"], self.other)
+                        self.assertEqual(problem["name"], relpath)
+                        self.assertIn(reason, problem["reason"])
+                        with self.assertRaisesRegex(ValueError, reason):
+                            self._merge_books(**options)
+                    self.assertEqual(self._snapshot(), before)
+
+    def test_refuses_unreadable_extra_directory(self):
+        folder = self._add_files(self.other, data__private__notes=b"important")
+        self._refuses_unreadable_extra(
+            ("os.scandir", os.scandir),
+            folder / "data" / "private",
+            "data/private",
+            "cannot inspect directory",
+        )
+
+    def test_refuses_unreadable_extra_file(self):
+        folder = self._add_files(self.other, data__notes=b"important")
+        self._refuses_unreadable_extra(
+            ("builtins.open", open),
+            folder / "data" / "notes",
+            "data/notes",
+            "cannot read file",
+        )
+
     def _share_folder(self, first, second):
         with self._wdb() as wdb, wdb.batch():
             wdb.conn.execute(
