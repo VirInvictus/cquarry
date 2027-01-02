@@ -95,10 +95,31 @@ def _canonical(payload: Any) -> str:
     )
 
 
+def _manifest_text(payload: Any) -> str:
+    """Refuse metadata that cannot be written in canonical UTF-8 JSON."""
+    try:
+        text = _canonical(payload)
+        text.encode("utf-8")
+    except (TypeError, ValueError) as error:
+        raise VersionRepoError(f"invalid manifest metadata: {error}") from error
+    return text
+
+
 def _schema_version_is(value: Any, expected: int) -> bool:
     # ``True == 1`` in Python, so a boolean schema version would pass a
     # bare equality check; versions are integers, never bools.
     return type(value) is int and value == expected
+
+
+def _valid_manifest_objects(manifest: dict[str, Any]) -> bool:
+    objects = manifest.get("objects")
+    return isinstance(objects, list) and all(
+        isinstance(obj, dict)
+        and all(
+            isinstance(obj.get(key), str) for key in ("storage_ref", "digest", "format")
+        )
+        for obj in objects
+    )
 
 
 def _manifest_sidecar_digest(text: str) -> str:
@@ -155,10 +176,12 @@ def _atomic_write(path: Path, text: str) -> None:
 
 def initialize_repository(root: str | Path) -> Path:
     """Create the repository root. Refuses a non-directory, a non-empty
-    directory, a directory that IS a Calibre library (metadata.db
-    present), and a directory inside one at any depth (symlinks are
-    resolved before the walk, so a link into a library is caught too)."""
+    directory, a linked root, a directory that IS a Calibre library
+    (metadata.db present), and a directory inside one at any depth
+    (ancestor symlinks are resolved before the walk)."""
     root = Path(root)
+    if root.is_symlink() or root.is_junction():
+        raise VersionRepoError(f"refusing to initialize a linked path: {root}")
     if root.exists() and not root.is_dir():
         raise VersionRepoError(
             f"refusing to initialize: {root} exists and is not a directory"
@@ -175,7 +198,12 @@ def initialize_repository(root: str | Path) -> Path:
                 f"({candidate} holds metadata.db); the root must sit "
                 "outside the library tree"
             )
-    root.mkdir(parents=True, exist_ok=True)
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        raise VersionRepoError(
+            f"could not initialize repository {root}: {error}"
+        ) from error
     record = {
         "repository_schema_version": REPOSITORY_SCHEMA_VERSION,
         "repository_uuid": uuid.uuid4().hex,
@@ -246,8 +274,12 @@ class VersionRepo:
             raise VersionRepoError(
                 f"the manifest for {version_id!r} is unreadable ({type(error).__name__})"
             ) from error
-        if not isinstance(manifest, dict) or not _schema_version_is(
-            manifest.get("manifest_schema_version"), VERSIONS_SCHEMA_VERSION
+        if (
+            not isinstance(manifest, dict)
+            or not _schema_version_is(
+                manifest.get("manifest_schema_version"), VERSIONS_SCHEMA_VERSION
+            )
+            or not _valid_manifest_objects(manifest)
         ):
             raise VersionRepoError(
                 f"the manifest for {version_id!r} is foreign or malformed"
@@ -339,6 +371,16 @@ class VersionRepo:
                     "the predecessor names a different book; a version "
                     "chain never crosses books"
                 )
+        # Validate caller metadata before staging or publishing any object.
+        # The remaining manifest values are generated or validated above.
+        _manifest_text(
+            {
+                "book_uuid": book_uuid,
+                "library_uuid": library_uuid,
+                "format": fmt,
+                "note": note,
+            }
+        )
         source = Path(source_path)
         if not source.is_file():
             raise VersionRepoError(f"the source file {source} does not exist")
@@ -444,7 +486,7 @@ class VersionRepo:
         commit step (#419, OCFL 1.1 E058-E062): an interrupted write or
         a silently edited manifest is caught by verify() instead of
         passing while the payload hashes still match."""
-        text = _canonical(manifest)
+        text = _manifest_text(manifest)
         path = self._version_path(version_id)
         sidecar = _repository_path(self.root, "versions", path.name + ".sha256")
         try:
@@ -467,6 +509,7 @@ class VersionRepo:
         self._require()
         if role not in ROLES:
             raise VersionRepoError(f"role {role!r} is not one of {', '.join(ROLES)}")
+        _manifest_text({"note": note})
         manifest = self._read_manifest(version_id)
         current = manifest.get("role")
         if current not in _ROLE_TRANSITIONS:
@@ -536,8 +579,12 @@ class VersionRepo:
             if error == "unreadable":
                 findings.append({"code": "MANIFEST-UNREADABLE", "path": path.name})
                 continue
-            if error == "foreign" or not _schema_version_is(
-                manifest.get("manifest_schema_version"), VERSIONS_SCHEMA_VERSION
+            if (
+                error == "foreign"
+                or not _schema_version_is(
+                    manifest.get("manifest_schema_version"), VERSIONS_SCHEMA_VERSION
+                )
+                or not _valid_manifest_objects(manifest)
             ):
                 findings.append({"code": "MANIFEST-FOREIGN", "path": path.name})
                 continue
@@ -742,8 +789,12 @@ class VersionRepo:
         for _path, manifest, error in self._iter_manifests():
             # foreign and malformed manifests are verify()'s finding,
             # not this plan's crash
-            if error is not None or not _schema_version_is(
-                manifest.get("manifest_schema_version"), VERSIONS_SCHEMA_VERSION
+            if (
+                error is not None
+                or not _schema_version_is(
+                    manifest.get("manifest_schema_version"), VERSIONS_SCHEMA_VERSION
+                )
+                or not _valid_manifest_objects(manifest)
             ):
                 continue
             version_id = manifest.get("version_id")

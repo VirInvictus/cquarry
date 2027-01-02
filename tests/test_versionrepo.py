@@ -37,6 +37,20 @@ class _RepoCase(unittest.TestCase):
 
 
 class TestInitialization(_RepoCase):
+    def test_init_refuses_dangling_symlink(self):
+        link = self.td / "dangling"
+        missing = self.td / "does-not-exist"
+        try:
+            link.symlink_to(missing, target_is_directory=True)
+        except OSError, NotImplementedError:
+            self.skipTest("symlinks unavailable")
+        with self.assertRaises(VersionRepoError):
+            initialize_repository(link)
+        with self.assertRaises(VersionRepoError):
+            initialize_repository(link / "child")
+        self.assertTrue(link.is_symlink())
+        self.assertFalse(missing.exists())
+
     def test_invalid_utf8_marker_is_recorded_as_unavailable(self):
         (self.root / "repository.json").write_bytes(b"\xff")
         repo = VersionRepo(self.root)
@@ -78,6 +92,24 @@ class TestInitialization(_RepoCase):
 
 
 class TestAcquisition(_RepoCase):
+    def test_acquire_rejects_non_utf8_metadata_before_storing_objects(self):
+        base = {
+            "book_uuid": "b1",
+            "fmt": "EPUB",
+            "source_path": self.source,
+            "role": "held",
+        }
+        for name in ("book_uuid", "fmt", "library_uuid", "note"):
+            with self.subTest(field=name):
+                with self.assertRaises(VersionRepoError):
+                    self.repo.acquire(**{**base, name: "\ud800"})
+                self.assertEqual(list((self.root / "objects").iterdir()), [])
+                self.assertEqual(list((self.root / "versions").iterdir()), [])
+        self.assertEqual(self.source.read_bytes(), b"original bytes")
+        manifest = self.repo.acquire(**base, note="Café")
+        self.assertEqual(manifest["note"], "Café")
+        self.assertTrue(self.repo.verify()["valid"])
+
     def test_identical_bytes_share_one_object(self):
         first = self.repo.acquire(
             book_uuid="b-1",
@@ -261,6 +293,21 @@ class TestRoleTransitions(_RepoCase):
         return self.repo.acquire(
             book_uuid="b-1", fmt="EPUB", source_path=self.source, role="master"
         )
+
+    def test_role_update_rejects_non_utf8_without_writing(self):
+        manifest = self.repo.acquire(
+            book_uuid="b1", fmt="EPUB", source_path=self.source, role="held"
+        )
+        vid = manifest["version_id"]
+        before = {p.name: p.read_bytes() for p in (self.root / "versions").iterdir()}
+        with self.assertRaises(VersionRepoError):
+            self.repo.set_role(vid, "accepted", note="\ud800")
+        self.assertEqual(
+            {p.name: p.read_bytes() for p in (self.root / "versions").iterdir()},
+            before,
+        )
+        self.assertEqual(self.repo.manifest(vid), manifest)
+        self.assertTrue(self.repo.verify()["valid"])
 
     def test_held_to_accepted_records_history(self):
         held = self.repo.acquire(
@@ -773,6 +820,42 @@ class TestValidation(_RepoCase):
         _write_manifest(self.root, bad_history)
         with self.assertRaises(VersionRepoError):
             self.repo.set_role("a" * 32, "accepted")
+
+    def test_malformed_objects_are_foreign_and_refused_by_named_operations(self):
+        valid = self.repo.acquire(
+            book_uuid="b1", fmt="EPUB", source_path=self.source, role="held"
+        )
+        row = valid["objects"][0]
+        malformed = [
+            None,
+            "bad",
+            ["bad"],
+            [{"format": "EPUB", "storage_ref": [], "digest": row["digest"]}],
+            [{**row, "digest": {}}],
+            [{**row, "format": []}],
+            [{"storage_ref": row["storage_ref"], "digest": row["digest"]}],
+        ]
+        for objects in malformed:
+            with self.subTest(objects=objects):
+                vid = "f" * 32
+                path = self.root / "versions" / f"{vid}.json"
+                _write_manifest(
+                    self.root, {**valid, "version_id": vid, "objects": objects}
+                )
+                report = self.repo.verify()
+                self.assertFalse(report["valid"])
+                self.assertIn(
+                    {"code": "MANIFEST-FOREIGN", "path": path.name}, report["findings"]
+                )
+                plan = self.repo.retention_plan()
+                self.assertEqual(
+                    [v["version_id"] for v in plan["versions"]], [valid["version_id"]]
+                )
+                with self.assertRaises(VersionRepoError):
+                    self.repo.diff(valid["version_id"], vid)
+                with self.assertRaises(VersionRepoError):
+                    self.repo.restore_plan(vid, self.td / "restore")
+                self.assertFalse((self.td / "restore").exists())
 
     def test_retention_plan_skips_foreign_manifests(self):
         self.repo.acquire(
