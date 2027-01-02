@@ -277,6 +277,42 @@ class TestVerifyBag(unittest.TestCase):
         self._tag("bag-info.txt", "Note: see\n  Payload-Oxum: 1.1\n")
         self.assertTrue(verify_bag(self.bag).valid)
 
+    def test_info_continuations_are_validated(self):
+        for version, separator in (("1.0", ": "), ("0.97", " :  ")):
+            self._tag(
+                "bagit.txt",
+                f"BagIt-Version: {version}\nTag-File-Character-Encoding: UTF-8\n",
+            )
+            valid = f"Payload-Oxum{separator}9.2\n"
+            for fast in (False, True):
+                for malformed in (
+                    valid + " truncated count\n",
+                    " orphan line\n" + valid,
+                    "\torphan line\n" + valid,
+                    valid + "\t2\n",
+                ):
+                    with self.subTest(version=version, fast=fast, text=malformed):
+                        self._tag("bag-info.txt", malformed)
+                        result = verify_bag(self.bag, fast=fast)
+                        self.assertFalse(result.ok)
+                        self.assertFalse(result.valid)
+                        self.assertEqual(
+                            _codes(result), [("BAG-INVALID-TAG", "bag-info.txt")]
+                        )
+                self._tag(
+                    "bag-info.txt",
+                    valid
+                    + f"External-Description{separator}First line\n second line\n\tthird line\n",
+                )
+                result = verify_bag(self.bag, fast=fast)
+                self.assertTrue(result.ok)
+                self.assertEqual(result.valid, not fast)
+                self._tag("bag-info.txt", f"Payload-Oxum{separator}8.2\n")
+                self.assertEqual(
+                    _codes(verify_bag(self.bag, fast=fast)),
+                    [("BAG-OXUM-MISMATCH", "bag-info.txt")],
+                )
+
     def test_tag_manifest_checks(self):
         digest = hashlib.sha256((self.bag / "manifest-sha256.txt").read_bytes())
         line = f"{digest.hexdigest().upper()}  manifest-sha256.txt\n"

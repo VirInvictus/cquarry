@@ -450,18 +450,27 @@ class _Bag:
         lines = self.tag_lines(name) if name in self.files else []
         if lines is None:
             return
-        # An indented line continues the previous value.
-        lines = [line for line in lines if line.strip() and line[0] not in " \t"]
-        if version != "0.97":
-            bad = [line for line in lines if not _INFO_LINE.fullmatch(line)]
-            if bad:
-                self.report("BAG-INVALID-TAG", name, f"malformed line {bad[0][:80]!r}")
-                return
-        values = [
-            value.strip() if version == "0.97" else value[1:]
-            for label, _, value in (line.partition(":") for line in lines)
-            if label.strip().casefold() == "payload-oxum"
-        ]
+        # An indented line continues the previous value, including the linebreak.
+        fields: list[list[str]] = []
+        for line in lines:
+            if line.startswith((" ", "\t")):
+                if not fields:
+                    self.report("BAG-INVALID-TAG", name, "continuation without a field")
+                    return
+                fields[-1].append(line.lstrip(" \t"))
+            elif line.strip():
+                if version != "0.97" and not _INFO_LINE.fullmatch(line):
+                    self.report(
+                        "BAG-INVALID-TAG", name, f"malformed line {line[:80]!r}"
+                    )
+                    return
+                fields.append([line])
+        values = []
+        for first, *continuations in fields:
+            label, _, value = first.partition(":")
+            if label.strip().casefold() == "payload-oxum":
+                value = value.strip() if version == "0.97" else value[1:]
+                values.append("\n".join([value, *continuations]))
         if not values:
             if fast:
                 self.report("BAG-MISSING-OXUM", name, "a fast check needs Payload-Oxum")
