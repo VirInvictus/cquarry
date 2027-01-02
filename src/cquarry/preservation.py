@@ -50,7 +50,12 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from cquarry.db import CalibreDB
 
-from cquarry._internal import canonical_json, file_sha256, is_iso_datetime
+from cquarry._internal import (
+    canonical_json,
+    file_sha256,
+    is_iso_datetime,
+    text_sha256,
+)
 from cquarry.helpers import _contained_path, is_safe_book_path, safe_data_relpath
 
 SCHEMA_VERSION = 1
@@ -103,7 +108,7 @@ def receipt_digest(payload: dict[str, Any]) -> str:
     Tamper evidence only: whoever holds the file can recompute it, so
     this is not authorship and not non-repudiation (#304).
     """
-    return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
+    return text_sha256(canonical_json(payload), field="receipt")
 
 
 @dataclass(frozen=True)

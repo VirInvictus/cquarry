@@ -19,7 +19,7 @@ from cquarry._db_search_provider import (
     _hierarchy_separators,
 )
 from cquarry._write_tx import _reject_boolean_numbers
-from cquarry.helpers import read_preferences_map
+from cquarry.helpers import _read_preferences_map
 from cquarry.search import (
     SearchEngine,
 )
@@ -250,7 +250,7 @@ class _PrefsMixin:
         snapshot, not an authority.
         """
         self._require_live_writer()
-        prefs = read_preferences_map(self.conn)
+        prefs = _read_preferences_map(self.conn)
         path = os.path.join(
             os.path.dirname(self.db_path), "metadata_db_prefs_backup.json"
         )

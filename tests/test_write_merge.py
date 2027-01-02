@@ -1107,6 +1107,38 @@ class TestMergeConflicts(_BookMergeCase):
             },
         )
 
+    def test_dated_and_numeric_custom_columns(self):
+        with self._wdb() as wdb:
+            wdb.update_title(self.other, "Kept")
+            column = wdb.create_custom_column("same", "Same", "datetime")
+            wdb.create_custom_column("when", "When", "datetime")
+            wdb.create_custom_column("cost", "Cost", "float")
+            wdb.create_custom_column("mark", "Mark", "rating")
+            for book, same, when, cost, mark in (
+                (self.kept, "2020-01-01T00:00:00+00:00", "2020-01-01", 1.5, 2),
+                (self.other, "2020-01-01T02:00:00+02:00", "2020-01-02", 2.5, 4),
+            ):
+                wdb.set_custom_column(book, "same", same)
+                wdb.set_custom_column(book, "when", when)
+                wdb.set_custom_column(book, "cost", cost)
+                wdb.set_custom_column(book, "mark", mark)
+            # As another tool may store it: an offset, or none at all.
+            wdb.conn.execute(
+                f"UPDATE custom_column_{column} SET value = ? WHERE book = ?",
+                ("2020-01-01 02:00:00+02:00", self.other),
+            )
+            wdb.conn.commit()
+        found = self._conflicts()
+        self.assertEqual(found.keys(), {"#when", "#cost", "#mark"})
+        self.assertEqual(
+            [
+                (found[n]["chosen"], found[n]["incoming"][0]["value"])
+                for n in ("#cost", "#mark")
+            ],
+            [(1.5, 2.5), (2.0, 4.0)],
+        )
+        self.assertTrue(found["#when"]["incoming"][0]["value"].startswith("2020-01-02"))
+
     def test_a_blank_kept_title_that_wins_is_listed(self):
         with contextlib.closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.create_function("title_sort", 1, lambda value: value)

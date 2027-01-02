@@ -1315,6 +1315,79 @@ class TestIntegrityRunner(unittest.TestCase):
         )
         self.assertEqual(json.loads(json.dumps(report.to_dict())), report.to_dict())
 
+    def test_detail_lists_every_missing_format_and_repeated_code(self):
+        root = os.path.dirname(self.path)
+        lost = []
+        with WritableCalibreDB(self.path) as wdb:
+            for fmt in ("EPUB", "PDF"):
+                source = os.path.join(root, f"source.{fmt.lower()}")
+                with open(source, "wb") as handle:
+                    handle.write(b"book")
+                wdb.add_format_file(self.first, fmt, source)
+            wdb.save_original_format(self.first, "EPUB")
+            for fmt in ("EPUB", "ORIGINAL_EPUB"):
+                lost.append(wdb.catalogued_format_path(self.first, fmt))
+        for path in lost:
+            os.unlink(path)
+        with contextlib.closing(sqlite3.connect(self.path)) as conn, conn:
+            conn.create_function("title_sort", 1, lambda value: value)
+            conn.execute(
+                "UPDATE books SET pubdate = '0100-01-01 00:00:00+00:00' WHERE id = ?",
+                (self.first,),
+            )
+            # The link table takes one language once, but two codes for it.
+            for number, code in ((900, "English"), (901, " english ")):
+                conn.execute("INSERT INTO languages VALUES (?, ?, '')", (number, code))
+                conn.execute(
+                    "INSERT INTO books_languages_link (book, lang_code) VALUES (?, ?)",
+                    (self.first, number),
+                )
+        report = self._run(
+            checks=["missing_format_files", "sentinel_pubdates", "bad_language_codes"],
+            book_ids=[self.first],
+        )
+        details = {r.check: dict(f.detail) for r in report.results for f in r.findings}
+        self.assertEqual(
+            details,
+            {
+                "missing_format_files": {
+                    "formats": ("EPUB", "ORIGINAL_EPUB"),
+                    "paths": tuple(
+                        os.path.normcase(os.path.relpath(path, root)).replace(
+                            os.sep, "/"
+                        )
+                        for path in lost
+                    ),
+                },
+                "sentinel_pubdates": {"pubdate": "0100-01-01 00:00:00+00:00"},
+                "bad_language_codes": {
+                    "codes": ("English", " english "),
+                    "suggested": ("eng", "eng"),
+                },
+            },
+        )
+
+    def test_a_scoped_run_filters_the_library_once(self):
+        """Issue #592: every per-book check used to filter it again."""
+        from cquarry import integrity
+
+        with CalibreDB(self.path) as db:
+            names = [*integrity._FLAG_CHECKS, "missing_format_files"]
+            want = run_integrity_checks(db, checks=names, book_ids=[self.first])
+            rows = integrity._ScopedRows(db, frozenset({self.first}))
+            with (
+                mock.patch.object(db, "get_all_books", wraps=db.get_all_books) as books,
+                mock.patch.object(
+                    db, "format_path_index", wraps=db.format_path_index
+                ) as paths,
+                mock.patch.object(integrity, "_ScopedRows", return_value=rows),
+            ):
+                again = run_integrity_checks(db, checks=names, book_ids=[self.first])
+        self.assertEqual(again.results, want.results)
+        # Once for the scope itself, once for the filtered rows.
+        self.assertLessEqual(books.call_count, 2)
+        self.assertLessEqual(paths.call_count, 1)
+
     def test_detail_survives_damaged_values(self):
         with contextlib.closing(sqlite3.connect(self.path)) as conn, conn:
             conn.create_function("title_sort", 1, lambda value: value)

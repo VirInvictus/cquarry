@@ -19,6 +19,7 @@ from cquarry._db_hydration import (
     _reject_boolean_book_id,
 )
 from cquarry._db_snapshot import _open_ro_with_snapshot
+from cquarry._internal import require_int
 from cquarry.annotations import (
     _COLLECTION_TYPE,
     annotation_sort_key,
@@ -43,16 +44,6 @@ _HTML_TAG_WITH_CALRES_RE = re.compile(
     re.DOTALL,
 )
 _NOTE_BUILTIN_FIELDS = frozenset({"authors", "series", "publisher", "tags"})
-
-
-def _check_limit(limit: Any) -> None:
-    """Refuse values SQLite would read as one row or no limit (#593)."""
-    if limit is None:
-        return
-    if isinstance(limit, bool) or not isinstance(limit, int):
-        raise TypeError(f"limit must be an integer, got {type(limit).__name__}")
-    if limit < 0:
-        raise ValueError("limit must be >= 0")
 
 
 def _text_or_none(value: Any) -> str | None:
@@ -253,8 +244,8 @@ class _AnnotationsMixin:
         """
         # True is an int in Python and aliased item 1 (#386, #413); the
         # guard matches get_book's refusal.
-        if item is not None and (isinstance(item, bool) or not isinstance(item, int)):
-            raise TypeError(f"item must be an integer, got {type(item).__name__}")
+        if item is not None:
+            require_int(item, "item")
         conn = self._notes_connect()
         if conn is None:
             return []
@@ -302,8 +293,7 @@ class _AnnotationsMixin:
         gives an empty list.
         """
         # True is an int in Python and aliased item 1 (#386, #413).
-        if isinstance(item, bool) or not isinstance(item, int):
-            raise TypeError(f"item must be an integer, got {type(item).__name__}")
+        require_int(item, "item")
         conn = self._notes_connect()
         if conn is None:
             return []
@@ -596,8 +586,7 @@ class _AnnotationsMixin:
         :meth:`get_note_resource_path`. Returns None when the note is absent.
         """
         # True is an int in Python and aliased item 1 (#386, #413).
-        if isinstance(item_id, bool) or not isinstance(item_id, int):
-            raise TypeError(f"item_id must be an integer, got {type(item_id).__name__}")
+        require_int(item_id, "item_id")
         notes = self.get_entity_notes(item=int(item_id), colname=str(colname))
         if not notes:
             return None
@@ -654,8 +643,7 @@ class _AnnotationsMixin:
     def export_note_text(self, colname: str, item_id: int) -> str | None:
         """Export one entity note as plain text via :func:`helpers.strip_html`."""
         # True is an int in Python and aliased item 1 (#386, #413).
-        if isinstance(item_id, bool) or not isinstance(item_id, int):
-            raise TypeError(f"item_id must be an integer, got {type(item_id).__name__}")
+        require_int(item_id, "item_id")
         notes = self.get_entity_notes(item=int(item_id), colname=str(colname))
         if not notes:
             return None
@@ -919,7 +907,8 @@ class _AnnotationsMixin:
         and ``limit`` must be a non-negative integer.
         """
         _reject_boolean_book_id(book_id)
-        _check_limit(limit)
+        if limit is not None:
+            require_int(limit, "limit", min_value=0)
         if order_by not in (None, "pos_frac", "epoch"):
             raise ValueError(
                 f"Unknown order_by {order_by!r}. Available: 'pos_frac', 'epoch'"
@@ -1320,7 +1309,8 @@ class _AnnotationsMixin:
         without the required FTS tables or annotation columns (the indexes
         arrived with Calibre 6), or on an empty query.
         """
-        _check_limit(limit)
+        if limit is not None:
+            require_int(limit, "limit", min_value=0)
         if not (query or "").strip():
             _reject_boolean_book_id(book_id)
             _checked_book_ids(book_ids)

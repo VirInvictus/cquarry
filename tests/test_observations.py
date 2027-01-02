@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from contextlib import closing
 from dataclasses import replace
+from unittest import mock
 
 from cquarry.db import CalibreDB
 from cquarry.observations import (
@@ -31,6 +32,10 @@ _REMOVED = (
     '{"type": "highlight", "removed": true, "highlighted_text": "gone",'
     ' "start_cfi": "epubcfi(/6/4!/4/2:0)"}'
 )
+
+
+def _sha(data):
+    return hashlib.sha256(data).hexdigest()
 
 
 class TestObservations(unittest.TestCase):
@@ -749,6 +754,62 @@ class TestObservations413Regressions(TestObservations):
         observed = self._observe()
         with self.assertRaises(ValueError):
             observed.digest()
+
+
+class TestObservationReads(unittest.TestCase):
+    """Issue #592: a scoped read touches only the selected books."""
+
+    _book = TestObservations._book
+    _uuid = TestObservations._uuid
+    _insert = TestObservations._insert
+    _annot = TestObservations._annot
+    _observe = TestObservations._observe
+
+    def setUp(self):
+        TestObservations.setUp(self)
+        self._annot([(self.book, "EPUB", "local", "v", 1.0, "a", "highlight", _HL_A)])
+
+    def _facts(self, found):
+        return found.scope, found.coverage, found.observations
+
+    def test_a_cold_scope_reads_only_its_books(self):
+        for number in range(12):
+            self._book(f"Filler {number}", b"filler %d" % number)
+        with CalibreDB(self.path) as db:
+            queries = []
+            db.conn.set_trace_callback(queries.append)
+            cold = observe_annotations(db, book_ids=[self.book])
+            db.conn.set_trace_callback(None)
+            self.assertIsNone(db._books_cache)
+            self.assertIsNone(db._format_rows_cache)
+            db.get_all_books()
+            with mock.patch.object(db, "format_hash", side_effect=AssertionError):
+                warm = observe_annotations(db, book_ids=[self.book])
+        self.assertEqual(self._facts(cold), self._facts(warm))
+        self.assertEqual(
+            cold.observations[0].identity.representation_digest,
+            _sha(b"epub-bytes-alpha"),
+        )
+        self.assertFalse([q for q in queries if q.endswith("FROM books b")])
+        with self.assertRaisesRegex(ValueError, "no book with id 99"):
+            self._observe(book_ids=[99, self.book])
+
+    def test_a_whole_library_reads_its_formats_in_bulk(self):
+        second = self._book("Beta", b"epub-bytes-beta")
+        self._annot([(second, "epub", "local", "v", 1.0, "b", "highlight", _HL_B)])
+        gone = self._book("Gone", b"gone")
+        self._annot([(gone, "EPUB", "local", "v", 1.0, "c", "highlight", _HL_B)])
+        with CalibreDB(self.path) as db:
+            os.unlink(db.get_format_path(gone, "EPUB"))
+            with mock.patch.object(db, "format_hash", side_effect=AssertionError):
+                found = observe_annotations(db)
+        self.assertEqual(
+            {
+                o.identity.native_id: o.identity.representation_digest
+                for o in found.observations
+            },
+            {"a": _sha(b"epub-bytes-alpha"), "b": _sha(b"epub-bytes-beta"), "c": None},
+        )
 
 
 if __name__ == "__main__":

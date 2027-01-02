@@ -15,13 +15,17 @@ when a replacement must hold, but the hold is a verdict, never a lock.
 
 from __future__ import annotations
 
-import hashlib
 import sqlite3
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
-from cquarry._internal import canonical_json
+from cquarry._internal import (
+    annotation_cfis,
+    canonical_json,
+    require_int,
+    text_sha256,
+)
 
 if TYPE_CHECKING:
     from cquarry.db import CalibreDB
@@ -44,7 +48,6 @@ ImpactLevel = Literal["none", "recorded_state", "live_positions", "unknown"]
 # annot_data keys that may carry a position, checked for anchor kinds this
 # module does not model specifically (issue #301: unknown types stay
 # present, not uninterpreted).
-_CFI_KEYS = ("start_cfi", "end_cfi", "pos", "cfi")
 
 
 @dataclass(frozen=True)
@@ -240,23 +243,6 @@ def _cover(
     return SourceCoverage(source, "available", count, "")
 
 
-def _anchor_cfis(kind: str, data: Any) -> tuple[str, ...]:
-    if not isinstance(data, dict):
-        return ()
-    if kind == "highlight":
-        return tuple(
-            data[key]
-            for key in ("start_cfi", "end_cfi")
-            if isinstance(data.get(key), str) and data[key]
-        )
-    if kind == "bookmark":
-        pos = data.get("pos")
-        return (pos,) if isinstance(pos, str) and pos else ()
-    return tuple(
-        data[key] for key in _CFI_KEYS if isinstance(data.get(key), str) and data[key]
-    )
-
-
 def _live(data: Any) -> bool:
     return not (isinstance(data, dict) and data.get("removed"))
 
@@ -295,7 +281,7 @@ def _read_state(
         anchors.append(
             LiveAnchor(
                 kind=kind,
-                cfis=_anchor_cfis(kind, data),
+                cfis=annotation_cfis(kind, data),
                 identity=row.get("annot_id") or "",
                 live=_live(data),
             )
@@ -339,8 +325,7 @@ def snapshot_reading_state(
     verification). A missing or unreadable source table is recorded in
     ``sources``, never swallowed into an empty answer (#301, #285).
     """
-    if isinstance(book_id, bool) or not isinstance(book_id, int):
-        raise TypeError("book_id must be an integer")
+    require_int(book_id, "book_id")
     book = db.get_book(book_id)
     if book is None:
         raise ValueError(f"no book with id {book_id}")
@@ -435,11 +420,7 @@ def snapshot_digest(snapshot: ReadingStateSnapshot) -> str:
     payload it never retained.
     """
     body = canonical_json(snapshot.to_dict())
-    try:
-        encoded = body.encode("utf-8")
-    except UnicodeEncodeError as error:
-        raise ValueError("reading state is not encodable as UTF-8") from error
-    return hashlib.sha256(encoded).hexdigest()
+    return text_sha256(body, field="reading state")
 
 
 def diff_reading_state(

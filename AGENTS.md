@@ -96,6 +96,6 @@ Opt-in writers (none imports another):
 - `versionrepo.py`: The separately rooted version repository. Its root is refused inside a Calibre library.
 
 Shared and packaging:
-- `_atomic_files.py`: The atomic-write helper. `_internal.py`: Canonical JSON and streamed SHA-256.
+- `_atomic_files.py`: The atomic-write helper. `_internal.py`: Canonical JSON, SHA-256 digests, and small shared checks.
 - `py.typed`: The PEP 561 marker.
 - `tests/`: Fixture-based tests. Shared write fixtures live in `_write_fixtures.py`.

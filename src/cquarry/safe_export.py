@@ -24,7 +24,6 @@ are unchanged.
 from __future__ import annotations
 
 import base64
-import hashlib
 import html
 import os
 import re
@@ -34,6 +33,7 @@ from html.parser import HTMLParser
 from typing import TYPE_CHECKING, Any
 
 from cquarry._db_annotations import _NOTE_RESOURCE_URI
+from cquarry._internal import require_int, text_sha256
 from cquarry.observations import AnnotationObservation, CapturedExcerpt
 
 if TYPE_CHECKING:
@@ -195,14 +195,7 @@ def render_safe_markdown(
                 lines.append(f"> {quote_line}")
             lines.append(_witness_line(excerpt))
         if observation.note is not None:
-            try:
-                note_witness = hashlib.sha256(
-                    observation.note.encode("utf-8")
-                ).hexdigest()
-            except UnicodeEncodeError as error:
-                raise ValueError(
-                    f"annotation note is not encodable as UTF-8: {error}"
-                ) from error
+            note_witness = text_sha256(observation.note, field="annotation note")
             lines.append("")
             lines.append("    note:")
             for note_line in escape_markdown_literal(observation.note).split("\n"):
@@ -543,8 +536,7 @@ def render_safe_note_html(
     """
     # True is an int in Python; the int() coercion used to accept it and
     # silently render book 1 (#353).
-    if isinstance(item_id, bool) or not isinstance(item_id, int):
-        raise TypeError("item_id must be an integer")
+    require_int(item_id, "item_id")
     for name, cap in (
         ("max_attachment_bytes", max_attachment_bytes),
         ("max_total_attachment_bytes", max_total_attachment_bytes),

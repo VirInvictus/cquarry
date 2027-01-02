@@ -30,8 +30,10 @@ Standing rules for any lane, unchanged by the reopen:
 | 4 | Search parity wave 1: author comma splitting, missing locations, count operator, language canonicalization, strict VL errors, boolean vocabulary, `.`/`..` component matching | 2026-08-23..25 | v1.0.0-v1.2.0 |
 | 5 | Sweep hardening: JPEG-sniffer hang, AST corruption on quoted colons, N+1 comment queries, `re.Scanner` removal, version sync | 2026-08-23 | v1.0.1 |
 | 6 | Full database coverage: `metadata_dirtied`, native `pages`, library UUID, entity sort/link columns, `get_formats`, cover helpers, display config + `get_field_metadata`, preferences + grouped search, annotation search, dirtied visibility; write-side expansion (entity setters, `set_comments`, custom-column writers, book lifecycle, format management) | 2026-08-25..26 | v1.2.0-v1.6.0 |
+| 6a | Bug sweep and hardening: empty numeric queries match nothing, one shared `_BOOK_SELECT`, explicit transaction control | 2026-08-28 | v1.6.1 |
 | 7 | Carrel-calibre-web data-layer extraction: the fork's reads onto cquarry, `list_books` (+ multi-key sorts), cover routing, attribution and rebrand decisions | 2026-09-03..04 | v1.10.0-v1.11.1 (Carrel 0.6.30-0.6.39) |
 | 8 | Write-path completeness: `set_pubdate`, `batch()` transactions, comments read surface, `transaction()` alias, import-skill syncs | 2026-08-28..30 | v1.7.0-v1.7.1 |
+| 8a | Custom-column lookup by `#label`, label, or display name; first PyPI release | 2026-09-02 | v1.9.0 |
 | 9 | Frontend mine: `get_book_dossier`, `cquarry.integrity`, `cquarry.analytics`, the ISBN family, `tag_rollup`, `format_path_index`/`find_book_by_path`, `genre_distribution`, the README-to-`API.md` split | 2026-08-30 (+2026-09-06) | v1.8.0, v1.12.0 |
 | 10 | `add_book` creation path: dry-run plan, sniff-or-raise covers, byte-identical re-import refusal, batch-scoped directory compensation | 2026-09-06 | v1.14.0 |
 | 11 | Set-write conveniences: `clear_tags`, `add_custom_column_values`, `clear_rating` | 2026-09-06 | v1.13.0 |
@@ -156,6 +158,7 @@ Standing rules for any lane, unchanged by the reopen:
 | Annotation note encoding | Contract errors for unencodable note text at capture and safe Markdown rendering (#582, #600) | 2027-01-02 | v3.23.2 |
 | Nested and shared folder safety | Folder-wide work refuses a nested book folder, data-file calls refuse a shared one, recovery holds work in a folder another book uses, and backslash path repairs converge (#586, #587, #589) | 2027-01-02 | v3.23.3 |
 | Merge, CFI, and validation fixes | Unreadable covers block a merge, CFI 1.1 ranges build locators, chained date calls blank a composite, and language, limit, and export-name edge cases are corrected (#580, #581, #584, #585, #588, #590, #593) | 2027-01-02 | v3.23.4 |
+| Scoped reads and shared helpers | Scoped integrity, observation, and catalogue calls read only the selected books, writer recovery state and digest helpers are consolidated, and v28 fixture parity covers triggers and collations (#591, #592, #594, #596, #597) | 2027-01-02 | v3.23.5 |
 
 ## The parity program (defined 2026-09-29)
 

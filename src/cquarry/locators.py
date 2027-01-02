@@ -16,7 +16,6 @@ full-text export happens by default.
 
 from __future__ import annotations
 
-import hashlib
 import math
 import sqlite3
 from collections.abc import Mapping
@@ -25,7 +24,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 from urllib.parse import unquote
 
 from cquarry._db_hydration import _FormatLookupError
-from cquarry._internal import canonical_json
+from cquarry._internal import canonical_json, text_sha256
 from cquarry.annotations import (
     _parse_epubcfi,
     _parse_path,
@@ -161,10 +160,6 @@ class BoundedQuote:
         return data
 
 
-def _witness(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
 @dataclass(frozen=True)
 class ResolvedPassage:
     """One passage a resolver found, with its stated offset convention."""
@@ -218,7 +213,7 @@ class PassageLocator:
     def digest(self) -> str:
         """A deterministic SHA-256 over the locator's recorded facts."""
         body = canonical_json(self._digest_body())
-        return hashlib.sha256(body.encode("utf-8")).hexdigest()
+        return text_sha256(body, field="locator")
 
     def to_dict(self) -> dict[str, Any]:
         """Return the locator as JSON-compatible data, with its digest."""
@@ -452,7 +447,7 @@ def make_locator(
                 f"quote is {len(quote.text)} characters, more than "
                 f"max_quote_chars={max_quote_chars}"
             )
-        if quote.witness_digest != _witness(quote.text):
+        if quote.witness_digest != text_sha256(quote.text):
             raise ValueError("quote witness_digest does not match its text")
         for side in ("before", "after"):
             context = getattr(quote, side)
@@ -752,7 +747,7 @@ def verify_locator(
     passage = answer.passages[0]
     if (
         locator.quote is not None
-        and _witness(passage.text) != locator.quote.witness_digest
+        and text_sha256(passage.text) != locator.quote.witness_digest
     ):
         return LocatorVerification(
             locator,
@@ -811,15 +806,7 @@ def locators_from_snapshot(
         data = row.get("annot_data")
         text = data.get("highlighted_text") if isinstance(data, dict) else None
         if isinstance(text, str) and text and len(text) <= max_quote_chars:
-            try:
-                witness = _witness(text)
-            except UnicodeEncodeError as exc:
-                # Stored text should be clean UTF-8; a lone surrogate in
-                # the payload surfaces here as the contract error, not a
-                # raw codec traceback (#385).
-                raise ValueError(
-                    f"highlighted_text is not encodable as UTF-8: {exc}"
-                ) from exc
+            witness = text_sha256(text, field="highlighted_text")
             quote = BoundedQuote(text, "code_points", witness)
         for cfi in anchor.cfis:
             if not _cfi_parses(cfi):

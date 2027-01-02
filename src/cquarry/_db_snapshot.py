@@ -9,13 +9,14 @@ import time
 
 from cquarry.helpers import db_uri_ro
 
+_BACKUP_RETRIES = 10
+
 
 def _backup_into(
     src_conn: sqlite3.Connection,
     dst: sqlite3.Connection,
     *,
     leash: float | None = None,
-    retries: int = 10,
 ) -> None:
     """Copy via SQLite, sharing one optional deadline across I/O retries."""
     deadline = time.monotonic() + leash if leash is not None else None
@@ -24,7 +25,7 @@ def _backup_into(
         if deadline is not None and time.monotonic() >= deadline:
             raise TimeoutError("snapshot backup leash tripped")
 
-    for attempt in range(retries):
+    for attempt in range(_BACKUP_RETRIES):
         check_deadline()
         try:
             src_conn.backup(dst, pages=128, progress=check_deadline)
@@ -36,7 +37,7 @@ def _backup_into(
                 or "IOERR" in str(exc)
                 or "disk i/o error" in str(exc).lower()
             )
-            if attempt >= retries - 1 or not transient:
+            if attempt >= _BACKUP_RETRIES - 1 or not transient:
                 raise
             check_deadline()
             delay = 0.2 if deadline is None else min(0.2, deadline - time.monotonic())

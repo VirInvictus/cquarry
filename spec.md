@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 3.23.4
+**Version:** 3.23.5
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -639,7 +639,7 @@ Since 3.23.0 (issue #557), the report also lists, under `conflicts`, every singl
 a source loses to another book's. This changes no outcome: the kept book still wins.
 Deviations are in §5.25.
 
-**OPF exchange (≥ 2.7.0).** Render OPF 2.0 from the read-only catalogue
+**OPF exchange (`opf.py`, ≥ 2.7.0).** Render OPF 2.0 from the read-only catalogue
 or parse a supplied document. Parsing lists unconsumed metadata as
 `unrecognized`. The opt-in writer applies metadata, writes
 sidecars for selected or dirty books, and captures a fresh sidecar before
@@ -757,7 +757,7 @@ and recomputed graph and membership evidence under the write lock. Library
 definitions and layout affect preference rows, with no book or file writes.
 See [API.md](API.md) for the portable schema and analysis bounds.
 
-### 3.10 Catalogue and OPF evidence (cquarry ≥ 2.23)
+### 3.10 Catalogue and OPF evidence (`catalogue.py`, `opf.py`, cquarry ≥ 2.23)
 
 `catalogue.py` captures logical fields from a read transaction and binds a
 versioned baseline to library identity and requested book IDs. The diff
@@ -767,7 +767,7 @@ missing. Optional sidecar reads capture separate consistent views. Default
 artifacts carry digests. Explicitly scoped details are available to the
 caller. See [API.md](API.md) for policy and coverage.
 
-The Calibre OPF parser can expose ordered creator and contributor evidence
+The Calibre OPF parser in `opf.py` can expose ordered creator and contributor evidence
 without changing its default result. Role attributes, source positions, and
 invalid records remain visible. Rendering evidence or applying selected rows
 as authors requires an explicit call. Catalogue writes use the sanctioned
@@ -1082,7 +1082,7 @@ Continue using full-file SHA-256 for exact representation identity and fixity.
 ### 3.25 BagIt archives (`bagit.py`, cquarry ≥ 3.16)
 
 `export_bag()` writes selected books as an [RFC 8493](https://www.rfc-editor.org/rfc/rfc8493)
-BagIt 1.0 bag. It uses `plan_export()` for the payload, so the collision,
+BagIt 1.0 bag. It uses `plan_export()` from `export.py` for the payload, so the collision,
 containment, and outside-the-library rules are the same, and it takes only a
 new or empty destination. Digests are read back from the copies. `bagit.txt`
 is written last, and a failed export removes what it wrote. Receipts are

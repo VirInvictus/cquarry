@@ -1463,7 +1463,7 @@ def _replay_op(root: str, db: Any, op: RecoveryOp) -> str | None:
 
 def complete_journals(writer: Any) -> None:
     """Complete every journal this writer opened (post-flush)."""
-    journals = getattr(writer, "_recovery_journals", None) or []
+    journals = writer._recovery_journals
     for journal in journals:
         journal.complete()
     writer._recovery_journals = []
@@ -1477,7 +1477,7 @@ def abort_journals(writer: Any) -> None:
     handles stay on the writer so a later successful flush completes
     them like any other committed work instead of stranding the records
     for a manual recovery pass (issue #303 review)."""
-    journals = getattr(writer, "_recovery_journals", None) or []
+    journals = writer._recovery_journals
     kept = []
     for journal in journals:
         if not journal.payload.get("committed"):
@@ -1577,7 +1577,7 @@ class RecoveryMixin:
         on (#303 phase 2). Committed-but-unflushed tails still block."""
         return [
             journal.tx_id
-            for journal in (getattr(self, "_recovery_journals", None) or [])
+            for journal in self._recovery_journals
             if not journal.payload.get("committed")
         ]
 

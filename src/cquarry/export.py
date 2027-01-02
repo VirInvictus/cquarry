@@ -229,6 +229,8 @@ def plan_export(
     # work like lists. Keep one format query for a healthy bulk export.
     book_ids = tuple(dict.fromkeys(book_ids))
     format_paths = db.get_formats_bulk(book_ids) if len(book_ids) > 1 else {}
+    if len(book_ids) > 1 and db._bulk_read_pays(len(book_ids)):
+        db.get_all_books()  # get_book() and book_to_opf() then need no queries.
     for book_id in book_ids:
         book = db.get_book(book_id)
         if book is None:

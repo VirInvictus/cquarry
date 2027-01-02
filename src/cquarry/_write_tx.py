@@ -365,7 +365,7 @@ class _TxMixin:
                     # file changes and the queue intents -- is committed
                     # work now (the list also carries journals opened
                     # mid-batch, like add_book's staging intent).
-                    for journal in getattr(self, "_recovery_journals", []) or []:
+                    for journal in self._recovery_journals:
                         journal.note_committed()
                 except BaseException as exc:
                     # `landed` is set one statement after commit() returns;
@@ -418,8 +418,6 @@ class _TxMixin:
         )
 
         journals: dict[int, Any] = {}
-        if not hasattr(self, "_recovery_journals"):
-            self._recovery_journals = []
         library_uuid = self._library_uuid()
         root = Path(self.db_path).parent
         for index, change in enumerate(self._pending_file_changes):
@@ -534,13 +532,11 @@ class _TxMixin:
 
     def _truncate_post_commit(self, keep: int) -> None:
         """Discard rolled-back queue entries and their journal bindings."""
-        journals = getattr(self, "_queue_recovery_journals", None)
-        if journals:
-            for entry in self._pending_post_commit[keep:]:
-                journals.pop(id(entry), None)
+        for entry in self._pending_post_commit[keep:]:
+            self._queue_recovery_journals.pop(id(entry), None)
         del self._pending_post_commit[keep:]
         self._queue_journaled_upto = min(
-            getattr(self, "_queue_journaled_upto", 0), len(self._pending_post_commit)
+            self._queue_journaled_upto, len(self._pending_post_commit)
         )
 
     def _open_queue_journals(self) -> None:
@@ -565,10 +561,7 @@ class _TxMixin:
         # retry tail's bindings, whose note_installed() then never ran
         # and left already-installed ops at intent for a double replay
         # (#412).
-        journals = getattr(self, "_queue_recovery_journals", None)
-        if journals is None:
-            journals = {}
-            self._queue_recovery_journals = journals
+        journals = self._queue_recovery_journals
         live = {id(item) for item in pending}
         for key in list(journals):
             if key not in live:
@@ -576,8 +569,6 @@ class _TxMixin:
         if not pending:
             self._queue_journaled_upto = 0
             return
-        if not hasattr(self, "_recovery_journals"):
-            self._recovery_journals = []
         library_uuid = self._library_uuid()
         root = os.fspath(Path(self.db_path).parent)
         try:
@@ -587,8 +578,7 @@ class _TxMixin:
             # records recovery would replay twice. Journals bind to
             # the entry's identity, not its list index, so a trimmed
             # retry tail keeps its own record through every retry.
-            upto = getattr(self, "_queue_journaled_upto", 0)
-            for index in range(upto, len(pending)):
+            for index in range(self._queue_journaled_upto, len(pending)):
                 queued = pending[index]
                 op = queue_recovery_op(queued, root)
                 if op is None:
@@ -622,7 +612,7 @@ class _TxMixin:
 
         self._open_queue_journals()
         self.conn.commit()
-        for journal in getattr(self, "_recovery_journals", []) or []:
+        for journal in self._recovery_journals:
             journal.note_committed()
         # The same post-commit checkpoint the file-change path fires, so
         # the fault matrix can kill a queue-only batch at the same spot.
@@ -829,13 +819,7 @@ class _TxMixin:
         """
         if self._preview_touched is not None:
             self._preview_touched.add(book_id)
-        if self._dirtied_supported is None:
-            row = self.conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' "
-                "AND name = 'metadata_dirtied'"
-            ).fetchone()
-            self._dirtied_supported = row is not None
-        if self._dirtied_supported:
+        if self._table_exists("metadata_dirtied"):
             self.conn.execute(
                 "INSERT OR IGNORE INTO metadata_dirtied(book) VALUES (?)",
                 (book_id,),

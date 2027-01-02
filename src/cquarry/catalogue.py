@@ -321,11 +321,33 @@ def _columns(conn, table):
     return {row[1] for row in conn.execute(f"PRAGMA table_info({_sql_name(table)})")}
 
 
+def _scoped(scope, column):
+    """A WHERE clause and its parameters that keep only the scoped books."""
+    if scope is None:
+        return "", ()
+    return (
+        f" WHERE {column} IN (SELECT value FROM json_each(?))",
+        (json.dumps(sorted(scope)),),
+    )
+
+
 def _collect_rows(
-    conn, rows, field, sql, *, collection=False, ordered=False, many=True
+    conn,
+    rows,
+    field,
+    sql,
+    scope,
+    *,
+    book="book",
+    order="",
+    collection=False,
+    many=True,
 ):
+    ordered = bool(order)
+    where, params = _scoped(scope, book)
     grouped = defaultdict(list)
-    for row in conn.execute(sql):
+    for row in conn.execute(sql + where + order, params):
+        # SQL compares by column affinity, so Python still has the last word.
         if row[0] in rows:
             grouped[row[0]].append({key: _value(row[key]) for key in row.keys()[1:]})
     for book_id, fields in rows.items():
@@ -396,9 +418,10 @@ def _catalogue_rows(conn, scope):
     names = {column: "book." + column for column in book_columns if column != "id"}
     names["last_modified"] = "queue.last_modified"
     fields = {names[column] for column in book_columns if column != "id"}
+    where, params = _scoped(scope, "id")
     rows = {
         row["id"]: {names[key]: _value(row[key]) for key in book_columns if key != "id"}
-        for row in conn.execute("SELECT * FROM books")
+        for row in conn.execute("SELECT * FROM books" + where, params)
         if scope is None or row["id"] in scope
     }
     for table, (field, cols, many) in _BOOK_TABLES.items():
@@ -410,6 +433,7 @@ def _catalogue_rows(conn, scope):
                 rows,
                 field,
                 f"SELECT {select} FROM {table}",
+                scope,
                 collection=many,
                 many=bool(cols),
             )
@@ -427,7 +451,6 @@ def _catalogue_rows(conn, scope):
         select = ", ".join(
             f"e.{key}" for key in (value, "sort", "link") if key in available
         )
-        ordered = table in {"authors", "languages"}
         order = (
             " ORDER BY l.book, l.item_order, l.id"
             if table == "languages" and "item_order" in linked
@@ -438,9 +461,11 @@ def _catalogue_rows(conn, scope):
             rows,
             table,
             f"SELECT l.book, {select} FROM {link} AS l "
-            f"JOIN {table} AS e ON e.id = l.{foreign}" + (order if ordered else ""),
+            f"JOIN {table} AS e ON e.id = l.{foreign}",
+            scope,
+            book="l.book",
+            order=order if table in {"authors", "languages"} else "",
             collection=True,
-            ordered=ordered,
         )
         fields.add(table)
     return rows, fields
@@ -455,7 +480,7 @@ def _decode(value):
     return decoded
 
 
-def _custom_fields(conn, rows, fields, coverage):
+def _custom_fields(conn, rows, fields, coverage, scope):
     columns = _columns(conn, "custom_columns")
     if not {"id", "label", "normalized"}.issubset(columns):
         return None
@@ -491,10 +516,12 @@ def _custom_fields(conn, rows, fields, coverage):
                 field,
                 f"SELECT l.book, {select} FROM {link} AS l "
                 f"JOIN {table} AS v ON v.id = l.value",
+                scope,
+                book="l.book",
                 collection=True,
             )
         elif {"book", "value"}.issubset(available):
-            _collect_rows(conn, rows, field, f"SELECT book, value FROM {table}")
+            _collect_rows(conn, rows, field, f"SELECT book, value FROM {table}", scope)
         else:
             if "datatype" not in column_names or record["datatype"] != "composite":
                 # A composite stores nothing per book: its definition above is
@@ -537,6 +564,7 @@ def _sidecar(
     evidence,
     coverage,
     leash,
+    scope,
 ):
     if not path.is_file():
         return
@@ -564,6 +592,7 @@ def _sidecar(
                 rows,
                 "sidecar.fts",
                 f"SELECT {select} FROM {table}",
+                scope,
                 collection=True,
             )
             fields.add("sidecar.fts")
@@ -574,6 +603,7 @@ def _sidecar(
                     rows,
                     "queue.fts",
                     "SELECT book, format FROM dirtied_formats",
+                    scope,
                     collection=True,
                 )
                 fields.add("queue.fts")
@@ -646,7 +676,7 @@ def capture_catalogue(
         library_id = _hash(identities[0][0])
         rows, fields = _catalogue_rows(conn, scope)
         evidence = {"schema": _schema_evidence(conn)}
-        specs = _custom_fields(conn, rows, fields, coverage)
+        specs = _custom_fields(conn, rows, fields, coverage, scope)
         if specs is not None:
             coverage.add("custom-columns")
             evidence["custom_columns"] = specs
@@ -676,6 +706,7 @@ def capture_catalogue(
                 evidence,
                 coverage,
                 db.SNAPSHOT_LEASH,
+                scope,
             )
             _sidecar(
                 notes_path,
@@ -688,6 +719,7 @@ def capture_catalogue(
                 evidence,
                 coverage,
                 db.SNAPSHOT_LEASH,
+                scope,
             )
     books = tuple(
         BookEvidence(
