@@ -122,6 +122,68 @@ class TestCFISortKey(unittest.TestCase):
         key = cfi_sort_key("epubcfi(/6/20!,/4/2,/4/4)", only_path=False)
         self.assertEqual(key[0], (6, 20, 4, 2))
         self.assertGreater(key, cfi_sort_key("epubcfi(/6/2!/4/2)", only_path=False))
+        self.assertEqual(
+            cfi_sort_key("epubcfi(/6/20[ch^-1]!,/4/2:5,/4/4:6)", only_path=False),
+            ((6, 20, 4, 2), (0.0, (0.0, 0.0), 5)),
+        )
+
+    def test_strict_ranges_sort_at_their_start(self):
+        cases = (
+            ("/6/4/2:5", "/6/4/2:10", "/6/4/2,:5,:10"),
+            (
+                "/6/4[ch^,1]!/2:5[before,after]",
+                "/6/4[ch^,1]!/2:10[after,tail]",
+                "/6/4[ch^,1]!/2,:5[before,after],:10[after,tail]",
+            ),
+            ("/6/4/2~1.5", "/6/4/2~2.5", "/6/4/2,~1.5,~2.5"),
+            ("/6/4/2@90:10", "/6/4/2@10:80", "/6/4/2,@90:10,@10:80"),
+            (
+                "/6/4/2~1.5@90:10",
+                "/6/4/2~2.5@10:80",
+                "/6/4/2,~1.5@90:10,~2.5@10:80",
+            ),
+            ("/6/4", "/6/4/2:10", "/6/4,,/2:10"),
+            ("/6/4!/2:5", "/6/4!/4:10", "/6/4,!/2:5,!/4:10"),
+        )
+        for start, end, expected_range in cases:
+            with self.subTest(start=start, end=end):
+                point = f"epubcfi({start})"
+                range_cfi = build_cfi_range(point, f"epubcfi({end})")
+                self.assertEqual(range_cfi, f"epubcfi({expected_range})")
+                expected_key = cfi_sort_key(point, only_path=False)
+                self.assertNotEqual(expected_key[0], ())
+                self.assertEqual(cfi_sort_key(range_cfi, only_path=False), expected_key)
+                highlight = {"type": "highlight", "start_cfi": range_cfi}
+                bookmark = {"type": "bookmark", "pos_type": "epubcfi", "pos": range_cfi}
+                self.assertEqual(highlight_sort_key(highlight), expected_key)
+                self.assertEqual(bookmark_sort_key(bookmark), expected_key)
+                before = {"type": "highlight", "start_cfi": "epubcfi(/2)"}
+                after = {"type": "highlight", "start_cfi": "epubcfi(/8)"}
+                missing = {"type": "highlight"}
+                self.assertEqual(
+                    sort_annotations([missing, after, highlight, bookmark, before]),
+                    [before, highlight, bookmark, after, missing],
+                )
+
+    def test_invalid_strict_ranges_still_sort_last(self):
+        for range_cfi in (
+            "epubcfi(/6/4/2,:5,garbage)",
+            "epubcfi(/6/4/2,:5,)",
+            "epubcfi(/6/4/2,:10,:5)",
+            "epubcfi(/6/4,!,!/4)",
+        ):
+            with self.subTest(range_cfi=range_cfi):
+                self.assertEqual(
+                    cfi_sort_key(range_cfi, only_path=False),
+                    ((), (0.0, (0.0, 0.0), 0)),
+                )
+                self.assertEqual(
+                    highlight_sort_key({"start_cfi": range_cfi}), NO_CFI_SORT_KEY
+                )
+                self.assertEqual(
+                    bookmark_sort_key({"pos_type": "epubcfi", "pos": range_cfi}),
+                    NO_CFI_SORT_KEY,
+                )
 
     def test_highlight_render_handles_bad_spine_and_full_cfi(self):
         lines = []
