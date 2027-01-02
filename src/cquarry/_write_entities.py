@@ -21,8 +21,12 @@ from cquarry.helpers import _next_series_number, author_to_author_sort, title_so
 _APPEND_TO_SERIES = object()
 
 
+def _clean_identifier_type(id_type: str | None) -> str:
+    return (id_type or "").lower().replace(":", "").replace(",", "").strip()
+
+
 def _clean_identifier(id_type: str, value: str | None) -> tuple[str, str | None]:
-    id_type = (id_type or "").lower().replace(":", "").replace(",", "").strip()
+    id_type = _clean_identifier_type(id_type)
     if not id_type:
         raise ValueError("Identifier type must not be empty")
     if value is None:
@@ -50,11 +54,7 @@ class _EntitiesMixin:
             raise ValueError("Title must not be empty")
         with self._write_tx(flush=True):
             self._require_book(book_id)
-            ts_order, ts_articles = self._title_sort_prefs()
-            lang = self._book_primary_language(book_id)
-            computed_sort = title_sort(
-                new_title, order=ts_order, lang=lang, articles=ts_articles
-            )
+            computed_sort = self._computed_title_sort(book_id, new_title)
             now = self._now()
             self.conn.execute(
                 "UPDATE books SET title = ?, sort = ?, last_modified = ? WHERE id = ?",
@@ -72,14 +72,27 @@ class _EntitiesMixin:
             first_author = self._first_author_name(book_id)
             self._relayout_book_path(book_id, new_title, first_author)
 
+    def _computed_title_sort(self, book_id: int, title: str) -> str:
+        """The sort key ``title`` gets in this book's language."""
+        order, articles = self._title_sort_prefs()
+        lang = self._book_primary_language(book_id)
+        return title_sort(title, order=order, lang=lang, articles=articles)
+
     def _recompute_books_author_sort(self, book_id: int) -> None:
         """Recompute one book's ``books.author_sort`` from its surviving
         authors' sort keys, link order, the same computation
         :meth:`set_authors` performs (issue #36.3: this loop was pasted
         five times -- here, in set_authors, and in rename/remove/link-map
         paths -- with drift between them)."""
-        sorts = [
-            r["s"] or r["name"]
+        self.conn.execute(
+            "UPDATE books SET author_sort = ? WHERE id = ?",
+            (self._computed_author_sort(book_id), book_id),
+        )
+
+    def _computed_author_sort(self, book_id: int) -> str:
+        """The author sort key of a book's linked authors, in link order."""
+        return " & ".join(
+            r["s"] if (r["s"] or "").strip() else r["name"]
             for r in self.conn.execute(
                 "SELECT a.sort AS s, a.name AS name "
                 "FROM books_authors_link bal JOIN authors a "
@@ -87,10 +100,6 @@ class _EntitiesMixin:
                 "ORDER BY bal.id",
                 (book_id,),
             )
-        ]
-        self.conn.execute(
-            "UPDATE books SET author_sort = ? WHERE id = ?",
-            (" & ".join(sorts), book_id),
         )
 
     def _first_author_name(self, book_id: int) -> str:

@@ -128,43 +128,28 @@ Standing rules for any lane, unchanged by the reopen:
 | Committed book files and read results | Files of a committed book survive a failed cover retry (#442), and excerpt, composite, rollup, and retention results are corrected (#444) | 2026-12-30 | v3.14.4 |
 | Documentation and package page refresh | README restructure, PyPI description and keywords, and reference docs reconciled with v3.14.4 (#438, #439, #449, #450) | 2026-12-30 | v3.14.5 |
 | EPUB quality disk checks | Exclude exact library-root quality cache and work directories in both disk-check modes (#490, #491) | 2026-12-30 | v3.14.6 |
-
 | Sidecar and version-store hardening | Path refusals, scoped manifest verification, clear notes errors, and GitHub release titles (#434, #452, #454, #458, #464, #466) | 2026-12-30 | v3.14.7 |
-
 | Transaction recovery and write previews | Rollback queue bookkeeping, conservative trash restoration, and add-book preview parity (#441, #443, #451) | 2026-12-30 | v3.14.8 |
-
 | Preservation and evidence export fixes | Active receipt verification, bulk export parity, citation normalization, and safe note and locator projections (#433, #435, #436, #453, #460, #469) | 2026-12-30 | v3.14.9 |
-
 | Read IDs and regression coverage | Consistent book ID handling, installed wheel imports and stronger verification fixtures (#437, #459, #468) | 2026-12-30 | v3.14.10 |
-
 | Deferred writes and catalogue performance | Typed filesystem queue, linear category counts, and simpler restore, preference, and note handling (#366, #445, #446, #448) | 2026-12-30 | v3.14.11 |
-
 | EPUB CFI and KOReader interoperability | Standalone CFI validation and range helpers, plus read-only KOReader file matching (#368, #447) | 2026-12-30 | v3.15.0 |
-
 | BagIt archives | Checksummed export of selected books and read-only verification without the library (#462) | 2026-12-31 | v3.16.0 |
-
 | Similar entity names | Read-only pairs of similar author, publisher, series, and tag names for curation review (#465) | 2026-12-31 | v3.17.0 |
-
 | Receipt interchange | Preserve Unicode line separators within JSONL strings (#502, #503) | 2026-12-31 | v3.17.1 |
-
 | Shared disk listing | One folder listing shared between a caller's checks and `check_library_disk()`, and matching cold and cached book sizes (#504, #505, #507) | 2026-12-31 | v3.18.0 |
-
 | Regex errors and restore scan | Every regex compile failure raises `ParseException`, and restore skips a broken book's `data` folder (#510, #512, #514) | 2027-01-01 | v3.18.1 |
-
 | Rename parity | Split multi-part new names by default, keep the original row, and ignore blank names, as Calibre 9.22 does (#511) | 2027-01-01 | v3.19.0 |
-
 | Author sort on rename | An author renamed in place gets a new sort key from the new name, as in Calibre (#517) | 2027-01-01 | v3.19.1 |
-
 | Annotations of merged books | `merge_book_annotations()` copies highlights and bookmarks to the book being kept, and reports what cannot move (#513) | 2027-01-01 | v3.20.0 |
-
 | Merging books | `merge_books()` merges duplicates into one record by Calibre's rules, in one recoverable batch, and refuses to lose content silently (#513) | 2027-01-01 | v3.21.0 |
-
 | Shared book folders | `remove_book()` and `merge_books()` refuse to move or delete a folder that another book uses (#521, #522) | 2027-01-01 | v3.21.1 |
 | Identifier composites | Select one identifier key and render unsupported calls empty in composite templates (#524) | 2027-01-01 | v3.22.0 |
 | Merge safety and evidence | Refuse blocked alternate-cover and shared destination plans; validate folded BagIt fields; scope cold full-text reads (#526, #528–530) | 2027-01-01 | v3.22.1 |
 | Curation and file fidelity | Preserve single-pass exclusions, handle unreadable OPF encodings, sort strict CFI ranges, and refuse unreadable extras in merges (#540, #543, #550–551) | 2027-01-01 | v3.22.2 |
 | Exact values and preservation | Literal custom-column item names, generator receipts, template handling, version metadata validation and replacement previews (#564–566, #568–569) | 2027-01-01 | v3.22.3 |
 | Export, removal and merge integrity | Preserve receipt scope, surface permanent-removal failures, and refuse invalid highlight text and linked covers (#570–573) | 2027-01-01 | v3.22.4 |
+| Shared folders and merge previews | File verbs refuse a folder another book uses, merged identifier types match in any case, and previews report occupied folders (#527, #533, #535, #541–542, #549) | 2027-01-02 | v3.22.5 |
 
 ## The parity program (defined 2026-09-29)
 
@@ -220,8 +205,6 @@ snapshot, and process-bound behavior.
 
 ## Still gated (reopen conditions unchanged by the program)
 
-- [x] **`merge_books()`**: shipped in v3.21.0 (#513), opened by decision instead of waiting
-  for the acquisition-importer lane.
 - [ ] **pypi environment tag-deployment policy**: UI-only on GitHub today (Settings ->
   Environments -> pypi -> Deployment branches and tags); the REST API creates
   branch-type policies only, and any branch policy rejects tag deployments outright

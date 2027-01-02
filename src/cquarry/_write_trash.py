@@ -351,6 +351,9 @@ class _TrashMixin:
             src = _contained_path(trash_dir, fmt.lower())
             if not os.path.isfile(src):
                 raise ValueError(f"No {fmt} format in the trash for book {book_id}")
+            self._refuse_shared_book_folder(
+                book_id, "repair the catalogue before restoring its files"
+            )
             # Streaming (issue #254): the trash file stays put until the
             # queued move runs (the entry sweep is queued after it), so
             # the closure carries the path, never whole-file bytes.
@@ -559,10 +562,7 @@ class _TrashMixin:
             book_dir = _book_directory(os.path.dirname(self.db_path), final_rel)
             # Refuse before the rows commit (issue #326, the restore twin of
             # #302): whatever holds the destination is not ours to delete.
-            if self.conn.execute(
-                "SELECT 1 FROM books WHERE path = ? COLLATE NOCASE AND id != ?",
-                (final_rel, book_id),
-            ).fetchone():
+            if self._books_in_folder(final_rel, book_id):
                 raise ValueError(f"Book directory is already occupied: {book_dir}")
             _check_relayout_destination(None, Path(book_dir))
 

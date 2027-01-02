@@ -398,6 +398,10 @@ for release history.
 - **Rows omit comments; two sanctioned reads.** `get_book()`/`get_all_books()` rows never
   carry comment text (it can be huge). Read it via `get_book(include_comments=True)` or bulk
   `get_comments()`; raw HTML must pass through `helpers.strip_html()` before rendering.
+- **Shared book folders (3.22.5, issue #549).** In a damaged library two rows can name one
+  folder, with either separator or in another letter case. A new verb that replaces, moves, or
+  deletes a book's files calls `_refuse_shared_book_folder()` first. Keep a row-only way to
+  repair the catalogue.
 - **Transactional book-file changes.** `replace_format_file()` and `update_path()` queue
   reversible swaps and moves in `_pending_file_changes` ahead of the SQLite commit. An
   unsuccessful commit restores the affected paths and files. `_pending_post_commit` carries

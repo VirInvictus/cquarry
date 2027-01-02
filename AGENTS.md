@@ -27,11 +27,11 @@ The canonical SQLite database layer and search grammar engine for Calibre; every
 - `WritableCalibreDB.dry_run()` uses an in-memory catalogue and reports deferred file operations. Keep eager filesystem verbs outside the preview and never commit the preview transaction.
 
 ## Testing
-Run with the source tree on the path so you exercise this repo, not a stale installed copy:
+Run against the source tree, not a stale installed copy:
 ```sh
 PYTHONPATH=src python -m pytest tests/ -q
 ```
-(The bare `python -m pytest` picks up whatever cquarry is pip-installed in the environment; check its version if results look stale.)
+`pyproject.toml` puts `src` on pytest's import path, so a bare `python -m pytest` from the checkout tests the source too. Everything else needs the explicit `PYTHONPATH=src`, including `python -m unittest discover -s tests`, or it imports whatever cquarry is installed. `tests/wheel_smoke.py` is the opposite check: it installs the built wheel and must not see the source tree.
 
 CI also gates on lint, so run both before pushing:
 ```sh

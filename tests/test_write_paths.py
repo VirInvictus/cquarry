@@ -13,10 +13,13 @@ SQL functions, which only exist after register_udfs().
 
 import os
 import sqlite3
+import tempfile
 import unittest
+from pathlib import Path
 
 from cquarry.write import (
     WritableCalibreDB,
+    create_library,
 )
 
 
@@ -125,3 +128,166 @@ class TestCoverManagement(_WriteSideFixture, unittest.TestCase):
         self.assertEqual(
             self._sql2("SELECT book FROM metadata_dirtied WHERE book = 1")[0][0], 1
         )
+
+
+class TestSharedBookFolder(unittest.TestCase):
+    """File verbs refuse a folder another catalogue row uses (issue #549)."""
+
+    COVER = b"\xff\xd8\xff\xe0" + b"\x00" * 32
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.db_path = create_library(self.root / "library")
+        self.new = self.root / "new.epub"
+        self.new.write_bytes(b"new bytes")
+        old = self.root / "old.epub"
+        old.write_bytes(b"old bytes")
+        with WritableCalibreDB(self.db_path) as wdb:
+            self.one = wdb.add_book("Shared", ["Ann"], formats=[old], cover=self.COVER)
+            self.two = wdb.add_book("Other", ["Ann"])
+            wdb.save_original_format(self.one, "EPUB")
+            self.path = wdb.conn.execute(
+                "SELECT path FROM books WHERE id = ?", (self.one,)
+            ).fetchone()[0]
+
+    def _share(self, path):
+        with WritableCalibreDB(self.db_path) as wdb, wdb.batch():
+            wdb.conn.execute(
+                "UPDATE books SET path = ?, has_cover = 1 WHERE id = ?",
+                (path, self.two),
+            )
+            wdb.conn.execute("DELETE FROM data WHERE book = ?", (self.two,))
+            wdb.conn.execute(
+                "INSERT INTO data (book, format, uncompressed_size, name) "
+                "SELECT ?, format, uncompressed_size, name FROM data WHERE book = ?",
+                (self.two, self.one),
+            )
+
+    def _state(self):
+        files = {
+            str(p.relative_to(self.root)): p.read_bytes()
+            for p in (self.root / "library").rglob("*")
+            if p.is_file() and not p.name.startswith("metadata.db")
+        }
+        with WritableCalibreDB(self.db_path) as wdb:
+            rows = [
+                [tuple(row) for row in wdb.conn.execute(f"SELECT * FROM {table}")]
+                for table in ("books", "data")
+            ]
+        return files, rows
+
+    def _verbs(self):
+        one = self.one
+        return {
+            "update_title": lambda w: w.update_title(one, "Renamed"),
+            "set_authors": lambda w: w.set_authors(one, ["Someone Else"]),
+            "replace_format_file": lambda w: w.replace_format_file(
+                one, "EPUB", self.new
+            ),
+            "add_format_file": lambda w: w.add_format_file(one, "EPUB", self.new),
+            "trash": lambda w: w.remove_format(one, "EPUB", delete_files="trash"),
+            "permanent": lambda w: w.remove_format(
+                one, "EPUB", delete_files="permanent"
+            ),
+            "save_original": lambda w: w.save_original_format(one, "EPUB"),
+            "restore_original": lambda w: w.restore_original_format(
+                one, "ORIGINAL_EPUB"
+            ),
+            "set_cover": lambda w: w.set_cover(one, self.COVER + b"new"),
+            "remove_cover": lambda w: w.remove_cover(one),
+        }
+
+    def test_file_verbs_refuse_every_spelling(self):
+        for path in (self.path, self.path.replace("/", "\\"), self.path.upper()):
+            self._share(path)
+            before = self._state()
+            for name, verb in self._verbs().items():
+                with self.subTest(path=path, verb=name):
+                    with (
+                        WritableCalibreDB(self.db_path) as wdb,
+                        self.assertRaisesRegex(ValueError, r"shared with book\(s\)"),
+                    ):
+                        verb(wdb)
+                    with (
+                        WritableCalibreDB(self.db_path) as wdb,
+                        self.assertRaisesRegex(ValueError, r"shared with book\(s\)"),
+                        wdb.dry_run() as (preview, _plan),
+                    ):
+                        verb(preview)
+                    self.assertEqual(self._state(), before)
+
+    def test_adopting_the_other_books_file_refuses(self):
+        self._share(self.path)
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.remove_format(self.one, "ORIGINAL_EPUB")
+            wdb.conn.execute("DELETE FROM data WHERE book = ?", (self.one,))
+            wdb.conn.commit()
+        before = self._state()
+        with (
+            WritableCalibreDB(self.db_path) as wdb,
+            self.assertRaisesRegex(ValueError, r"shared with book\(s\)"),
+        ):
+            wdb.add_format_file(self.one, "EPUB", self.new, adopt_untracked=True)
+        self.assertEqual(self._state(), before)
+
+    def test_restoring_from_the_trash_refuses(self):
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.remove_format(self.one, "EPUB", delete_files="trash")
+        Path(
+            self.root, "library", *self.path.split("/"), "Shared - Ann.epub"
+        ).write_bytes(b"the other book's")
+        self._share(self.path)
+        before = self._state()
+        with (
+            WritableCalibreDB(self.db_path) as wdb,
+            self.assertRaisesRegex(ValueError, r"shared with book\(s\)"),
+        ):
+            wdb.move_format_from_trash(self.one, "EPUB")
+        self.assertEqual(self._state(), before)
+
+        with WritableCalibreDB(self.db_path) as wdb:
+            wdb.remove_book(self.two)
+            wdb.remove_book(self.one, delete_files="trash")
+            other = wdb.add_book("Third", ["Ann"])
+            wdb.conn.execute(
+                "UPDATE books SET path = ? WHERE id = ?",
+                (self.path.replace("/", "\\"), other),
+            )
+            wdb.conn.commit()
+            with self.assertRaisesRegex(ValueError, "already occupied"):
+                wdb.move_book_from_trash(self.one)
+
+    def test_a_move_into_another_rows_folder_refuses(self):
+        # Only the row claims the target; no folder exists there yet.
+        for target in (f"Ann/Renamed ({self.one})", f"ann\\RENAMED ({self.one})"):
+            self._share(target)
+            before = self._state()
+            with (
+                self.subTest(target=target),
+                WritableCalibreDB(self.db_path) as wdb,
+                self.assertRaisesRegex(ValueError, "already occupied"),
+            ):
+                wdb.update_title(self.one, "Renamed")
+            self.assertEqual(self._state(), before)
+
+    def test_row_only_repairs_still_work(self):
+        self._share(self.path)
+        # A format neither book has installs without touching a shared file.
+        with WritableCalibreDB(self.db_path) as wdb:
+            self.assertTrue(wdb.add_format_file(self.one, "PDF", self.new))
+        files = self._state()[0]
+        with WritableCalibreDB(self.db_path) as wdb:
+            self.assertTrue(wdb.remove_format(self.two, "EPUB"))
+            self.assertTrue(wdb.set_has_cover(self.two, False))
+            wdb.remove_book(self.two)
+        self.assertEqual(self._state()[0], files)
+        # With one owner left, the file verbs work again.
+        with WritableCalibreDB(self.db_path) as wdb:
+            self.assertTrue(wdb.replace_format_file(self.one, "EPUB", self.new))
+            self.assertTrue(wdb.remove_cover(self.one))
+            wdb.update_title(self.one, "Renamed")
+            self.assertTrue(
+                os.path.isfile(wdb.catalogued_format_path(self.one, "EPUB"))
+            )

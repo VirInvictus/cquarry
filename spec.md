@@ -3,7 +3,7 @@
 The contract. Read this before changing semantics.
 
 **Project:** `cquarry`  
-**Version:** 3.22.4
+**Version:** 3.22.5
 **Role:** Headless Engine (Standalone Library)
 **Language:** Python 3.14+
 **Dependencies:** None (pure stdlib)
@@ -623,7 +623,15 @@ a source whose folder is shared by another catalogue row, before planning copies
 It also refuses a shared destination when the plan installs files or re-lays
 the title or author path. A row-only change to the destination can still proceed.
 Unreadable source extra files and subdirectories block the plan in every source mode.
-Everything lands in one batch. Deviations are in §5.25.
+A title or author that would move the kept book into an occupied folder also
+blocks the plan. Identifier types match in any case, so `ISBN` on a source never
+replaces the kept book's `isbn`. Everything lands in one batch, with the
+failure stages of [`batch()`](docs/programmer-contracts.md): a failure before
+the commit changes nothing, and a file operation that fails after it leaves the
+merge committed and the file work queued. `flush_pending_file_operations()`
+retries that work on the same handle, and `recover_interrupted()` finishes it
+after reopening. Running the merge again can fail because its sources are gone.
+Deviations are in §5.25.
 
 **OPF exchange (≥ 2.7.0).** Render OPF 2.0 from the read-only catalogue
 or parse a supplied document. Parsing lists unconsumed metadata as
@@ -1206,7 +1214,10 @@ These are recorded differences, not bugs. Most are dependency- or GUI-bound, and
     kept, and skips extra files in a formats-only merge. Only the English
     "Unknown" counts as a missing title or author. Since 3.21.1 (issue
     #521), `merge_books()` and file-removing `remove_book()` calls refuse
-    a folder that another book uses; Calibre has no such check.
+    a folder that another book uses; Calibre has no such check. Since
+    3.22.5 (issue #549) the verbs that replace or delete a format or
+    cover refuse such a folder too, and so does saving or restoring an
+    original. Row-only repairs and adding a new format still work.
 
 ## 6. Downstream consumers
 
