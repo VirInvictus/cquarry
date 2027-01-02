@@ -1,3 +1,32 @@
+## v3.22.5 (2027-01-02): Protect shared book folders and keep merge previews honest
+
+- **Shared book folders (#549).** In a damaged library, two books can point to
+  the same folder. Replacing, removing, or restoring a format, or changing a
+  cover, could overwrite or delete the other book's file. These calls now raise
+  `ValueError` and change nothing: `replace_format_file()`, `add_format_file()`
+  when it replaces or adopts a file, `remove_format()` with `delete_files`,
+  `save_original_format()`, `restore_original_format()`,
+  `move_format_from_trash()`, `set_cover()`, and `remove_cover()`.
+- **Renames in a shared folder (#549).** A title, author, or path change no
+  longer moves a shared folder away when the other book spells it with
+  backslashes or in another letter case. Restoring a book from the trash makes
+  the same check.
+- **Repairing such a library.** Row-only calls still work: `remove_book()` and
+  `remove_format()` without `delete_files`, and `set_has_cover()`. So does adding
+  a format that is not there yet.
+- **Merged identifiers (#541).** `merge_books()` treats `ISBN` and `isbn` as one
+  identifier, so a source can no longer replace the kept book's value.
+- **Merge previews (#541).** A blank sort key on a source is worked out instead
+  of stopping the merge. A filled title or author that would move the kept book
+  into an occupied folder is now listed under `problems` in the preview.
+- **Release notes (#535).** The GitHub release body is now the tag message byte
+  for byte, without an added newline.
+- **Documentation (#527, #533, #542).** The merge reference explains what to do
+  when a file operation fails after the commit. The recovery, `field()`, and test
+  instructions match the code, and the roadmap ledger is one table again.
+
+Suite: 2337 tests + 1129 subtests.
+
 ## v3.22.4 (2027-01-01): Report incomplete removals and refuse invalid merge content
 
 - **BagIt export (#570).** Ignore incorrectly shaped predecessor links when
@@ -918,9 +947,9 @@ Suite: 1800 tests.
 
 ## v3.5.0 (2026-12-27): Extend crash-durable recovery to every deferred write
 
-- Phase 2 of the write-recovery journal (issue #303): the same fsynced `.cquarry-journal/` schema that has covered format swaps and path repairs since v3.3.0 now covers every deferred file mutation the write path performs. Pre-commit changes gained their intents: OPF sidecar writes (the old sidecar is backed up into the journal), untracked-format publication (the created parent directories are recorded), and `add_book` staging (every staged file, digest, and size recorded before any byte lands, so a rolled-back pass's staging directory is removed only after digest-by-digest verification -- unrecorded or changed bytes hold instead of being deleted).
+- Phase 2 of the write-recovery journal (issue #303): the same fsynced `.cquarry-journal/` schema that has covered format swaps and path repairs since v3.3.0 now covers every deferred file mutation the write path performs. Pre-commit changes gained their intents: OPF sidecar writes (the old sidecar is backed up into the journal), untracked-format publication (the created parent directories are recorded), and `add_book` staging (every staged file, digest, and size recorded before any byte lands, so a rolled-back pass's staging directory is removed only after digest-by-digest verification; unrecorded or changed bytes hold instead of being deleted).
 - The post-commit queue is no longer closures. Cover writes and removals, relayouts (the rename setters' deferred file work), format trash moves and removals, trash restores, original-format saves, sweeps, and restores, and whole-book removals all append typed serializable records; each opens a durable intent before the commit on every commit path, notes its install as the flush completes it, and carries per-kind row witnesses (`books.path`, `data` rows, the `books` row, or a pre-update `books.last_modified` stamp) so the crash window between the commit and the durable marker cannot misclassify.
-- `recover_interrupted()` gained the forward half: a committed queue's uninstalled work is replayed through the same typed records, idempotent the way a retried flush always was, and a crash between a relayout's directory move and its stem renames is resumed (the recorded renames finish against the moved directory). Held records are unchanged: external edits, unreadable journals, foreign libraries, and the states no witness can decide -- an OPF sidecar showing new bytes without a committed marker, and any marker-absent cover journal (a multi-verb batch moves the stamps a lone-verb witness would read, so recovery never replays a cover removal or placement against rows it cannot prove committed) -- are never touched; `acknowledge_held()` remains the sanctioned escape.
+- `recover_interrupted()` gained the forward half: a committed queue's uninstalled work is replayed through the same typed records, idempotent the way a retried flush always was, and a crash between a relayout's directory move and its stem renames is resumed (the recorded renames finish against the moved directory). Held records are unchanged: external edits, unreadable journals, foreign libraries, and the states no witness can decide (an OPF sidecar showing new bytes without a committed marker, and any marker-absent cover journal, because a multi-verb batch moves the stamps a lone-verb witness would read, so recovery never replays a cover removal or placement against rows it cannot prove committed) are never touched; `acknowledge_held()` remains the sanctioned escape.
 - Write verbs that touch journaled surfaces now refuse while an unresolved journal names their book (`RecoveryPendingError`), with one explicit exception: a writer's own mid-batch staging record never blocks that same batch's verbs. `recover` failures during convergence or replay surface as held reports with reasons, never tracebacks. The private `_QueuedFileOperation` closure wrapper is gone; public previews (`pending_file_operations()`), flush order, and deferral guards are byte-identical to v3.4.0, and the fault matrix now dies with real `os._exit` at every new checkpoint (26 new process-death and replay tests).
 
 ## v3.4.0 (2026-12-27): Add versioned preservation-event receipts

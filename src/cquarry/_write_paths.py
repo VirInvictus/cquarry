@@ -1046,7 +1046,8 @@ class _PathsMixin:
         removed so legacy pre-1.28.3 rows heal on their next write. The
         file lands only after the commit (deferred inside a
         :meth:`batch`), so a failed pass never catalogues a cover it did
-        not keep. Returns True; use :meth:`remove_cover` to clear.
+        not keep. Returns True; use :meth:`remove_cover` to clear. Raises
+        ValueError when another book shares the folder.
         """
         if data is None:
             raise TypeError(
@@ -1067,6 +1068,9 @@ class _PathsMixin:
             book_dir = self._book_dir_path(book_id)
             if book_dir is None:
                 raise ValueError(f"Book {book_id} has no path to place a cover in")
+            self._refuse_shared_book_folder(
+                book_id, "repair the catalogue before changing its cover"
+            )
             _contained_path(book_dir, "cover.jpg")
             _contained_path(book_dir, "cover.png")
             self.conn.execute(
@@ -1081,10 +1085,15 @@ class _PathsMixin:
     def remove_cover(self, book_id: int) -> bool:
         """Clear the cover: ``has_cover`` goes to 0 and both cover files
         (``cover.jpg``/``cover.png``) are removed after the commit.
-        Returns True when the catalogued flag actually changed."""
+        Returns True when the catalogued flag actually changed. Raises
+        ValueError when another book shares the folder; :meth:`set_has_cover`
+        changes only the flag."""
         with self.batch():
             self._require_book(book_id)
             self._ensure_no_pending(book_id)
+            self._refuse_shared_book_folder(
+                book_id, "use set_has_cover() to change only the flag"
+            )
             current = self.conn.execute(
                 "SELECT has_cover FROM books WHERE id = ?", (book_id,)
             ).fetchone()["has_cover"]
@@ -1120,6 +1129,10 @@ class _PathsMixin:
         ).fetchone()
         if row is None or not row["path"]:
             return []
+        return self._books_in_folder(row["path"], book_id)
+
+    def _books_in_folder(self, relpath: str, book_id: int) -> list[int]:
+        """Catalogue rows other than ``book_id`` whose folder is ``relpath``."""
         # Both separators resolve to the same path in _book_directory.
         # Match case-insensitively, following the restore collision guard.
         return [
@@ -1128,9 +1141,16 @@ class _PathsMixin:
                 "SELECT id FROM books WHERE id != ? "
                 "AND replace(path, char(92), '/') = ? COLLATE NOCASE "
                 "ORDER BY id",
-                (book_id, row["path"].replace("\\", "/")),
+                (book_id, relpath.replace("\\", "/")),
             )
         ]
+
+    def _refuse_shared_book_folder(self, book_id: int, remedy: str) -> None:
+        """Refuse to change files that another book may also own (#549)."""
+        if shared := self._shared_book_folder_ids(book_id):
+            raise ValueError(
+                f"Book {book_id}'s folder is shared with book(s) {shared}; {remedy}"
+            )
 
     def book_dir_path(self, book_id: int) -> str | None:
         """The book's absolute catalogued directory on the write handle.
@@ -1295,9 +1315,7 @@ class _PathsMixin:
                 _book_directory(os.path.dirname(self.db_path), old_rel)
             except ValueError as exc:
                 raise ValueError(f"Invalid catalogued book path: {old_rel!r}") from exc
-        old_dir, new_dir = self._relayout_directories(
-            old_rel, new_rel, renames, new_stem
-        )
+        self._relayout_directories(old_rel, new_rel, renames, new_stem)
         physical_rel = old_rel
         for queued in reversed(self._pending_post_commit):
             if (
@@ -1306,11 +1324,7 @@ class _PathsMixin:
                 and queued.new_rel == physical_rel
             ):
                 physical_rel = queued.old_rel
-        if self.conn.execute(
-            "SELECT 1 FROM books WHERE path IN (?, ?) AND id != ?",
-            (physical_rel or new_rel, new_rel, book_id),
-        ).fetchone():
-            raise ValueError(f"Book directory is already occupied: {new_rel}")
+        self._refuse_occupied_folder(book_id, physical_rel, new_rel)
         if repair:
             path_repair = _PathRepair(
                 book_id,
@@ -1323,17 +1337,7 @@ class _PathsMixin:
             )
             path_repair.preflight()
         else:
-            if physical_rel != old_rel:
-                old_dir = (
-                    _book_directory(os.path.dirname(self.db_path), physical_rel)
-                    if physical_rel
-                    else None
-                )
-            _check_relayout_destination(
-                Path(old_dir) if old_dir else None, Path(new_dir)
-            )
-            if old_dir and os.path.lexists(old_dir) and not os.path.isdir(old_dir):
-                raise ValueError(f"Book directory is invalid: {old_dir}")
+            self._check_relayout_folders(physical_rel, new_rel)
         # Update the rows in the transaction, so a failed pass rolls them back.
         self.conn.execute("UPDATE books SET path = ? WHERE id = ?", (new_rel, book_id))
         if renames and self._dup_map is not None:
@@ -1359,6 +1363,28 @@ class _PathsMixin:
         # rows and files in agreement: both old).
         self._pending_post_commit.append(op)
         return True
+
+    def _refuse_occupied_folder(
+        self, book_id: int, physical_rel: str, new_rel: str
+    ) -> None:
+        """Refuse a relayout when another row uses either folder."""
+        if physical_rel and (shared := self._books_in_folder(physical_rel, book_id)):
+            raise ValueError(
+                f"Book directory is already occupied: {physical_rel} "
+                f"is shared with book(s) {shared}"
+            )
+        if self._books_in_folder(new_rel, book_id):
+            raise ValueError(f"Book directory is already occupied: {new_rel}")
+
+    def _check_relayout_folders(self, physical_rel: str, new_rel: str) -> None:
+        """Refuse a relayout that the folders on disk rule out."""
+        root = os.path.dirname(self.db_path)
+        old_dir = _book_directory(root, physical_rel) if physical_rel else None
+        _check_relayout_destination(
+            Path(old_dir) if old_dir else None, Path(_book_directory(root, new_rel))
+        )
+        if old_dir and os.path.lexists(old_dir) and not os.path.isdir(old_dir):
+            raise ValueError(f"Book directory is invalid: {old_dir}")
 
     def _has_deferred_format_work(self, book_id: int, fmt: str | None) -> bool:
         return any(

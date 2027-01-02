@@ -2,5 +2,5 @@ __all__ = [
     "VERSION",
 ]
 
-VERSION = "3.22.4"
+VERSION = "3.22.5"
 __version__ = VERSION

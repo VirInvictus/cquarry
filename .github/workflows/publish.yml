@@ -111,7 +111,8 @@ jobs:
               echo "::error::tag $TAG is $OT, not an annotated tag; the verbatim patchnotes entry is unavailable"
               exit 1
             fi
-            git for-each-ref "refs/tags/$TAG" --format='%(contents)' > /tmp/release-notes.md
+            # The raw object, not --format='%(contents)', which adds a newline.
+            git cat-file tag "$TAG" | sed '1,/^$/d' > /tmp/release-notes.md
             TITLE="$(head -1 /tmp/release-notes.md | sed 's/^## //')"
             gh release create "$TAG" --verify-tag --notes-file /tmp/release-notes.md --title "$TITLE"
           fi

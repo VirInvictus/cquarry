@@ -664,6 +664,80 @@ class TestMergeBooks(_BookMergeCase):
             set(files.values()),
         )
 
+    def _store_identifiers(self, book_id, **identifiers):
+        """Store identifier types verbatim, as a damaged library may."""
+        with self._wdb() as wdb, wdb.batch():
+            wdb.conn.executemany(
+                "INSERT INTO identifiers (book, type, val) VALUES (?, ?, ?)",
+                [(book_id, kind, value) for kind, value in identifiers.items()],
+            )
+
+    def test_identifier_types_match_in_any_case(self):
+        third = self._book("Third")
+        self._store_identifiers(self.kept, isbn="kept", ASIN="kept")
+        self._store_identifiers(self.other, ISBN="other", asin="other", DOI="10.1/a,b")
+        self._store_identifiers(third, doi="third", Goodreads="third")
+        expected = {
+            "isbn": "kept",
+            "ASIN": "kept",
+            "doi": "10.1/a|b",
+            "goodreads": "third",
+        }
+        planned = self._merge_books(self.other, third, dry_run=True)
+        self.assertEqual(planned["fields"]["identifiers"]["new"], expected)
+        self.assertEqual(self._merge_books(self.other, third), planned)
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(db.get_identifiers(self.kept), expected)
+
+    def test_a_conflicting_identifier_alone_is_no_change(self):
+        self._store_identifiers(self.kept, isbn="kept")
+        self._store_identifiers(self.other, ISBN="other")
+        self.assertNotIn("identifiers", self._merge_books()["fields"])
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(db.get_identifiers(self.kept), {"isbn": "kept"})
+
+    def test_whitespace_names_match_the_preview(self):
+        with self._wdb() as wdb:
+            unknown = wdb.add_book("Unknown", ["Unknown"])
+            source = wdb.add_book("Blank", ["Real Author"])
+            wdb.conn.execute(
+                "UPDATE books SET title = ' ', author_sort = '' WHERE id = ?", (source,)
+            )
+            wdb.conn.execute("UPDATE authors SET sort = ' ' WHERE name = 'Real Author'")
+            wdb.conn.commit()
+        planned = self._merge_books(source, dest=unknown, dry_run=True)
+        self.assertNotIn("title", planned["fields"])
+        self.assertEqual(planned["fields"]["author_sort"]["new"], "Real Author")
+        self.assertEqual(self._merge_books(source, dest=unknown), planned)
+
+    def test_blank_sort_keys_are_worked_out(self):
+        for blank in ("", "  ", None):
+            with self.subTest(blank=blank):
+                with self._wdb() as wdb:
+                    unknown = wdb.add_book("Unknown", ["Unknown"])
+                    source = wdb.add_book("The Real Title", ["Real Author"])
+                    wdb.conn.execute(
+                        "UPDATE books SET sort = ?, author_sort = ? WHERE id = ?",
+                        (blank, blank, source),
+                    )
+                    wdb.conn.commit()
+                planned = self._merge_books(source, dest=unknown, dry_run=True)
+                self.assertEqual(planned["problems"], [])
+                self.assertEqual(self._merge_books(source, dest=unknown), planned)
+                with CalibreDB(self.db_path) as db:
+                    book = db.get_book(unknown)
+                self.assertEqual(
+                    (book["title_sort"], book["author_sort"]),
+                    ("Real Title, The", "Author, Real"),
+                )
+                self.assertEqual(
+                    (
+                        planned["fields"]["title_sort"]["new"],
+                        planned["fields"]["author_sort"]["new"],
+                    ),
+                    (book["title_sort"], book["author_sort"]),
+                )
+
     def test_covers(self):
         third = self._book("Third")
         with self._wdb() as wdb:
@@ -937,6 +1011,44 @@ class TestMergeBooksRefusals(_BookMergeCase):
         third = self._book("Retained again")
         self._share_folder(dest, third)
         self._refuses_shared_destination(dest, source, third)
+
+    def test_refuses_a_move_into_an_occupied_folder(self):
+        # The title and the author each move the folder, so the folder the
+        # first move passes through counts as well.
+        for folder in ("Ann Author/Other", "Unknown/Other"):
+            with self._wdb() as wdb:
+                unknown = wdb.add_book("Unknown", ["Unknown"])
+            occupied = Path(self.library, f"{folder} ({unknown})")
+            occupied.mkdir(parents=True)
+            (occupied / "mine.txt").write_bytes(b"mine")
+            before = self._snapshot()
+            for sources in ("trash", "keep"):
+                with self.subTest(folder=folder, sources=sources):
+                    options = {"dest": unknown, "sources": sources}
+                    report = self._merge_books(dry_run=True, **options)
+                    self.assertEqual(
+                        [(p["book"], p["name"]) for p in report["problems"]],
+                        [(unknown, "folder")],
+                    )
+                    self.assertIn("already occupied", report["problems"][0]["reason"])
+                    with self.assertRaisesRegex(ValueError, "already occupied"):
+                        self._merge_books(uncarried="drop", **options)
+                    self.assertEqual(self._snapshot(), before)
+
+    def test_refuses_a_move_into_another_rows_folder(self):
+        with self._wdb() as wdb, wdb.batch():
+            unknown = wdb.add_book("Unknown", ["Ann Author"])
+            third = wdb.add_book("Third", ["Ann Author"])
+            wdb.conn.execute(
+                "UPDATE books SET path = ? WHERE id = ?",
+                (f"ann author\\OTHER ({unknown})", third),
+            )
+        before = self._snapshot()
+        report = self._merge_books(dest=unknown, dry_run=True)
+        self.assertIn("already occupied", report["problems"][0]["reason"])
+        with self.assertRaisesRegex(ValueError, "already occupied"):
+            self._merge_books(dest=unknown)
+        self.assertEqual(self._snapshot(), before)
 
     def test_row_only_merge_into_shared_destination_is_allowed(self):
         source = self._book("Tags source")

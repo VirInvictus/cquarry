@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from cquarry._internal import file_sha256
+from cquarry._write_entities import _clean_identifier, _clean_identifier_type
 from cquarry._write_recovery import RecoveryOp
 from cquarry._write_tx import _reject_boolean_numbers
 from cquarry.annotations import _ANNOTATION_ID_FIELDS, _annotation_datetime
@@ -22,6 +23,7 @@ from cquarry.helpers import (
     _contained_path,
     _format_file_path,
     _publish_no_clobber,
+    construct_book_path,
     is_safe_book_path,
     sniff_image_format,
     unpipe_author,
@@ -418,14 +420,22 @@ class _MergeMixin:
         removed source: annotations made in a different file, an unreadable
         cover, a linked file, a value a column does not accept. It then raises
         ValueError unless ``uncarried="drop"``. It always refuses when the kept
-        book lists a format whose file is missing or empty while a source has a
-        good copy, when a source's trash folder is occupied, or when a source
-        folder is shared with another catalogue row, or when a source's
-        extra files or subdirectories cannot be read. A shared kept folder
-        also blocks any plan that installs or moves files there.
+        book lists a format whose file is missing or empty while a source to be
+        removed has a good copy, when a source's trash folder is occupied, when
+        a source folder is shared with another catalogue row, when a source's
+        extra files or subdirectories cannot be read, or when a filled title or
+        author would move the kept book into an occupied folder. A shared kept
+        folder also blocks any plan that installs or moves files there.
 
-        Everything lands in one batch: a failure leaves every book, file, and
-        annotation as it was. ``dry_run=True`` writes nothing and returns the
+        Everything lands in one batch. A failure before the catalogue commits
+        leaves every book, file, and annotation as it was. A file operation
+        that fails after the commit, such as a move to the trash, raises with
+        the merge already in the catalogue. Fix the cause and call
+        :meth:`flush_pending_file_operations` on this handle, or call
+        :meth:`recover_interrupted` after reopening. Do not run the merge
+        again: its sources may be gone.
+
+        ``dry_run=True`` writes nothing and returns the
         same report, with what would be refused under ``problems`` and the
         losses you accepted under ``warnings``. Other changes to the same
         books' files belong in a separate batch. The relationship catalogue and
@@ -581,6 +591,8 @@ class _MergeMixin:
                 f"it is shared with book(s) {shared}",
                 blocks=True,
             )
+        else:
+            self._preflight_merge_relayout(plan, problem)
         if (
             (plan.files or plan.cover)
             and not plan.formats
@@ -598,6 +610,35 @@ class _MergeMixin:
                         src_id, "trash", "folder", "it is already occupied", blocks=True
                     )
         return plan
+
+    def _preflight_merge_relayout(self, plan: _BookMerge, problem) -> None:
+        """Report a folder move that a filled title or author cannot make.
+
+        Applying the plan moves the folder once per changed field, so each
+        step is checked against the folder on disk now.
+        """
+        dest_id = plan.dest_id
+        row = self.conn.execute(
+            "SELECT path, title FROM books WHERE id = ?", (dest_id,)
+        ).fetchone()
+        current, title = row["path"] or "", row["title"] or ""
+        author = self._first_author_name(dest_id)
+        targets = []
+        if "title" in plan.fields:
+            title = plan.values["title"].strip()
+            targets.append(construct_book_path(title, [author], dest_id))
+        if "authors" in plan.fields:
+            author = plan.values["authors"][0]
+            targets.append(construct_book_path(title, [author], dest_id))
+        for target in targets:
+            if target == current:
+                continue
+            try:
+                self._refuse_occupied_folder(dest_id, current, target)
+                self._check_relayout_folders(current, target)
+            except ValueError as error:
+                problem(dest_id, "book", "folder", str(error), blocks=True)
+                return
 
     def _plan_covers(
         self, plan, rows, names, problem, replace_cover: bool, save_alternates: bool
@@ -681,20 +722,41 @@ class _MergeMixin:
             "pubdate": kept["pubdate"],
         }
         after = dict(before)
+        after["identifiers"] = dict(before["identifiers"])
+        held = {_clean_identifier_type(kind) for kind in before["identifiers"]}
         for src_id in plan.sources:
             row = rows[src_id]
-            if row["title"] and after["title"] in (None, "", "Unknown"):
+            if (row["title"] or "").strip() and after["title"] in (None, "", "Unknown"):
                 after["title"] = row["title"]
-                after["title_sort"] = row["title_sort"]
+                # A blank sort key falls back to the one the title would get.
+                after["title_sort"] = (
+                    row["title_sort"]
+                    if (row["title_sort"] or "").strip()
+                    else self._computed_title_sort(plan.dest_id, row["title"])
+                )
             names = [unpipe_author(name) for name in row["authors"]]
             if names[:1] not in ([], ["Unknown"]) and after["authors"][:1] in (
                 [],
                 ["Unknown"],
             ):
                 after["authors"] = names
-                after["author_sort"] = row["author_sort"]
+                after["author_sort"] = (
+                    row["author_sort"]
+                    if (row["author_sort"] or "").strip()
+                    else self._computed_author_sort(src_id)
+                )
             after["tags"] = _union(after["tags"], row["tags"])
-            after["identifiers"] = reader.get_identifiers(src_id) | after["identifiers"]
+            for kind, value in reader.get_identifiers(src_id).items():
+                # The writer stores the cleaned type, so "ISBN" and "isbn" are
+                # one identifier and the first book to have it wins.
+                try:
+                    kind, value = _clean_identifier(kind, value)
+                except ValueError as error:
+                    problem(src_id, "identifier", kind, str(error))
+                    continue
+                if value and kind not in held:
+                    held.add(kind)
+                    after["identifiers"][kind] = value
             after["comments"] = _append_comments(
                 after["comments"], before["comments"], row["comments"]
             )

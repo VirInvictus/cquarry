@@ -1,8 +1,10 @@
 """The version-sync guard: every carrier of the version must agree.
 
-Eight carriers of the version live in this repo (VERSION, pyproject.toml,
-src/cquarry/__init__.py, src/cquarry/config.py, spec.md, API.md, the
-patchnotes head, and the annotated v tag); the 2026-09-08 sweep noted
+Seven files carry the version (VERSION, pyproject.toml,
+src/cquarry/__init__.py, src/cquarry/config.py, spec.md, API.md, and the
+patchnotes head), and these tests check all seven. The annotated v tag is
+not checked here: the publish workflow compares it with pyproject.toml
+before it builds. The 2026-09-08 sweep noted
 nothing guarded them and carriers had drifted before (1.12.0 shipped
 with config.py and API.md stale). The 2026-09-15 blitz added the
 patchnotes head (a release forgetting its entry used to pass the suite)
@@ -14,7 +16,11 @@ of -- so v1.23.1 shipped with four stale carriers while CI stayed
 green. The guard is now a TestCase like the rest of the suite, so the
 discover run that gates every push actually executes it."""
 
+import os
 import re
+import shutil
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -58,6 +64,39 @@ class TestVersionSync(unittest.TestCase):
             first.startswith(f"## v{VERSION} ("),
             f"patchnotes head {first!r} is not the current release's entry",
         )
+
+
+class TestReleaseNotes(unittest.TestCase):
+    @unittest.skipUnless(
+        shutil.which("git") and shutil.which("sh"), "needs git and a POSIX shell"
+    )
+    def test_workflow_notes_are_the_exact_tag_message(self):
+        # The publish workflow added a newline of its own (issue #535).
+        workflow = _read_text(".github/workflows/publish.yml")
+        emitter = re.search(
+            r"^\s*(git cat-file .*) > /tmp/release-notes\.md$", workflow, re.MULTILINE
+        )
+        self.assertIsNotNone(emitter, "the release-notes command moved")
+        message = b"## v9.9.9 (2027-01-02): Title\n\n- **One.** Caf\xc3\xa9\n\n\nEnd.\n"
+        with tempfile.TemporaryDirectory() as repo:
+            git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+            for command in (
+                ["init", "-q"],
+                ["commit", "-q", "--allow-empty", "--no-gpg-sign", "-m", "commit"],
+                ["tag", "-a", "--no-sign", "--cleanup=verbatim", "-F", "-", "v9.9.9"],
+            ):
+                subprocess.run(
+                    git + command, cwd=repo, input=message, check=True, timeout=30
+                )
+            emitted = subprocess.run(
+                ["sh", "-c", emitter[1]],
+                cwd=repo,
+                env=os.environ | {"TAG": "v9.9.9"},
+                capture_output=True,
+                check=True,
+                timeout=30,
+            ).stdout
+        self.assertEqual(emitted, message)
 
 
 if __name__ == "__main__":

@@ -519,6 +519,9 @@ class _BooksMixin:
         directory = self._book_dir_path(book_id)
         if row is None or directory is None:
             raise ValueError(f"book {book_id} has no catalogued {fmt} file")
+        self._refuse_shared_book_folder(
+            book_id, "repair the catalogue before replacing its files"
+        )
         name = row["name"]
         target = Path(_format_file_path(directory, name, fmt))
         if not target.is_file():
@@ -659,6 +662,10 @@ class _BooksMixin:
                     raise ValueError(
                         f"the untracked path is not a regular file: {file_path}"
                     )
+                # Untracked here can still mean catalogued by the other book.
+                self._refuse_shared_book_folder(
+                    book_id, "repair the catalogue before replacing its files"
+                )
             self.add_format(book_id, fmt, name, size)
             self._pending_file_changes.append(
                 _FormatSwap(
@@ -690,7 +697,9 @@ class _BooksMixin:
         sidecar exists), so Calibre never re-extracts a vanished file; the
         stale ``books_text`` row is Calibre's own to clean (see
         :meth:`_clear_fts_dirty`). With ``delete_files``, queue a trash move
-        or permanent deletion of the file after the database commits."""
+        or permanent deletion of the file after the database commits. That
+        raises ValueError when another book shares the folder; the row-only
+        form still works."""
         if delete_files not in (None, "trash", "permanent"):
             raise ValueError("delete_files must be None, 'trash', or 'permanent'")
         # Every path through here writes a data-row witness recovery
@@ -744,6 +753,9 @@ class _BooksMixin:
         ).fetchone()
         if row is None or not row["path"]:
             return
+        self._refuse_shared_book_folder(
+            book_id, "remove only the format row to repair it"
+        )
         if self._has_deferred_layout_work(book_id, fmt) or any(
             isinstance(change, _PathRepair)
             and change.book_id == book_id
@@ -1144,6 +1156,9 @@ class _BooksMixin:
             src_path = _format_file_path(book_dir, src["name"], fmt)
             if not os.path.isfile(src_path):
                 return False
+            self._refuse_shared_book_folder(
+                book_id, "repair the catalogue before saving an original"
+            )
             size = os.path.getsize(src_path)
             nfmt = "ORIGINAL_" + fmt
             orig = self.conn.execute(
@@ -1210,6 +1225,9 @@ class _BooksMixin:
             orig_path = _format_file_path(book_dir, orig["name"], nfmt)
             if not os.path.isfile(orig_path):
                 return False
+            self._refuse_shared_book_folder(
+                book_id, "repair the catalogue before restoring an original"
+            )
             size = os.path.getsize(orig_path)
             target = self.conn.execute(
                 "SELECT id, name FROM data WHERE book = ? AND upper(format) = ?",
@@ -2233,12 +2251,9 @@ class _BooksMixin:
             # path) must exist to resolve it, and the fs step only runs
             # after a commit anyway.
             book_dir = self._book_dir_path(book_id) if delete_files else None
-            if book_dir is not None and (
-                shared := self._shared_book_folder_ids(book_id)
-            ):
-                raise ValueError(
-                    f"Book {book_id}'s folder is shared with book(s) {shared}; "
-                    "remove only the catalogue row to repair it"
+            if book_dir is not None:
+                self._refuse_shared_book_folder(
+                    book_id, "remove only the catalogue row to repair it"
                 )
             if delete_files == "trash" and book_dir is not None:
                 self._queue_trash_opf(book_id, book_dir)

@@ -26,10 +26,12 @@ distribution, `calibrequarry`, which installs the `cquarry` CLI.
   for `.calrelations/relations.db` (`batch()` owns every transaction), and
   [the version repository](../API.md#the-version-repository-from-cquarryversionrepo-since-3120)
   for a separately rooted store.
-- Write-side failures that can block: `WritableCalibreDB.recovery_status()` /
-  `recover_interrupted()` report and converge interrupted transactions, and
-  `RecoveryPendingError` (raised by writes a held journal covers) is the signal
-  to run them. The notes writer raises `NotesWriteError` /
+- Write-side failures that can block: `RecoveryPendingError` means an
+  unresolved recovery journal names the book being written. Any unresolved
+  journal blocks a whole-library write, and an unreadable one blocks every
+  guarded write. `WritableCalibreDB.recovery_status()` reports the journals,
+  `recover_interrupted()` converges the resolvable ones, and
+  `acknowledge_held(tx_id)` retires a held one after a person has reviewed it. The notes writer raises `NotesWriteError` /
   `NotesVerifyError` / `NotesDispatchError`; restore from the returned
   snapshot instead of hand-editing.
 - The relationship store raises `ValueError` when its catalogue is unavailable
