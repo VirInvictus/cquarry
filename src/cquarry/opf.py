@@ -180,7 +180,7 @@ def parse_opf(
     """Read Calibre metadata from an OPF 2.0 document."""
     try:
         root = ElementTree.fromstring(xml)
-    except ElementTree.ParseError as error:
+    except (ElementTree.ParseError, LookupError) as error:
         raise ValueError(f"Invalid OPF: {error}") from error
     metadata = None
     for el in root.iter():

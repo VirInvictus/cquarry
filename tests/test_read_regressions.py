@@ -226,6 +226,23 @@ class TestCatalogueReadRegressions(unittest.TestCase):
             result = check_library_disk(db, parity=True)
         self.assertNotIn("full-text-search.db-journal", result["invalid_authors"])
 
+    def test_trash_summary_ignores_unknown_opf_encoding(self):
+        entry = self.library / ".caltrash" / "b" / "999"
+        entry.mkdir(parents=True)
+        (entry / "metadata.opf").write_bytes(
+            b'<?xml version="1.0" encoding="nonexistent"?>'
+            b"<package><metadata><title>Unreadable</title></metadata></package>"
+        )
+        (entry / "book.epub").write_bytes(b"format bytes")
+        with CalibreDB(self.db_path) as db:
+            (row,) = db.list_trash()
+        self.assertEqual(row["book_id"], 999)
+        self.assertEqual(row["category"], "book")
+        self.assertIsNone(row["title"])
+        self.assertIsNone(row["author"])
+        self.assertEqual(row["formats"], ["EPUB"])
+        self.assertEqual(row["files"], ["book.epub", "metadata.opf"])
+
     @unittest.skipUnless(os.name == "posix", "symlinks require platform support")
     def test_trash_summary_ignores_symlinked_sidecars(self):
         sidecar = self.root / "fixture.json"
