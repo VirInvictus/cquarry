@@ -408,7 +408,8 @@ class _MergeMixin:
         ValueError unless ``uncarried="drop"``. It always refuses when the kept
         book lists a format whose file is missing or empty while a source has a
         good copy, when a source's trash folder is occupied, or when a source
-        folder is shared with another catalogue row. A shared kept folder
+        folder is shared with another catalogue row, or when a source's
+        extra files or subdirectories cannot be read. A shared kept folder
         also blocks any plan that installs or moves files there.
 
         Everything lands in one batch: a failure leaves every book, file, and
@@ -544,8 +545,10 @@ class _MergeMixin:
             )
             self._plan_fields(plan, reader, rows, problem)
         for src_id in src_ids:
-            for relpath, path in self._extra_files(src_id):
-                if path is None or not is_safe_book_path(relpath):
+            for relpath, path, error in self._extra_files(src_id):
+                if error is not None:
+                    problem(src_id, "file", relpath, error, blocks=True)
+                elif path is None:
                     problem(
                         src_id, "file", relpath, "it is a link or has an unsafe name"
                     )
@@ -724,9 +727,9 @@ class _MergeMixin:
                 ("multiple" if multiple else datatype, label, added, index)
             )
 
-    def _extra_files(self, book_id: int) -> list[tuple[str, str | None]]:
-        """Every file in a book's folder that is not its format, cover, or OPF
-        (upstream's iter_extra_files). A link answers with no path."""
+    def _extra_files(self, book_id: int) -> list[tuple[str, str | None, str | None]]:
+        """Extra files (upstream's iter_extra_files), unsafe paths, and scan
+        errors. Unsafe paths and errors have no usable source path."""
         directory = self._book_dir_path(book_id)
         if directory is None or not os.path.isdir(directory):
             return []
@@ -737,8 +740,15 @@ class _MergeMixin:
                 "SELECT name, format FROM data WHERE book = ?", (book_id,)
             )
         }
-        found: list[tuple[str, str | None]] = []
-        for folder, subfolders, files in os.walk(directory):
+        found: list[tuple[str, str | None, str | None]] = []
+
+        def scan_error(error: OSError) -> None:
+            relpath = os.path.relpath(error.filename or directory, directory)
+            found.append(
+                (relpath.replace(os.sep, "/"), None, "cannot inspect directory")
+            )
+
+        for folder, subfolders, files in os.walk(directory, onerror=scan_error):
             linked = [
                 name
                 for name in subfolders
@@ -755,8 +765,17 @@ class _MergeMixin:
                 relpath = os.path.relpath(path, directory).replace(os.sep, "/")
                 if relpath not in known:
                     regular = os.path.isfile(path) and not os.path.islink(path)
-                    found.append((relpath, path if regular else None))
-        return sorted(found)
+                    if not regular or not is_safe_book_path(relpath):
+                        found.append((relpath, None, None))
+                        continue
+                    try:
+                        with open(path, "rb") as stream:
+                            stream.read(1)
+                    except OSError:
+                        found.append((relpath, None, "cannot read file"))
+                    else:
+                        found.append((relpath, path, None))
+        return sorted(found, key=lambda entry: entry[0])
 
     def _apply_book_merge(self, plan: _BookMerge, sources: str) -> None:
         dest_id = plan.dest_id
