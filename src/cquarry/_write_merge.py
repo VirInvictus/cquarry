@@ -260,6 +260,18 @@ def _parse_annotation(raw: object) -> tuple[dict[str, Any], float] | None:
         return None
     if not isinstance(identity, str) or not identity:
         return None
+    # The writer indexes live highlight text and notes as strings. Reject
+    # malformed stored values while planning, rather than losing them or
+    # crashing after a successful dry run. Tombstones do not index text.
+    if (
+        annotation["type"] == "highlight"
+        and not annotation.get("removed")
+        and any(
+            not isinstance(annotation.get(key, ""), str)
+            for key in ("highlighted_text", "notes")
+        )
+    ):
+        return None
     return annotation, stamp
 
 
