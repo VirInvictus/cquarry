@@ -218,8 +218,12 @@ def _events_for(
             continue
         wanted.add(event_id)
         receipt = by_id[event_id]
-        named = [*(receipt.get("predecessors") or ()), receipt.get("superseded_by")]
-        pending.extend(name for name in named if isinstance(name, str))
+        predecessors = receipt.get("predecessors")
+        if isinstance(predecessors, list):
+            pending.extend(name for name in predecessors if isinstance(name, str))
+        superseded_by = receipt.get("superseded_by")
+        if isinstance(superseded_by, str):
+            pending.append(superseded_by)
     return [r for r in coverage.receipts if r["event_id"] in wanted], (
         coverage.torn_lines
     )
@@ -269,6 +273,8 @@ def export_bag(
     book_ids = tuple(dict.fromkeys(book_ids))
     root = Path(destination).expanduser().resolve()
     payload_root = root / "data"
+    if root.exists() and not root.is_dir():
+        raise FileExistsError(f"Bag destination is not a directory: {root}")
     if root.is_dir() and any(root.iterdir()):
         raise FileExistsError(f"Bag destination is not empty: {root}")
     plan = plan_export(db, book_ids, payload_root, **export_options)
