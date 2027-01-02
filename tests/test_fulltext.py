@@ -132,6 +132,155 @@ class TestFullText(unittest.TestCase):
                 # One format lookup and the library UUID, independent of scope size.
                 self.assertLessEqual(len(queries), 2, queries)
 
+    def test_cold_evidence_scan_reads_only_selected_books(self):
+        selected, _ = self._book("Selected", "quartz")
+        uncovered, _ = self._book("Uncovered", fmt="PDF", index=False)
+        for i in range(8):
+            self._book(f"Unselected {i}", "quartz")
+        for scope in ([selected], [uncovered], [uncovered, selected, selected]):
+            for search in (False, True):
+                with (
+                    self.subTest(search=search, scope=scope),
+                    CalibreDB(self.path) as db,
+                ):
+
+                    def scan(search=search, scope=scope):
+                        if search:
+                            return search_text_evidence(
+                                db, "quartz", book_ids=scope, formats=["EPUB"]
+                            )
+                        return text_coverage(db, book_ids=scope, formats=["EPUB"])
+
+                    queries = []
+                    db.conn.set_trace_callback(queries.append)
+                    cold = scan()
+                    coverage = cold.coverage if search else cold
+                    self.assertEqual(coverage.scope, tuple(sorted(set(scope))))
+                    self.assertEqual(
+                        coverage.uncovered_ids,
+                        (uncovered,) if uncovered in scope else (),
+                    )
+                    self.assertEqual(
+                        [(e.book_id, e.format, e.status) for e in coverage.entries],
+                        [(selected, "EPUB", "verified")] if selected in scope else [],
+                    )
+                    if search:
+                        self.assertEqual(cold.verified_matches, int(selected in scope))
+                    self.assertIsNone(db._books_cache)
+                    self.assertIsNone(db._all_ids_cache)
+                    # Every read of catalogue books or formats must have an explicit scope.
+                    scoped = [
+                        q for q in queries if "FROM books" in q or "FROM data" in q
+                    ]
+                    self.assertTrue(scoped, queries)
+                    for query in scoped:
+                        self.assertIn("IN (SELECT value FROM json_each(", query)
+                        self.assertIn(json.dumps(sorted(set(scope))), query)
+                    db.conn.set_trace_callback(None)
+                    db.get_all_books()
+                    db._get_all_book_ids()
+                    self.assertEqual(cold, scan())
+
+    def test_cold_evidence_safe_formats_and_uncovered_books(self):
+        first, _ = self._book("First", "quartz")
+        second, _ = self._book("Second", "quartz", fmt="PDF")
+        with WritableCalibreDB(self.path) as wdb:
+            damaged = wdb.add_book("Damaged", ["A"])
+        with closing(sqlite3.connect(self.path)) as conn, conn:
+            conn.execute("UPDATE data SET format = 'ePuB' WHERE book = ?", (first,))
+            conn.executemany(
+                "INSERT INTO data (book, format, uncompressed_size, name) VALUES (?, ?, 0, 'unused')",
+                ((first, "../escape"), (damaged, ""), (damaged, "../escape")),
+            )
+        with CalibreDB(self.path) as db:
+            scope = [damaged, second, first]
+            cold = search_text_evidence(db, "quartz", book_ids=scope)
+            self.assertEqual(
+                [(e.book_id, e.format, e.status) for e in cold.coverage.entries],
+                [(first, "EPUB", "verified"), (second, "PDF", "verified")],
+            )
+            self.assertEqual(cold.coverage.uncovered_ids, (damaged,))
+            db.get_all_books()
+            warm = search_text_evidence(db, "quartz", book_ids=scope)
+            self.assertEqual(cold, warm)
+
+    def test_cold_evidence_missing_data_table_still_surfaces_error(self):
+        book, _ = self._book("One", "quartz")
+        with closing(sqlite3.connect(self.path)) as conn, conn:
+            conn.execute("ALTER TABLE data RENAME TO former_data")
+        with (
+            CalibreDB(self.path) as db,
+            mock.patch("cquarry.fulltext._digests") as digests,
+        ):
+            with self.assertRaisesRegex(
+                sqlite3.OperationalError, "no such table: data"
+            ):
+                text_coverage(db, book_ids=[book])
+            with self.assertRaisesRegex(ValueError, "No such book IDs"):
+                text_coverage(db, book_ids=[999], max_books=0)
+            with self.assertRaisesRegex(
+                ValueError, "max_books must be a positive integer"
+            ):
+                text_coverage(db, book_ids=[book], max_books=0)
+            digests.assert_not_called()
+
+    def test_cold_evidence_legacy_schema_without_uuid(self):
+        book, _ = self._book("Legacy", "quartz")
+        with closing(sqlite3.connect(self.path)) as conn, conn:
+            conn.execute("DROP VIEW meta")
+            conn.execute("DROP TRIGGER books_insert_trg")
+            conn.execute("ALTER TABLE books DROP COLUMN uuid")
+        with CalibreDB(self.path) as db:
+            cold = text_coverage(db, book_ids=[book])
+            self.assertEqual(
+                (cold.entries[0].book_uuid, cold.entries[0].status), ("", "verified")
+            )
+            db.get_all_books()
+            self.assertEqual(cold, text_coverage(db, book_ids=[book]))
+
+    def test_cold_evidence_scope_rejects_unknown_and_non_integer_ids(self):
+        book, _ = self._book("Selected", "quartz")
+        for search in (False, True):
+            for scope, error in (
+                ([book, 999, 998], ValueError),
+                ([book, True], TypeError),
+                ([book, str(book)], TypeError),
+            ):
+                with (
+                    self.subTest(search=search, scope=scope),
+                    CalibreDB(self.path) as db,
+                    mock.patch("cquarry.fulltext._digests") as digests,
+                ):
+                    with self.assertRaises(error) as caught:
+                        if search:
+                            search_text_evidence(db, "quartz", book_ids=scope)
+                        else:
+                            text_coverage(db, book_ids=scope)
+                    if error is ValueError:
+                        self.assertEqual(
+                            str(caught.exception), "No such book IDs (2): 998, 999"
+                        )
+                    digests.assert_not_called()
+                    self.assertIsNone(db._all_ids_cache)
+                    self.assertIsNone(db._books_cache)
+
+    def test_scope_validation_precedes_book_limit_and_file_reads(self):
+        book, _ = self._book("One", "quartz")
+        other, _ = self._book("Two", "quartz")
+        with (
+            CalibreDB(self.path) as db,
+            mock.patch("cquarry.fulltext._digests") as digests,
+        ):
+            with self.assertRaisesRegex(ValueError, "No such book IDs"):
+                text_coverage(db, book_ids=[book, 999], max_books=0)
+            with self.assertRaisesRegex(ValueError, "more than max_books=1"):
+                text_coverage(db, book_ids=[book, other], max_books=1)
+            with self.assertRaisesRegex(
+                ValueError, "max_books must be a positive integer"
+            ):
+                text_coverage(db, book_ids=[book], max_books=True)
+            digests.assert_not_called()
+
     def test_phrases_match_across_line_breaks(self):
         book, _ = self._book("One", "a quick\n\n  brown fox")
         report = self._search(" quick  brown ", [book])
