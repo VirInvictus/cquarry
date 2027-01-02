@@ -501,6 +501,10 @@ def cfi_sort_key(cfi: str, only_path: bool = True) -> CFISortKey:
             steps = _collect_steps(_parse_path(cfi)[0])
         else:
             parent, start = _parse_epubcfi(cfi)[:2]
+            if not parent:
+                # Strict ranges may have local endpoints without a leading step.
+                # Collapse them to a point while keeping the legacy sort semantics.
+                parent, start = _parse_epubcfi(collapse_cfi(cfi))[:2]
             steps = _collect_steps(parent) + _collect_steps(start)
     except Exception:
         return _EMPTY_SORT_KEY
