@@ -111,7 +111,7 @@ class _CustomColumnsMixin:
         split_multi: bool,
         use_series_preference: bool,
     ) -> int:
-        old = _normalize_ws(old)
+        old = old.strip()
         if not old:
             raise ValueError("Entity name must not be empty")
         selected = set(scope) if scope is not None else None
@@ -157,10 +157,11 @@ class _CustomColumnsMixin:
                 for book_id in books:
                     self._touch_book(book_id)
                 return len(books)
-            names = [value] if (value := _normalize_ws(new)) else []
+            names = [value] if (value := new.strip()) else []
             if split_multi and meta["is_multiple"] and datatype == "text":
                 separator = "&" if (meta.get("display") or {}).get("is_names") else ","
-                names = _split_names(new, separator)
+                if separator in value:
+                    names = _split_names(value, separator)
             if not names:
                 return 0
             if len(names) > 1:
