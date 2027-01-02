@@ -13,7 +13,9 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+from cquarry import _write_paths, _write_recovery
 from cquarry._write_recovery import (
     JOURNAL_DIR,
     RecoveryJournal,
@@ -2065,6 +2067,247 @@ class TestAudit383Ordering(TestRecoveryBase):
             )
         self.assertEqual(verdict, "held")
         self.assertIn("neither recorded digest", reason)
+
+
+class TestFolderSpellingRepair(TestRecoveryBase):
+    """A repair that only respells the folder must converge (issue #586)."""
+
+    def _respell(self, rename=False):
+        with WritableCalibreDB(self.path) as wdb:
+            rel = wdb.conn.execute("SELECT path FROM books").fetchone()[0]
+            self.stored = rel.replace("/", "\\")
+            wdb.conn.execute("UPDATE books SET path = ?", (self.stored,))
+            if rename:
+                wdb.conn.execute("UPDATE data SET name = 'stale'")
+            wdb.conn.commit()
+        if rename:
+            self.target.rename(self.target.with_name("stale.epub"))
+        return rel
+
+    def _path_row(self):
+        with WritableCalibreDB(self.path) as wdb:
+            return wdb.conn.execute("SELECT path FROM books").fetchone()[0]
+
+    def test_every_checkpoint_converges(self):
+        points = {
+            "journal_intent": "converged_before",
+            "journal_installed": "converged_before",
+            "pre_commit": "converged_before",
+            "post_commit": "converged_after",
+        }
+        for rename in (False, True):
+            for point, verdict in points.items():
+                with self.subTest(point=point, rename=rename):
+                    canonical = self._respell(rename)
+                    work = f"        wdb.update_path({self.book})"
+                    child = _child(self.src, self.path, work, point)
+                    self.assertEqual(child.returncode, 97, child.stderr)
+                    with WritableCalibreDB(self.path) as wdb:
+                        status = wdb.recovery_status()
+                    self.assertEqual([r.verdict for r in status], [verdict])
+                    self.assertEqual(
+                        [r.verdict for r in self._recover()], ["recovered"]
+                    )
+                    after = verdict == "converged_after"
+                    self.assertEqual(
+                        self._path_row(), canonical if after else self.stored
+                    )
+                    with WritableCalibreDB(self.path) as wdb:
+                        # Rows and files agree, and the book accepts writes.
+                        wdb.catalogued_format_path(self.book, "EPUB")
+                        wdb.update_path(self.book)
+                    self.assertEqual(self.target.read_bytes(), b"ORIGINAL-BYTES")
+
+    def test_two_real_folders_still_hold(self):
+        with WritableCalibreDB(self.path) as wdb:
+            rel = wdb.conn.execute("SELECT path FROM books").fetchone()[0]
+        root = Path(self.path).parent
+        (root / rel).rename(root / "A" / "Old Name")
+        with WritableCalibreDB(self.path) as wdb:
+            wdb.conn.execute("UPDATE books SET path = 'A/Old Name'")
+            wdb.conn.commit()
+        work = f"        wdb.update_path({self.book})"
+        _child(self.src, self.path, work, "post_commit")
+        (root / "A" / "Old Name").mkdir()
+        report = self._recover()
+        self.assertEqual([r.verdict for r in report], ["held"])
+        self.assertIn("both directories exist", report[0].reasons[0])
+
+
+class TestAbortCleanup(TestRecoveryBase):
+    """A rolled-back batch leaves nothing in the journal folder (#586)."""
+
+    COVER = b"\xff\xd8\xff\xe0img"
+
+    def _left(self):
+        root = Path(self.path).parent / JOURNAL_DIR
+        return sorted(p.name for p in root.iterdir()) if root.exists() else []
+
+    def test_staged_cover_bytes_are_removed(self):
+        with (
+            WritableCalibreDB(self.path) as wdb,
+            self.assertRaises(FileNotFoundError),
+            wdb.batch(),
+        ):
+            wdb.set_cover(self.book, self.COVER)
+            wdb.add_format_file(self.book, "PDF", self.replacement)
+            self.replacement.unlink()
+        self.assertEqual(self._left(), [])
+
+    def _failed_trash_removal(self, wdb):
+        with (
+            mock.patch.object(
+                _write_recovery.RecoveryJournal,
+                "note_installed",
+                side_effect=OSError("disk full"),
+            ),
+            self.assertRaisesRegex(OSError, "disk full"),
+        ):
+            wdb.remove_book(self.book, delete_files="trash")
+
+    def test_opf_backup_is_removed(self):
+        with WritableCalibreDB(self.path) as wdb:
+            wdb.backup_metadata([self.book])
+            opf = Path(wdb.book_dir_path(self.book)) / "metadata.opf"
+            wdb.update_title(self.book, "Alpha")
+            opf.write_bytes(b"old sidecar")
+            self._failed_trash_removal(wdb)
+        self.assertEqual(opf.read_bytes(), b"old sidecar")
+        self.assertEqual(self._left(), [])
+
+    def test_opf_backup_stays_when_the_rollback_failed(self):
+        with WritableCalibreDB(self.path) as wdb:
+            opf = Path(wdb.book_dir_path(self.book)) / "metadata.opf"
+            opf.write_bytes(b"old sidecar")
+            real = os.replace
+
+            def refuse(src, dst, **kwargs):
+                if os.path.basename(src) == "old.opf":
+                    raise PermissionError("locked")
+                return real(src, dst, **kwargs)
+
+            with (
+                mock.patch("os.replace", refuse),
+                mock.patch.object(
+                    _write_recovery.RecoveryJournal,
+                    "note_installed",
+                    side_effect=OSError("disk full"),
+                ),
+                self.assertRaises(OSError),
+            ):
+                wdb.remove_book(self.book, delete_files="trash")
+        left = self._left()
+        self.assertEqual([name.rpartition(".")[2] for name in left], ["backup"])
+        saved = Path(self.path).parent / JOURNAL_DIR / left[0]
+        self.assertEqual(saved.read_bytes(), b"old sidecar")
+
+
+class TestSharedFolderRecovery(TestRecoveryBase):
+    """Recovery never touches a folder another book now uses (issue #589)."""
+
+    COVER = b"\xff\xd8\xff\xe0"
+
+    def setUp(self):
+        super().setUp()
+        with WritableCalibreDB(self.path) as wdb:
+            wdb.set_cover(self.book, self.COVER + b"old")
+            self.other = wdb.add_book("Beta", ["A"])
+        self.folder = self.target.parent
+
+    def _crash(self, work, point="post_commit"):
+        child = _child_nobatch(self.src, self.path, f"    {work}", point)
+        self.assertEqual(child.returncode, 97, child.stderr)
+
+    def _claim(self, folder):
+        rel = os.path.relpath(folder, Path(self.path).parent)
+        with WritableCalibreDB(self.path) as wdb:
+            wdb.conn.execute(
+                "UPDATE books SET path = ? WHERE id = ?", (rel, self.other)
+            )
+            wdb.conn.commit()
+
+    def _bytes(self):
+        return {
+            str(p.relative_to(self.root)): p.read_bytes()
+            for p in Path(self.path).parent.rglob("*")
+            if p.is_file() and JOURNAL_DIR not in p.parts and p.suffix != ".db"
+        }
+
+    def _assert_held_then_recovers(self, folder):
+        self._claim(folder)
+        before = self._bytes()
+        report = self._recover()
+        held = [r for r in report if r.verdict == "held"]
+        self.assertTrue(held, report)
+        self.assertIn(f"also used by book(s) [{self.other}]", held[0].reasons[0])
+        self.assertEqual(self._bytes(), before)
+        # Once the other row is repaired, the same record converges.
+        self._claim(Path(self.path).parent / "A" / f"Beta ({self.other})")
+        self.assertEqual({r.verdict for r in self._recover()}, {"recovered"})
+        self.assertEqual(self._journals(), [])
+
+    def test_queued_work_holds(self):
+        book, cover = self.book, self.COVER + b"new"
+        for work in (
+            f"wdb.set_cover({book}, {cover!r})",
+            f"wdb.remove_cover({book})",
+            f"wdb.save_original_format({book}, 'EPUB')",
+            f"wdb.restore_original_format({book}, 'ORIGINAL_EPUB')",
+            f"wdb.remove_format({book}, 'EPUB', delete_files='trash')",
+            f"wdb.move_format_from_trash({book}, 'EPUB')",
+            f"wdb.remove_format({book}, 'EPUB', delete_files='permanent')",
+            f"wdb.remove_book({book}, delete_files='trash')",
+        ):
+            with self.subTest(work=work):
+                self._crash(work)
+                self._assert_held_then_recovers(self.folder)
+
+    def test_a_held_restore_keeps_its_trash_copy(self):
+        with WritableCalibreDB(self.path) as wdb:
+            wdb.remove_format(self.book, "EPUB", delete_files="trash")
+        self._crash(f"wdb.move_format_from_trash({self.book}, 'EPUB')")
+        before = self._bytes()
+        with mock.patch.object(
+            _write_paths, "_place_stream", side_effect=PermissionError("read-only")
+        ):
+            report = self._recover()
+        self.assertEqual([r.verdict for r in report], ["held", "held"])
+        self.assertIn("trash copy is kept", report[1].reasons[0])
+        self.assertEqual(self._bytes(), before)
+        # Setting the restore's record aside must not release the copy either.
+        with WritableCalibreDB(self.path) as wdb:
+            self.assertTrue(wdb.acknowledge_held(report[0].tx_id))
+            self.assertEqual([r.verdict for r in wdb.recover_interrupted()], ["held"])
+        self.assertEqual(self._bytes(), before)
+
+    def test_a_folder_nested_inside_holds(self):
+        self._crash(f"wdb.remove_book({self.book}, delete_files='permanent')")
+        nested = self.folder / "Nested"
+        nested.mkdir()
+        (nested / "b.epub").write_bytes(b"other")
+        self._assert_held_then_recovers(nested)
+
+    def test_a_queued_move_holds(self):
+        self._crash(f"wdb.update_title({self.book}, 'Gamma')")
+        self._assert_held_then_recovers(self.folder)
+
+    def test_a_rolled_back_repair_holds(self):
+        library = Path(self.path).parent
+        rel = self.folder.relative_to(library)
+        self.folder.rename(library / "A" / "Old Name")
+        with WritableCalibreDB(self.path) as wdb:
+            wdb.conn.execute(
+                "UPDATE books SET path = 'A/Old Name' WHERE id = ?", (self.book,)
+            )
+            wdb.conn.commit()
+        self._crash(f"wdb.update_path({self.book})", "pre_commit")
+        self._assert_held_then_recovers(library / rel)
+
+    def test_finished_work_does_not_hold(self):
+        # The folder is already gone, so nothing of the other book's is at risk.
+        self._crash(f"wdb.update_title({self.book}, 'Gamma')", "relayout_moved")
+        self._claim(self.folder)
+        self.assertEqual({r.verdict for r in self._recover()}, {"recovered"})
 
 
 if __name__ == "__main__":

@@ -55,7 +55,8 @@ class _ExtrasMixin:
         ``merge conflict[N]/`` (upstream's layout), and neither set answers
         None. Unsafe relpaths and linked components raise
         ValueError -- the same guard the read side applies -- and a book
-        with no on-disk directory raises too.
+        with no on-disk directory raises too, as does one whose folder
+        another book uses (issue #589).
         """
         # A pending path_repair may be mid-flight for this book's
         # directory: writing into old_dir/data now creates both dirs and
@@ -67,6 +68,9 @@ class _ExtrasMixin:
         data_dir = self._book_data_dir(book_id)
         if data_dir is None:
             raise ValueError(f"Book {book_id} has no on-disk directory")
+        self._refuse_shared_book_folder(
+            book_id, "repair the catalogue before changing its extra files"
+        )
         dest = _contained_path(data_dir, *parts)
         if replace and os.path.isdir(dest) and not os.path.islink(dest):
             # A directory target cannot be atomically replaced; without
@@ -128,7 +132,7 @@ class _ExtrasMixin:
         """Move one extra file within the book's ``data/`` directory
         (upstream ``rename_extra_file``). False when the source is absent or
         the target exists without ``replace``; unsafe paths raise ValueError
-        (the shared guard).
+        (the shared guard), and so does a folder another book uses.
         """
         self._ensure_no_pending(book_id)
         src_parts = safe_data_relpath(relpath)
@@ -140,6 +144,9 @@ class _ExtrasMixin:
         data_dir = self._book_data_dir(book_id)
         if data_dir is None:
             return False
+        self._refuse_shared_book_folder(
+            book_id, "repair the catalogue before changing its extra files"
+        )
         src = _contained_path(data_dir, *src_parts)
         dest = _contained_path(data_dir, *dst_parts)
         if not os.path.isfile(src):
@@ -159,13 +166,17 @@ class _ExtrasMixin:
         """Delete extra files from the book's ``data/`` directory (upstream
         ``remove_extra_files``; permanently -- the recycle-bin mode is a GUI
         concept with no library-side form). Returns
-        ``{relpath: None | the OSError}`` per requested path; unsafe paths
-        raise ValueError before anything is removed.
+        ``{relpath: None | the OSError}`` per requested path; unsafe paths, and
+        a folder another book uses, raise ValueError before anything is
+        removed.
         """
         self._ensure_no_pending(book_id)
         results: dict[str, Exception | None] = {}
         paths: dict[str, str] = {}
         data_dir = self._book_data_dir(book_id)
+        self._refuse_shared_book_folder(
+            book_id, "repair the catalogue before changing its extra files"
+        )
         for relpath in relpaths:
             # Not strict: names that are only unsafe on Windows can already
             # be listed and renamed, so they must be removable (issue #336).

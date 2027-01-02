@@ -567,6 +567,14 @@ class _MergeMixin:
                     f"it is shared with book(s) {shared}",
                     blocks=True,
                 )
+            if nested := self._nested_book_folder_ids(src_id):
+                problem(
+                    src_id,
+                    "book",
+                    "folder",
+                    f"it contains the folder of book(s) {nested}",
+                    blocks=True,
+                )
         if plan.problems:
             return plan
 

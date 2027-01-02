@@ -154,6 +154,7 @@ Standing rules for any lane, unchanged by the reopen:
 | Explained findings, merge conflicts, and bag inventories | Integrity detail and remediation names, a `conflicts` list in merge reports, and a bag check that needs no Payload-Oxum (#531, #557–558) | 2027-01-02 | v3.23.0 |
 | Strict BagIt metadata and options | Validate 0.97 tag fields and require boolean verification flags (#583, #598) | 2027-01-02 | v3.23.1 |
 | Annotation note encoding | Contract errors for unencodable note text at capture and safe Markdown rendering (#582, #600) | 2027-01-02 | v3.23.2 |
+| Nested and shared folder safety | Folder-wide work refuses a nested book folder, data-file calls refuse a shared one, recovery holds work in a folder another book uses, and backslash path repairs converge (#586, #587, #589) | 2027-01-02 | v3.23.3 |
 
 ## The parity program (defined 2026-09-29)
 

@@ -206,6 +206,30 @@ def _fsync_dir(path: str) -> None:
         os.close(fd)
 
 
+def _rows_in_folder(
+    conn: Any, relpath: str, book_id: int, *, inside: bool = False
+) -> list[int]:
+    """Catalogue rows other than ``book_id`` whose folder is ``relpath``.
+
+    ``inside`` finds the rows whose folder lies below it instead.
+    """
+    # Both separators resolve to the same path in _book_directory.
+    # Match case-insensitively, following the restore collision guard.
+    folder = relpath.replace("\\", "/")
+    column = "replace(path, char(92), '/')"
+    if inside:
+        folder += "/"
+        column = f"substr({column}, 1, {len(folder)})"
+    return [
+        row[0]
+        for row in conn.execute(
+            f"SELECT id FROM books WHERE id != ? AND {column} = ? COLLATE NOCASE "
+            "ORDER BY id",
+            (book_id, folder),
+        )
+    ]
+
+
 def _crash_after() -> str | None:
     """The fault-injection checkpoint (test hooks only)."""
     return os.environ.get("CQUARRY_TEST_CRASH_AFTER") or None
@@ -375,7 +399,28 @@ class RecoveryJournal:
         _fsync_dir(journal_root(self.db_path))
 
     def abort(self) -> None:
-        """Remove the record after a survived rollback restored the files."""
+        """Remove the record after a survived rollback restored the files.
+
+        The bytes staged beside it go too, by name: a failure while staging
+        leaves them unrecorded. A swap's backup sits in the book folder and is
+        not this record's to delete. An OPF backup stays when the rollback
+        could not put the old sidecar back, because it may be the last copy.
+        """
+        library = os.path.dirname(self.db_path)
+        for index, op in enumerate(self.payload["ops"]):
+            staged = {"cover_write": "payload", "opf_write": "backup"}.get(op["kind"])
+            if staged is None:
+                continue
+            with contextlib.suppress(OSError, ValueError):
+                if staged == "backup" and op["old_sha256"] != file_sha256_or_none(
+                    _contained_join(library, op["target_rel"])
+                ):
+                    continue
+                os.unlink(
+                    _contained_join(
+                        library, f"{JOURNAL_DIR}/{self.tx_id}.{index}.{staged}"
+                    )
+                )
         with contextlib.suppress(FileNotFoundError):
             os.unlink(self.path)
         _fsync_dir(journal_root(self.db_path))
@@ -578,6 +623,8 @@ def classify_journal(journal: RecoveryJournal, db: Any) -> RecoveryReport:
             continue
         committed = bool(journal.payload.get("committed"))
         verdict, reason = _classify_op(root, db, op, committed)
+        if shared := _shared_folder(root, db, op, verdict):
+            verdict, reason = "held", shared
         verdicts.append(verdict)
         if reason:
             reasons.append(f"op {index}: {reason}")
@@ -603,6 +650,56 @@ def classify_journal(journal: RecoveryJournal, db: Any) -> RecoveryReport:
         reasons=tuple(reasons),
         foreign=foreign,
     )
+
+
+def _shared_folder(root: str, db: Any, op: RecoveryOp, verdict: str) -> str | None:
+    """Why this op's remaining folder work could reach another book's files.
+
+    The original call refused a shared folder, but the catalogue can change
+    before recovery runs, and a record can predate that check (issue #589).
+    Restores of a single file are left alone: their digests already prove the
+    bytes are the record's own.
+    """
+    whole = False  # the work moves or deletes the folder itself
+    folders: list[str | None] = []
+    if verdict == "converged_after" and op.stage != "installed":
+        if op.kind == "relayout":
+            whole = True
+            folders = [op.old_rel_dir, op.new_rel_dir]
+        elif op.kind in ("cover_write", "cover_remove"):
+            row = _books_row(db, op.book_id)
+            folders = [row["path"] if row is not None else None]
+        elif op.kind in ("format_remove", "book_removal"):
+            whole = op.kind == "book_removal"
+            folders = [op.dir_rel]
+        elif op.kind == "book_restore":
+            folders = [op.dest_rel]
+        elif op.kind in ("format_restore", "original_save", "original_restore"):
+            folders = [os.path.dirname(op.dest_rel or "")]
+        elif op.kind == "format_sweep":
+            folders = [os.path.dirname(op.target_rel or "")]
+    elif verdict == "converged_before":
+        if op.kind == "path_repair":
+            whole = True
+            folders = [op.new_rel_dir]
+        elif op.kind == "book_stage":
+            whole = True
+            folders = [op.dir_rel]
+    for folder in filter(None, folders):
+        try:
+            if not os.path.isdir(_book_directory(root, folder)):
+                continue  # nothing there to move, delete, or overwrite
+        except ValueError:
+            continue  # the work itself refuses a malformed path
+        others = _rows_in_folder(db.conn, folder, op.book_id)
+        if whole:
+            others += _rows_in_folder(db.conn, folder, op.book_id, inside=True)
+        if others:
+            return (
+                f"the folder {folder} is also used by book(s) {sorted(others)}; "
+                "repair the catalogue, then recover"
+            )
+    return None
 
 
 def _classify_swap(
@@ -673,6 +770,13 @@ def _classify_swap(
     return "held", "the target matches neither recorded digest"
 
 
+def _is_same_directory(first: str, second: str) -> bool:
+    try:
+        return os.path.samefile(first, second)
+    except OSError:
+        return False
+
+
 def _classify_repair(
     root: str, db: Any, op: RecoveryOp, committed: bool
 ) -> tuple[str, str]:
@@ -686,7 +790,10 @@ def _classify_repair(
 
     old_exists = os.path.isdir(old_dir)
     new_exists = os.path.isdir(new_dir)
-    if op.old_rel_dir != op.new_rel_dir:
+    # Two spellings of one folder: backslashes, or letter case on a
+    # case-insensitive disk (#586). The path row still changes.
+    same_folder = old_exists and new_exists and _is_same_directory(old_dir, new_dir)
+    if op.old_rel_dir != op.new_rel_dir and not same_folder:
         # The two-directory shape check only means something when the
         # repair moved the book: a rename-only repair (same directory,
         # new stems) sees the same directory twice and must witness on
@@ -756,7 +863,7 @@ def _classify_repair(
             return "converged_after", ""
         return "converged_before", ""
     if rows == op.new_rel_dir:
-        if new_exists and not old_exists:
+        if new_exists and (same_folder or not old_exists):
             return "converged_after", ""
         return "held", "rows show the new path but the disk disagrees"
     if rows == op.old_rel_dir:

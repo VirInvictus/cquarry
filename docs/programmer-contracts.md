@@ -304,7 +304,7 @@ for release history.
   database rows). Both sides share the path guard; writes also apply strict cross-platform
   filename validation (`safe_data_relpath(..., strict=True)`) and prune empty parent
   subdirectories strictly below `data/` after rename and remove. `add_data_file` writes
-  atomically through a temp file.
+  atomically through a temp file. All three writers refuse a shared book folder (3.23.3).
 - **`set_pages` (1.25).** The page-count row writer (upstream `set_pages`): one
   `books_pages_link` row per book (the book column is the table's PRIMARY KEY, so an existing
   row replaces), `needs_scan` lands 0: a recorded value is what the pending rescan waited
@@ -400,8 +400,10 @@ for release history.
   `get_comments()`; raw HTML must pass through `helpers.strip_html()` before rendering.
 - **Shared book folders (3.22.5, issue #549).** In a damaged library two rows can name one
   folder, with either separator or in another letter case. A new verb that replaces, moves, or
-  deletes a book's files calls `_refuse_shared_book_folder()` first. Keep a row-only way to
-  repair the catalogue.
+  deletes a book's files calls `_refuse_shared_book_folder()` first. Pass `whole=True` when it
+  moves or removes the folder itself, so a folder nested inside it is refused too (3.23.3,
+  issue #587). A new recovery kind that touches a book folder joins `_shared_folder()`
+  (issue #589). Keep a row-only way to repair the catalogue.
 - **Transactional book-file changes.** `replace_format_file()` and `update_path()` queue
   reversible swaps and moves in `_pending_file_changes` ahead of the SQLite commit. An
   unsuccessful commit restores the affected paths and files. `_pending_post_commit` carries

@@ -1,3 +1,32 @@
+## v3.23.3 (2027-01-02): Keep file changes inside one book's folder
+
+These fixes matter for a damaged library, where two books point to the same
+folder or one book's folder is inside another's, and for recovery after a crash.
+
+- **Nested folders (#587).** Removing a book's files, moving its folder, or
+  merging it into another book could delete or move a second book whose folder
+  was inside the first. `remove_book()` with `delete_files`, title, author, and
+  path changes, and `merge_books()` now raise `ValueError` and change nothing.
+  Removing only the row still works.
+- **Extra files (#589).** `add_data_file()`, `rename_data_file()`, and
+  `remove_data_files()` refuse a folder that another book uses, as the format and
+  cover calls do.
+- **Recovery and shared folders (#589).** If another book was pointed at the
+  folder after a crash, `recover_interrupted()` could delete or overwrite that
+  book's files. Such a record is now held until the catalogue is repaired.
+- **Restoring from the trash (#589).** After a crash while restoring a format,
+  recovery could fail to put the file back and still delete the trash copy, which
+  was the only one left. The trash copy now stays until the restored file matches
+  it.
+- **Backslash paths (#586).** A crash while `update_path()` was correcting a path
+  stored with backslashes blocked the book until its record was acknowledged by
+  hand. Recovery now settles it.
+- **Journal files (#586).** A batch that rolled back could leave `.payload` and
+  `.backup` files in `.cquarry-journal/`. They are now removed. An OPF backup
+  stays if the old sidecar could not be put back.
+
+Suite: 2377 tests + 1214 subtests.
+
 ## v3.23.2 (2027-01-02): Return clear errors for invalid annotation note text
 
 - **Annotation notes (#582).** Text capture rejects notes that cannot be

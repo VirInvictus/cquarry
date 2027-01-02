@@ -20,6 +20,7 @@ from cquarry._write_recovery import (
     RecoveryOp,
     _contained_join,
     _maybe_crash,
+    _rows_in_folder,
 )
 from cquarry.helpers import (
     _PATH_LIMIT,
@@ -845,11 +846,24 @@ def _replay_queue_op(root: str, db: Any, op: Any) -> None:
         )()
         return
     if op.kind == "trash_cleanup":
+        consumed = _contained_join(root, op.consumed_rel)
+        row = db.conn.execute(
+            "SELECT b.path, d.name FROM data d JOIN books b ON b.id = d.book "
+            "WHERE d.book = ? AND upper(d.format) = upper(?)",
+            (op.book_id, op.fmt or ""),
+        ).fetchone()
+        if row is not None and os.path.isfile(consumed):
+            # The restore has its own record, and that one may be held. Until
+            # the file is back in the book folder, this copy may be the last.
+            restored = _format_file_path(
+                _book_directory(root, row["path"]), row["name"], op.fmt or ""
+            )
+            if file_sha256_or_none(restored) != file_sha256_or_none(consumed):
+                raise ValueError(
+                    f"the {op.fmt} file is not restored yet, so its trash copy is kept"
+                )
         _TrashCleanup(
-            op.book_id,
-            op.fmt or "",
-            _contained_join(root, op.entry_rel),
-            _contained_join(root, op.consumed_rel),
+            op.book_id, op.fmt or "", _contained_join(root, op.entry_rel), consumed
         )()
         return
     if op.kind == "book_restore":
@@ -1128,23 +1142,33 @@ class _PathsMixin:
 
     def _books_in_folder(self, relpath: str, book_id: int) -> list[int]:
         """Catalogue rows other than ``book_id`` whose folder is ``relpath``."""
-        # Both separators resolve to the same path in _book_directory.
-        # Match case-insensitively, following the restore collision guard.
-        return [
-            other[0]
-            for other in self.conn.execute(
-                "SELECT id FROM books WHERE id != ? "
-                "AND replace(path, char(92), '/') = ? COLLATE NOCASE "
-                "ORDER BY id",
-                (book_id, relpath.replace("\\", "/")),
-            )
-        ]
+        return _rows_in_folder(self.conn, relpath, book_id)
 
-    def _refuse_shared_book_folder(self, book_id: int, remedy: str) -> None:
-        """Refuse to change files that another book may also own (#549)."""
+    def _nested_book_folder_ids(self, book_id: int) -> list[int]:
+        """Other catalogue rows whose folder lies inside this book's (#587)."""
+        row = self.conn.execute(
+            "SELECT path FROM books WHERE id = ?", (book_id,)
+        ).fetchone()
+        if row is None or not row["path"]:
+            return []
+        return _rows_in_folder(self.conn, row["path"], book_id, inside=True)
+
+    def _refuse_shared_book_folder(
+        self, book_id: int, remedy: str, *, whole: bool = False
+    ) -> None:
+        """Refuse to change files that another book may also own (#549).
+
+        ``whole`` is for work on the folder itself, which would take a folder
+        nested inside it along.
+        """
         if shared := self._shared_book_folder_ids(book_id):
             raise ValueError(
                 f"Book {book_id}'s folder is shared with book(s) {shared}; {remedy}"
+            )
+        if whole and (nested := self._nested_book_folder_ids(book_id)):
+            raise ValueError(
+                f"Book {book_id}'s folder contains the folder of book(s) {nested}; "
+                f"{remedy}"
             )
 
     def book_dir_path(self, book_id: int) -> str | None:
@@ -1367,6 +1391,13 @@ class _PathsMixin:
             raise ValueError(
                 f"Book directory is already occupied: {physical_rel} "
                 f"is shared with book(s) {shared}"
+            )
+        if physical_rel and (
+            nested := _rows_in_folder(self.conn, physical_rel, book_id, inside=True)
+        ):
+            raise ValueError(
+                f"Book directory cannot move: {physical_rel} contains the "
+                f"folder of book(s) {nested}"
             )
         if self._books_in_folder(new_rel, book_id):
             raise ValueError(f"Book directory is already occupied: {new_rel}")
