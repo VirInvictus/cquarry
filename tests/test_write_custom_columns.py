@@ -648,7 +648,9 @@ class TestCustomItemEdits(unittest.TestCase):
         root = self.enterContext(tempfile.TemporaryDirectory())
         self.db_path = create_library(os.path.join(root, "lib"))
         self.wdb = self.enterContext(WritableCalibreDB(self.db_path))
-        self.wdb.create_custom_column("tags2", "Tags2", "text", is_multiple=True)
+        self.tags_id = self.wdb.create_custom_column(
+            "tags2", "Tags2", "text", is_multiple=True
+        )
         self.wdb.create_custom_column("arc", "Arc", "series")
         self.one = self.wdb.add_book("One", ["A"])
         self.two = self.wdb.add_book("Two", ["A"])
@@ -661,6 +663,65 @@ class TestCustomItemEdits(unittest.TestCase):
         return [
             r[0] for r in self.wdb.conn.execute("SELECT book FROM metadata_dirtied")
         ]
+
+    def test_legacy_whitespace_variants_can_be_renamed_and_removed(self):
+        # The normal setter collapses spaces, so seed a legacy Calibre row.
+        self.wdb.set_custom_column(self.one, "#tags2", "Sci Fi")
+        cid = self.tags_id
+        value_id = self.wdb.conn.execute(
+            f"INSERT INTO custom_column_{cid}(value) VALUES (?)", ("Sci  Fi",)
+        ).lastrowid
+        self.wdb.conn.execute(
+            f"INSERT INTO books_custom_column_{cid}_link(book, value) VALUES (?, ?)",
+            (self.two, value_id),
+        )
+        self.wdb.conn.commit()
+
+        self.assertEqual(self.wdb.rename_entity("#tags2", " sci  fi ", "SF"), 1)
+        self.assertEqual(self._items(self.one), ["Sci Fi"])
+        self.assertEqual(self._items(self.two), ["SF"])
+        self.assertEqual(self.wdb.rename_entity("#tags2", "SF", " Sci  Fi "), 1)
+        self.assertEqual(self._items(self.two), ["Sci  Fi"])
+        self.assertEqual(self.wdb.rename_entity("#tags2", "Sci  Fi", "  "), 0)
+        self.assertEqual(self.wdb.remove_entity_everywhere("#tags2", " SCI  FI "), 1)
+        self.assertEqual(self._items(self.one), ["Sci Fi"])
+        self.assertEqual(self._items(self.two), [])
+        self.assertEqual(self.wdb.remove_entity_everywhere("#tags2", "Sci  Fi"), 0)
+
+    def test_literal_rename_and_split_keep_their_semantics(self):
+        self.wdb.set_custom_column(self.one, "#tags2", "Original")
+        self.assertEqual(
+            self.wdb.rename_entity(
+                "#tags2", "Original", " A  B, C ", split_multi=False
+            ),
+            1,
+        )
+        self.assertEqual(self._items(self.one), ["A  B, C"])
+        self.assertEqual(
+            self.wdb.rename_entity("#tags2", "A  B, C", " A  B, , C, c "),
+            1,
+        )
+        self.assertEqual(self._items(self.one), ["A B", "C"])
+
+    def test_rename_series_and_enum_keep_literal_names(self):
+        self.wdb.set_custom_column(self.one, "#arc", "Saga", series_index=4)
+        self.wdb.rename_entity("#arc", " Saga ", " New  Saga ")
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(db.field(self.one, "#arc"), "New  Saga")
+            self.assertEqual(db.field(self.one, "#arc_index"), 4)
+
+        self.wdb.create_custom_column(
+            "shelf",
+            "Shelf",
+            "enumeration",
+            display={"enum_values": ["Old", "New  Name"]},
+        )
+        self.wdb.set_custom_column(self.one, "#shelf", "Old")
+        self.wdb.rename_entity("#shelf", "Old", " New  Name ")
+        with self.assertRaisesRegex(ValueError, "enumeration"):
+            self.wdb.rename_entity("#shelf", "New  Name", "Not allowed")
+        with CalibreDB(self.db_path) as db:
+            self.assertEqual(db.field(self.one, "#shelf"), "New  Name")
 
     def test_split_recases_the_source_and_adds_the_rest(self):
         self.wdb.set_custom_column(self.one, "#tags2", ["sci-fi"])
