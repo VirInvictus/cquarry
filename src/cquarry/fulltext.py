@@ -23,7 +23,11 @@ from dataclasses import asdict, dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
 from cquarry._db_annotations import _extract_folded_snippet
-from cquarry._db_hydration import _known_book_ids
+from cquarry._db_hydration import (
+    _is_schema_error,
+    _require_book_id,
+    _usable_format_code,
+)
 from cquarry._db_snapshot import _close_ro_handle, _open_ro_with_snapshot
 from cquarry.helpers import _book_directory, _contained_path, _format_file_path
 from cquarry.search import _fold
@@ -274,6 +278,43 @@ def _read_text(
     return entry, text
 
 
+def _scoped_books(db: CalibreDB, scope: tuple[int, ...]) -> dict[int, str]:
+    """Read only the selected books' IDs and UUIDs before validating the scope."""
+    if db._books_by_id is not None:
+        return {
+            book: row["uuid"] or ""
+            for book in scope
+            if (row := db._books_by_id.get(book)) is not None
+        }
+    tail = " FROM books WHERE id IN (SELECT value FROM json_each(?))"
+    ids = (json.dumps(scope),)
+    try:
+        rows = db.conn.execute("SELECT id, uuid" + tail, ids)
+    except sqlite3.OperationalError as exc:
+        if not _is_schema_error(exc):
+            raise
+        # Ancient schemas without the book UUID column degrade like hydration.
+        rows = db.conn.execute("SELECT id, NULL" + tail, ids)
+    return {book: uuid or "" for book, uuid in rows}
+
+
+def _scoped_formats(db: CalibreDB, scope: tuple[int, ...]) -> dict[int, set[str]]:
+    """Read only the selected books' safe format codes, without hydrating rows."""
+    if db._books_by_id is not None:
+        return {
+            book: {f.strip().upper() for f in db._books_by_id[book]["formats"]} - {""}
+            for book in scope
+        }
+    formats: dict[int, set[str]] = {}
+    for book, fmt in db.conn.execute(
+        "SELECT book, format FROM data WHERE book IN (SELECT value FROM json_each(?))",
+        (json.dumps(scope),),
+    ):
+        if _usable_format_code(fmt):
+            formats.setdefault(book, set()).add(fmt.strip().upper())
+    return formats
+
+
 def _scan(
     db: CalibreDB,
     book_ids: Iterable[int],
@@ -281,9 +322,14 @@ def _scan(
     max_books: int,
     visit: Any = None,
 ) -> TextCoverage:
-    scope = _known_book_ids(db, book_ids)
+    scope = tuple(sorted({_require_book_id(book) for book in book_ids}))
     if not scope:
         raise ValueError("book_ids must name at least one book")
+    books = _scoped_books(db, scope)
+    missing = set(scope) - books.keys()
+    if missing:
+        shown = ", ".join(map(str, sorted(missing)[:10]))
+        raise ValueError(f"No such book IDs ({len(missing)}): {shown}")
     if isinstance(max_books, bool) or not isinstance(max_books, int) or max_books < 1:
         # True is an int: it capped every scan at one book (#363).
         raise ValueError("max_books must be a positive integer")
@@ -298,20 +344,17 @@ def _scan(
         wanted = tuple(sorted({f.strip().upper() for f in formats} - {""}))
         if not wanted:
             raise ValueError("formats must name at least one format")
-    selected = set(scope)
     pending = []
     uncovered = []
-    for book in db.get_all_books():
-        if book["id"] not in selected:
-            continue
-        held = {f.strip().upper() for f in book["formats"]} - {""}
+    available = _scoped_formats(db, scope)
+    for book, uuid in books.items():
+        held = available.get(book, set())
         if wanted is not None:
             held &= set(wanted)
         if not held:
-            uncovered.append(book["id"])
+            uncovered.append(book)
         pending.extend(
-            FormatTextEvidence(book["id"], book["uuid"] or "", fmt, "unknown", "")
-            for fmt in held
+            FormatTextEvidence(book, uuid, fmt, "unknown", "") for fmt in held
         )
     pending.sort(key=lambda e: (e.book_id, e.format))
     entries = []
